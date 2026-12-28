@@ -2,6 +2,7 @@ package erf
 
 import (
 	"crypto/rand"
+	"slices"
 	"testing"
 	"time"
 )
@@ -145,6 +146,18 @@ func TestContentCompression(t *testing.T) {
 
 	if decoded.Content != eng.Content {
 		t.Error("Compressed content mismatch after round-trip")
+	}
+}
+
+func TestQuantizedEmbeddingFormat(t *testing.T) {
+	input := []float32{-128, -127, -0.5, 0, 126.5, 127}
+	stored := []byte{0x3f, 0x80, 0, 0, 0xc3, 0, 0, 0, 0x80, 0x81, 0, 0, 0x7f, 0x7f}
+	if got := EncodeQuantizedEmbedding(input); !slices.Equal(got, stored) {
+		t.Fatalf("encoded %x, want %x", got, stored)
+	}
+	want := []float32{-128, -127, 0, 0, 127, 127}
+	if got := DecodeQuantizedEmbedding(stored); !slices.Equal(got, want) {
+		t.Fatalf("decoded %v, want %v", got, want)
 	}
 }
 

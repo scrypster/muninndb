@@ -248,7 +248,7 @@ func (ps *PebbleStore) applyEmbedding(ws [8]byte, id ULID, vec []float32, requir
 	}
 	batch := ps.db.NewBatch()
 	defer batch.Close()
-	if err := batch.Set(keys.EmbeddingKey(ws, id), encodeEmbedding(vec), nil); err != nil {
+	if err := batch.Set(keys.EmbeddingKey(ws, id), erf.EncodeQuantizedEmbedding(vec), nil); err != nil {
 		return err
 	}
 

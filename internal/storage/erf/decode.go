@@ -85,7 +85,7 @@ func readRecord(data, scratch []byte) (fields recordFields, err error) {
 	}
 	if flags&FlagHasEmbedding != 0 && embedLen > 0 {
 		if flags&FlagEmbedQuantized != 0 {
-			if embedLen < 8 {
+			if embedLen < quantizationHeader {
 				return fields, errors.New("erf: quantized embedding too short")
 			}
 		} else if embedLen%4 != 0 {
@@ -172,18 +172,6 @@ func Decode(data []byte) (*Engram, error) {
 
 	parseTaggedFields(fields.extensions, eng)
 	return eng, nil
-}
-
-func DecodeQuantizedEmbedding(data []byte) []float32 {
-	if len(data) < 8 {
-		return nil
-	}
-	params := DecodeQuantizeParams([8]byte(data[:8]))
-	quantized := make([]int8, len(data)-8)
-	for i := range quantized {
-		quantized[i] = int8(data[8+i])
-	}
-	return Dequantize(quantized, params)
 }
 
 // ZeroTimeSentinelNanos is the value uint64(time.Time{}.UnixNano()) stores: the

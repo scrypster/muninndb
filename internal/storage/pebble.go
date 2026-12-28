@@ -106,30 +106,6 @@ func getFromReader(r pebble.Reader, key []byte) ([]byte, error) {
 	return result, nil
 }
 
-// MultiGet retrieves multiple keys from the database.
-func MultiGet(db *pebble.DB, keys [][]byte) ([][]byte, error) {
-	results := make([][]byte, len(keys))
-
-	for i, key := range keys {
-		val, closer, err := db.Get(key)
-		if err != nil {
-			if err == pebble.ErrNotFound {
-				results[i] = nil
-				continue
-			}
-			return nil, err
-		}
-
-		// Make a copy since the underlying slice may be reused
-		result := make([]byte, len(val))
-		copy(result, val)
-		results[i] = result
-		closer.Close()
-	}
-
-	return results, nil
-}
-
 func (ps *PebbleStore) keyExists(key []byte) (bool, error) {
 	_, closer, err := ps.db.Get(key)
 	if err != nil {

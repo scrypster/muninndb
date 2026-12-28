@@ -45,23 +45,12 @@ func encodeNewEngram(eng *Engram) ([]byte, error) {
 	return data, nil
 }
 
-func encodeEmbedding(vec []float32) []byte {
-	params, quantized := erf.Quantize(vec)
-	header := erf.EncodeQuantizeParams(params)
-	encoded := make([]byte, len(header)+len(quantized))
-	copy(encoded, header[:])
-	for i, v := range quantized {
-		encoded[len(header)+i] = byte(v)
-	}
-	return encoded
-}
-
 func queueEngram(batch *pebble.Batch, ws [8]byte, eng *Engram, data []byte) (hasContradiction bool) {
 	id := eng.ID
 	batch.Set(keys.EngramKey(ws, id), data, nil)
 	batch.Set(keys.MetaKey(ws, id), erf.MetaKeySlice(data), nil)
 	if len(eng.Embedding) > 0 {
-		batch.Set(keys.EmbeddingKey(ws, id), encodeEmbedding(eng.Embedding), nil)
+		batch.Set(keys.EmbeddingKey(ws, id), erf.EncodeQuantizedEmbedding(eng.Embedding), nil)
 	}
 	for i := range eng.Associations {
 		assoc := &eng.Associations[i]

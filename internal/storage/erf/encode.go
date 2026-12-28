@@ -102,15 +102,9 @@ func encodeInto(b *erfBuffer, eng *Engram) error {
 		assocBytes = append(assocBytes, assocBuf...)
 	}
 
-	var embedBytes []byte
-	if len(eng.Embedding) > 0 {
-		params, quantized := Quantize(eng.Embedding)
-		flags |= (1 << 2)
-		paramsBuf := EncodeQuantizeParams(params)
-		embedBytes = append(embedBytes, paramsBuf[:]...)
-		for _, v := range quantized {
-			embedBytes = append(embedBytes, byte(v))
-		}
+	embedBytes := EncodeQuantizedEmbedding(eng.Embedding)
+	if len(embedBytes) > 0 {
+		flags |= FlagEmbedQuantized
 	}
 
 	// Validate total variable data size does not exceed uint32 max

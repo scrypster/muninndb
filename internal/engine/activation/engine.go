@@ -589,8 +589,6 @@ type ActivationStore interface {
 	// storage.PebbleStore.GetEmbedding and the identical fallback in
 	// internal/consolidation/dedup.go and orient.go.
 	GetEmbedding(ctx context.Context, wsPrefix [8]byte, id storage.ULID) ([]float32, error)
-	// GetEmbeddings batch-reads the standalone embeddings (0x18 keys, ERF v2) for
-	// multiple engrams in one round-trip -- see storage.PebbleStore.GetEmbeddings.
 	// The returned slice is positionally aligned with ids; an id with no stored
 	// embedding gets a nil/empty entry, never an error.
 	GetEmbeddings(ctx context.Context, wsPrefix [8]byte, ids []storage.ULID) ([][]float32, error)
@@ -2340,12 +2338,7 @@ func (e *ActivationEngine) phase6Score(
 	// A non-zero vectorScore from the HNSW pool is never overwritten.
 	// ftsScore is left at zero: BM25 requires corpus-level IDF statistics unavailable here.
 	if len(p1.embedding) > 0 {
-		// Two passes: first collect the embeddings already available (eng.Embedding
-		// non-empty) and the ids that need a fallback read; then fetch all fallback
-		// ids in ONE GetEmbeddings round-trip instead of one GetEmbedding point-read
-		// per candidate (#714 batch follow-up). Bounded to exactly this needsCosine
-		// candidate set, never the full result set.
-		embeds := make([]([]float32), len(all))
+		embeds := make([][]float32, len(all))
 		var fallbackIdx []int
 		var fallbackIDs []storage.ULID
 		for i := range all {
@@ -2361,10 +2354,6 @@ func (e *ActivationEngine) phase6Score(
 				embeds[i] = eng.Embedding
 				continue
 			}
-			// ERF v2 stores embeddings in a separate 0x18 key, so GetEngrams()
-			// above returns nil embeddings. Fall back to a batched GetEmbeddings()
-			// read in that case -- same pattern as internal/consolidation/dedup.go
-			// and orient.go, collapsed into one round-trip.
 			fallbackIdx = append(fallbackIdx, i)
 			fallbackIDs = append(fallbackIDs, eng.ID)
 		}

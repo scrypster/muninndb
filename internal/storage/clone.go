@@ -215,7 +215,7 @@ func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan cop
 				return err
 			}
 			plan.width = len(legacy.Embedding)
-			vector = encodeEmbedding(legacy.Embedding)
+			vector = erf.EncodeQuantizedEmbedding(legacy.Embedding)
 		}
 		if err := putCopiedRecord(batch, plan.target, key, raw, last); err != nil {
 			return err

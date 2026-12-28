@@ -5,63 +5,46 @@ import (
 	"math"
 )
 
-// QuantizeParams holds the scale and zero point for quantization.
-type QuantizeParams struct {
-	Scale     float32
-	ZeroPoint float32
-}
+const quantizationHeader = 8
 
-// Quantize converts float32 embeddings to int8 with per-vector scale and zero_point.
-func Quantize(vec []float32) (QuantizeParams, []int8) {
+func EncodeQuantizedEmbedding(vec []float32) []byte {
 	if len(vec) == 0 {
-		return QuantizeParams{}, nil
+		return nil
 	}
-
-	minVal, maxVal := vec[0], vec[0]
+	low, high := vec[0], vec[0]
 	for _, v := range vec[1:] {
-		if v < minVal {
-			minVal = v
+		if v < low {
+			low = v
 		}
-		if v > maxVal {
-			maxVal = v
+		if v > high {
+			high = v
 		}
 	}
-
-	scale := (maxVal - minVal) / 255.0
+	scale := (high - low) / 255
 	if scale == 0 {
-		scale = 1.0 // prevent division by zero
+		scale = 1
 	}
-	zeroPoint := minVal
 
-	quantized := make([]int8, len(vec))
+	encoded := make([]byte, quantizationHeader+len(vec))
+	binary.BigEndian.PutUint32(encoded[:4], math.Float32bits(scale))
+	binary.BigEndian.PutUint32(encoded[4:8], math.Float32bits(low))
 	for i, v := range vec {
-		normalized := (v - zeroPoint) / scale
-		quantized[i] = int8(math.Round(float64(normalized)) - 128)
+		normalized := (v - low) / scale
+		encoded[quantizationHeader+i] = byte(int8(math.Round(float64(normalized)) - 128))
 	}
-
-	return QuantizeParams{Scale: scale, ZeroPoint: zeroPoint}, quantized
+	return encoded
 }
 
-// Dequantize converts quantized int8 embeddings back to float32.
-func Dequantize(quantized []int8, params QuantizeParams) []float32 {
-	out := make([]float32, len(quantized))
-	for i, v := range quantized {
-		out[i] = (float32(v)+128)*params.Scale + params.ZeroPoint
+func DecodeQuantizedEmbedding(encoded []byte) []float32 {
+	if len(encoded) < quantizationHeader {
+		return nil
+	}
+	scale := math.Float32frombits(binary.BigEndian.Uint32(encoded[:4]))
+	low := math.Float32frombits(binary.BigEndian.Uint32(encoded[4:8]))
+	values := encoded[quantizationHeader:]
+	out := make([]float32, len(values))
+	for i, v := range values {
+		out[i] = (float32(int8(v))+128)*scale + low
 	}
 	return out
-}
-
-// EncodeQuantizeParams encodes scale and zero_point to 8 bytes.
-func EncodeQuantizeParams(params QuantizeParams) [8]byte {
-	var buf [8]byte
-	binary.BigEndian.PutUint32(buf[0:4], math.Float32bits(params.Scale))
-	binary.BigEndian.PutUint32(buf[4:8], math.Float32bits(params.ZeroPoint))
-	return buf
-}
-
-// DecodeQuantizeParams decodes scale and zero_point from 8 bytes.
-func DecodeQuantizeParams(buf [8]byte) QuantizeParams {
-	scale := math.Float32frombits(binary.BigEndian.Uint32(buf[0:4]))
-	zeroPoint := math.Float32frombits(binary.BigEndian.Uint32(buf[4:8]))
-	return QuantizeParams{Scale: scale, ZeroPoint: zeroPoint}
 }
