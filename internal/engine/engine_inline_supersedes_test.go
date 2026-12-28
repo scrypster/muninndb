@@ -1284,3 +1284,35 @@ func TestInlineSupersedes_ExistingMemoryPathsAreUnchangedInThisIncrement(t *test
 		t.Errorf("upsert re-sync after an external evolve: resp=%+v err=%v, want upsert-created", v5, err)
 	}
 }
+
+func TestInlineSupersedes_AppendBatchRefusesReplayBeforeLookingUpReceipt(t *testing.T) {
+	h, cleanup := newVersionHeadHarness(t)
+	defer cleanup()
+	target := h.write(glazeConcept, glazeOld)
+	first := &mbp.WriteRequest{Vault: "default", Concept: "firing", Content: "The kiln heats slowly.", IdempotentID: "past"}
+	if _, err := h.eng.Write(h.ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	ordinary := &mbp.WriteRequest{Vault: "default", Concept: "firing", Content: "Cool the kiln overnight.", IdempotentID: "current"}
+	items := []*mbp.WriteRequest{ordinary}
+	for _, field := range bothSupersedesFields {
+		for _, key := range []string{"past", "current"} {
+			req := supersedingReq(field, glazeConcept, "Revised firing schedule.", target)
+			req.IdempotentID = key
+			items = append(items, req)
+		}
+	}
+	resp, errs := h.eng.WriteBatch(withMode(auth.ModeAppend), items)
+	if errs[0] != nil || resp[0] == nil || resp[0].ID == "" {
+		t.Fatalf("ordinary append: response=%v err=%v", resp[0], errs[0])
+	}
+	for i := 1; i < len(items); i++ {
+		if !errors.Is(errs[i], ErrAppendForbidden) || resp[i] != nil {
+			t.Errorf("replay %d (%s): response=%v err=%v, want refusal", i, items[i].IdempotentID, resp[i], errs[i])
+		}
+	}
+	h.eng.WaitWriteTimeIdle()
+	if !h.engram(target).ValidUntil.IsZero() || len(h.successors(target)) != 0 || h.countEngrams() != 3 {
+		t.Fatal("a refused replay changed the vault")
+	}
+}

@@ -2443,6 +2443,14 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 			continue
 		}
 
+		declaresSupersedes := declaresInlineSupersedes(req)
+		if declaresSupersedes {
+			if err := e.refuseInlineSupersedesForAppend(ctx); err != nil {
+				errs[i] = err
+				continue
+			}
+		}
+
 		// ── Idempotency check (must precede content-hash dedup) ──────
 		if req.IdempotentID != "" {
 			// Check store for a receipt from a prior request.
@@ -2479,7 +2487,7 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 		// the bulk items' whatever the request order, and a batch that
 		// contains one is several commits, not one — a crash can leave the
 		// bulk items stored and a superseding item not.
-		if declaresInlineSupersedes(req) {
+		if declaresSupersedes {
 			routedSupersedes = append(routedSupersedes, i)
 			responses[i] = &mbp.WriteResponse{Hint: "pending_inline_supersedes"}
 			continue
