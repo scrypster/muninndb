@@ -654,7 +654,8 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 		if ok {
 			lastAppliedSum = binary.BigEndian.AppendUint32(nil, sum)
 		}
-		_, halted = c.applier.Halt()
+		rec, stopped := c.applier.Halt()
+		halted = stopped && rec.Position != positionFailedApply
 	}
 
 	// Compute HMAC-SHA256 of nodeID+role (#538: role covered at proto v2+).

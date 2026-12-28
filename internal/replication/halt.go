@@ -19,8 +19,7 @@ var ErrApplierHalted = errors.New("replication: this node was refused by its lea
 // haltRecordVersion is the format of the stored HaltRecord.
 const haltRecordVersion = 1
 
-// HaltRecord is what a follower keeps, on disk, once a leader has refused it
-// for holding an entry the leader does not (ErrFollowerAhead).
+// HaltRecord persists a failed apply or a refusal for holding an entry the leader does not (ErrFollowerAhead).
 //
 // It is on disk because the proof is not. The leader proved the difference by
 // reading its own log entry at this node's position, and a leader prunes its
@@ -29,7 +28,7 @@ const haltRecordVersion = 1
 // admitted on that answer and would skip the leader's entries numbered at or
 // below its own position while reporting no lag.
 //
-// What removes it:
+// What removes a refusal:
 //   - a leader confirming that this node's last entry is the leader's own
 //     (JoinResponse.Matched). "Cannot compare" is not that and removes nothing.
 //   - this node becoming the leader. A leader follows nobody, and the other
@@ -40,7 +39,8 @@ const haltRecordVersion = 1
 // Nothing else does, and there is no command that does. Removing the record
 // without replacing the data is the failure it exists to prevent.
 type HaltRecord struct {
-	Version uint8 `msgpack:"v"`
+	Failed  *FailedEntry `msgpack:"failed,omitempty"`
+	Version uint8        `msgpack:"v"`
 	// LeaderID and Epoch name the leadership term that proved the difference.
 	LeaderID string `msgpack:"leader"`
 	Epoch    uint64 `msgpack:"epoch"`
@@ -67,6 +67,29 @@ type HaltRecord struct {
 	// the node like any record, but it is not a verdict anyone gave, so it is
 	// never written to disk (upholdHalt). Not serialised.
 	placeholder bool
+}
+
+type FailedEntry struct {
+	Seq uint64 `msgpack:"seq"`
+	Sum uint32 `msgpack:"sum"`
+	Why string `msgpack:"why"`
+}
+
+const positionFailedApply = "failed_apply"
+
+func (f FailedEntry) err() error {
+	return fmt.Errorf("replication: failed to apply sequence %d: %s. Keep this node out of service. Fix the cause and restart to retry the same entry, or re-seed from a verified copy of the leader's store", f.Seq, f.Why)
+}
+
+func (a *Applier) applyFailure() error {
+	if a == nil {
+		return nil
+	}
+	rec, _ := a.Halt()
+	if rec.Failed != nil {
+		return rec.Failed.err()
+	}
+	return nil
 }
 
 // positionApplyCursor is HaltRecord.Position for a refusal judged at the
@@ -118,7 +141,7 @@ func loadHalt(get func(key []byte) ([]byte, io.Closer, error)) *HaltRecord {
 	}
 	defer closer.Close()
 	var rec HaltRecord
-	if err := msgpack.Unmarshal(val, &rec); err != nil || rec.Version != haltRecordVersion {
+	if err := msgpack.Unmarshal(val, &rec); err != nil || rec.Version != haltRecordVersion || (rec.Position == positionFailedApply && rec.Failed == nil) {
 		slog.Error("applier: this node holds a refusal record this build cannot read; it stays refused",
 			"err", err, "version", rec.Version, "bytes", len(val))
 		return &HaltRecord{Why: unreadableHaltWhy, placeholder: true}
@@ -142,11 +165,6 @@ func (a *Applier) Halt() (HaltRecord, bool) {
 // for the life of this process either way, and the error tells the caller that
 // a restart would lose it.
 func (a *Applier) SetHalt(rec HaltRecord) error {
-	rec.Version = haltRecordVersion
-	val, err := msgpack.Marshal(rec)
-	if err != nil {
-		return fmt.Errorf("applier: encode refusal record: %w", err)
-	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.leading {
@@ -159,9 +177,26 @@ func (a *Applier) SetHalt(rec HaltRecord) error {
 	if rec.Epoch != 0 && rec.Epoch <= a.ledEpoch {
 		return fmt.Errorf("%w: the refusal is from epoch %d and this node has led epoch %d since", errLeading, rec.Epoch, a.ledEpoch)
 	}
+	if a.halt != nil {
+		rec.Failed = a.halt.Failed
+	}
+	return a.storeHaltLocked(rec)
+}
+
+func (a *Applier) storeHaltLocked(rec HaltRecord) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("applier: persist halt record: %v", r)
+		}
+	}()
+	rec.Version = haltRecordVersion
 	a.halt = &rec
+	val, err := msgpack.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("applier: encode halt record: %w", err)
+	}
 	if err := a.db.Set(replHaltKey(), val, pebble.Sync); err != nil {
-		return fmt.Errorf("applier: persist refusal record: %w", err)
+		return fmt.Errorf("applier: persist halt record: %w", err)
 	}
 	return nil
 }
@@ -174,7 +209,7 @@ func (a *Applier) SetHalt(rec HaltRecord) error {
 func (a *Applier) upholdHalt(by string, epoch uint64) (HaltRecord, bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.halt == nil || a.leading {
+	if a.halt == nil || a.halt.Position == positionFailedApply || a.leading {
 		return HaltRecord{}, false, nil
 	}
 	// A record that stands in for one this build could not read is not
@@ -185,16 +220,7 @@ func (a *Applier) upholdHalt(by string, epoch uint64) (HaltRecord, bool, error) 
 	}
 	rec := *a.halt
 	rec.UpheldBy, rec.UpheldEpoch = by, epoch
-	rec.Version = haltRecordVersion
-	val, err := msgpack.Marshal(rec)
-	if err != nil {
-		return *a.halt, true, fmt.Errorf("applier: encode refusal record: %w", err)
-	}
-	a.halt = &rec
-	if err := a.db.Set(replHaltKey(), val, pebble.Sync); err != nil {
-		return rec, true, fmt.Errorf("applier: persist refusal record: %w", err)
-	}
-	return rec, true, nil
+	return rec, true, a.storeHaltLocked(rec)
 }
 
 // takeLead marks this applier as the leader's, removes any refusal record, and
@@ -207,11 +233,13 @@ func (a *Applier) upholdHalt(by string, epoch uint64) (HaltRecord, bool, error) 
 //
 // It returns the record that was removed, if there was one. A failure to
 // remove it from disk is returned with the record and leaves it in memory too,
-// so that the two do not disagree. fn runs either way: the promotion is not
-// undone over a failed delete.
+// so that the two do not disagree. A failed apply blocks promotion.
 func (a *Applier) takeLead(epoch uint64, fn func(lastApplied uint64)) (was HaltRecord, removed bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.halt != nil && a.halt.Failed != nil {
+		return *a.halt, false, a.halt.Failed.err()
+	}
 	a.leading = true
 	if epoch > a.ledEpoch {
 		a.ledEpoch = epoch
@@ -244,8 +272,16 @@ func (a *Applier) stepDown() {
 func (a *Applier) ClearHalt() (was HaltRecord, cleared bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.halt == nil {
+	if a.halt == nil || a.halt.Position == positionFailedApply {
 		return HaltRecord{}, false, nil
+	}
+	if a.halt.Failed != nil {
+		was := a.halt
+		if err := a.storeHaltLocked(HaltRecord{LastApplied: a.lastApplied, Position: positionFailedApply, Failed: was.Failed}); err != nil {
+			a.halt = was
+			return *was, false, err
+		}
+		return *was, true, nil
 	}
 	if err := a.db.Delete(replHaltKey(), pebble.Sync); err != nil {
 		return *a.halt, false, fmt.Errorf("applier: remove refusal record: %w", err)

@@ -2,6 +2,7 @@ package replication
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -23,7 +24,6 @@ const applierSyncInterval = 100
 type Applier struct {
 	db           *pebble.DB
 	lastApplied  uint64
-	retrySeq     uint64
 	appliedSince uint64 // entries since last explicit sync
 	mu           sync.Mutex
 
@@ -34,8 +34,6 @@ type Applier struct {
 	lastSum uint32
 	hasSum  bool
 
-	// halt is the recorded refusal, nil when there is none. While it is set
-	// Apply applies nothing. See HaltRecord.
 	halt *HaltRecord
 	// leading is set while this node holds the leader role (takeLead,
 	// stepDown). No refusal is recorded while it is set. ledEpoch is the
@@ -92,44 +90,49 @@ func NewApplier(db *pebble.DB) *Applier {
 //
 // The Op field is metadata for filtering/routing; all operations persist to Pebble
 // as key-value writes with identical semantics.
-func (a *Applier) Apply(entry ReplicationEntry) (returnErr error) {
-	defer func() {
-		if r := recover(); r != nil {
-			returnErr = fmt.Errorf("applier panic: %v", r)
-			slog.Error("applier: panic recovered", "panic", r)
-		}
-	}()
-
+func (a *Applier) Apply(entry ReplicationEntry) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-
-	// A refused node applies nothing, whoever sends it an entry. The join path
-	// already keeps a refused node off its leader's stream. This is the same
-	// rule where it cannot be bypassed.
-	if a.halt != nil {
+	if a.halt != nil && a.halt.Position != positionFailedApply {
 		return ErrApplierHalted
 	}
-
-	// Idempotent: skip already-applied entries
 	if entry.Seq <= a.lastApplied {
 		return nil
 	}
-
-	if a.retrySeq != 0 && entry.Seq != a.retrySeq {
-		return fmt.Errorf("replication: retry sequence %d before %d", a.retrySeq, entry.Seq)
-	}
 	sum := entrySum(entry)
+	if a.halt != nil {
+		failed := a.halt.Failed
+		if failed.Seq != entry.Seq || failed.Sum != sum {
+			return failed.err()
+		}
+	}
+	err := a.applyEntry(entry, sum)
+	if err != nil && a.lastApplied < entry.Seq {
+		failed := &FailedEntry{Seq: entry.Seq, Sum: sum, Why: err.Error()}
+		haltErr := a.storeHaltLocked(HaltRecord{Position: positionFailedApply, LastApplied: a.lastApplied, Failed: failed})
+		return errors.Join(err, haltErr)
+	}
+	return err
+}
+
+func (a *Applier) applyEntry(entry ReplicationEntry, sum uint32) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("applier panic: %v", r)
+		}
+	}()
 	batch, err := a.prepareEntry(entry)
 	if err != nil {
-		a.retrySeq = entry.Seq
 		return fmt.Errorf("prepare replication sequence %d: %w", entry.Seq, err)
 	}
 	defer batch.Close()
-	if batch.Indexed() {
-		a.retrySeq = entry.Seq
-	}
 	if err := batch.Set(lastAppliedKey(), appliedMark(entry.Seq, sum), nil); err != nil {
 		return err
+	}
+	if a.halt != nil {
+		if err := batch.Delete(replHaltKey(), nil); err != nil {
+			return err
+		}
 	}
 
 	// Use NoSync per entry — Pebble's WAL provides crash-safety without an fsync
@@ -137,16 +140,17 @@ func (a *Applier) Apply(entry ReplicationEntry) (returnErr error) {
 	// replication throughput proportional to fsync latency (~1 IOPS per entry).
 	// The hook runs on a failed commit too.
 	err = batch.Commit(pebble.NoSync)
+	if err == nil {
+		a.lastApplied, a.lastSum, a.hasSum = entry.Seq, sum, true
+		a.halt = nil
+		a.appliedSince++
+	}
 	if a.onCommitted != nil {
 		a.onCommitted(batch.Repr())
 	}
 	if err != nil {
 		return err
 	}
-
-	a.retrySeq = 0
-	a.lastApplied, a.lastSum, a.hasSum = entry.Seq, sum, true
-	a.appliedSince++
 
 	// Periodic batch-level sync: issue one fsync every applierSyncInterval entries.
 	// This bounds the crash-recovery window to at most applierSyncInterval entries
@@ -358,7 +362,6 @@ func (a *Applier) ResetTo(seq uint64) error {
 			"previous", a.lastApplied, "baseline", seq, "refusal_lifted", a.halt != nil)
 	}
 	a.lastApplied = seq
-	a.retrySeq = 0
 	a.hasSum = false
 	a.halt = nil
 	a.appliedSince = 0

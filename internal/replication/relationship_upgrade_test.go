@@ -2,13 +2,18 @@ package replication
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"net"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
+	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
 
@@ -100,6 +105,8 @@ func TestApplier_LegacyRelationshipLog(t *testing.T) {
 
 func TestApplier_AmbiguousLegacyDeleteStopsStream(t *testing.T) {
 	coord, db := newTestCoordinator(t, "replica")
+	before := ReplicationEntry{Seq: 40, Op: OpSet, Key: []byte("prior"), Value: []byte("written")}
+	require.NoError(t, coord.applier.Apply(before))
 	old, a, first := relationshipFixture(t, "deployed_on", 0xff)
 	_, b, second := relationshipFixture(t, "integrates_with", 0xff)
 	require.NoError(t, db.Set(a, first, nil))
@@ -108,7 +115,8 @@ func TestApplier_AmbiguousLegacyDeleteStopsStream(t *testing.T) {
 	defer batch.Close()
 	require.NoError(t, batch.Set([]byte("sibling"), []byte("invalid"), nil))
 	require.NoError(t, batch.Delete(old, nil))
-	payload, err := msgpack.Marshal(mbp.ReplEntry{Seq: 1, Op: uint8(OpBatch), Value: bytes.Clone(batch.Repr())})
+	failed := ReplicationEntry{Seq: 41, Op: OpBatch, Value: bytes.Clone(batch.Repr())}
+	payload, err := msgpack.Marshal(mbp.ReplEntry{Seq: failed.Seq, Op: uint8(failed.Op), Value: failed.Value})
 	require.NoError(t, err)
 	sender, receiver := net.Pipe()
 	defer sender.Close()
@@ -121,16 +129,142 @@ func TestApplier_AmbiguousLegacyDeleteStopsStream(t *testing.T) {
 	require.NoError(t, mbp.WriteFrame(sender, &mbp.Frame{Version: 1, Type: mbp.TypeReplEntry, Payload: payload, PayloadLength: uint32(len(payload))}))
 	sender.Close()
 	require.ErrorContains(t, <-done, "ambiguous")
-	require.Error(t, coord.applier.Apply(ReplicationEntry{Seq: 2, Op: OpSet, Key: []byte("next"), Value: []byte("later")}))
-	require.Zero(t, NewApplier(db).LastApplied())
+	next := ReplicationEntry{Seq: 42, Op: OpSet, Key: []byte("next"), Value: []byte("later")}
+	require.Error(t, coord.applier.Apply(next))
+	require.Equal(t, before.Seq, NewApplier(db).LastApplied())
 	requireRelationshipValue(t, db, a, first)
 	requireRelationshipValue(t, db, b, second)
 	requireRelationshipValue(t, db, []byte("sibling"), nil)
-	requireRelationshipValue(t, db, []byte("next"), nil)
-	require.NoError(t, db.Delete(b, nil))
-	require.NoError(t, coord.applier.Apply(ReplicationEntry{Seq: 1, Op: OpBatch, Value: bytes.Clone(batch.Repr())}))
-	requireRelationshipValue(t, db, a, nil)
-	require.Equal(t, uint64(1), coord.applier.LastApplied())
+
+	restarted := NewClusterCoordinator(coord.cfg, coord.repLog, NewApplier(db), coord.epochStore)
+	defer restarted.Stop()
+	refusing, _ := mockCortexJoin(t, mbp.JoinResponse{CortexID: "diverged", Epoch: 1, Diverged: true, LeaderHeadSeq: headPtr(39)})
+	defer refusing.Close()
+	_, err = restarted.joinClient.joinConn(t.Context(), refusing)
+	require.ErrorIs(t, err, ErrFollowerAhead)
+	require.ErrorIs(t, restarted.applier.Apply(failed), ErrApplierHalted)
+	conn, _ := mockCortexJoin(t, mbp.JoinResponse{Accepted: true, Epoch: 2, CortexID: "primary", Matched: true, LeaderHeadSeq: headPtr(42)})
+	defer conn.Close()
+	_, err = restarted.joinClient.joinConn(t.Context(), conn)
+	require.NoError(t, err)
+	require.NoError(t, restarted.applier.Apply(before))
+	for i := range uint64(200) {
+		later := next
+		later.Seq += i
+		require.Error(t, restarted.applier.Apply(later))
+	}
+	requireRelationshipValue(t, db, next.Key, nil)
+	require.Error(t, restarted.applier.Apply(ReplicationEntry{Seq: failed.Seq, Op: OpDelete, Key: a}))
+	requireRelationshipValue(t, db, a, first)
+	reason, stopped := restarted.ReplicationHalt()
+	require.True(t, stopped)
+	require.Contains(t, reason, "ambiguous")
+	require.Contains(t, reason, "41")
+
+	handoff, err := msgpack.Marshal(mbp.HandoffMessage{TargetID: coord.cfg.NodeID, Epoch: 2, CortexSeq: next.Seq})
+	require.NoError(t, err)
+	require.Error(t, restarted.HandleHandoff("primary", handoff))
+	require.False(t, restarted.IsLeader())
+	require.Error(t, restarted.Election().StartElection(t.Context()))
+	require.Equal(t, uint64(2), restarted.CurrentEpoch())
+
+	require.ErrorContains(t, restarted.applier.Apply(failed), "ambiguous")
+	require.Equal(t, before.Seq, NewApplier(db).LastApplied())
+	requireRelationshipValue(t, db, a, first)
+	requireRelationshipValue(t, db, b, second)
+	requireRelationshipValue(t, db, []byte("sibling"), nil)
+}
+
+func TestReplica_RetryAfterStorageRecoveryAllowsPromotion(t *testing.T) {
+	var fault atomic.Bool
+	fs := errorfs.Wrap(vfs.NewMem(), errorfs.InjectorFunc(func(op errorfs.Op, path string) error {
+		if fault.Load() && op == errorfs.OpFileReadAt && strings.HasSuffix(path, ".sst") {
+			return errorfs.ErrInjected
+		}
+		return nil
+	}))
+	nodes := newClusterWithFS(t, []string{"leader", "joining"}, []string{"primary", "replica"}, map[string]vfs.FS{"joining": fs})
+	leader, replica := nodes[0], nodes[1]
+	var joins atomic.Int32
+	stream := leader.coord.joinHandler.OnLobeJoined
+	leader.coord.joinHandler.OnLobeJoined = func(n NodeInfo) {
+		joins.Add(1)
+		stream(n)
+	}
+	replica.start()
+	leader.start()
+	waitUntil(t, leader.coord.IsLeader, func() string { return "no leader" })
+	leader.write("before", "before")
+	waitUntil(t, func() bool { return replica.has("before") }, func() string { return "no initial replication" })
+	old, current, value := relationshipFixture(t, "deployed_on", 0xff)
+	require.NoError(t, replica.db.Set(current, value, nil))
+	require.NoError(t, replica.db.Flush())
+	n := joins.Load()
+	fault.Store(true)
+	seq, err := leader.log.Append(OpDelete, old, nil)
+	require.NoError(t, err)
+	leader.write("after", "after")
+	waitUntil(t, func() bool { _, h := replica.coord.ReplicationHalt(); return h }, func() string { return "storage failure did not halt replication" })
+	require.Error(t, replica.coord.Election().StartElection(t.Context()))
+	require.Never(t, func() bool { return joins.Load() != n }, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, seq-1, replica.applier.LastApplied())
+	replica.stop()
+	fault.Store(false)
+	requireRelationshipValue(t, replica.db, current, value)
+	require.False(t, replica.has("after"))
+	back := restartNode(t, replica)
+	_, halted := back.coord.ReplicationHalt()
+	require.True(t, halted)
+	back.start()
+	waitUntil(t, func() bool { return back.has("after") }, func() string { return "replication did not resume" })
+	requireRelationshipValue(t, back.db, current, nil)
+	_, halted = NewApplier(back.db).Halt()
+	require.False(t, halted)
+	promote(t, back)
+	back.write("after-promotion", "valid")
+	require.Equal(t, seq+2, back.log.CurrentSeq())
+}
+
+func TestFailedApplyWhileElectionInProgress(t *testing.T) {
+	coord, db := newTestCoordinator(t, "primary")
+	election := coord.Election()
+	election.RegisterVoter(coord.cfg.NodeID)
+	election.RegisterVoter("peer")
+	require.NoError(t, election.StartElection(t.Context()))
+	require.Equal(t, ElectionCandidate, election.State())
+	require.Error(t, coord.applier.Apply(ReplicationEntry{Seq: 7, Op: OpBatch, Value: []byte("bad")}))
+	election.HandleVoteResponse(mbp.VoteResponse{VoterID: "peer", Epoch: coord.CurrentEpoch(), Granted: true})
+	require.False(t, coord.IsLeader())
+	require.NotEqual(t, ElectionLeader, election.State())
+	require.Empty(t, election.CurrentLeader())
+	require.NoError(t, coord.epochStore.PersistRole("cortex"))
+	restarted := NewClusterCoordinator(coord.cfg, coord.repLog, NewApplier(db), coord.epochStore)
+	defer restarted.Stop()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Error(t, restarted.runAsCortex(ctx))
+	require.False(t, restarted.IsLeader())
+	_, halted := restarted.ReplicationHalt()
+	require.True(t, halted)
+}
+
+func TestApplier_FailedCommitBlocksLaterEntries(t *testing.T) {
+	db, err := pebble.Open(t.TempDir(), &pebble.Options{FormatMajorVersion: pebble.FormatNewest})
+	require.NoError(t, err)
+	defer db.Close()
+	batch := db.NewBatch()
+	defer batch.Close()
+	require.NoError(t, batch.RangeKeySet([]byte("a"), []byte("c"), []byte("range"), []byte("v"), nil))
+	applier := NewApplier(db)
+	commits := 0
+	applier.SetCommitHooks(func([]byte) { commits++ }, nil)
+	require.Error(t, applier.Apply(ReplicationEntry{Seq: 42, Op: OpBatch, Value: bytes.Clone(batch.Repr())}))
+	require.Equal(t, 1, commits)
+	next := ReplicationEntry{Seq: 43, Op: OpSet, Key: []byte("next"), Value: []byte("later")}
+	require.Error(t, applier.Apply(next))
+	require.Error(t, NewApplier(db).Apply(next))
+	require.Zero(t, NewApplier(db).LastApplied())
+	requireRelationshipValue(t, db, next.Key, nil)
 }
 
 func TestSnapshot_LegacyRelationships(t *testing.T) {
@@ -239,13 +373,18 @@ func TestRelationshipUpgrade_UnknownLayout(t *testing.T) {
 	db := newTestDB(t)
 	legacy, _, value := relationshipFixture(t, "uses", 2)
 	key := append(legacy, 1)
-	applier := NewApplier(db)
-	require.Error(t, applier.Apply(ReplicationEntry{Seq: 1, Op: OpSet, Key: key, Value: value}))
 	batch := db.NewBatch()
 	defer batch.Close()
 	require.NoError(t, batch.Delete(key, nil))
-	require.Error(t, applier.Apply(ReplicationEntry{Seq: 1, Op: OpBatch, Value: batch.Repr()}))
-	require.Zero(t, NewApplier(db).LastApplied())
+	for _, entry := range []ReplicationEntry{
+		{Seq: 1, Op: OpSet, Key: key, Value: value},
+		{Seq: 1, Op: OpBatch, Value: batch.Repr()},
+	} {
+		target := newTestDB(t)
+		require.ErrorContains(t, NewApplier(target).Apply(entry), "unknown relationship key")
+		require.Zero(t, NewApplier(target).LastApplied())
+		requireRelationshipValue(t, target, key, nil)
+	}
 	receiver := NewSnapshotReceiver(db)
 	requireRelationshipValue(t, db, key, nil)
 	require.NoError(t, receiver.applyChunk([]mbp.KVPair{{Key: key, Value: value}}))

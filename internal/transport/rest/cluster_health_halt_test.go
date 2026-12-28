@@ -13,6 +13,7 @@ import (
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
 
 	"github.com/scrypster/muninndb/internal/config"
@@ -286,5 +287,45 @@ func TestClusterHealth_NoReasonWhenReplicating(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), "reason") {
 		t.Errorf("a healthy node's response carries a reason: %s", w.Body.String())
+	}
+}
+
+func TestClusterHealth_FailedApplyStaysDownAfterRestart(t *testing.T) {
+	const secret = "test-cluster-secret"
+	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
+	require.NoError(t, err)
+	defer db.Close()
+	epoch, err := replication.NewEpochStore(db)
+	require.NoError(t, err)
+	log := replication.NewReplicationLog(db)
+	srv := newTestServer(t, nil)
+	payload, err := msgpack.Marshal(mbp.ReplEntry{Seq: 77, Op: uint8(replication.OpBatch), Value: []byte("truncated")})
+	require.NoError(t, err)
+	for attempt := range 2 {
+		seed, closeSeed := silentSeed(t)
+		cfg := &config.ClusterConfig{Enabled: true, NodeID: "follower", Role: "replica", ClusterSecret: secret, Seeds: []string{seed}}
+		coord := replication.NewClusterCoordinator(cfg, log, replication.NewApplier(db), epoch)
+		srv.SetCoordinator(coord)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { defer close(done); _ = coord.Run(ctx) }()
+		require.Eventually(t, func() bool { return coord.Role() == replication.RoleReplica }, 3*time.Second, time.Millisecond)
+		if attempt == 0 {
+			require.Error(t, coord.HandleIncomingFrame("leader", mbp.TypeReplEntry, payload))
+		}
+		req := httptest.NewRequest("GET", "/v1/cluster/health", nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		w := httptest.NewRecorder()
+		srv.mux.ServeHTTP(w, req)
+		cancel()
+		closeSeed()
+		<-done
+		require.NoError(t, coord.Stop())
+		var resp clusterHealthResponse
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+		require.Equal(t, http.StatusServiceUnavailable, w.Code)
+		require.Equal(t, "down", resp.Status)
+		require.Equal(t, "replica", resp.Role)
+		require.Contains(t, resp.Reason, "77")
 	}
 }

@@ -60,6 +60,11 @@ type clusterNode struct {
 // roles[i] is the configured role of ids[i]. Nothing is started.
 func newCluster(t *testing.T, ids, roles []string) []*clusterNode {
 	t.Helper()
+	return newClusterWithFS(t, ids, roles, nil)
+}
+
+func newClusterWithFS(t *testing.T, ids, roles []string, filesystems map[string]vfs.FS) []*clusterNode {
+	t.Helper()
 	nodes := make([]*clusterNode, len(ids))
 	for i, id := range ids {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -69,7 +74,11 @@ func newCluster(t *testing.T, ids, roles []string) []*clusterNode {
 		nodes[i] = &clusterNode{t: t, id: id, addr: ln.Addr().String(), ln: ln}
 	}
 	for i, n := range nodes {
-		db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
+		fs := filesystems[n.id]
+		if fs == nil {
+			fs = vfs.NewMem()
+		}
+		db, err := pebble.Open("", &pebble.Options{FS: fs})
 		if err != nil {
 			t.Fatalf("open store for %s: %v", n.id, err)
 		}

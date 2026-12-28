@@ -39,6 +39,7 @@ type Election struct {
 	// isObserver marks this node as an Observer. Observers never grant votes
 	// and are not counted toward election quorum.
 	isObserver bool
+	canLead    func() error
 
 	state         ElectionState
 	currentLeader string // empty if unknown
@@ -193,6 +194,13 @@ func (e *Election) StartElection(ctx context.Context) error {
 		return errAlreadyCandidate
 	}
 
+	if e.canLead != nil {
+		if err := e.canLead(); err != nil {
+			e.mu.Unlock()
+			return err
+		}
+	}
+
 	// Step 1: Increment epoch atomically.
 	currentEpoch := e.epochStore.Load()
 	newEpoch := currentEpoch + 1
@@ -307,12 +315,6 @@ func (e *Election) HandleVoteRequest(req mbp.VoteRequest) mbp.VoteResponse {
 }
 
 // HandleVoteResponse processes an incoming VoteResponse.
-//
-// If we collect strict majority votes in our candidate epoch, we become Cortex:
-//  1. CompareAndSet epoch to confirm we still own it (belt-and-suspenders)
-//  2. Broadcast CortexClaim to all peers
-//  3. Set state = ElectionLeader
-//  4. Call OnPromoted(epoch)
 func (e *Election) HandleVoteResponse(resp mbp.VoteResponse) {
 	e.mu.Lock()
 
@@ -373,8 +375,7 @@ func (e *Election) tryPromote(epoch uint64) {
 	// We CAS from epoch to epoch (no-op if we already set it). This catches
 	// the impossible-but-guarded case of a concurrent epoch bump.
 	ok, err := e.epochStore.CompareAndSet(epoch, epoch)
-	if err != nil || !ok {
-		// Another node bumped the epoch -- we lost the race.
+	if err != nil || !ok || (e.canLead != nil && e.canLead() != nil) {
 		e.state = ElectionIdle
 		e.mu.Unlock()
 		return
@@ -399,12 +400,11 @@ func (e *Election) tryPromote(epoch uint64) {
 
 	e.mu.Unlock()
 
-	// Broadcast CortexClaim to all peers.
-	e.broadcastClaim(epoch)
-
-	// Invoke callback without lock held.
 	if onPromoted != nil {
 		onPromoted(epoch)
+	}
+	if e.State() == ElectionLeader {
+		e.broadcastClaim(epoch)
 	}
 }
 
