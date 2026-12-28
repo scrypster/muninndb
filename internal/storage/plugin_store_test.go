@@ -5,8 +5,10 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/types"
+	"github.com/stretchr/testify/require"
 )
 
 // digestFlagAll is a convenience flag covering all bits, used to identify any
@@ -91,7 +93,7 @@ func TestCountWithFlag(t *testing.T) {
 func TestCountEmbeddedInVault(t *testing.T) {
 	store := newTestStore(t)
 	ctx := context.Background()
-	wsA := store.VaultPrefix("count-embedded-vault-a")
+	wsA := [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 	wsB := store.VaultPrefix("count-embedded-vault-b")
 	const flag = uint16(0x02)
 
@@ -385,4 +387,32 @@ func TestPendingCountTracksScan(t *testing.T) {
 	if err := it.Close(); !errors.Is(err, context.Canceled) {
 		t.Errorf("scan error=%v", err)
 	}
+}
+
+func TestCountEmbeddedInVault_ReadFailureAndRetry(t *testing.T) {
+	open, failReads := countFaultDB(t)
+	store := NewPebbleStore(open(), PebbleStoreConfig{})
+	defer store.Close()
+	ctx := t.Context()
+	ws := store.VaultPrefix("cove")
+	id := NewULID()
+	const embedded = 0x02
+	require.NoError(t, store.SetDigestFlag(ctx, id, embedded))
+	require.NoError(t, store.db.Flush())
+	seedEndpoints(t, store, ws, id)
+
+	failReads.Store(true)
+	_, err := store.CountEmbeddedInVault(ctx, ws, embedded)
+	failReads.Store(false)
+	require.ErrorIs(t, err, errorfs.ErrInjected)
+	count, err := store.CountEmbeddedInVault(ctx, ws, embedded)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = store.CountEmbeddedInVault(canceled, ws, embedded)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = store.CountWithFlag(canceled, embedded)
+	require.ErrorIs(t, err, context.Canceled)
 }

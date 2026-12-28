@@ -30,13 +30,7 @@ func (ps *PebbleStore) CountWithoutFlag(ctx context.Context, flag, skipFlags uin
 // given digest flag bit set. It scans the 0x11 DigestFlags key space directly
 // (a global key space — no vault scope needed).
 func (ps *PebbleStore) CountWithFlag(ctx context.Context, flag uint16) (int64, error) {
-	lowerBound := []byte{prefix.DigestFlags}
-	upperBound := []byte{prefix.Coherence}
-
-	iter, err := ps.db.NewIter(&pebble.IterOptions{
-		LowerBound: lowerBound,
-		UpperBound: upperBound,
-	})
+	iter, err := PrefixIterator(ps.db, []byte{prefix.DigestFlags})
 	if err != nil {
 		return 0, err
 	}
@@ -44,11 +38,18 @@ func (ps *PebbleStore) CountWithFlag(ctx context.Context, flag uint16) (int64, e
 
 	var count int64
 	for valid := iter.First(); valid; valid = iter.Next() {
-		if decodeDigestFlags(iter.Value())&flag != 0 {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		value, err := iter.ValueAndErr()
+		if err != nil {
+			return 0, err
+		}
+		if decodeDigestFlags(value)&flag != 0 {
 			count++
 		}
 	}
-	return count, iter.Error()
+	return count, errors.Join(iter.Error(), ctx.Err())
 }
 
 // CountEmbeddedInVault returns the number of engrams IN THE GIVEN VAULT that
@@ -61,19 +62,7 @@ func (ps *PebbleStore) CountWithFlag(ctx context.Context, flag uint16) (int64, e
 // construction so the numerator and denominator of an embedding-coverage
 // ratio agree on which rows are "in the vault" (#802).
 func (ps *PebbleStore) CountEmbeddedInVault(ctx context.Context, wsPrefix [8]byte, flag uint16) (int64, error) {
-	lower := keys.EngramKey(wsPrefix, [16]byte{})
-	upperWS := wsPrefix
-	for i := 7; i >= 0; i-- {
-		upperWS[i]++
-		if upperWS[i] != 0 {
-			break
-		}
-	}
-	upper := make([]byte, 1+8)
-	upper[0] = prefix.Engram
-	copy(upper[1:9], upperWS[:])
-
-	iter, err := ps.db.NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: upper})
+	iter, err := PrefixIterator(ps.db, keys.EngramKey(wsPrefix, ULID{})[:9])
 	if err != nil {
 		return 0, err
 	}
@@ -81,21 +70,28 @@ func (ps *PebbleStore) CountEmbeddedInVault(ctx context.Context, wsPrefix [8]byt
 
 	var count int64
 	for valid := iter.First(); valid; valid = iter.Next() {
-		k := iter.Key()
-		if len(k) < 25 {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		key := iter.Key()
+		if len(key) < 25 {
 			continue
 		}
-		var id [16]byte
-		copy(id[:], k[9:25])
-		raw, err := ps.getDigestFlagsRaw(id)
-		if err == nil && raw&flag != 0 {
+		flags, err := ps.getDigestFlagsRaw([16]byte(key[9:]))
+		if errors.Is(err, pebble.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("count embedded in vault: read flags: %w", err)
+		}
+		if flags&flag != 0 {
 			count++
 		}
 	}
 	if err := iter.Error(); err != nil {
 		return 0, fmt.Errorf("count embedded in vault scan: %w", err)
 	}
-	return count, nil
+	return count, ctx.Err()
 }
 
 // ScanWithoutFlag returns a forward-only iterator over all engrams that are
