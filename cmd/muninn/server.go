@@ -1850,6 +1850,7 @@ func runServer() {
 	ring.SetOnAdd(func(e logging.LogEntry) {
 		data, _ := json.Marshal(map[string]any{
 			"type":  "log_entry",
+			"seq":   e.Seq,
 			"level": e.Level,
 			"time":  e.Time.Format(time.RFC3339),
 			"msg":   e.Msg,

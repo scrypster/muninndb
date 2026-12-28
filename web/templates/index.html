@@ -37,7 +37,11 @@
     <!-- Alpine.js (deferred — initializes after DOM + app.js registers components) -->
     <script defer src="/static/dist/alpine.js"></script>
   </head>
-  <body x-data="muninnApp" x-init="init()" :class="{ 'light': !isDarkMode }">
+  <body
+    x-data="muninnApp"
+    @hashchange.window="enterRoute()"
+    :class="{ 'light': !isDarkMode }"
+  >
     <div class="app-layout" x-show="isAuthenticated" x-cloak>
       <!-- Left Sidebar -->
       <aside class="app-sidebar" :class="{ expanded: sidebarExpanded }">
@@ -301,8 +305,8 @@
           <div class="sidebar-footer-row">
             <span
               class="ws-dot"
-              :class="liveConnected ? 'connected' : 'disconnected'"
-              :title="liveConnected ? 'Live connected' : 'Reconnecting...'"
+              :class="liveStatus === 'connected' ? 'connected' : 'disconnected'"
+              :title="liveStatus === 'connected' ? 'Live connected' : 'Reconnecting...'"
             ></span>
             <button
               class="sidebar-footer-icon"
@@ -3386,14 +3390,14 @@
             <button
               class="tab-btn"
               :class="{ active: settingsTab==='connect' }"
-              @click="settingsTab='connect'; loadMCPInfo(); navigateTo('settings/connect')"
+              @click="navigateTo('settings/connect')"
             >
               Connect AI Tools
             </button>
             <button
               class="tab-btn"
               :class="{ active: settingsTab==='vault' }"
-              @click="settingsTab='vault'; loadEmbedStatus(); loadWorkers(); loadPlasticity(); navigateTo('settings/vault')"
+              @click="navigateTo('settings/vault')"
             >
               Vault
             </button>
@@ -3401,21 +3405,21 @@
               class="tab-btn"
               data-testid="tab-plugins"
               :class="{ active: settingsTab==='plugins' }"
-              @click="settingsTab='plugins'; loadPlugins(); loadEmbedStatus(); navigateTo('settings/plugins')"
+              @click="navigateTo('settings/plugins')"
             >
               Plugins
             </button>
             <button
               class="tab-btn"
               :class="{ active: settingsTab==='keys' }"
-              @click="settingsTab='keys'; loadApiKeys(); loadVaults(); navigateTo('settings/keys')"
+              @click="navigateTo('settings/keys')"
             >
               API Keys
             </button>
             <button
               class="tab-btn"
               :class="{ active: settingsTab==='admin' }"
-              @click="settingsTab='admin'; navigateTo('settings/admin')"
+              @click="navigateTo('settings/admin')"
             >
               Admin
             </button>
@@ -3893,7 +3897,7 @@
                     </p>
                     <a
                       href="#"
-                      @click.prevent="settingsTab='plugins'; loadPlugins(); loadEmbedStatus(); navigateTo('settings/plugins')"
+                      @click.prevent="navigateTo('settings/plugins')"
                       style="
                         font-size: 0.75rem;
                         color: var(--primary);
@@ -3917,7 +3921,7 @@
                     </p>
                     <a
                       href="#"
-                      @click.prevent="settingsTab='plugins'; loadPlugins(); loadEmbedStatus(); navigateTo('settings/plugins')"
+                      @click.prevent="navigateTo('settings/plugins')"
                       style="
                         font-size: 0.75rem;
                         color: var(--primary);
@@ -4000,7 +4004,7 @@
                     </tr>
                   </thead>
                   <tbody>
-                    <template x-for="w in workerRows()" :key="w.name">
+                    <template x-for="w in workerStats" :key="w.name">
                       <tr style="border-bottom: 1px solid var(--border)">
                         <td
                           style="
@@ -6979,7 +6983,8 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
         <div
           x-show="currentView==='logs'"
           x-data="logsTab()"
-          x-init="init()"
+          @log-entry.window="append($event.detail)"
+          @visibilitychange.document="visible = !document.hidden"
           style="
             display: flex;
             flex-direction: column;
@@ -7033,8 +7038,8 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
             />
             <span
               style="font-size: 0.7rem; color: var(--text-muted)"
-              x-show="filtered.length !== entries.length"
-              x-text="filtered.length + ' match' + (filtered.length===1?'':'es')"
+              x-show="displayed.length !== total"
+              x-text="displayed.length + ' match' + (displayed.length===1?'':'es')"
             ></span>
             <label
               style="
@@ -7084,7 +7089,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
               overflow-y: auto;
             "
           >
-            <template x-for="e in displayed" :key="e._seq">
+            <template x-for="e in displayed" :key="e.seq">
               <div
                 style="
                   display: flex;
@@ -11293,7 +11298,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
 
     <!-- ── Login page (standalone — nothing visible behind it) ──────── -->
     <div
-      x-show="!isAuthenticated"
+      x-show="!isAuthenticated && !authPending"
       x-cloak
       style="
         position: fixed;
@@ -11409,19 +11414,23 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
 
     <script>
       function logsTab() {
+        const entries = new Map();
+        let snapshot;
+        let frame;
         return {
-          entries: [],
-          filtered: [], // level+search filtered, oldest-first
-          displayed: [], // filtered reversed — newest at top
+          total: 0,
+          displayed: [],
+          visible: !document.hidden,
           levelFilter: "",
           searchRaw: "",
           searchQuery: "",
           _searchTimer: null,
           autoScroll: true,
-          _seq: 0,
 
           _applyFilters() {
-            let list = this.entries;
+            let list = [...entries.values()].sort((a, b) => b.seq - a.seq);
+            for (const e of list.splice(2000)) entries.delete(e.seq);
+            this.total = entries.size;
             if (this.levelFilter) {
               list = list.filter((e) => e.level === this.levelFilter);
             }
@@ -11433,8 +11442,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                   _fmtAttrs(e.attrs).toLowerCase().includes(q),
               );
             }
-            this.filtered = list;
-            this.displayed = [...list].reverse();
+            this.displayed = list;
           },
 
           onSearchInput(val) {
@@ -11448,44 +11456,62 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
 
           init() {
             this.$watch("levelFilter", () => this._applyFilters());
+            this.$watch(
+              "visible && currentView === 'logs' ? liveStatus : null",
+              (status) => {
+                if (!status) this.reset();
+                else if (
+                  status === "connected" ||
+                  (status === "disconnected" && !snapshot)
+                )
+                  this.loadLogs();
+              },
+            );
+          },
 
-            fetch("/logs")
-              .then((r) => r.json())
-              .then((data) => {
-                this.entries = (data || []).map((e) => ({
-                  ...e,
-                  _seq: this._seq++,
-                }));
-                this._applyFilters();
-                this.$nextTick(() => this.scrollToTop());
-              })
-              .catch(() => {});
+          reset() {
+            snapshot?.abort();
+            snapshot = null;
+            cancelAnimationFrame(frame);
+            frame = null;
+            entries.clear();
+            this.total = 0;
+            this.displayed = [];
+          },
 
-            if (window._muninnSSE) {
-              window._muninnSSE.addEventListener("message", (ev) => {
-                try {
-                  const d = JSON.parse(ev.data);
-                  if (d.type === "log_entry") {
-                    this.entries.push({ ...d, _seq: this._seq++ });
-                    if (this.entries.length > 2000) {
-                      this.entries.splice(0, this.entries.length - 2000);
-                    }
-                    this._applyFilters();
-                    if (this.autoScroll)
-                      this.$nextTick(() => this.scrollToTop());
-                  }
-                } catch (_) {}
-              });
+          async loadLogs() {
+            this.reset();
+            snapshot = new AbortController();
+            const { signal } = snapshot;
+            try {
+              const rows = await this.apiCall("/logs", { signal });
+              if (signal.aborted) return;
+              for (const row of rows) entries.set(row.seq, row);
+              this._applyFilters();
+              this.$nextTick(() => this.scrollToTop());
+            } catch (err) {
+              if (!signal.aborted) this.addNotification("error", err.message);
             }
           },
 
-          clearLogs() {
-            fetch("/logs", { method: "DELETE", credentials: "same-origin" })
-              .catch(() => {})
-              .finally(() => {
-                this.entries = [];
-                this._applyFilters();
-              });
+          append(entry) {
+            entries.set(entry.seq, entry);
+            if (frame) return;
+            frame = requestAnimationFrame(() => {
+              frame = null;
+              this._applyFilters();
+              if (this.autoScroll) this.$nextTick(() => this.scrollToTop());
+            });
+          },
+
+          async clearLogs() {
+            try {
+              const response = await fetch("/logs", { method: "DELETE" });
+              if (!response.ok) throw new Error("Failed to clear logs");
+              if (snapshot) await this.loadLogs();
+            } catch (err) {
+              this.addNotification("error", err.message);
+            }
           },
 
           scrollToTop() {

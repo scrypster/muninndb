@@ -10,6 +10,7 @@ import (
 
 // LogEntry holds a single log record for ring buffer storage.
 type LogEntry struct {
+	Seq   uint64
 	Level string
 	Time  time.Time
 	Msg   string
@@ -21,6 +22,7 @@ type LogEntry struct {
 // onAdd (if non-nil) is called after each Add, outside the mutex.
 type RingBuffer struct {
 	mu      sync.Mutex
+	seq     uint64
 	entries []LogEntry
 	cap     int
 	head    int // index of next write position
@@ -49,6 +51,8 @@ func (rb *RingBuffer) SetOnAdd(fn func(LogEntry)) {
 // onAdd is called after the lock is released.
 func (rb *RingBuffer) Add(e LogEntry) {
 	rb.mu.Lock()
+	rb.seq++
+	e.Seq = rb.seq
 	rb.entries[rb.head] = e
 	rb.head = (rb.head + 1) % rb.cap
 	if rb.count < rb.cap {

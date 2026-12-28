@@ -202,6 +202,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	entries := s.ring.Snapshot()
 	type logResponse struct {
+		Seq   uint64            `json:"seq"`
 		Level string            `json:"level"`
 		Time  string            `json:"time"`
 		Msg   string            `json:"msg"`
@@ -210,6 +211,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	out := make([]logResponse, len(entries))
 	for i, e := range entries {
 		out[i] = logResponse{
+			Seq:   e.Seq,
 			Level: e.Level,
 			Time:  e.Time.Format(time.RFC3339Nano),
 			Msg:   e.Msg,
@@ -268,15 +270,15 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ch := s.hub.subscribe()
+	defer s.hub.unsubscribe(ch)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no") // disable nginx buffering
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
-
-	ch := s.hub.subscribe()
-	defer s.hub.unsubscribe(ch)
 
 	// Keep connection alive with 20s heartbeat comment.
 	ticker := time.NewTicker(20 * time.Second)
