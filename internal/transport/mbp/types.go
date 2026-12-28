@@ -427,7 +427,7 @@ type ActivationItem struct {
 	CurrentVersion string `msgpack:"current_version,omitempty" json:"current_version,omitempty"`
 	// PossiblySupersededBy / VersionCluster / NewestOfCluster / ClusterSize are
 	// the ADVISORY heuristic-currency signal (COG-25) — inferred, never asserted.
-	// PossiblySupersededBy points a non-crown cluster member at the crown;
+	// PossiblySupersededBy points an older cluster member at the crown;
 	// VersionCluster is the shared cluster key; NewestOfCluster marks the crown;
 	// ClusterSize is the member count. Distinct from SupersededBy (asserted):
 	// verify before treating the older fact as false. Empty when not clustered.

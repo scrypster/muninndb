@@ -134,7 +134,8 @@ func (h *currencyTestHarness) vaultCount() int64 {
 }
 
 func (h *currencyTestHarness) apply(results []activation.ScoredEngram) []activation.ScoredEngram {
-	return h.eng.applyCurrencyAnnotation(h.ctx, h.ws, results, h.vaultCount(), 0)
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	return h.eng.applyCurrencyAnnotation(h.ctx, h.ws, results, h.vaultCount(), &activation.ActivateRequest{}, now)
 }
 
 // pad writes n throwaway engrams sharing none of the fixture's topic tags,
@@ -769,24 +770,47 @@ func TestCurrencyAnnotation_FutureValidFrom_NeverCrowned(t *testing.T) {
 		embedding: embedAt(6),
 		validFrom: base.Add(45 * 24 * time.Hour),
 	})
+	sameStart := h.write(writeOpts{
+		concept:   "widgetflow layout v3 alternative",
+		content:   "Widgetflow layout v3 alternative for the standard plan.",
+		tags:      []string{currencyChainTopicTag, currencyChainStructureTag, "v3", "draft"},
+		embedding: embedAt(8),
+		validFrom: base.Add(45 * 24 * time.Hour),
+	})
 	future := h.write(writeOpts{
 		concept:   "widgetflow layout v4 planned",
 		content:   "Widgetflow layout v4 is planned for a future rollout on the standard plan.",
 		tags:      []string{currencyChainTopicTag, currencyChainStructureTag, "v4", "planned"},
 		embedding: embedAt(10),
-		validFrom: time.Now().Add(365 * 24 * time.Hour), // far future
+		validFrom: base.AddDate(9, 0, 0),
 	})
 
-	results := h.scored(c1, 0.9, c2, 0.9, future, 0.9)
+	results := h.scored(c1, 0.9, c2, 0.9, future, 0.9, sameStart, 0.8)
 	out := h.apply(results)
 
-	rf := findCur(out, future)
-	if rf != nil && rf.NewestOfCluster {
-		t.Fatalf("a future-ValidFrom member must never be crowned newest_of_cluster")
-	}
 	r2 := findCur(out, c2)
-	if r2 != nil && !r2.NewestOfCluster {
-		t.Fatalf("expected c2 (newest non-future member) to be crowned newest_of_cluster when the true newest is future-dated")
+	if r2 == nil || !r2.NewestOfCluster || r2.ClusterSize != 4 {
+		t.Fatalf("expected c2 to be the newest non-future member of the four versions, got %+v", r2)
+	}
+	if r1 := findCur(out, c1); r1 == nil || r1.PossiblySupersededBy.String() != c2 {
+		t.Errorf("expected the older member to point to %s, got %+v", c2, r1)
+	}
+	for _, id := range []string{future, sameStart} {
+		r := findCur(out, id)
+		if r == nil || r.VersionCluster != r2.VersionCluster || r.NewestOfCluster || r.PossiblySupersededBy != (storage.ULID{}) {
+			t.Errorf("expected %s to stay in the cluster without a replacement hint, got %+v", id, r)
+		}
+	}
+
+	h.eng.waitWriteTimeIdle()
+	resp, err := h.eng.Activate(h.ctx, &mbp.ActivateRequest{
+		Vault: "default", Context: []string{"widgetflow layout"}, MaxResults: 4, ReadOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan := itemByID(resp, future); plan == nil || plan.ClusterSize != 4 || plan.PossiblySupersededBy != "" {
+		t.Errorf("recall should group the latest plan without pointing backwards, got %+v", plan)
 	}
 }
 

@@ -261,7 +261,7 @@ type ScoredEngram struct {
 	// VersionCluster is a stable cluster key shared by all members of a detected
 	// same-version cluster; ClusterSize is that cluster's member count;
 	// NewestOfCluster marks the crown (newest non-future EffectiveValidFrom);
-	// PossiblySupersededBy points a non-crown member at the crown. All zero when
+	// PossiblySupersededBy points an older member at the crown. All zero when
 	// the result is not in a detected cluster. Unlike SupersededBy, these are
 	// inferred, not asserted — see COG-25 (advisory-only, never authoritative).
 	VersionCluster       string

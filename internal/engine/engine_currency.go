@@ -160,7 +160,7 @@ var currencyVersionStatusMarkers = map[string]struct{}{
 // in either direction, currencyInDeclaredChain), and:
 //   - crowns the max-EffectiveValidFrom, non-future member of each 2+ cluster
 //     newest_of_cluster,
-//   - annotates every other member possibly_superseded_by <- the crowned ID,
+//   - annotates strictly older members possibly_superseded_by <- the crowned ID,
 //   - re-sorts ONLY exact score ties within a detected cluster, newest-first.
 //
 // Zero writes. Zero score changes. A future-ValidFrom member is never
@@ -168,17 +168,7 @@ var currencyVersionStatusMarkers = map[string]struct{}{
 // observe-safe. vaultSize feeds the same entityIDF rarity calc the entity
 // boost phase uses (COG-18) so "shared rare entity" means the same thing
 // here as it does there.
-func (e *Engine) applyCurrencyAnnotation(ctx context.Context, ws [8]byte, results []activation.ScoredEngram, vaultSize int64, maxResults int) []activation.ScoredEngram {
-	return e.applyCurrencyAnnotationOrdered(ctx, ws, results, vaultSize, maxResults, false)
-}
-
-// applyCurrencyAnnotationOrdered is applyCurrencyAnnotation with the response's
-// order made explicit: under content-first order (COG-35) the base sort breaks
-// an exact score tie by association evidence before the newest-first rule
-// (activation.ResultBefore), so this phase cannot undo phase 6's tie order.
-// The in-cluster tie reorder below is unchanged and still the last word on an
-// exact tie between members of one detected cluster.
-func (e *Engine) applyCurrencyAnnotationOrdered(ctx context.Context, ws [8]byte, results []activation.ScoredEngram, vaultSize int64, maxResults int, contentFirst bool) []activation.ScoredEngram {
+func (e *Engine) applyCurrencyAnnotation(ctx context.Context, ws [8]byte, results []activation.ScoredEngram, vaultSize int64, req *activation.ActivateRequest, now time.Time) []activation.ScoredEngram {
 	if len(results) < 2 {
 		return results
 	}
@@ -190,6 +180,8 @@ func (e *Engine) applyCurrencyAnnotationOrdered(ctx context.Context, ws [8]byte,
 	// exactly the first maxResults, and examining a margin past them would
 	// only pay the pairwise similarity reads for rows that are never returned:
 	// measured, that margin tripled limit=10 recall p50 on a 2,000-memory vault.
+	maxResults := req.MaxResults
+	contentFirst := activation.ContentFirstOrder(req.Weights)
 	margin := currencyMargin
 	if contentFirst {
 		margin = 0
@@ -314,7 +306,6 @@ func (e *Engine) applyCurrencyAnnotationOrdered(ctx context.Context, ws [8]byte,
 		groups[r] = append(groups[r], i)
 	}
 
-	now := time.Now()
 	for _, members := range groups {
 		if len(members) < 2 {
 			continue
@@ -351,9 +342,10 @@ func (e *Engine) applyCurrencyAnnotationOrdered(ctx context.Context, ws [8]byte,
 			continue
 		}
 		results[newestIdx].NewestOfCluster = true
-		newestID := results[newestIdx].Engram.ID
+		newest := results[newestIdx].Engram
+		newestFrom := newest.EffectiveValidFrom()
 		for _, m := range members {
-			if m == newestIdx {
+			if !results[m].Engram.EffectiveValidFrom().Before(newestFrom) {
 				continue
 			}
 			// COG-25: the asserted signal always wins and is NEVER duplicated or
@@ -369,10 +361,10 @@ func (e *Engine) applyCurrencyAnnotationOrdered(ctx context.Context, ws [8]byte,
 			if (results[m].SupersededBy != storage.ULID{}) || (results[m].CurrentVersion != storage.ULID{}) {
 				continue
 			}
-			if e.currencyHasExplicitSupersedesEdge(ctx, ws, results[m].Engram.ID, newestID) {
+			if e.currencyHasExplicitSupersedesEdge(ctx, ws, results[m].Engram.ID, newest.ID) {
 				continue
 			}
-			results[m].PossiblySupersededBy = newestID
+			results[m].PossiblySupersededBy = newest.ID
 		}
 	}
 

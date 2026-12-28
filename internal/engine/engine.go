@@ -2586,8 +2586,7 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 	// similarity pass over explain's whole candidate list was the measured
 	// cost of explain (~800 ms against a ~3 ms recall on 2,000 memories).
 	if !diagnostic {
-		result.Activations = e.applyCurrencyAnnotationOrdered(ctx, wsPrefix, result.Activations, vaultSize, actReq.MaxResults,
-			activation.ContentFirstOrder(actReq.Weights))
+		result.Activations = e.applyCurrencyAnnotation(ctx, wsPrefix, result.Activations, vaultSize, actReq, injectorNow)
 	}
 
 	// COG-29 contradiction honesty (#764). Runs LAST of the post-pipeline
