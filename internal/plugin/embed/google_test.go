@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -63,6 +64,10 @@ func TestGoogleProvider_Init_NoAPIKey(t *testing.T) {
 
 func TestGoogleProvider_Embed(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("key") != "test-key" || r.Header.Get("Authorization") != "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		if r.Method == "POST" && strings.Contains(r.URL.Path, ":batchEmbedContents") {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
@@ -95,16 +100,18 @@ func TestGoogleProvider_Embed(t *testing.T) {
 		APIKey:  "test-key",
 	}
 
-	provider.Init(context.Background(), cfg)
+	if _, err := provider.Init(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Close()
 
 	result, err := provider.EmbedBatch(context.Background(), []string{"hello", "world"})
 	if err != nil {
 		t.Fatalf("Embed failed: %v", err)
 	}
 
-	expectedLen := 4
-	if len(result) != expectedLen {
-		t.Errorf("expected %d embeddings, got %d", expectedLen, len(result))
+	if !slices.Equal(result, []float32{0.1, 0.2, 0.3, 0.4}) {
+		t.Errorf("unexpected embeddings %v", result)
 	}
 }
 
@@ -332,16 +339,19 @@ func TestGoogleProvider_EmbedBatch_ServerError(t *testing.T) {
 }
 
 func TestGoogleProvider_Init_Unreachable(t *testing.T) {
+	server := httptest.NewServer(nil)
+	server.Close()
 	provider := &GoogleProvider{}
+	defer provider.Close()
 	cfg := ProviderHTTPConfig{
-		BaseURL: "http://localhost:54321",
+		BaseURL: server.URL,
 		Model:   "text-embedding-004",
-		APIKey:  "test-key",
+		APIKey:  "google-credential-sentinel",
 	}
 
-	_, err := provider.Init(context.Background(), cfg)
-	if err == nil {
-		t.Fatal("expected error for unreachable server")
+	_, err := provider.Init(t.Context(), cfg)
+	if err == nil || strings.Contains(err.Error(), cfg.APIKey) {
+		t.Fatal("expected a connection error without the API key")
 	}
 }
 

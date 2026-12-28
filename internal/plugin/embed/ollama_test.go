@@ -356,8 +356,6 @@ var _ plugin.HardwareAwarePlugin = (*OllamaProvider)(nil)
 
 // --- New batch API tests ---
 
-// TestOllamaProvider_EmbedBatch_UsesBatchEndpoint verifies POST /api/embed is called
-// with the input array and that float64→float32 conversion is correct.
 func TestOllamaProvider_EmbedBatch_UsesBatchEndpoint(t *testing.T) {
 	var capturedPath string
 	var capturedBody ollamaBatchEmbedRequest
@@ -371,8 +369,12 @@ func TestOllamaProvider_EmbedBatch_UsesBatchEndpoint(t *testing.T) {
 		if r.Method == "POST" && r.URL.Path == "/api/embed" {
 			json.NewDecoder(r.Body).Decode(&capturedBody)
 			w.Header().Set("Content-Type", "application/json")
+			if len(capturedBody.Input) == 1 {
+				w.Write([]byte(`{"embeddings":[[1,0,0]]}`))
+				return
+			}
 			json.NewEncoder(w).Encode(ollamaBatchEmbedResponse{
-				Embeddings: [][]float64{
+				Embeddings: embeddingRows{
 					{1.5, 2.5, 3.5},
 					{4.5, 5.5, 6.5},
 				},
@@ -404,7 +406,6 @@ func TestOllamaProvider_EmbedBatch_UsesBatchEndpoint(t *testing.T) {
 		t.Errorf("expected 2 inputs, got %d", len(capturedBody.Input))
 	}
 
-	// Verify float64→float32 conversion
 	expected := []float32{1.5, 2.5, 3.5, 4.5, 5.5, 6.5}
 	if len(result) != len(expected) {
 		t.Fatalf("expected %d values, got %d", len(expected), len(result))
@@ -428,7 +429,16 @@ func TestOllamaProvider_EmbedBatch_LegacyFallback(t *testing.T) {
 		if r.Method == "POST" && r.URL.Path == "/api/embeddings" {
 			callCount++
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(ollamaEmbedResponse{Embedding: []float64{0.1, 0.2}})
+			var req ollamaEmbedRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				return
+			}
+			if req.Prompt == "bad width" {
+				w.Write([]byte(`{"embedding":[1]}`))
+				return
+			}
+			json.NewEncoder(w).Encode(ollamaEmbedResponse{Embedding: embedding{0.1, 0.2}})
 			return
 		}
 		// /api/embed returns 404 → triggers legacy mode
@@ -459,6 +469,11 @@ func TestOllamaProvider_EmbedBatch_LegacyFallback(t *testing.T) {
 	}
 	if len(result) != 4 { // 2 texts × 2 dims
 		t.Errorf("expected 4 floats, got %d", len(result))
+	}
+	partial, err := provider.EmbedBatch(t.Context(), []string{"x", "bad width"})
+	providerErr, ok := errors.AsType[*plugin.ProviderError](err)
+	if err == nil || partial != nil || ok && providerErr.IsPermanentContent() {
+		t.Errorf("expected no partial legacy results, got %v, %v", partial, err)
 	}
 }
 
@@ -520,7 +535,7 @@ func TestOllamaProvider_HardwareDetection_GPU(t *testing.T) {
 		}
 		if r.Method == "POST" && r.URL.Path == "/api/embed" {
 			json.NewEncoder(w).Encode(ollamaBatchEmbedResponse{
-				Embeddings: [][]float64{{0.1, 0.2}},
+				Embeddings: embeddingRows{{0.1, 0.2}},
 			})
 			return
 		}
@@ -557,7 +572,7 @@ func TestOllamaProvider_HardwareDetection_CPU(t *testing.T) {
 		}
 		if r.Method == "POST" && r.URL.Path == "/api/embed" {
 			json.NewEncoder(w).Encode(ollamaBatchEmbedResponse{
-				Embeddings: [][]float64{{0.1, 0.2}},
+				Embeddings: embeddingRows{{0.1, 0.2}},
 			})
 			return
 		}
@@ -586,7 +601,7 @@ func TestOllamaProvider_HardwareDetection_APIUnavailable(t *testing.T) {
 		}
 		if r.Method == "POST" && r.URL.Path == "/api/embed" {
 			json.NewEncoder(w).Encode(ollamaBatchEmbedResponse{
-				Embeddings: [][]float64{{0.1, 0.2}},
+				Embeddings: embeddingRows{{0.1, 0.2}},
 			})
 			return
 		}
@@ -620,7 +635,7 @@ func TestOllamaProvider_BodyClosedPerIteration(t *testing.T) {
 		}
 		if r.Method == "POST" && r.URL.Path == "/api/embeddings" {
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(ollamaEmbedResponse{Embedding: []float64{0.1}})
+			json.NewEncoder(w).Encode(ollamaEmbedResponse{Embedding: embedding{0.1}})
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)

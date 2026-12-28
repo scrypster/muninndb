@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -18,11 +19,9 @@ import (
 // It probes /api/embed (batch endpoint) on Init; falls back to legacy
 // /api/embeddings (single-text) when /api/embed returns 404.
 type OllamaProvider struct {
+	embeddingClient
 	batchLane    *embedLane
 	batchSize    int
-	client       *http.Client
-	baseURL      string
-	model        string
 	useLegacyAPI bool // true when Ollama version lacks /api/embed
 	hasGPU       bool // true when /api/ps reports size_vram > 0
 }
@@ -34,7 +33,7 @@ type ollamaEmbedRequest struct {
 }
 
 type ollamaEmbedResponse struct {
-	Embedding []float64 `json:"embedding"`
+	Embedding embedding `json:"embedding"`
 }
 
 // Batch structs (for /api/embed)
@@ -44,7 +43,7 @@ type ollamaBatchEmbedRequest struct {
 }
 
 type ollamaBatchEmbedResponse struct {
-	Embeddings [][]float64 `json:"embeddings"`
+	Embeddings embeddingRows `json:"embeddings"`
 }
 
 // Hardware detection struct (for /api/ps)
@@ -70,20 +69,10 @@ func (p *OllamaProvider) Name() string {
 }
 
 func (p *OllamaProvider) Init(ctx context.Context, cfg ProviderHTTPConfig) (int, error) {
-	p.baseURL = cfg.BaseURL
-	p.model = cfg.Model
-	p.batchLane = newEmbedLane(p.Name(), "batch")
-
-	transport := &http.Transport{
-		MaxIdleConns:        10,
-		MaxIdleConnsPerHost: 10,
-		IdleConnTimeout:     90 * time.Second,
-		TLSHandshakeTimeout: 10 * time.Second,
+	if err := p.configure(p.Name(), cfg); err != nil {
+		return 0, err
 	}
-	// No client-level Timeout: all requests carry per-request context deadlines
-	// (set in probeEmbedEndpoint, embedRequest, etc.). A global Timeout would
-	// override context deadlines and silently kill large batch requests.
-	p.client = &http.Client{Transport: plugin.WrapTransport(transport)}
+	p.batchLane = newEmbedLane(p.Name(), "batch")
 
 	// Probe connectivity with root GET
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -119,87 +108,19 @@ func (p *OllamaProvider) Init(ctx context.Context, cfg ProviderHTTPConfig) (int,
 // probeEmbedEndpoint tries POST /api/embed with a single-element input array.
 // On 404, sets useLegacyAPI=true and falls back to probing /api/embeddings.
 func (p *OllamaProvider) probeEmbedEndpoint(ctx context.Context) (int, error) {
-	embedCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	body, _ := json.Marshal(ollamaBatchEmbedRequest{
-		Model: p.model,
-		Input: []string{"dimension detection probe"},
-	})
-	req, err := http.NewRequestWithContext(embedCtx, "POST", p.baseURL+"/api/embed", bytes.NewReader(body))
-	if err != nil {
-		return 0, fmt.Errorf("cannot create embed request: %w", err)
+	probe := func() (embeddingRows, error) {
+		probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		return p.postEmbeddings(probeCtx, []string{dimensionProbe})
 	}
-	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("cannot connect to Ollama at %s — is it running? (%w)", p.baseURL, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound {
-		// Old Ollama — use legacy single-text endpoint
+	p.useLegacyAPI = false
+	rows, err := probe()
+	if providerErr, ok := errors.AsType[*plugin.ProviderError](err); ok && providerErr.StatusCode == http.StatusNotFound {
 		p.useLegacyAPI = true
-		return p.probeLegacyEmbedEndpoint(ctx)
+		rows, err = probe()
 	}
-
-	if resp.StatusCode != http.StatusOK {
-		return 0, plugin.ProviderHTTPError(p.Name(), resp)
-	}
-
-	var batchResp ollamaBatchEmbedResponse
-	if err := json.NewDecoder(resp.Body).Decode(&batchResp); err != nil {
-		return 0, fmt.Errorf("failed to decode Ollama response: %w", err)
-	}
-
-	if len(batchResp.Embeddings) == 0 || len(batchResp.Embeddings[0]) == 0 {
-		return 0, fmt.Errorf("Ollama returned empty embedding")
-	}
-
-	dim := len(batchResp.Embeddings[0])
-	slog.Info("Ollama dimension probe successful", "dimension", dim, "endpoint", "/api/embed")
-	return dim, nil
-}
-
-// probeLegacyEmbedEndpoint probes POST /api/embeddings for dimension detection.
-// Called when /api/embed returns 404.
-func (p *OllamaProvider) probeLegacyEmbedEndpoint(ctx context.Context) (int, error) {
-	embedCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	body, _ := json.Marshal(ollamaEmbedRequest{
-		Model:  p.model,
-		Prompt: "dimension detection probe",
-	})
-	req, err := http.NewRequestWithContext(embedCtx, "POST", p.baseURL+"/api/embeddings", bytes.NewReader(body))
-	if err != nil {
-		return 0, fmt.Errorf("cannot create embed request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("cannot connect to Ollama at %s — is it running? (%w)", p.baseURL, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return 0, plugin.ProviderHTTPError(p.Name(), resp)
-	}
-
-	var ollamaResp ollamaEmbedResponse
-	if err := json.NewDecoder(resp.Body).Decode(&ollamaResp); err != nil {
-		return 0, fmt.Errorf("failed to decode Ollama response: %w", err)
-	}
-
-	if len(ollamaResp.Embedding) == 0 {
-		return 0, fmt.Errorf("Ollama returned empty embedding")
-	}
-
-	dim := len(ollamaResp.Embedding)
-	slog.Info("Ollama dimension probe successful", "dimension", dim, "endpoint", "/api/embeddings")
-	return dim, nil
+	return p.finishProbe(rows, err)
 }
 
 // detectHardware calls GET /api/ps to detect GPU acceleration.
@@ -248,23 +169,24 @@ func (p *OllamaProvider) EmbedBatch(ctx context.Context, texts []string) ([]floa
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		vectors, err := p.embedRequest(ctx, chunk, query)
+		rows, err := p.embedRequest(ctx, chunk, query)
 		if err != nil {
 			return nil, err
 		}
-		if result == nil {
-			result = make([]float32, 0, len(texts)*len(vectors[0]))
+		if err := rows.validate(p.Name(), len(chunk), p.dimension); err != nil {
+			return nil, err
 		}
-		for _, vector := range vectors {
-			for _, value := range vector {
-				result = append(result, float32(value))
-			}
+		if result == nil {
+			result = make([]float32, 0, len(texts)*p.dimension)
+		}
+		for _, row := range rows {
+			result = append(result, row...)
 		}
 	}
 	return result, nil
 }
 
-func (p *OllamaProvider) embedRequest(ctx context.Context, texts []string, query bool) ([][]float64, error) {
+func (p *OllamaProvider) embedRequest(ctx context.Context, texts []string, query bool) (embeddingRows, error) {
 	if !query {
 		if err := p.batchLane.acquire(ctx); err != nil {
 			return nil, err
@@ -275,43 +197,22 @@ func (p *OllamaProvider) embedRequest(ctx context.Context, texts []string, query
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	path := "/api/embed"
-	var body []byte
-	if p.useLegacyAPI {
-		path = "/api/embeddings"
-		body, _ = json.Marshal(ollamaEmbedRequest{Model: p.model, Prompt: texts[0]})
-	} else {
-		body, _ = json.Marshal(ollamaBatchEmbedRequest{Model: p.model, Input: texts})
-	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, p.baseURL+path, bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("ollama embed: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("ollama embed: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, plugin.ProviderHTTPError(p.Name(), resp)
-	}
+	return p.postEmbeddings(reqCtx, texts)
+}
 
-	var reply struct {
-		ollamaBatchEmbedResponse
-		ollamaEmbedResponse
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
-		return nil, fmt.Errorf("ollama decode: %w", err)
-	}
+func (p *OllamaProvider) postEmbeddings(ctx context.Context, texts []string) (embeddingRows, error) {
 	if p.useLegacyAPI {
-		return [][]float64{reply.Embedding}, nil
+		request := ollamaEmbedRequest{Model: p.model, Prompt: texts[0]}
+		var reply ollamaEmbedResponse
+		if err := p.post(ctx, "/api/embeddings", request, &reply); err != nil {
+			return nil, err
+		}
+		return embeddingRows{reply.Embedding}, nil
 	}
-	if len(reply.Embeddings) == 0 {
-		return nil, fmt.Errorf("ollama embed: server returned empty embeddings")
-	}
-	if len(reply.Embeddings) != len(texts) {
-		return nil, fmt.Errorf("ollama embed: server returned %d embeddings for %d texts", len(reply.Embeddings), len(texts))
+	request := ollamaBatchEmbedRequest{Model: p.model, Input: texts}
+	var reply ollamaBatchEmbedResponse
+	if err := p.post(ctx, "/api/embed", request, &reply); err != nil {
+		return nil, err
 	}
 	return reply.Embeddings, nil
 }
@@ -373,11 +274,4 @@ func (p *OllamaProvider) probeContextLength(ctx context.Context) {
 		}
 		return
 	}
-}
-
-func (p *OllamaProvider) Close() error {
-	if p.client != nil {
-		p.client.CloseIdleConnections()
-	}
-	return nil
 }

@@ -48,10 +48,10 @@ func ollamaEmbedService(t *testing.T, legacy bool, query string, onRequest func(
 		if texts[0] != "dimension detection probe" {
 			onRequest(texts)
 		}
-		vectors := make([][]float64, len(texts))
+		vectors := make(embeddingRows, len(texts))
 		for i, text := range texts {
 			id, _ := strconv.Atoi(text)
-			vectors[i] = []float64{float64(id), 1}
+			vectors[i] = embedding{float32(id), 1}
 		}
 		if legacy {
 			json.NewEncoder(w).Encode(ollamaEmbedResponse{Embedding: vectors[0]})

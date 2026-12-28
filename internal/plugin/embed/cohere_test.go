@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 )
 
@@ -65,10 +66,19 @@ func TestCohereProvider_Embed(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "POST" && r.URL.Path == "/v2/embed" {
 			var req cohereEmbedRequest
-			json.NewDecoder(r.Body).Decode(&req)
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				return
+			}
+			if req.Model != "embed-v4" || req.InputType != "search_document" || !slices.Equal(req.EmbeddingTypes, []string{"float"}) {
+				t.Errorf("unexpected request %+v", req)
+			}
 
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
+			if len(req.Texts) == 1 {
+				w.Write([]byte(`{"embeddings":{"float":[[1,0]]}}`))
+				return
+			}
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"embeddings": map[string]interface{}{
 					"float": [][]float32{{0.1, 0.2}, {0.3, 0.4}},
@@ -87,16 +97,18 @@ func TestCohereProvider_Embed(t *testing.T) {
 		APIKey:  "test-key",
 	}
 
-	provider.Init(context.Background(), cfg)
+	if _, err := provider.Init(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Close()
 
 	result, err := provider.EmbedBatch(context.Background(), []string{"hello", "world"})
 	if err != nil {
 		t.Fatalf("Embed failed: %v", err)
 	}
 
-	expectedLen := 4
-	if len(result) != expectedLen {
-		t.Errorf("expected %d embeddings, got %d", expectedLen, len(result))
+	if !slices.Equal(result, []float32{0.1, 0.2, 0.3, 0.4}) {
+		t.Errorf("unexpected embeddings %v", result)
 	}
 }
 

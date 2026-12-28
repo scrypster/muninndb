@@ -1,160 +1,104 @@
 package embed
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"log/slog"
-	"net/http"
-	"sort"
-	"time"
-
-	"github.com/scrypster/muninndb/internal/plugin"
+	"strconv"
 )
 
-type OpenAIProvider struct {
-	client  *http.Client
-	baseURL string
-	model   string
-	apiKey  string
-}
+type OpenAIProvider struct{ openAICompatible }
+type JinaProvider struct{ openAICompatible }
+type MistralProvider struct{ openAICompatible }
+type VoyageProvider struct{ openAICompatible }
 
-type openAIEmbedRequest struct {
-	Model string   `json:"model"`
-	Input []string `json:"input"`
-}
+func (*OpenAIProvider) Name() string  { return "openai" }
+func (*JinaProvider) Name() string    { return "jina" }
+func (*MistralProvider) Name() string { return "mistral" }
+func (*VoyageProvider) Name() string  { return "voyage" }
 
-type openAIEmbedData struct {
-	Embedding []float32 `json:"embedding"`
-	Index     int       `json:"index"`
-}
-
-type openAIEmbedResponse struct {
-	Data []openAIEmbedData `json:"data"`
-}
-
-func (p *OpenAIProvider) Name() string {
-	return "openai"
-}
+func (*OpenAIProvider) MaxBatchSize() int  { return 2048 }
+func (*JinaProvider) MaxBatchSize() int    { return 2048 }
+func (*MistralProvider) MaxBatchSize() int { return 512 }
+func (*VoyageProvider) MaxBatchSize() int  { return 128 }
 
 func (p *OpenAIProvider) Init(ctx context.Context, cfg ProviderHTTPConfig) (int, error) {
-	p.baseURL = cfg.BaseURL
-	p.model = cfg.Model
-	p.apiKey = cfg.APIKey
-
-	if p.apiKey == "" {
-		return 0, fmt.Errorf("API authentication failed — check MUNINNDB_EMBED_API_KEY")
-	}
-
-	// Create HTTP client with 10s timeout (cloud)
-	transport := &http.Transport{
-		MaxIdleConns:        10,
-		MaxIdleConnsPerHost: 10,
-		IdleConnTimeout:     90 * time.Second,
-		TLSHandshakeTimeout: 10 * time.Second,
-	}
-	p.client = &http.Client{
-		Timeout:   10 * time.Second,
-		Transport: plugin.WrapTransport(transport),
-	}
-
-	// Embed probe text to detect dimension
-	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	reqBody, _ := json.Marshal(openAIEmbedRequest{
-		Model: p.model,
-		Input: []string{"dimension detection probe"},
-	})
-
-	req, err := http.NewRequestWithContext(probeCtx, "POST",
-		p.baseURL+"/v1/embeddings", bytes.NewReader(reqBody))
-	if err != nil {
-		return 0, fmt.Errorf("cannot create embed request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", p.apiKey))
-
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("API authentication failed — check MUNINNDB_EMBED_API_KEY (%w)", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("API authentication failed — check MUNINNDB_EMBED_API_KEY (%w)",
-			plugin.ProviderHTTPError(p.Name(), resp))
-	}
-
-	var openaiResp openAIEmbedResponse
-	if err := json.NewDecoder(resp.Body).Decode(&openaiResp); err != nil {
-		return 0, fmt.Errorf("failed to decode OpenAI response: %w", err)
-	}
-
-	if len(openaiResp.Data) == 0 {
-		return 0, fmt.Errorf("OpenAI returned no embeddings")
-	}
-
-	dim := len(openaiResp.Data[0].Embedding)
-	if dim == 0 {
-		return 0, fmt.Errorf("OpenAI returned empty embedding")
-	}
-
-	slog.Info("OpenAI dimension probe successful", "dimension", dim)
-
-	return dim, nil
+	return p.init(ctx, cfg, p.Name())
 }
 
-func (p *OpenAIProvider) EmbedBatch(ctx context.Context, texts []string) ([]float32, error) {
-	reqBody, _ := json.Marshal(openAIEmbedRequest{
-		Model: p.model,
-		Input: texts,
-	})
-
-	req, err := http.NewRequestWithContext(ctx, "POST",
-		p.baseURL+"/v1/embeddings", bytes.NewReader(reqBody))
-	if err != nil {
-		return nil, fmt.Errorf("openai embed: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", p.apiKey))
-
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("openai embed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, plugin.ProviderHTTPError(p.Name(), resp)
-	}
-
-	var openaiResp openAIEmbedResponse
-	if err := json.NewDecoder(resp.Body).Decode(&openaiResp); err != nil {
-		return nil, fmt.Errorf("openai decode: %w", err)
-	}
-
-	// Sort by Index field to handle out-of-order API responses (allowed by spec).
-	sort.Slice(openaiResp.Data, func(i, j int) bool {
-		return openaiResp.Data[i].Index < openaiResp.Data[j].Index
-	})
-	result := make([]float32, 0)
-	for _, data := range openaiResp.Data {
-		result = append(result, data.Embedding...)
-	}
-
-	return result, nil
+func (p *JinaProvider) Init(ctx context.Context, cfg ProviderHTTPConfig) (int, error) {
+	return p.init(ctx, cfg, p.Name())
 }
 
-func (p *OpenAIProvider) MaxBatchSize() int {
-	// OpenAI supports batch embedding
-	return 2048
+func (p *MistralProvider) Init(ctx context.Context, cfg ProviderHTTPConfig) (int, error) {
+	return p.init(ctx, cfg, p.Name())
 }
 
-func (p *OpenAIProvider) Close() error {
-	if p.client != nil {
-		p.client.CloseIdleConnections()
+func (p *VoyageProvider) Init(ctx context.Context, cfg ProviderHTTPConfig) (int, error) {
+	return p.init(ctx, cfg, p.Name())
+}
+
+type openAICompatible struct{ embeddingClient }
+
+func (p *openAICompatible) init(ctx context.Context, cfg ProviderHTTPConfig, name string) (int, error) {
+	if err := p.configure(name, cfg); err != nil {
+		return 0, err
 	}
+	return p.finishProbe(p.embeddings(ctx, []string{dimensionProbe}))
+}
+
+func (p *openAICompatible) EmbedBatch(ctx context.Context, texts []string) ([]float32, error) {
+	rows, err := p.embeddings(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	return rows.flatten(p.name, len(texts), p.dimension)
+}
+
+type embeddingIndex struct {
+	value   int
+	present bool
+}
+
+func (i *embeddingIndex) UnmarshalJSON(data []byte) error {
+	value, err := strconv.Atoi(string(data))
+	if err != nil {
+		return errors.New("invalid embedding index")
+	}
+	i.value, i.present = value, true
 	return nil
+}
+
+func (p *openAICompatible) embeddings(ctx context.Context, texts []string) (embeddingRows, error) {
+	request := struct {
+		Model string   `json:"model"`
+		Input []string `json:"input"`
+	}{p.model, texts}
+	var response struct {
+		Data []struct {
+			Embedding embedding      `json:"embedding"`
+			Index     embeddingIndex `json:"index"`
+		} `json:"data"`
+	}
+	if err := p.post(ctx, "/v1/embeddings", request, &response); err != nil {
+		return nil, err
+	}
+	rows := make(embeddingRows, len(response.Data))
+	for i, item := range response.Data {
+		if item.Index.present != response.Data[0].Index.present {
+			return nil, fmt.Errorf("%s embed: inconsistent use of indexes", p.name)
+		}
+		position := i
+		if item.Index.present {
+			position = item.Index.value
+			if position < 0 || position >= len(rows) {
+				return nil, fmt.Errorf("%s embed: index out of range at row %d", p.name, i)
+			}
+			if rows[position] != nil {
+				return nil, fmt.Errorf("%s embed: duplicate index at row %d", p.name, i)
+			}
+		}
+		rows[position] = item.Embedding
+	}
+	return rows, nil
 }
