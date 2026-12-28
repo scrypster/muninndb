@@ -110,10 +110,11 @@ func (m *mockPluginStore) IncrementEntityCoOccurrence(_ context.Context, _ Engra
 // ---------------------------------------------------------------------------
 
 type mockIterator struct {
-	engrams []*Engram
-	ws      [8]byte
-	index   int
-	closed  bool
+	engrams  []*Engram
+	ws       [8]byte
+	index    int
+	closed   bool
+	closeErr error
 }
 
 func (m *mockIterator) Next() bool {
@@ -135,7 +136,7 @@ func (m *mockIterator) CurrentWS() [8]byte { return m.ws }
 
 func (m *mockIterator) Close() error {
 	m.closed = true
-	return nil
+	return m.closeErr
 }
 
 // ---------------------------------------------------------------------------

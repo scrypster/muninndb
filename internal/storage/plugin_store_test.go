@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/storage/keys"
@@ -330,5 +331,58 @@ func TestUpdateEmbedding_EmbedOther(t *testing.T) {
 	}
 	if got.EmbedDim != EmbedDimension(types.EmbedOther) {
 		t.Errorf("EmbedDim = %d, want %d (EmbedOther=255)", got.EmbedDim, types.EmbedOther)
+	}
+}
+
+func TestClassificationCompletionPreservesConcurrentSummary(t *testing.T) {
+	ps := newTestStore(t)
+	ws := ps.VaultPrefix("work")
+	id := writeRMWFixture(t, ps, ws, "pending")
+	il := interleaver{ps: ps}
+	defer il.hook(t, "SetDigestFlag", id, func() {
+		if err := ps.UpdateDigest(t.Context(), ws, id, "Work completed", nil, "", ""); err != nil {
+			t.Errorf("save summary: %v", err)
+		}
+	})()
+	if err := ps.SetDigestFlag(t.Context(), id, digestClassifiedFlag); err != nil {
+		t.Fatal(err)
+	}
+	il.wait(t)
+	got, err := ps.GetDigestFlags(t.Context(), id)
+	if err != nil || got != digestClassifiedFlag|digestSummarizedFlag {
+		t.Errorf("completed stages = %#x, want classification and summary, err=%v", got, err)
+	}
+}
+
+func TestPendingCountTracksScan(t *testing.T) {
+	ps := newTestStore(t)
+	ctx := t.Context()
+	ws := ps.VaultPrefix("work")
+	id := writeRMWFixture(t, ps, ws, "pending")
+	if err := ps.db.Set(keys.EngramKey(ws, NewULID()), []byte("broken"), nil); err != nil {
+		t.Fatal(err)
+	}
+	n, err := ps.CountWithoutFlag(ctx, 1, 0)
+	if err != nil || n != 1 {
+		t.Errorf("corrupt record counted as pending, n=%d, error=%v", n, err)
+	}
+	it := ps.ScanWithoutFlag(ctx, 1, 0)
+	if !it.Next() || it.Engram().ID != id || it.Next() {
+		t.Error("should yield only the valid pending record")
+	}
+	if err := it.Close(); err != nil {
+		t.Error(err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := ps.CountWithoutFlag(cancelled, 1, 0); !errors.Is(err, context.Canceled) {
+		t.Errorf("count error=%v", err)
+	}
+	it = ps.ScanWithoutFlag(cancelled, 1, 0)
+	if it.Next() {
+		t.Error("scanner processed work after cancellation")
+	}
+	if err := it.Close(); !errors.Is(err, context.Canceled) {
+		t.Errorf("scan error=%v", err)
 	}
 }

@@ -1849,8 +1849,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		if err := e.hnswRegistry.Insert(ctx, wsPrefix, [16]byte(id), req.Embedding); err != nil {
 			slog.Warn("engine: client embedding not inserted into HNSW; engram left for the retroactive processor", "id", id.String(), "err", err)
 		} else {
-			existing, _ := e.store.GetDigestFlags(ctx, plugin.ULID(id))
-			if err := e.store.SetDigestFlag(ctx, id, existing|plugin.DigestEmbed); err != nil {
+			if err := e.store.SetDigestFlag(ctx, id, plugin.DigestEmbed); err != nil {
 				slog.Warn("engine: failed to set DigestEmbed flag", "id", id.String(), "err", err)
 			}
 		}
@@ -1897,8 +1896,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 			}
 		}
 		// Mark entities as caller-provided so the retroactive processor skips extraction.
-		existing, _ := e.store.GetDigestFlags(ctx, plugin.ULID(id))
-		_ = e.store.SetDigestFlag(ctx, id, existing|plugin.DigestEntities)
+		_ = e.store.SetDigestFlag(ctx, id, plugin.DigestEntities)
 	}
 
 	// callerRelationships were already converted into eng.Associations above
@@ -1950,8 +1948,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		inlineStageFlags |= plugin.DigestClassified
 	}
 	if inlineStageFlags != 0 {
-		existing, _ := e.store.GetDigestFlags(ctx, plugin.ULID(id))
-		if flagErr := e.store.SetDigestFlag(ctx, id, existing|inlineStageFlags); flagErr != nil {
+		if flagErr := e.store.SetDigestFlag(ctx, id, inlineStageFlags); flagErr != nil {
 			slog.Warn("engine: failed to set inline enrichment stage flags", "id", id.String(), "flags", inlineStageFlags, "error", flagErr)
 		}
 	}
@@ -2818,8 +2815,7 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 				}
 			}
 			// Mark entities as caller-provided so the retroactive processor skips extraction.
-			existing, _ := e.store.GetDigestFlags(ctx, plugin.ULID(id))
-			_ = e.store.SetDigestFlag(ctx, id, existing|plugin.DigestEntities)
+			_ = e.store.SetDigestFlag(ctx, id, plugin.DigestEntities)
 		}
 
 		// callerRelationships were already folded into eng.Associations in
@@ -2870,8 +2866,7 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 			inlineStageFlags |= plugin.DigestClassified
 		}
 		if inlineStageFlags != 0 {
-			existing, _ := e.store.GetDigestFlags(ctx, plugin.ULID(id))
-			if flagErr := e.store.SetDigestFlag(ctx, id, existing|inlineStageFlags); flagErr != nil {
+			if flagErr := e.store.SetDigestFlag(ctx, id, inlineStageFlags); flagErr != nil {
 				slog.Warn("engine: batch: failed to set inline enrichment stage flags", "id", id.String(), "flags", inlineStageFlags, "error", flagErr)
 			}
 		}
@@ -2883,8 +2878,7 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 			if err := e.hnswRegistry.Insert(ctx, p.wsPrefix, [16]byte(id), reqs[i].Embedding); err != nil {
 				slog.Warn("engine: batch: client embedding not inserted into HNSW; engram left for the retroactive processor", "id", id.String(), "err", err)
 			} else {
-				existing, _ := e.store.GetDigestFlags(ctx, plugin.ULID(id))
-				if err := e.store.SetDigestFlag(ctx, id, existing|plugin.DigestEmbed); err != nil {
+				if err := e.store.SetDigestFlag(ctx, id, plugin.DigestEmbed); err != nil {
 					slog.Warn("engine: batch: failed to set DigestEmbed flag", "id", id.String(), "err", err)
 				}
 			}
@@ -5266,8 +5260,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		}
 	}
 	if stageFlags != 0 {
-		existingFlags, _ := e.store.GetDigestFlags(ctx, plugin.ULID(newULID))
-		if err := e.store.SetDigestFlag(ctx, newULID, existingFlags|stageFlags); err != nil {
+		if err := e.store.SetDigestFlag(ctx, newULID, stageFlags); err != nil {
 			slog.Warn("engine: evolve: failed to set carried stage flags", "id", newULID.String(), "flags", stageFlags, "err", err)
 		}
 	}
@@ -5294,8 +5287,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		if err := e.hnswRegistry.Insert(ctx, wsPrefix, [16]byte(newULID), embedding); err != nil {
 			slog.Warn("engine: evolve: client embedding not inserted into HNSW; engram left for the retroactive processor", "id", newULID.String(), "err", err)
 		} else {
-			existing, _ := e.store.GetDigestFlags(ctx, plugin.ULID(newULID))
-			if err := e.store.SetDigestFlag(ctx, newULID, existing|plugin.DigestEmbed); err != nil {
+			if err := e.store.SetDigestFlag(ctx, newULID, plugin.DigestEmbed); err != nil {
 				slog.Warn("engine: evolve: failed to set DigestEmbed flag", "id", newULID.String(), "err", err)
 			}
 		}

@@ -428,7 +428,7 @@ func (rp *RetroactiveProcessor) backoff(ctx context.Context, consecutiveErrors i
 // For EmbedPlugin: accumulates up to MaxBatchSize() engrams and issues one
 // inference call per micro-batch, then scatters vectors back individually.
 // For EnrichPlugin: processes one engram at a time (LLM call per engram).
-func (rp *RetroactiveProcessor) processBatch(ctx context.Context) bool {
+func (rp *RetroactiveProcessor) processBatch(ctx context.Context) (success bool) {
 	// Capture generations before opening the Pebble snapshot. A vault clear
 	// increments its generation before waiting for an in-flight call, so an old
 	// iterator can never gain admission after the clear boundary advances.
@@ -474,7 +474,12 @@ func (rp *RetroactiveProcessor) processBatch(ctx context.Context) bool {
 		slog.Error("retroactive processor: failed to create iterator", "plugin", rp.plugin.Name())
 		return false
 	}
-	defer iter.Close()
+	defer func() {
+		if err := iter.Close(); err != nil && ctx.Err() == nil {
+			slog.Error("retroactive processor: scan failed", "plugin", rp.plugin.Name(), "error", err)
+			success = false
+		}
+	}()
 
 	startTime := time.Now()
 	batchCount := 0

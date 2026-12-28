@@ -17,44 +17,12 @@ import (
 // missing the given digest flag bit. Engrams that have any skipFlags bit set
 // are excluded from the count (e.g. permanently-failed engrams).
 func (ps *PebbleStore) CountWithoutFlag(ctx context.Context, flag, skipFlags uint16) (int64, error) {
-	lowerBound := []byte{prefix.Engram}
-	upperBound := []byte{prefix.Meta}
-
-	iter, err := ps.db.NewIter(&pebble.IterOptions{
-		LowerBound: lowerBound,
-		UpperBound: upperBound,
-	})
-	if err != nil {
-		return 0, err
-	}
-	defer iter.Close()
-
+	it := ps.ScanWithoutFlag(ctx, flag, skipFlags)
 	var count int64
-	for valid := iter.First(); valid; valid = iter.Next() {
-		k := iter.Key()
-		if len(k) < 25 {
-			continue
-		}
-		var id [16]byte
-		copy(id[:], k[9:25])
-
-		// Skip soft-deleted and archived engrams — mirrors ScanWithoutFlag so
-		// CountWithoutFlag and the scan agree on what is actually pending.
-		val := make([]byte, len(iter.Value()))
-		copy(val, iter.Value())
-		if erfEng, decErr := erf.Decode(val); decErr == nil {
-			eng := fromERFEngram(erfEng)
-			if eng.State == StateSoftDeleted || eng.State == StateArchived {
-				continue
-			}
-		}
-
-		raw, err := ps.getDigestFlagsRaw(id)
-		if (err != nil || raw&flag == 0) && (skipFlags == 0 || raw&skipFlags == 0) {
-			count++
-		}
+	for it.Next() {
+		count++
 	}
-	return count, nil
+	return count, it.Close()
 }
 
 // CountWithFlag returns the number of engrams across all vaults that have the
@@ -145,15 +113,18 @@ func (ps *PebbleStore) ScanWithoutFlag(ctx context.Context, flag, skipFlags uint
 	}
 
 	return &PluginEngramIterator{
-		ps:        ps,
-		iter:      iter,
-		flag:      flag,
-		skipFlags: skipFlags,
+		ctx:     ctx,
+		ps:      ps,
+		iter:    iter,
+		exclude: flag | skipFlags,
 	}
 }
 
 // SetDigestFlag sets a digest flag bit on an engram's digest flags record.
 func (ps *PebbleStore) SetDigestFlag(ctx context.Context, id ULID, flag uint16) error {
+	unlock := ps.LockEngram(id)
+	defer unlock()
+
 	raw, err := ps.getDigestFlagsRaw([16]byte(id))
 	if err != nil {
 		if !errors.Is(err, pebble.ErrNotFound) {
@@ -162,6 +133,7 @@ func (ps *PebbleStore) SetDigestFlag(ctx context.Context, id ULID, flag uint16) 
 		raw = 0
 	}
 	raw |= flag
+	testRMWPoint("SetDigestFlag", [8]byte{}, id)
 	key := keys.DigestFlagsKey([16]byte(id))
 	return ps.db.Set(key, encodeDigestFlags(raw), pebble.NoSync)
 }
@@ -328,75 +300,58 @@ func (ps *PebbleStore) RequireEngram(ws [8]byte, id ULID) error {
 // PluginEngramIterator is a forward-only iterator over engrams missing a digest flag.
 // It implements plugin.EngramIterator.
 type PluginEngramIterator struct {
+	ctx       context.Context
 	ps        *PebbleStore
 	iter      *pebble.Iterator
-	iterErr   error // set when NewIter failed; Next() immediately returns false
-	flag      uint16
-	skipFlags uint16 // skip engrams that have any of these bits set (e.g. DigestEmbedFailed)
+	iterErr   error
+	exclude   uint16
 	started   bool
 	current   *Engram
 	currentWS [8]byte
 }
 
-// Next advances to the next unprocessed engram. Returns false when exhausted.
 func (it *PluginEngramIterator) Next() bool {
-	if it.iter == nil {
-		return false
-	}
-	for {
-		var valid bool
-		if !it.started {
-			valid = it.iter.First()
-			it.started = true
-		} else {
-			valid = it.iter.Next()
-		}
-
-		if !valid {
-			it.current = nil
+	it.current = nil
+	for it.iterErr == nil {
+		if err := it.ctx.Err(); err != nil {
+			it.iterErr = err
 			return false
 		}
-
-		k := it.iter.Key()
-		if len(k) < 25 {
+		var valid bool
+		if it.started {
+			valid = it.iter.Next()
+		} else {
+			valid = it.iter.First()
+			it.started = true
+		}
+		if !valid {
+			return false
+		}
+		key := it.iter.Key()
+		if len(key) != 25 {
 			continue
 		}
-
-		var ws [8]byte
-		copy(ws[:], k[1:9])
-		var id [16]byte
-		copy(id[:], k[9:25])
-
-		// Check digest flag
-		raw, err := it.ps.getDigestFlagsRaw(id)
-		if err == nil && (raw&it.flag) != 0 {
-			// Already has this flag, skip
+		flags, err := it.ps.getDigestFlagsRaw([16]byte(key[9:]))
+		if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+			it.iterErr = err
+			return false
+		}
+		if flags&it.exclude != 0 {
 			continue
 		}
-		// Skip engrams that have a permanent failure flag set (e.g. DigestEmbedFailed).
-		if it.skipFlags != 0 && err == nil && raw&it.skipFlags != 0 {
-			continue
-		}
-
-		// Decode engram
-		val := make([]byte, len(it.iter.Value()))
-		copy(val, it.iter.Value())
-		erfEng, err := erf.Decode(val)
+		record, err := erf.Decode(it.iter.Value())
 		if err != nil {
 			continue
 		}
-
-		eng := fromERFEngram(erfEng)
-
-		// Skip soft-deleted and archived engrams — they are not candidates for processing.
-		if eng.State == StateSoftDeleted || eng.State == StateArchived {
+		state := LifecycleState(record.State)
+		if state == StateSoftDeleted || state == StateArchived {
 			continue
 		}
-
-		it.current = eng
-		it.currentWS = ws
+		it.current = fromERFEngram(record)
+		it.currentWS = [8]byte(key[1:9])
 		return true
 	}
+	return false
 }
 
 // Engram returns the current engram. Only valid after Next() returns true.
@@ -414,5 +369,5 @@ func (it *PluginEngramIterator) Close() error {
 	if it.iter == nil {
 		return it.iterErr
 	}
-	return it.iter.Close()
+	return errors.Join(it.iterErr, it.iter.Close())
 }

@@ -1060,3 +1060,12 @@ func TestRetroactiveProcessor_SkipFlags_Enrich(t *testing.T) {
 		t.Errorf("enrich processor skipFlags() = %d, want DigestEnrichFailed (%d)", got, DigestEnrichFailed)
 	}
 }
+
+func TestRetroactiveProcessorScanFailure(t *testing.T) {
+	s := &mockPluginStore{countResult: 1, scanResult: &mockIterator{closeErr: errors.New("failed to read the next block")}}
+	p := &mockEmbedPlugin{mockPlugin: mockPlugin{name: "scan", tier: TierEmbed}}
+	rp := NewRetroactiveProcessor(s, p, DigestEmbed)
+	if rp.processBatch(t.Context()) {
+		t.Fatal("a failed scan reported a successful pass")
+	}
+}

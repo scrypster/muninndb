@@ -358,8 +358,7 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 		if err := e.hnswRegistry.Insert(ctx, ws, [16]byte(child.ID), input.Embedding); err != nil {
 			slog.Warn("engine: add child: client embedding not inserted into HNSW; engram left for the retroactive processor", "id", child.ID.String(), "err", err)
 		} else {
-			existing, _ := e.store.GetDigestFlags(ctx, plugin.ULID(child.ID))
-			if err := e.store.SetDigestFlag(ctx, child.ID, existing|plugin.DigestEmbed); err != nil {
+			if err := e.store.SetDigestFlag(ctx, child.ID, plugin.DigestEmbed); err != nil {
 				slog.Warn("engine: add child: failed to set DigestEmbed flag", "id", child.ID.String(), "err", err)
 			}
 		}

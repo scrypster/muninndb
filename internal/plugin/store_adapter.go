@@ -25,13 +25,7 @@ func (a *pluginStoreAdapter) CountWithoutFlag(ctx context.Context, flag, skipFla
 }
 
 func (a *pluginStoreAdapter) ScanWithoutFlag(ctx context.Context, flag, skipFlags uint16) EngramIterator {
-	iter := a.store.ScanWithoutFlag(ctx, flag, skipFlags)
-	if iter == nil {
-		// Prevent a typed-nil concrete pointer from being wrapped in a non-nil
-		// interface value, which would cause a nil-dereference panic in the caller.
-		return nil
-	}
-	return iter
+	return a.store.ScanWithoutFlag(ctx, flag, skipFlags)
 }
 
 func (a *pluginStoreAdapter) SetDigestFlag(ctx context.Context, id ULID, flag uint16) error {

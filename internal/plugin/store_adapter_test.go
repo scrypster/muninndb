@@ -162,8 +162,3 @@ func TestNewStoreAdapter(t *testing.T) {
 		t.Fatal("NewStoreAdapter returned nil")
 	}
 }
-
-func TestStoreAdapter_ScanWithoutFlagNilStore(t *testing.T) {
-	// Verify the interface compliance.
-	var _ PluginStore = &pluginStoreAdapter{}
-}
