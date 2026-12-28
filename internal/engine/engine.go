@@ -1642,34 +1642,15 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 	eng, vaultName := p.eng, p.vault
 	var id storage.ULID
 	if declaresSupersedes && !skipContentDedup(ctx) {
-		// COG-38: a NEW memory that declares an inline supersedes makes the
-		// declaration Link(supersedes) makes, so it goes through the same
-		// guard and retires its target the same way — and the engram, the
-		// edge and the retirement are one atomic batch. The supersedes edges
-		// leave eng.Associations for the guarded writer; every other inline
-		// edge is written with the engram as before.
-		//
-		// Reached only by a write that creates a memory under its own
-		// content: a content-hash dedup hit returned above, and an upsert_mode
-		// create (the one caller that sets skipContentDedup) keeps its
-		// existing inline write below. Both resolve through a memory that may
-		// already hold the declaration, which this path does not ask about —
-		// see the scope note in inline_supersedes.go.
-		declaredSup, supErr := e.declaredSupersedes(req, vaultName)
-		if supErr != nil {
-			return nil, supErr
-		}
-		assocs := eng.Associations
-		rest, splitErr := splitInlineSupersedes(assocs)
+		edges := eng.Associations
+		ordinary, declared, splitErr := splitInlineSupersedes(edges)
 		if splitErr != nil {
 			return nil, splitErr
 		}
-		eng.Associations = rest
-		err = e.commitNewEngramSuperseding(ctx, wsPrefix, eng, declaredSup)
+		eng.Associations = ordinary
+		err = e.commitNewEngramSuperseding(ctx, wsPrefix, eng, declared)
+		eng.Associations = edges
 		id = eng.ID
-		// The full edge set again, for the post-commit consumers below
-		// (contradiction worker, triggers), which see what they always saw.
-		eng.Associations = assocs
 	} else {
 		id, err = e.store.WriteEngram(ctx, wsPrefix, eng)
 	}

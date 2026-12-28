@@ -1316,3 +1316,23 @@ func TestInlineSupersedes_AppendBatchRefusesReplayBeforeLookingUpReceipt(t *test
 		t.Fatal("a refused replay changed the vault")
 	}
 }
+
+func TestInlineSupersedes_DifferentWeightsAcrossFieldsRefuseEntireWrite(t *testing.T) {
+	h, cleanup := newVersionHeadHarness(t)
+	defer cleanup()
+	a := h.write(glazeConcept, glazeOld)
+	b := h.write(wheelConcept, wheelOld)
+	req := supersedingReq(viaAssociations, glazeConcept, glazeNew, a, b)
+	req.Relationships = []mbp.InlineRelationship{{TargetID: b, Relation: "supersedes", Weight: 0.5}}
+	if resp, err := h.eng.Write(h.ctx, req); resp != nil || !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), b) {
+		t.Fatalf("conflicting weights on %s: got response=%v, err=%v", b, resp, err)
+	}
+	if n := h.countEngrams(); n != 2 {
+		t.Fatalf("stored %d memories, want the original two", n)
+	}
+	for _, id := range []string{a, b} {
+		if !h.engram(id).ValidUntil.IsZero() || len(h.successors(id)) != 0 {
+			t.Errorf("refused write changed %s", id)
+		}
+	}
+}

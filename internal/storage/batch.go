@@ -174,11 +174,6 @@ func (b *pebbleStoreBatch) WriteAssociation(ctx context.Context, ws [8]byte, src
 	if err := b.checkEndpointsLive(ws, [16]byte(src), [16]byte(dst)); err != nil {
 		return err
 	}
-	// #771: same collision guard as the direct PebbleStore.WriteAssociation —
-	// checked against committed DB state only, matching checkEndpointsLive's
-	// STO-12 scope for this batch path (an edge queued earlier in the SAME
-	// uncommitted batch is not visible to a DB read; the batch writers in
-	// this codebase queue at most one edge per (src, dst) pair per call).
 	if err := checkRelTypeCollision(b.ps.db, ws, [16]byte(src), assoc.Weight, [16]byte(dst), assoc.RelType); err != nil {
 		return err
 	}

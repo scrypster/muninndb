@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/storage"
@@ -120,110 +120,25 @@ func sameAssocKeyWeight(a, b float32) bool {
 	return keys.WeightComplement(a) == keys.WeightComplement(b)
 }
 
-// declaredSupersedes extracts the supersedes declarations a write carries
-// inline, converted exactly as Write converts every inline edge (each caller's
-// weight is kept as supplied), one per distinct target.
-//
-// Two things are refused here rather than resolved quietly:
-//
-//   - relationships[] on a vault whose inline_enrichment is background_only.
-//     That mode ignores caller-supplied relationships, so the declaration would
-//     be dropped without a word — the outcome COG-38 exists to remove. The vault
-//     setting is explicit and so is the declaration; neither is overridden.
-//   - one target declared more than once at weights that are different key
-//     positions: one declaration, two answers.
-func (e *Engine) declaredSupersedes(req *mbp.WriteRequest, vaultName string) ([]storage.Association, error) {
-	var out []storage.Association
-	add := func(a storage.Association) error {
-		for i := range out {
-			if out[i].TargetID != a.TargetID {
-				continue
-			}
-			if !sameAssocKeyWeight(out[i].Weight, a.Weight) {
-				return fmt.Errorf("%w: write refused, nothing was stored: it declares that it supersedes %s more than once, at weights %v and %v",
-					ErrInvalidRequest, a.TargetID.String(), out[i].Weight, a.Weight)
-			}
-			return nil // the same declaration, repeated
-		}
-		out = append(out, a)
-		return nil
-	}
-	for _, a := range req.Associations {
-		if storage.RelType(a.RelType) != storage.RelSupersedes {
+func splitInlineSupersedes(edges []storage.Association) (ordinary, declared []storage.Association, err error) {
+	weights := make(map[storage.ULID]float32, len(edges))
+	declared = make([]storage.Association, 0, len(edges))
+	for _, edge := range edges {
+		if edge.RelType != storage.RelSupersedes {
+			ordinary = append(ordinary, edge)
 			continue
 		}
-		targetID, err := storage.ParseULID(a.TargetID)
-		if err != nil {
-			return nil, fmt.Errorf("%w: association target_id %q: %v", ErrInvalidID, a.TargetID, err)
-		}
-		if err := add(storage.Association{
-			TargetID:      targetID,
-			RelType:       storage.RelSupersedes,
-			Weight:        a.Weight,
-			Confidence:    a.Confidence,
-			CreatedAt:     time.Unix(0, a.CreatedAt),
-			LastActivated: a.LastActivated,
-		}); err != nil {
-			return nil, err
-		}
-	}
-	relationshipsIgnored := e.ResolveVaultPlasticity(vaultName).InlineEnrichment == "background_only"
-	for _, rel := range req.Relationships {
-		if rel.Relation != storage.RelSupersedes.Name() {
-			continue
-		}
-		if relationshipsIgnored {
-			return nil, fmt.Errorf("%w: write refused, nothing was stored: it declares that it supersedes %s in `relationships`, but vault %q has inline_enrichment=background_only, which ignores caller-supplied relationships — the declaration would be dropped. Declare it with a supersedes link (muninn_link / POST /api/link) after the write, or evolve the old memory instead",
-				ErrInvalidRequest, rel.TargetID, vaultName)
-		}
-		targetID, err := storage.ParseULID(rel.TargetID)
-		if err != nil {
-			return nil, fmt.Errorf("%w: relationship target_id %q: %v", ErrInvalidID, rel.TargetID, err)
-		}
-		if err := add(storage.Association{
-			TargetID:   targetID,
-			RelType:    storage.RelSupersedes,
-			Weight:     rel.Weight,
-			Confidence: 1.0,
-			CreatedAt:  time.Now(),
-		}); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
-}
-
-// splitInlineSupersedes separates a write's converted inline edges into the
-// supersedes declarations (which take the guarded path) and everything else
-// (written inline with the engram, as before). It refuses the one combination
-// that cannot be stored: another relation to a declared target at the SAME KEY
-// POSITION. An association key is ws|source|weight|target with no relation in
-// it (STO-15), so the two edges are one key and the later Set would erase the
-// earlier — either the supersedes edge (a stamped target with no successor) or
-// the other declaration. Link refuses that collision; so does the write.
-//
-// "Same key position" is decided by the key encoding, not by comparing the
-// floats (sameAssocKeyWeight): the encoding saturates, so contradicts@1 and
-// supersedes@2 are one key although 1 != 2.
-func splitInlineSupersedes(assocs []storage.Association) (rest []storage.Association, err error) {
-	rest = make([]storage.Association, 0, len(assocs))
-	for i := range assocs {
-		if assocs[i].RelType != storage.RelSupersedes {
-			rest = append(rest, assocs[i])
-		}
-	}
-	for i := range assocs {
-		if assocs[i].RelType != storage.RelSupersedes {
-			continue
-		}
-		for j := range rest {
-			if rest[j].TargetID == assocs[i].TargetID && sameAssocKeyWeight(rest[j].Weight, assocs[i].Weight) {
-				return nil, fmt.Errorf("%w: write refused, nothing was stored: it declares both supersedes (weight %v) and %s (weight %v) toward %s, and those two weights are the same position in an association key, which has no relation in it — one edge would silently replace the other (%w). Give the two relations weights that differ between 0 and 1, or declare one",
-					ErrInvalidRequest, assocs[i].Weight, rest[j].RelType.Label(), rest[j].Weight, assocs[i].TargetID.String(), storage.ErrAssocRelTypeCollision)
+		if weight, exists := weights[edge.TargetID]; exists {
+			if !sameAssocKeyWeight(weight, edge.Weight) {
+				return nil, nil, fmt.Errorf("%w: write refused, nothing was stored: it declares that it supersedes %s more than once, at weights %v and %v",
+					ErrInvalidRequest, edge.TargetID, weight, edge.Weight)
 			}
+			continue
 		}
+		weights[edge.TargetID] = edge.Weight
+		declared = append(declared, edge)
 	}
-	return rest, nil
+	return ordinary, declared, nil
 }
 
 // lockSupersedeTargets takes the evolveLock of every declared target and returns
@@ -236,16 +151,16 @@ func splitInlineSupersedes(assocs []storage.Association) (rest []storage.Associa
 // its commit — about 220 for 500 targets — and every evolve and supersedes link
 // on those stripes waits for it.)
 func (e *Engine) lockSupersedeTargets(ws [8]byte, declared []storage.Association) (unlock func()) {
-	seen := make(map[uint32]struct{}, len(declared))
-	stripes := make([]uint32, 0, len(declared))
+	var seen [len(e.evolveLocks)]bool
+	stripes := make([]uint32, 0, min(len(declared), len(seen)))
 	for i := range declared {
 		s := evolveStripe(ws, declared[i].TargetID)
-		if _, dup := seen[s]; !dup {
-			seen[s] = struct{}{}
+		if !seen[s] {
+			seen[s] = true
 			stripes = append(stripes, s)
 		}
 	}
-	sort.Slice(stripes, func(i, j int) bool { return stripes[i] < stripes[j] })
+	slices.Sort(stripes)
 	for _, s := range stripes {
 		e.evolveLocks[s].Lock()
 	}
