@@ -63,11 +63,11 @@ clean-assets:
 	@rm -f $(ASSETS_DIR)/onnxruntime_*.dll
 	@echo "==> Done."
 
-## web: compile Tailwind CSS via Vite (requires Node.js + npm).
+## web: build the console CSS and scripts via Vite (requires Node.js + npm).
 web:
 	@cd web && npm ci --silent && npm run build --silent
 
-## css: rebuild only the CSS bundle (faster than full web target; skips npm ci).
+## css: rebuild the console assets (faster than full web target; skips npm ci).
 css:
 	@cd web && npm run build --silent
 

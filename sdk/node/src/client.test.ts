@@ -10,15 +10,16 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { setupServer } from "msw/node";
 import { http, HttpResponse } from "msw";
 import { MuninnClient } from "./client.js";
-import type {
-  BatchWriteResult,
-  TraverseOptions,
-} from "./types.js";
+import type { BatchWriteResult, TraverseOptions } from "./types.js";
 
 const BASE_URL = "http://muninn-test";
 
 function makeClient(): MuninnClient {
-  return new MuninnClient({ baseUrl: BASE_URL, token: "test-token", maxRetries: 0 });
+  return new MuninnClient({
+    baseUrl: BASE_URL,
+    token: "test-token",
+    maxRetries: 0,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -27,7 +28,7 @@ function makeClient(): MuninnClient {
 
 const server = setupServer();
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => server.resetHandlers());
 afterAll(() => server.close());
 
@@ -42,7 +43,11 @@ describe("BatchWriteResult type", () => {
   });
 
   it("allows id to be present", () => {
-    const result: BatchWriteResult = { index: 0, id: "01ARZ3", status: "created" };
+    const result: BatchWriteResult = {
+      index: 0,
+      id: "01ARZ3",
+      status: "created",
+    };
     expect(result.id).toBe("01ARZ3");
   });
 });
@@ -69,8 +74,11 @@ describe("write", () => {
   it("returns id and created_at", async () => {
     server.use(
       http.post(`${BASE_URL}/api/engrams`, () =>
-        HttpResponse.json({ id: "01ARZ3", created_at: "2024-01-01T00:00:00Z" }, { status: 201 })
-      )
+        HttpResponse.json(
+          { id: "01ARZ3", created_at: "2024-01-01T00:00:00Z" },
+          { status: 201 },
+        ),
+      ),
     );
     const client = makeClient();
     const resp = await client.write({ concept: "test", content: "body" });
@@ -91,8 +99,8 @@ describe("writeBatch", () => {
             { index: 0, id: "id-1", status: "created" },
             { index: 1, status: "duplicate" },
           ],
-        })
-      )
+        }),
+      ),
     );
     const client = makeClient();
     const resp = await client.writeBatch("default", [
@@ -115,10 +123,19 @@ describe("activate", () => {
         HttpResponse.json({
           query_id: "q1",
           total_found: 1,
-          activations: [{ id: "a1", concept: "hit", content: "body", score: 0.9, tags: [], memory_type: "" }],
+          activations: [
+            {
+              id: "a1",
+              concept: "hit",
+              content: "body",
+              score: 0.9,
+              tags: [],
+              memory_type: "",
+            },
+          ],
           latency_ms: 5,
-        })
-      )
+        }),
+      ),
     );
     const client = makeClient();
     const resp = await client.activate({ context: ["query"] });
@@ -137,13 +154,20 @@ describe("traverse", () => {
     server.use(
       http.post(`${BASE_URL}/api/traverse`, async ({ request }) => {
         capturedBody = await request.json();
-        return HttpResponse.json({ nodes: [], edges: [], total_reachable: 0, query_ms: 1 });
-      })
+        return HttpResponse.json({
+          nodes: [],
+          edges: [],
+          total_reachable: 0,
+          query_ms: 1,
+        });
+      }),
     );
     const client = makeClient();
     const opts: TraverseOptions = { start_id: "s1", follow_entities: true };
     await client.traverse(opts);
-    expect((capturedBody as Record<string, unknown>)["follow_entities"]).toBe(true);
+    expect((capturedBody as Record<string, unknown>)["follow_entities"]).toBe(
+      true,
+    );
   });
 
   it("does not send follow_entities when not set", async () => {
@@ -151,12 +175,19 @@ describe("traverse", () => {
     server.use(
       http.post(`${BASE_URL}/api/traverse`, async ({ request }) => {
         capturedBody = await request.json();
-        return HttpResponse.json({ nodes: [], edges: [], total_reachable: 0, query_ms: 1 });
-      })
+        return HttpResponse.json({
+          nodes: [],
+          edges: [],
+          total_reachable: 0,
+          query_ms: 1,
+        });
+      }),
     );
     const client = makeClient();
     await client.traverse({ start_id: "s1" });
-    expect((capturedBody as Record<string, unknown>)["follow_entities"]).toBeUndefined();
+    expect(
+      (capturedBody as Record<string, unknown>)["follow_entities"],
+    ).toBeUndefined();
   });
 });
 
@@ -168,8 +199,12 @@ describe("stats", () => {
   it("returns engram_count, vault_count, storage_bytes", async () => {
     server.use(
       http.get(`${BASE_URL}/api/stats`, () =>
-        HttpResponse.json({ engram_count: 100, vault_count: 3, storage_bytes: 204800 })
-      )
+        HttpResponse.json({
+          engram_count: 100,
+          vault_count: 3,
+          storage_bytes: 204800,
+        }),
+      ),
     );
     const client = makeClient();
     const resp = await client.stats();
@@ -205,19 +240,21 @@ describe("error handling", () => {
     const { MuninnNotFoundError } = await import("./errors.js");
     server.use(
       http.get(`${BASE_URL}/api/engrams/missing`, () =>
-        HttpResponse.json({ error: "not found" }, { status: 404 })
-      )
+        HttpResponse.json({ error: "not found" }, { status: 404 }),
+      ),
     );
     const client = makeClient();
-    await expect(client.read("missing")).rejects.toBeInstanceOf(MuninnNotFoundError);
+    await expect(client.read("missing")).rejects.toBeInstanceOf(
+      MuninnNotFoundError,
+    );
   });
 
   it("throws on 401", async () => {
     const { MuninnAuthError } = await import("./errors.js");
     server.use(
       http.get(`${BASE_URL}/api/engrams/secret`, () =>
-        HttpResponse.json({ error: "unauthorized" }, { status: 401 })
-      )
+        HttpResponse.json({ error: "unauthorized" }, { status: 401 }),
+      ),
     );
     const client = makeClient();
     await expect(client.read("secret")).rejects.toBeInstanceOf(MuninnAuthError);

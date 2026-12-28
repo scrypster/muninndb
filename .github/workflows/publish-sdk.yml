@@ -6,7 +6,7 @@ name: Publish SDKs
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -30,14 +30,14 @@ jobs:
       url: https://pypi.org/p/muninn-python
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.15"
 
       - name: Install build tools
-        run: pip install build
+        run: pip install build==1.6.1
 
       - name: Inject version from tag
         run: |
@@ -47,7 +47,7 @@ jobs:
           sed -i "s/__version__ = \"0.0.0-dev\"/__version__ = \"${VERSION}\"/" sdk/python/muninn/__init__.py
           sed -i "s/version = \"0.0.0-dev\"/version = \"${VERSION}\"/" sdk/muninndb/pyproject.toml
           sed -i "s/__version__ = \"0.0.0-dev\"/__version__ = \"${VERSION}\"/" sdk/muninndb/muninndb/__init__.py
-          sed -i "s/muninn-python>=0.2.0/muninn-python>=${VERSION}/" sdk/muninndb/pyproject.toml
+          sed -E -i "s/(muninn-python(\[langchain\])?>=)[0-9.]+/\1${VERSION}/g" sdk/muninndb/pyproject.toml
 
       - name: Build muninn-python
         working-directory: sdk/python
@@ -70,7 +70,7 @@ jobs:
 
       - name: Publish to PyPI
         if: github.event.inputs.dry_run != 'true'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           packages-dir: dist-all/
           skip-existing: true
@@ -91,11 +91,11 @@ jobs:
       contents: read
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7.2.0
         with:
-          node-version: "22"
+          node-version: "26"
           registry-url: "https://registry.npmjs.org"
 
       - name: Inject version from tag
@@ -138,7 +138,7 @@ jobs:
       contents: read
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           # Keep GITHUB_TOKEN out of the git config. Its stored header would be
@@ -147,7 +147,7 @@ jobs:
 
       - name: Mint a token for muninndb-php
         id: php-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@v3.5.0
         with:
           app-id: ${{ secrets.SCRYPSTER_CI_APP_ID }}
           private-key: ${{ secrets.SCRYPSTER_CI_PRIVATE_KEY }}

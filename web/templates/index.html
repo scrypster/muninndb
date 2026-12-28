@@ -17,12 +17,12 @@
     <!-- Compiled Tailwind CSS -->
     <link rel="stylesheet" href="/static/dist/app.css" />
 
-    <!-- Vendored JS (order matters: layout-base → cose-base → fcose) -->
-    <script src="/static/vendor/cytoscape-3.30.4.min.js"></script>
-    <script src="/static/vendor/layout-base-2.0.1.js"></script>
-    <script src="/static/vendor/cose-base-2.2.0.js"></script>
-    <script src="/static/vendor/cytoscape-fcose-2.2.0.js"></script>
-    <script src="/static/vendor/chart-4.4.0.min.js"></script>
+    <!-- Console JS (order matters: layout-base → cose-base → fcose) -->
+    <script src="/static/dist/cytoscape.js"></script>
+    <script src="/static/dist/layout-base.js"></script>
+    <script src="/static/dist/cose-base.js"></script>
+    <script src="/static/dist/cytoscape-fcose.js"></script>
+    <script src="/static/dist/chart.js"></script>
 
     <!-- App JS (must load before Alpine deferred init) -->
     <script src="/static/js/app.js"></script>
@@ -35,7 +35,7 @@
     <script type="module" src="/static/js/worker-status-utils.js"></script>
 
     <!-- Alpine.js (deferred — initializes after DOM + app.js registers components) -->
-    <script defer src="/static/vendor/alpine-3.14.9.min.js"></script>
+    <script defer src="/static/dist/alpine.js"></script>
   </head>
   <body x-data="muninnApp" x-init="init()" :class="{ 'light': !isDarkMode }">
     <div class="app-layout" x-show="isAuthenticated" x-cloak>

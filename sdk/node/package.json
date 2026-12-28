@@ -30,8 +30,8 @@
     "url": "https://github.com/scrypster/muninndb"
   },
   "devDependencies": {
-    "typescript": "^5.9.3",
-    "vitest": "^4.1.12",
-    "msw": "^2.7.0"
+    "msw": "^3.0.13",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   }
 }

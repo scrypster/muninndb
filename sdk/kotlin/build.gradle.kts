@@ -1,5 +1,5 @@
 plugins {
-    kotlin("jvm") version "1.9.22"
+    kotlin("jvm") version "2.5.0"
     `java-library`
     `maven-publish`
 }
@@ -12,13 +12,13 @@ repositories {
 }
 
 dependencies {
-    api("com.squareup.okhttp3:okhttp:4.12.0")
-    api("com.google.code.gson:gson:2.10.1")
-    api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3")
+    api("com.squareup.okhttp3:okhttp:5.5.1")
+    api("com.google.code.gson:gson:2.15.0")
+    api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
 
-    testImplementation("org.jetbrains.kotlin:kotlin-test-junit5")
-    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3")
+    testImplementation("org.jetbrains.kotlin:kotlin-test-junit")
+    testImplementation("com.squareup.okhttp3:mockwebserver:5.5.1")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
     testImplementation("junit:junit:4.13.2")
 }
 

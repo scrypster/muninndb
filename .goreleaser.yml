@@ -6,6 +6,7 @@ version: 2
 before:
   hooks:
     - make fetch-assets
+    - make web
 
 builds:
   - id: muninn

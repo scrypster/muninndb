@@ -46,6 +46,7 @@ This downloads the latest release, extracts to `%LOCALAPPDATA%\muninn`, and adds
 ```bash
 git clone https://github.com/scrypster/muninndb.git
 cd muninndb
+make fetch-assets web
 go build -tags localassets -o muninn ./cmd/muninn/...
 ```
 
@@ -58,6 +59,7 @@ muninn start
 ```
 
 First run automatically:
+
 - Creates the data directory at `~/.muninn/data`
 - Creates the `root` admin account (password: `password` — change this)
 - Sets the default vault to public (no API key required)
@@ -79,13 +81,13 @@ muninn stop
 
 **Ports:**
 
-| Port | Protocol | Use |
-|------|----------|-----|
-| 8474 | MBP | Native binary protocol, lowest latency |
-| 8475 | REST | JSON API, curl-friendly |
-| 8476 | Web UI | Admin dashboard |
-| 8477 | gRPC | Protobuf over HTTP/2 |
-| 8750 | MCP | AI agent integration |
+| Port | Protocol | Use                                    |
+| ---- | -------- | -------------------------------------- |
+| 8474 | MBP      | Native binary protocol, lowest latency |
+| 8475 | REST     | JSON API, curl-friendly                |
+| 8476 | Web UI   | Admin dashboard                        |
+| 8477 | gRPC     | Protobuf over HTTP/2                   |
+| 8750 | MCP      | AI agent integration                   |
 
 ---
 
@@ -148,16 +150,16 @@ muninn init --tool cursor,claude --yes
 
 The bundled local embedder (bge-small-en-v1.5, 384-dim) is included and works offline with no API key. It's the default. It is an English-only model — for non-English or mixed-language memories, pick a multilingual external provider (see [Language Coverage](plugins.md#language-coverage)). For higher quality, different dimensions, or other languages:
 
-| Embedder | Config | Notes |
-|----------|--------|-------|
-| Local (bundled) | On by default — no config needed | Offline. ~80MB. Opt out with `MUNINN_LOCAL_EMBED=0`. |
-| Ollama | `MUNINN_OLLAMA_URL=ollama://localhost:11434/nomic-embed-text` | Self-hosted. |
-| OpenAI | `MUNINN_OPENAI_KEY=sk-...` | `text-embedding-3-small`, 1536d. Optional base URL override: `MUNINN_OPENAI_URL=http://localhost:8080/v1` (invalid override disables OpenAI init). |
-| Voyage | `MUNINN_VOYAGE_KEY=pa-...` | voyage-3, 1024d. |
-| Cohere | `MUNINN_COHERE_KEY=...` | embed-v4, 1024d. |
-| Google | `MUNINN_GOOGLE_KEY=...` | text-embedding-004, 768d. |
-| Jina | `MUNINN_JINA_KEY=...` | jina-embeddings-v3, 1024d. |
-| Mistral | `MUNINN_MISTRAL_KEY=...` | mistral-embed, 1024d. |
+| Embedder        | Config                                                        | Notes                                                                                                                                              |
+| --------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Local (bundled) | On by default — no config needed                              | Offline. ~80MB. Opt out with `MUNINN_LOCAL_EMBED=0`.                                                                                               |
+| Ollama          | `MUNINN_OLLAMA_URL=ollama://localhost:11434/nomic-embed-text` | Self-hosted.                                                                                                                                       |
+| OpenAI          | `MUNINN_OPENAI_KEY=sk-...`                                    | `text-embedding-3-small`, 1536d. Optional base URL override: `MUNINN_OPENAI_URL=http://localhost:8080/v1` (invalid override disables OpenAI init). |
+| Voyage          | `MUNINN_VOYAGE_KEY=pa-...`                                    | voyage-3, 1024d.                                                                                                                                   |
+| Cohere          | `MUNINN_COHERE_KEY=...`                                       | embed-v4, 1024d.                                                                                                                                   |
+| Google          | `MUNINN_GOOGLE_KEY=...`                                       | text-embedding-004, 768d.                                                                                                                          |
+| Jina            | `MUNINN_JINA_KEY=...`                                         | jina-embeddings-v3, 1024d.                                                                                                                         |
+| Mistral         | `MUNINN_MISTRAL_KEY=...`                                      | mistral-embed, 1024d.                                                                                                                              |
 
 Set these as environment variables before `muninn start`, or configure them with `muninn init`.
 
@@ -227,13 +229,13 @@ muninn shell
 
 ## 10. What's Next
 
-| | |
-|---|---|
-| [Agent Prompting](agent-prompting.md) | System prompt patterns that make agents save proactively, not just reactively |
-| [How Memory Works](how-memory-works.md) | Why temporal priority + Hebbian + confidence + PAS produces genuine memory |
-| [Architecture](architecture.md) | The ERF format, 6-phase engine, four wire protocols |
-| [Auth & Vaults](auth.md) | Multiple vaults, API keys, full vs. observe mode |
-| [Semantic Triggers](semantic-triggers.md) | Subscribe to contexts; DB pushes when relevance changes |
-| [Plugins](plugins.md) | Embed and enrich — upgrade the database without touching your code |
-| [Cognitive Primitives](cognitive-primitives.md) | The math: ACT-R temporal scoring, Hebbian weights, Bayesian confidence, PAS |
-| [Feature Reference](feature-reference.md) | Complete list of every feature, operation, and config option |
+|                                                 |                                                                               |
+| ----------------------------------------------- | ----------------------------------------------------------------------------- |
+| [Agent Prompting](agent-prompting.md)           | System prompt patterns that make agents save proactively, not just reactively |
+| [How Memory Works](how-memory-works.md)         | Why temporal priority + Hebbian + confidence + PAS produces genuine memory    |
+| [Architecture](architecture.md)                 | The ERF format, 6-phase engine, four wire protocols                           |
+| [Auth & Vaults](auth.md)                        | Multiple vaults, API keys, full vs. observe mode                              |
+| [Semantic Triggers](semantic-triggers.md)       | Subscribe to contexts; DB pushes when relevance changes                       |
+| [Plugins](plugins.md)                           | Embed and enrich — upgrade the database without touching your code            |
+| [Cognitive Primitives](cognitive-primitives.md) | The math: ACT-R temporal scoring, Hebbian weights, Bayesian confidence, PAS   |
+| [Feature Reference](feature-reference.md)       | Complete list of every feature, operation, and config option                  |

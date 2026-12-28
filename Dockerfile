@@ -1,6 +1,6 @@
 # Stage 1: Fetch assets and build
 # go:embed directives require the ORT native library and ONNX model to exist at compile time.
-FROM golang:1.26.12-bookworm AS builder
+FROM golang:1.27.5-bookworm AS builder
 ENV GOTOOLCHAIN=auto
 
 WORKDIR /src
@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Node.js for Tailwind/Vite CSS build
-RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+RUN curl -fsSL https://deb.nodesource.com/setup_26.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
