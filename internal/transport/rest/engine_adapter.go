@@ -468,13 +468,11 @@ func (w *RESTEngineWrapper) ListDeleted(ctx context.Context, vault string, limit
 	}
 	items := make([]DeletedEngramItem, len(engrams))
 	for i, eng := range engrams {
-		deletedAt := eng.UpdatedAt
 		items[i] = DeletedEngramItem{
-			ID:               eng.ID.String(),
-			Concept:          eng.Concept,
-			DeletedAt:        deletedAt.Unix(),
-			RecoverableUntil: deletedAt.Add(7 * 24 * time.Hour).Unix(),
-			Tags:             eng.Tags,
+			ID:        eng.ID.String(),
+			Concept:   eng.Concept,
+			DeletedAt: eng.DeletedAt.Unix(),
+			Tags:      eng.Tags,
 		}
 	}
 	return &ListDeletedResponse{
@@ -559,10 +557,10 @@ Available operations:
 - link: Create associations between memories
 - traverse: Walk the memory graph from a starting node
 - explain: Get scoring details for a specific memory vs query
-- forget: Soft-delete a memory (recoverable for 7 days)
+- forget: Hide a memory from recall until restored or permanently removed
 - restore: Recover a soft-deleted memory
 - set-state: Change lifecycle state (planning, active, paused, blocked, completed, cancelled, archived)
-- list-deleted: View soft-deleted memories pending permanent removal
+- list-deleted: List soft-deleted memories by most recent deletion
 - contradictions: View detected contradictions between memories
 `, vault, statResp.EngramCount)
 	return guide, nil

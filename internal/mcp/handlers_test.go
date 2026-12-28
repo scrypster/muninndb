@@ -143,11 +143,10 @@ type listDeletedWithEntriesEngine struct{ fakeEngine }
 func (e *listDeletedWithEntriesEngine) ListDeleted(_ context.Context, _ string, _ int) ([]DeletedEngram, error) {
 	return []DeletedEngram{
 		{
-			ID:               "del-1",
-			Concept:          "old decision",
-			DeletedAt:        time.Now().Add(-1 * time.Hour),
-			RecoverableUntil: time.Now().Add(167 * time.Hour),
-			Tags:             []string{"arch"},
+			ID:        "del-1",
+			Concept:   "old decision",
+			DeletedAt: time.Unix(1600000000, 0),
+			Tags:      []string{"arch"},
 		},
 	}, nil
 }

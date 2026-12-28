@@ -815,20 +815,8 @@ func TestEngineListDeleted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListDeleted: %v", err)
 	}
-	if len(deleted) == 0 {
-		t.Fatal("expected at least 1 deleted engram")
-	}
-	foundDeleted := false
-	for _, e := range deleted {
-		if e != nil && e.ID.String() == r1.ID {
-			foundDeleted = true
-		}
-		if e != nil && e.ID.String() == r2.ID {
-			t.Errorf("active engram %q should not appear in ListDeleted", r2.ID)
-		}
-	}
-	if !foundDeleted {
-		t.Errorf("deleted engram %q not found in ListDeleted results", r1.ID)
+	if len(deleted) != 1 || deleted[0].ID.String() != r1.ID || deleted[0].Concept != "to delete" {
+		t.Fatalf("wanted only %s, active memory %s should be absent: %v", r1.ID, r2.ID, deleted)
 	}
 }
 

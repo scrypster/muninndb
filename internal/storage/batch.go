@@ -221,7 +221,7 @@ func (b *pebbleStoreBatch) WriteEngramOpDetails(ctx context.Context, wsPrefix [8
 	}
 
 	// 0x0B: state index
-	b.batch.Set(keys.StateIndexKey(wsPrefix, uint8(eng.State), id16), []byte{}, nil)
+	indexState(b.batch, wsPrefix, eng.ID, eng.State, eng.UpdatedAt)
 	// 0x0C: tag indexes
 	for _, tag := range eng.Tags {
 		b.batch.Set(keys.TagIndexKey(wsPrefix, keys.Hash(tag), id16), []byte{}, nil)
@@ -538,7 +538,7 @@ func (b *pebbleStoreBatch) applyMutationsLocked(ctx context.Context) (unlock fun
 		id16 := [16]byte(k.id)
 		if newState := w.eng.State; w.oldState != newState {
 			b.batch.Delete(keys.StateIndexKey(k.ws, uint8(w.oldState), id16), nil)
-			b.batch.Set(keys.StateIndexKey(k.ws, uint8(newState), id16), []byte{}, nil)
+			indexState(b.batch, k.ws, k.id, newState, w.eng.UpdatedAt)
 		}
 		if serr := b.batch.Set(keys.EngramKey(k.ws, id16), erfBytes, nil); serr != nil {
 			unlock()

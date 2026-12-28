@@ -538,7 +538,7 @@ func (ps *PebbleStore) WriteEngram(ctx context.Context, wsPrefix [8]byte, eng *E
 	}
 
 	// 0x0B: state index
-	batch.Set(keys.StateIndexKey(wsPrefix, uint8(eng.State), [16]byte(eng.ID)), []byte{}, nil)
+	indexState(batch, wsPrefix, eng.ID, eng.State, eng.UpdatedAt)
 
 	// 0x0C: tag indexes
 	for _, tag := range eng.Tags {
@@ -776,7 +776,7 @@ func (ps *PebbleStore) WriteEngramBatch(ctx context.Context, items []EngramBatch
 			batch.Set(keys.AssocWeightIndexKey(ws, id16, [16]byte(assoc.TargetID)), wiBuf[:], nil)
 		}
 
-		batch.Set(keys.StateIndexKey(ws, uint8(eng.State), id16), []byte{}, nil)
+		indexState(batch, ws, eng.ID, eng.State, eng.UpdatedAt)
 		for _, tag := range eng.Tags {
 			batch.Set(keys.TagIndexKey(ws, keys.Hash(tag), id16), []byte{}, nil)
 		}

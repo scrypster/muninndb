@@ -4358,16 +4358,15 @@ func (e *Engine) Forget(ctx context.Context, req *mbp.ForgetRequest) (*mbp.Forge
 func (e *Engine) softForget(ctx context.Context, wsPrefix [8]byte, id storage.ULID) error {
 	unlock := e.store.LockEngram(id)
 	defer unlock()
-	// WithoutCancel: the GetEngram this replaced ignored ctx; so does this.
-	eng, readErr := e.store.GetEngramUncached(context.WithoutCancel(ctx), wsPrefix, id)
-	if err := e.store.SoftDeleteLocked(ctx, wsPrefix, id); err != nil {
+	eng, err := e.store.SoftDeleteLocked(context.WithoutCancel(ctx), wsPrefix, id)
+	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return ErrEngramNotFound
 		}
 		return fmt.Errorf("soft delete: %w", err)
 	}
 	// Remove FTS posting-list entries so soft-deleted engrams do not appear in search.
-	if readErr == nil && eng != nil && e.fts != nil {
+	if e.fts != nil {
 		if ftErr := e.fts.DeleteEngram(wsPrefix, [16]byte(id), eng.Concept, eng.CreatedBy, eng.Content, eng.Tags); ftErr != nil {
 			slog.Warn("engine: fts cleanup failed after soft delete", "id", id.String(), "error", ftErr)
 		}
@@ -4796,14 +4795,8 @@ func (e *Engine) SetTrust(ctx context.Context, vault, id, trust string) error {
 	return nil
 }
 
-// ListDeleted returns soft-deleted engrams in the vault, up to limit.
-func (e *Engine) ListDeleted(ctx context.Context, vault string, limit int) ([]*storage.Engram, error) {
-	ws := e.store.ResolveVaultPrefix(vault)
-	ids, err := e.store.ListByState(ctx, ws, storage.StateSoftDeleted, limit)
-	if err != nil {
-		return nil, err
-	}
-	return e.store.GetEngrams(ctx, ws, ids)
+func (e *Engine) ListDeleted(ctx context.Context, vault string, limit int) ([]storage.DeletedEngram, error) {
+	return e.store.ListDeleted(ctx, e.store.ResolveVaultPrefix(vault), limit)
 }
 
 // wsVaultID extracts a uint32 routing ID from the first 4 bytes of a workspace

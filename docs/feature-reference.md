@@ -294,7 +294,7 @@ Memories have a state machine:
 
 `planning` → `active` → `paused` / `blocked` → `completed` / `cancelled` → `archived`
 
-Also: `soft_deleted` (recoverable within 7 days)
+Soft deletion hides a memory from recall. You can restore it while it remains in the vault. Soft deletion sets no recovery deadline. Permanent deletion and vault retention can still remove the memory.
 
 Default on write: `active`
 

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -79,41 +80,68 @@ func TestMCPEngineAdapterRetryEnrichNoPlugin(t *testing.T) {
 	}
 }
 
-// TestMCPEngineAdapterListDeletedFiltersNil verifies that nil entries in the
-// engrams slice are skipped and do not appear in the result.
-func TestMCPEngineAdapterListDeletedFiltersNil(t *testing.T) {
-	// Build a slice that mimics what eng.ListDeleted might return.
-	// We can test the nil-filtering logic directly via listDeletedFromEngrams.
-	engrams := []*storage.Engram{
-		{ID: storage.ULID{1}, Concept: "first"},
-		nil,
-		{ID: storage.ULID{3}, Concept: "third"},
-		nil,
+func TestListDeletedRanksByDeletionBeforeLimiting(t *testing.T) {
+	_, srv, store, cleanup := newDebtServer(t)
+	defer cleanup()
+	ctx := t.Context()
+	ws := store.ResolveVaultPrefix("history")
+	start := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	items := make([]storage.EngramBatchItem, 1000)
+	for i := range items {
+		items[i] = storage.EngramBatchItem{WSPrefix: ws, Engram: &storage.Engram{
+			CreatedAt: start.Add(time.Duration(i*37%len(items)) * time.Second),
+			UpdatedAt: start.Add(24*time.Hour + time.Duration(i)*time.Minute),
+			Concept:   fmt.Sprintf("item %d", i), Content: "archived observation", State: storage.StateSoftDeleted,
+		}}
 	}
-
-	now := time.Now()
-	result := make([]DeletedEngram, 0, len(engrams))
-	for _, eng := range engrams {
-		if eng == nil {
-			continue
+	ids, errs := store.WriteEngramBatch(ctx, items)
+	for _, err := range errs {
+		if err != nil {
+			t.Fatal(err)
 		}
-		result = append(result, DeletedEngram{
-			ID:               eng.ID.String(),
-			Concept:          eng.Concept,
-			DeletedAt:        eng.UpdatedAt,
-			RecoverableUntil: now.Add(7 * 24 * time.Hour),
-			Tags:             eng.Tags,
-		})
 	}
+	if err := store.UpdateTags(ctx, ws, ids[0], []string{"retagged"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int{1, 100} {
+		out := callTool(t, srv, "muninn_list_deleted", fmt.Sprintf(`{"vault":"history","limit":%d}`, limit))
+		rows := out["deleted"].([]any)
+		if len(rows) != limit {
+			t.Fatalf("got %d deletions, want %d", len(rows), limit)
+		}
+		for i, row := range rows {
+			entry := row.(map[string]any)
+			want := len(items) - 1 - i
+			deletedAt, err := time.Parse(time.RFC3339Nano, entry["deleted_at"].(string))
+			if err != nil || entry["id"] != ids[want].String() || !deletedAt.Equal(items[want].Engram.UpdatedAt) {
+				t.Fatalf("result %d got %v, want item %d", i, entry, want)
+			}
+		}
+	}
+}
 
-	if len(result) != 2 {
-		t.Fatalf("expected 2 entries after nil filtering, got %d", len(result))
+func TestListDeletedDoesNotInventRecoveryDeadline(t *testing.T) {
+	_, srv, store, cleanup := newDebtServer(t)
+	defer cleanup()
+	ws := store.ResolveVaultPrefix("history")
+	id, err := store.WriteEngram(t.Context(), ws, &storage.Engram{
+		CreatedAt: time.Unix(1500000000, 0), UpdatedAt: time.Unix(1600000000, 0), State: storage.StateSoftDeleted,
+		Concept: "still recoverable", Content: "a historical record",
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if result[0].Concept != "first" {
-		t.Errorf("result[0].Concept = %q, want %q", result[0].Concept, "first")
+	out := callTool(t, srv, "muninn_list_deleted", `{"vault":"history"}`)
+	row := out["deleted"].([]any)[0].(map[string]any)
+	if until, ok := row["recoverable_until"]; !ok || until != nil {
+		t.Errorf("no fixed recovery deadline, got %v", row)
 	}
-	if result[1].Concept != "third" {
-		t.Errorf("result[1].Concept = %q, want %q", result[1].Concept, "third")
+	restored := callTool(t, srv, "muninn_restore", fmt.Sprintf(`{"vault":"history","id":%q}`, id.String()))
+	if restored["id"] != id.String() {
+		t.Fatalf("restore: %v", restored)
+	}
+	if got := callTool(t, srv, "muninn_list_deleted", `{"vault":"history"}`)["count"]; got != float64(0) {
+		t.Fatalf("restored row still listed: %v", got)
 	}
 }
 

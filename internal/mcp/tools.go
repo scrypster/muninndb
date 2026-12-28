@@ -361,7 +361,7 @@ func allToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "muninn_forget",
-			Description: "Soft-delete a memory (excluded from recall, recoverable for 7 days). If the memory isn't wrong but simply STOPPED BEING TRUE, pass not_true_since instead: the memory is then invalidated on the validity axis (kept, not deleted) and remains retrievable via recall's as_of/include_invalid.",
+			Description: "Soft-delete a memory to exclude it from recall. You can restore it while it remains in the vault. If the memory isn't wrong but simply STOPPED BEING TRUE, pass not_true_since instead: the memory is then invalidated on the validity axis (kept, not deleted) and remains retrievable via recall's as_of/include_invalid.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -373,7 +373,7 @@ func allToolDefinitions() []ToolDefinition {
 					},
 					"hard": map[string]any{
 						"type":        "boolean",
-						"description": "When true, PERMANENTLY destroys the memory instead of soft-deleting it: no 7-day recovery window, not restorable, not counted anywhere. Default false (soft-delete). Cannot be combined with not_true_since. Irreversible — confirm with the caller before setting this.",
+						"description": "Permanently delete this memory. You cannot restore it. Confirm with the caller first. Defaults to false. Incompatible with not_true_since.",
 					},
 				},
 				"required": []string{"id"},
@@ -516,7 +516,7 @@ func allToolDefinitions() []ToolDefinition {
 		// Epic 18: tools 12-17
 		{
 			Name:        "muninn_restore",
-			Description: "Recover a soft-deleted memory within the 7-day recovery window. Use when you realize a memory was deleted by mistake. Returns the restored memory's state.",
+			Description: "Recover a soft-deleted memory that is still in the vault. Returns the restored memory's state.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -617,7 +617,7 @@ func allToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "muninn_list_deleted",
-			Description: "List soft-deleted memories that are still within the 7-day recovery window. Use before calling muninn_restore to find what can be recovered.",
+			Description: "List soft-deleted memories, most recent deletion first. A null recoverable_until means soft deletion has no fixed expiry. Vault retention and permanent deletion can still remove a memory. Use muninn_restore to recover it.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

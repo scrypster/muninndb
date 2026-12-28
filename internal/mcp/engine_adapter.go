@@ -387,19 +387,14 @@ func (a *mcpEngineAdapter) ListDeleted(ctx context.Context, vault string, limit 
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
-	result := make([]DeletedEngram, 0, len(engrams))
-	for _, eng := range engrams {
-		if eng == nil {
-			continue
+	result := make([]DeletedEngram, len(engrams))
+	for i, eng := range engrams {
+		result[i] = DeletedEngram{
+			ID:        eng.ID.String(),
+			Concept:   eng.Concept,
+			DeletedAt: eng.DeletedAt,
+			Tags:      eng.Tags,
 		}
-		result = append(result, DeletedEngram{
-			ID:               eng.ID.String(),
-			Concept:          eng.Concept,
-			DeletedAt:        eng.UpdatedAt,
-			RecoverableUntil: now.Add(7 * 24 * time.Hour),
-			Tags:             eng.Tags,
-		})
 	}
 	return result, nil
 }

@@ -293,7 +293,7 @@ func (m *MockEngine) UpdateTags(ctx context.Context, vault, engramID string, tag
 func (m *MockEngine) ListDeleted(ctx context.Context, vault string, limit int) (*ListDeletedResponse, error) {
 	return &ListDeletedResponse{
 		Deleted: []DeletedEngramItem{
-			{ID: "del-1", Concept: "deleted thing", DeletedAt: 1700000000, RecoverableUntil: 1700604800},
+			{ID: "del-1", Concept: "deleted thing", DeletedAt: 1700000000},
 		},
 		Count: 1,
 	}, nil
@@ -1462,26 +1462,28 @@ func TestSetStateEndpoint_InvalidState(t *testing.T) {
 }
 
 func TestListDeletedEndpoint(t *testing.T) {
-	engine := &MockEngine{}
-	server := NewServer("localhost:8080", engine, nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
-
-	req := httptest.NewRequest("GET", "/api/deleted?vault=default", nil)
-	w := httptest.NewRecorder()
-	server.mux.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Errorf("expected status %d, got %d: %s", http.StatusOK, w.Code, w.Body.String())
+	eng, cleanup := newRESTRetryEnrichEnv(t)
+	defer cleanup()
+	server := NewServer("", NewEngineWrapper(eng, nil), nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
+	item, err := eng.Write(t.Context(), &mbp.WriteRequest{Vault: "default", Concept: "archive", Content: "recover later"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Forget(t.Context(), &mbp.ForgetRequest{Vault: "default", ID: item.ID}); err != nil {
+		t.Fatal(err)
 	}
 
+	w := httptest.NewRecorder()
+	server.mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/deleted?vault=default", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("list deleted: %d %s", w.Code, w.Body.String())
+	}
 	var resp ListDeletedResponse
 	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
-		t.Fatalf("failed to decode response: %v", err)
+		t.Fatal(err)
 	}
-	if resp.Count != 1 {
-		t.Errorf("expected count 1, got %d", resp.Count)
-	}
-	if len(resp.Deleted) != 1 {
-		t.Errorf("expected 1 deleted item, got %d", len(resp.Deleted))
+	if resp.Count != 1 || len(resp.Deleted) != 1 || resp.Deleted[0].ID != item.ID || resp.Deleted[0].DeletedAt <= 0 || resp.Deleted[0].RecoverableUntil != 0 {
+		t.Fatalf("want one recoverable record without a deadline, got %+v", resp)
 	}
 }
 

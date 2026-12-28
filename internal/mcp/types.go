@@ -568,13 +568,12 @@ type ExplainResult struct {
 	Note string `json:"note,omitempty"`
 }
 
-// DeletedEngram is a summary of a soft-deleted engram still within the recovery window.
 type DeletedEngram struct {
-	ID               string    `json:"id"`
-	Concept          string    `json:"concept"`
-	DeletedAt        time.Time `json:"deleted_at"`
-	RecoverableUntil time.Time `json:"recoverable_until"`
-	Tags             []string  `json:"tags,omitempty"`
+	ID               string     `json:"id"`
+	Concept          string     `json:"concept"`
+	DeletedAt        time.Time  `json:"deleted_at"`
+	RecoverableUntil *time.Time `json:"recoverable_until"`
+	Tags             []string   `json:"tags,omitempty"`
 }
 
 // RetryEnrichResult reports which plugins were queued for re-processing.

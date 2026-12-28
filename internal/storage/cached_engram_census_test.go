@@ -209,23 +209,10 @@ func TestCachedEngramMutationCensus(t *testing.T) {
 // cachedEngramKnownSources is the census's floor on its own INPUT SET: every
 // "<relpath>:<func>" here must be seen to bind a value returned by GetEngram,
 // GetEngrams or an L1Cache Get.
-//
-// These are exactly the seven functions #858's AST census found mutating that
-// pointer in place, all seven now fixed with Clone. They are the floor because
-// each is, by construction, a function this census must be able to SEE — if the
-// walk or the source matcher loses one, it has lost the ability to notice a
-// revert of that fix.
-//
-// A count would not do. `len(sources) >= 7` tells the next author that
-// something vanished, not what; naming them makes a legitimate removal a diff a
-// reviewer can read.
 var cachedEngramKnownSources = map[string]string{
 	"internal/storage/batch.go:pebbleStoreBatch.mutateEngramOpt": "#858 itself (mutateEngram delegates here) — the reported race, reached from " +
 		"Engine.EvolveAt via SupersedeEngram and from UpdateEngramState",
-	// SoftDelete's body moved to SoftDeleteLocked (Engine.Forget holds the
-	// lock across the state change and the posting removal); same read.
-	"internal/storage/engram.go:PebbleStore.SoftDeleteLocked": "read-modify-write under casLocks; the stripe lock does " +
-		"not cover recall's unlocked readers, demonstrated under -race",
+	"internal/storage/engram.go:PebbleStore.DeleteEngram": "hard delete reads shared index data under the stripe lock. SoftDeleteLocked now uses a private GetEngramUncached decode",
 	"internal/storage/engram.go:PebbleStore.UpdateTagsLocked": "replaced eng.Tags on the shared struct, which is " +
 		"also the STO-18 removal-diff source",
 	"internal/storage/engram.go:PebbleStore.UpdateConfidence": "demonstrated under -race against a reader goroutine " +

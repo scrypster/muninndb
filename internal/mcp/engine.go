@@ -39,8 +39,6 @@ type EngineInterface interface {
 
 	// Epic 18: tools 12-17
 
-	// Restore un-deletes a soft-deleted engram within the 7-day recovery window.
-	// Returns an error if the engram does not exist or the window has passed.
 	Restore(ctx context.Context, vault string, id string) (*RestoreResult, error)
 
 	// Traverse performs a bounded BFS from the starting engram, following association edges.
@@ -54,8 +52,6 @@ type EngineInterface interface {
 	// Invalid transitions return an error describing the valid next states.
 	UpdateState(ctx context.Context, vault string, id string, state string, reason string) error
 
-	// ListDeleted returns engrams that have been soft-deleted and are still within
-	// the 7-day recovery window, ordered by deletion time descending.
 	ListDeleted(ctx context.Context, vault string, limit int) ([]DeletedEngram, error)
 
 	// RetryEnrich re-queues an engram for enrichment by all active plugins that have

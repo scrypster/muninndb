@@ -368,7 +368,7 @@ func (ps *PebbleStore) patchMetaLocked(ctx context.Context, wsPrefix [8]byte, id
 
 	if old.State != next.State {
 		batch.Delete(keys.StateIndexKey(wsPrefix, uint8(old.State), [16]byte(id)), nil)
-		batch.Set(keys.StateIndexKey(wsPrefix, uint8(next.State), [16]byte(id)), []byte{}, nil)
+		indexState(batch, wsPrefix, id, next.State, next.UpdatedAt)
 	}
 	// A caller that changes Relevance here gets the same bucket move
 	// UpdateRelevance makes; the old method left the 0x10 entry behind.
@@ -948,90 +948,39 @@ func (ps *PebbleStore) DeleteEngram(ctx context.Context, wsPrefix [8]byte, id UL
 	return nil
 }
 
-// SoftDelete sets state to StateSoftDeleted and updates the record.
-// It also transitions the 0x0B state secondary index from the old state to StateSoftDeleted.
-//
-// Takes the per-engram stripe lock (casLocks.For(id) — the SAME striped mutex
-// CompareAndSet/DeleteEngram/UpdateConfidence/TouchAccess use) across the
-// whole read-mutate-write. Previously this ran unlocked: GetEngram returns
-// the L1 cache's live pointer (DomainCache.Get does not clone), and this
-// method mutated eng.State/eng.UpdatedAt on that shared pointer in place with
-// no synchronization — any concurrent reader of the same cached engram (e.g.
-// TouchAccess's #682 reinforcement, or another SoftDelete/UpdateConfidence
-// call) raced this write under -race. Mirrors UpdateConfidence's locking
-// shape exactly, including dropping the cache entry before the authoritative
-// GetEngram read so a racing DeleteEngram's stale cache entry can't be reused.
 func (ps *PebbleStore) SoftDelete(ctx context.Context, wsPrefix [8]byte, id ULID) error {
 	unlock := ps.LockEngram(id)
 	defer unlock()
-	return ps.SoftDeleteLocked(ctx, wsPrefix, id)
+	_, err := ps.SoftDeleteLocked(ctx, wsPrefix, id)
+	return err
 }
 
-// SoftDeleteLocked is SoftDelete for a caller that already holds the
-// engram's stripe lock via LockEngram (Engine.Forget, which removes the
-// keyword postings under the same lock so a concurrent Restore cannot
-// interleave).
-func (ps *PebbleStore) SoftDeleteLocked(ctx context.Context, wsPrefix [8]byte, id ULID) error {
-	ps.cache.Delete(wsPrefix, id)
-
-	// Read engram, then take a private copy: the cache.Delete above makes the
-	// GetEngram below authoritative, but GetEngram RE-CACHES what it decodes,
-	// so the pointer it returns is shared with every unlocked reader from the
-	// moment it is handed back. Readers do not take casLocks (see
-	// UpdateTagsLocked's re-cache comment), so the stripe lock serialises this
-	// method against other WRITERS and does nothing for a concurrent recall.
-	eng, err := ps.GetEngram(ctx, wsPrefix, id)
-	if err != nil {
-		return err
+func (ps *PebbleStore) SoftDeleteLocked(ctx context.Context, ws [8]byte, id ULID) (*Engram, error) {
+	eng, err := ps.GetEngramUncached(ctx, ws, id)
+	if err != nil || eng.State == StateSoftDeleted {
+		return eng, err
 	}
-	eng = eng.Clone()
-
 	oldState := eng.State
-
-	// Set state to soft deleted
 	eng.State = StateSoftDeleted
 	eng.UpdatedAt = time.Now()
-
-	// Re-encode
-	erfEng := toERFEngram(eng)
-	erfBytes, err := erf.Encode(erfEng)
+	raw, err := erf.Encode(toERFEngram(eng))
 	if err != nil {
-		return fmt.Errorf("encode engram: %w", err)
+		return nil, fmt.Errorf("encode engram: %w", err)
 	}
 
 	batch := ps.db.NewBatch()
 	defer batch.Close()
-
-	// Move state index entry: delete old, write new.
-	oldStateKey := keys.StateIndexKey(wsPrefix, uint8(oldState), [16]byte(id))
-	batch.Delete(oldStateKey, nil)
-	newStateKey := keys.StateIndexKey(wsPrefix, uint8(StateSoftDeleted), [16]byte(id))
-	batch.Set(newStateKey, []byte{}, nil)
-
-	engramKey := keys.EngramKey(wsPrefix, [16]byte(id))
-	batch.Set(engramKey, erfBytes, nil)
-
-	metaKey := keys.MetaKey(wsPrefix, [16]byte(id))
-	metaSlice437 := erfBytes
-	if len(metaSlice437) > erf.MetaKeySize {
-		metaSlice437 = metaSlice437[:erf.MetaKeySize]
-	}
-	batch.Set(metaKey, metaSlice437, nil)
-
+	batch.Delete(keys.StateIndexKey(ws, uint8(oldState), id), nil)
+	indexState(batch, ws, id, eng.State, eng.UpdatedAt)
+	batch.Set(keys.EngramKey(ws, id), raw, nil)
+	batch.Set(keys.MetaKey(ws, id), erf.MetaKeySlice(raw), nil)
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-		return fmt.Errorf("commit batch: %w", err)
+		return nil, fmt.Errorf("commit batch: %w", err)
 	}
 	ps.replicateBatch(batch)
-
-	// Update cache (vault-scoped) and invalidate the metadata-only cache
-	// so subsequent GetMetadata calls see the updated StateSoftDeleted state.
-	// Note: entity links (0x20/0x23/0x21) are intentionally preserved on soft
-	// delete so that Restore can return the engram with its entity associations
-	// intact. Entity cleanup only happens on hard delete (DeleteEngram).
-	ps.recacheCommitted(ctx, wsPrefix, id)
+	ps.recacheCommitted(ctx, ws, id)
 	ps.metaCache.Remove([16]byte(id))
-
-	return nil
+	return eng, nil
 }
 
 // UpdateTags REPLACES the tag list on an engram (an empty slice clears all
@@ -1798,33 +1747,27 @@ func (ps *PebbleStore) ScanEngrams(ctx context.Context, ws [8]byte, fn func(*Eng
 // vault ws currently in the given lifecycle state, calling fn with each ID.
 // Index-only: no engram records are read.
 func (ps *PebbleStore) ScanEngramsByState(ctx context.Context, ws [8]byte, state LifecycleState, fn func(id ULID) error) error {
-	scanPrefix := keys.StateIndexKey(ws, uint8(state), [16]byte{})[:10]
-	upperBound := make([]byte, len(scanPrefix))
-	copy(upperBound, scanPrefix)
-	for i := len(upperBound) - 1; i >= 0; i-- {
-		upperBound[i]++
-		if upperBound[i] != 0 {
-			break
-		}
-	}
+	return scanStateIndex(ctx, ps.pebbleReader(ctx), ws, state, func(id ULID, _ []byte) error {
+		return fn(id)
+	})
+}
 
-	iter, err := ps.db.NewIter(&pebble.IterOptions{LowerBound: scanPrefix, UpperBound: upperBound})
+func scanStateIndex(ctx context.Context, reader pebble.Reader, ws [8]byte, state LifecycleState, visit func(ULID, []byte) error) error {
+	prefix := keys.StateIndexKey(ws, uint8(state), ULID{})[:10]
+	iter, err := reader.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: keys.PrefixUpperBound(prefix)})
 	if err != nil {
-		return fmt.Errorf("scan engrams by state: iter: %w", err)
+		return fmt.Errorf("scan engrams by state: %w", err)
 	}
 	defer iter.Close()
-
 	for valid := iter.First(); valid; valid = iter.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		k := iter.Key()
-		if len(k) != 26 { // 1 + 8 + 1 + 16
+		key := iter.Key()
+		if len(key) != len(prefix)+len(ULID{}) {
 			continue
 		}
-		var idBytes [16]byte
-		copy(idBytes[:], k[10:26])
-		if err := fn(ULID(idBytes)); err != nil {
+		if err := visit(ULID(key[len(prefix):]), iter.Value()); err != nil {
 			return err
 		}
 	}

@@ -1478,6 +1478,7 @@ components:
           type: integer
           format: int64
         recoverable_until:
+          description: "Zero means soft deletion has no fixed recovery deadline. Permanent deletion or vault retention can still remove the memory."
           type: integer
           format: int64
         tags:
@@ -3122,7 +3123,7 @@ paths:
   /api/deleted:
     get:
       tags: [cognitive]
-      summary: "List soft-deleted engrams that are still recoverable."
+      summary: "List soft-deleted engrams, most recent deletion first."
       security:
         - BearerAuth: []
       parameters:
