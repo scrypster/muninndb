@@ -18,21 +18,29 @@ const CurrentSchemaVersion uint64 = 2
 //   - stored > current: returns error (downgrade blocked).
 //   - stored < current: updates stored version.
 func CheckAndSetSchemaVersion(db *pebble.DB) error {
-	stored, err := readSchemaVersion(db)
+	stored, err := CheckSchemaVersion(db)
 	if err != nil {
-		return fmt.Errorf("schema version: read: %w", err)
-	}
-	if stored > CurrentSchemaVersion {
-		return fmt.Errorf(
-			"schema version: database was written by a newer binary (stored=%d, current=%d); "+
-				"refusing to start to prevent data corruption — upgrade the binary",
-			stored, CurrentSchemaVersion,
-		)
+		return err
 	}
 	if stored < CurrentSchemaVersion {
 		return writeSchemaVersion(db, CurrentSchemaVersion)
 	}
 	return nil
+}
+
+func CheckSchemaVersion(db *pebble.DB) (uint64, error) {
+	stored, err := readSchemaVersion(db)
+	if err != nil {
+		return 0, fmt.Errorf("schema version: read: %w", err)
+	}
+	if stored > CurrentSchemaVersion {
+		return 0, fmt.Errorf(
+			"schema version: database was written by a newer binary (stored=%d, current=%d); "+
+				"refusing to start to prevent data corruption — upgrade the binary",
+			stored, CurrentSchemaVersion,
+		)
+	}
+	return stored, nil
 }
 
 func readSchemaVersion(db *pebble.DB) (uint64, error) {

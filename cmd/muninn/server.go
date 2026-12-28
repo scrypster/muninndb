@@ -1171,7 +1171,11 @@ func runServer() {
 	// set against a newer schema, a downgrade-bypass surface. The operator
 	// must upgrade the binary, not recover with an older one.
 	if *forceMigrationRerun {
-		if err := migrate.ForceRerunMigrations(db); err != nil {
+		_, err := replication.CheckSchemaVersion(db)
+		if err == nil {
+			err = migrate.ForceRerunMigrations(db)
+		}
+		if err != nil {
 			slog.Error("force-migration-rerun failed", "err", err)
 			_ = db.Close()
 			os.Exit(1)
