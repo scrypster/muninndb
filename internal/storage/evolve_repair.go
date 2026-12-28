@@ -70,10 +70,6 @@ func (ps *PebbleStore) DeleteEvolveRepairMark(ctx context.Context, ws [8]byte) e
 // existence re-check and the batch commit. Writers that respect casLocks
 // (DeleteEngram, CompareAndSet) cannot interleave, so a repair write can't land
 // after a concurrent hard delete and leave keys pointing at a deleted engram.
-// ReplayEnrichment does NOT take a casLock, so it can fund the same successor
-// concurrently. The digest-set skip below is what prevents that from
-// double-funding the ledgers; a narrow TOCTOU sliver between that read and the
-// commit remains, and its worst case is accounting drift, not content loss.
 //
 // The batch is deliberately NOT replicated: every node running this build does
 // its own startup pass, so the backfill is reconstructed locally rather than
@@ -119,15 +115,6 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 		return false, nil
 	}
 
-	// Skip if this successor is already digest-marked. ReplayEnrichment funds a
-	// successor's entity links and sets the digest bit WITHOUT taking the stripe
-	// lock (it is the one writer of this key family that does not), so it can heal
-	// the same StateActive, digest-unset successor the repair targets. The digest
-	// bit is the funded-marker: once it is set, the links and ledger funding are
-	// already someone's work, and re-funding here would double-count the mention
-	// and co-occurrence ledgers. Read it under the lock and bail if set. (A narrow
-	// TOCTOU sliver between this read and the commit remains, but its worst case is
-	// accounting drift, never content loss.)
 	raw, err := ps.getDigestFlagsRaw([16]byte(succID))
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return false, fmt.Errorf("repair evolve carry: read digest flags: %w", err)

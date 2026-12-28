@@ -453,14 +453,7 @@ func (b *pebbleStoreBatch) WriteEntityEngramLink(ctx context.Context, ws [8]byte
 	if b.committed {
 		return fmt.Errorf("batch already committed")
 	}
-	nameHash := keys.EntityNameHash(entityName)
-	if err := b.batch.Set(keys.EntityEngramLinkKey(ws, [16]byte(engramID), nameHash), []byte(entityName), nil); err != nil {
-		return fmt.Errorf("batch write entity link fwd: %w", err)
-	}
-	if err := b.batch.Set(keys.EntityReverseIndexKey(nameHash, ws, [16]byte(engramID)), nil, nil); err != nil {
-		return fmt.Errorf("batch write entity link rev: %w", err)
-	}
-	return nil
+	return writeEntityEngramLink(b.batch, ws, engramID, entityName)
 }
 
 // WriteRelationshipRecord queues the 0x21 relationship record and both 0x26

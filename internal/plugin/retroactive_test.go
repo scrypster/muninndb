@@ -533,7 +533,7 @@ func TestRetroactiveProcessor_PartialEnrichment(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eng := &Engram{Content: "app uses PostgreSQL"}
-			store := &mockPluginStore{countResult: 1, scanResult: &mockIterator{engrams: []*Engram{eng}}, linkErr: tc.writeErr}
+			store := &mockPluginStore{countResult: 1, scanResult: &mockIterator{engrams: []*Engram{eng}}, entitiesErr: tc.writeErr}
 			enricher := &enrichMockForRetro{
 				mockPlugin: mockPlugin{tier: TierEnrich},
 				enrichFunc: func(context.Context, *Engram) (*EnrichmentResult, error) {
@@ -560,7 +560,7 @@ func TestRetroactiveProcessor_ProcessBatchEntityPersistenceError(t *testing.T) {
 	store := &mockPluginStore{
 		countResult: 1,
 		scanResult:  iter,
-		linkErr:     errors.New("link fail"),
+		entitiesErr: errors.New("link fail"),
 	}
 	enrichPlugin := &enrichMockForRetro{
 		mockPlugin: mockPlugin{name: "enrich-entity-fail", tier: TierEnrich},
@@ -671,132 +671,32 @@ func TestRetroactiveProcessor_ProcessEnrichEngramEnrich(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// processEnrichEngram — DigestEntities flag suppresses UpsertEntity calls
-// ---------------------------------------------------------------------------
-
-// TestRetroactiveProcessor_DigestEntitiesFlagSkipsUpsert verifies the core bug fix:
-// when the DigestEntities flag is already set on an engram, processEnrichEngram must NOT
-// call UpsertEntity. Previously, hasEntities was derived from len(KeyPoints) > 0,
-// which incorrectly conflated summarization key points with entity extraction.
-// After the fix, GetDigestFlags is the authoritative source.
-func TestRetroactiveProcessor_DigestEntitiesFlagSkipsUpsert(t *testing.T) {
-	// The engram has KeyPoints set (simulating summarization having run),
-	// but NO Summary — the old buggy code used len(KeyPoints)>0 as the entity proxy,
-	// which would have skipped UpsertEntity even when entities hadn't been extracted.
-	// The fixed code reads GetDigestFlags; with DigestEntities set, it must skip.
-	eng := &Engram{
-		Concept:   "service",
-		Content:   "uses postgres",
-		KeyPoints: []string{"uses postgres"}, // set by summarization — NOT entity extraction
-	}
-	iter := &mockIterator{engrams: []*Engram{eng}}
-
-	store := &mockPluginStore{
-		countResult:    1,
-		scanResult:     iter,
-		getFlagsResult: DigestEntities, // authoritative: entities already extracted
-	}
-	enrichPlugin := &enrichMockForRetro{
-		mockPlugin: mockPlugin{name: "enrich-flag-test", tier: TierEnrich},
-		enrichResult: &EnrichmentResult{
-			Summary: "summary",
-			Entities: []ExtractedEntity{
-				{Name: "postgres", Type: "database", Confidence: 0.9},
-			},
-		},
-	}
-	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
-
-	err := rp.processEnrichEngram(context.Background(), EngramRef{ID: eng.ID}, eng)
-	if err != nil {
-		t.Fatalf("processEnrichEngram should succeed, got %v", err)
-	}
-
-	// UpsertEntity must NOT have been called because DigestEntities flag was set.
-	if store.upsertEntityCalls != 0 {
-		t.Errorf("UpsertEntity should not be called when DigestEntities flag is set, got %d calls",
-			store.upsertEntityCalls)
-	}
-}
-
-// TestRetroactiveProcessor_NoDigestEntitiesFlagCallsUpsert verifies the positive case:
-// when DigestEntities flag is NOT set and the enrich result has entities, UpsertEntity
-// must be called for each entity.
-func TestRetroactiveProcessor_NoDigestEntitiesFlagCallsUpsert(t *testing.T) {
-	eng := &Engram{
-		Concept: "service",
-		Content: "uses postgres",
-	}
-	iter := &mockIterator{engrams: []*Engram{eng}}
-
-	store := &mockPluginStore{
-		countResult:    1,
-		scanResult:     iter,
-		getFlagsResult: 0, // no flags set — entities not yet extracted
-	}
-	enrichPlugin := &enrichMockForRetro{
-		mockPlugin: mockPlugin{name: "enrich-noupsert-test", tier: TierEnrich},
-		enrichResult: &EnrichmentResult{
-			Summary: "summary",
-			Entities: []ExtractedEntity{
-				{Name: "postgres", Type: "database", Confidence: 0.9},
-				{Name: "service", Type: "service", Confidence: 0.8},
-			},
-		},
-	}
-	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
-
-	err := rp.processEnrichEngram(context.Background(), EngramRef{ID: eng.ID}, eng)
-	if err != nil {
-		t.Fatalf("processEnrichEngram should succeed, got %v", err)
-	}
-
-	// UpsertEntity MUST be called once per entity when flag is not set.
-	if store.upsertEntityCalls != 2 {
-		t.Errorf("expected 2 UpsertEntity calls, got %d", store.upsertEntityCalls)
-	}
-}
-
-// TestRetroactiveProcessor_KeyPointsAloneDoNotSkipEntities verifies the bug fix directly:
-// KeyPoints being non-empty (set by summarization) must NOT prevent entity extraction.
-// The old code used len(eng.KeyPoints) > 0 as the hasEntities proxy — this test would
-// have FAILED before the fix (UpsertEntity would have been skipped).
-func TestRetroactiveProcessor_KeyPointsAloneDoNotSkipEntities(t *testing.T) {
-	eng := &Engram{
-		Concept:   "service",
-		Content:   "uses postgres",
-		Summary:   "",                      // no summary yet
-		KeyPoints: []string{"key point 1"}, // set by a prior summarization run
-	}
-	iter := &mockIterator{engrams: []*Engram{eng}}
-
-	store := &mockPluginStore{
-		countResult:    1,
-		scanResult:     iter,
-		getFlagsResult: 0, // DigestEntities NOT set — entities must be extracted
-	}
-	enrichPlugin := &enrichMockForRetro{
-		mockPlugin: mockPlugin{name: "enrich-kp-test", tier: TierEnrich},
-		enrichResult: &EnrichmentResult{
-			Summary: "summary",
-			Entities: []ExtractedEntity{
-				{Name: "postgres", Type: "database", Confidence: 0.9},
-			},
-		},
-	}
-	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
-
-	err := rp.processEnrichEngram(context.Background(), EngramRef{ID: eng.ID}, eng)
-	if err != nil {
-		t.Fatalf("processEnrichEngram should succeed, got %v", err)
-	}
-
-	// Even though KeyPoints is non-empty, entities must be upserted because
-	// the DigestEntities flag was not set. The bug fix ensures flags are authoritative.
-	if store.upsertEntityCalls != 1 {
-		t.Errorf("expected 1 UpsertEntity call (KeyPoints alone must not skip entities), got %d",
-			store.upsertEntityCalls)
+func TestRetroactiveProcessor_EntityCompletionUsesDigestFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		flags     uint16
+		keyPoints []string
+		want      int
+	}{
+		{"previously extracted", DigestEntities, []string{"uses postgres"}, 0},
+		{"unprocessed", 0, nil, 2},
+		{"key points only", 0, []string{"uses postgres"}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &mockPluginStore{getFlagsResult: tc.flags}
+			enricher := &enrichMockForRetro{
+				mockPlugin:   mockPlugin{tier: TierEnrich},
+				enrichResult: &EnrichmentResult{Entities: []ExtractedEntity{{Name: "postgres"}, {Name: "service"}}},
+			}
+			rp := NewRetroactiveProcessor(store, enricher, DigestEnrich)
+			eng := &Engram{Concept: "service", Content: "uses postgres", KeyPoints: tc.keyPoints}
+			if err := rp.processEnrichEngram(t.Context(), EngramRef{ID: eng.ID}, eng); err != nil {
+				t.Fatal(err)
+			}
+			if len(store.entities) != tc.want {
+				t.Errorf("stored %v, want %d entities", store.entities, tc.want)
+			}
+		})
 	}
 }
 
@@ -965,7 +865,7 @@ func TestRetroactiveProcessor_PersistenceError_NoEnrichFailedFlag(t *testing.T) 
 	store := &mockPluginStore{
 		countResult: 1,
 		scanResult:  iter,
-		linkErr:     errors.New("storage unavailable"), // persistence fails, not LLM
+		entitiesErr: errors.New("storage unavailable"), // persistence fails, not LLM
 	}
 	enrichPlugin := &enrichMockForRetro{
 		mockPlugin: mockPlugin{name: "enrich-persist-fail", tier: TierEnrich},

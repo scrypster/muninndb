@@ -52,15 +52,7 @@ type EnrichmentStore interface {
 	// type_label/topic classification) on an existing engram. Called by enrich.
 	UpdateDigest(ctx context.Context, ref EngramRef, result *EnrichmentResult) error
 
-	// UpsertEntity creates or updates a lightweight entity record in the engram's vault.
-	UpsertEntity(ctx context.Context, ref EngramRef, entity ExtractedEntity) error
-
-	// LinkEngramToEntity creates an association between an engram and an entity.
-	LinkEngramToEntity(ctx context.Context, ref EngramRef, entityName string) error
-
-	// IncrementEntityCoOccurrence increments the co-occurrence count for a pair
-	// of entity names within the vault that contains the given engram.
-	IncrementEntityCoOccurrence(ctx context.Context, ref EngramRef, nameA, nameB string) error
+	StoreEntities(ctx context.Context, ref EngramRef, entities []ExtractedEntity) error
 
 	// UpsertRelationship stores a typed relationship in the association graph.
 	UpsertRelationship(ctx context.Context, ref EngramRef, rel ExtractedRelation) error

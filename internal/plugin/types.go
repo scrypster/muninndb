@@ -3,6 +3,8 @@ package plugin
 import (
 	"errors"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // PluginTier identifies the tier level of a plugin.
@@ -73,11 +75,10 @@ const (
 	DigestEmbed  = 0x02 // embedding vector generated and stored
 	DigestEnrich = 0x04 // LLM-enriched: full pipeline complete
 
-	// Per-stage completion flags (set individually by UpdateDigest).
-	DigestEntities      = 0x08 // entity extraction complete
-	DigestRelationships = 0x10 // relationship extraction complete
-	DigestClassified    = 0x20 // classification complete
-	DigestSummarized    = 0x40 // summarization complete
+	DigestEntities      = storage.DigestEntitiesFlag // entity extraction complete
+	DigestRelationships = 0x10                       // relationship extraction complete
+	DigestClassified    = 0x20                       // classification complete
+	DigestSummarized    = 0x40                       // summarization complete
 
 	// DigestEmbedFailed is set when an embed batch permanently fails for an
 	// engram. Engrams with this flag are skipped by the embed retroactive

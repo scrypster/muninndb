@@ -32,7 +32,7 @@ func openTestStore(t *testing.T) *storage.PebbleStore {
 
 func TestStoreAdapter_Methods(t *testing.T) {
 	store := openTestStore(t)
-	adapter := &pluginStoreAdapter{store: store}
+	adapter := NewStoreAdapter(store, nil)
 	ctx := context.Background()
 
 	ws := store.VaultPrefix("test-vault")
@@ -46,9 +46,8 @@ func TestStoreAdapter_Methods(t *testing.T) {
 
 	ref := EngramRef{WS: ws, ID: id}
 
-	// UpsertEntity should store an entity record.
-	if err := adapter.UpsertEntity(ctx, ref, ExtractedEntity{Name: "PostgreSQL", Type: "database", Confidence: 0.9}); err != nil {
-		t.Errorf("UpsertEntity should return nil, got %v", err)
+	if err := adapter.StoreEntities(ctx, ref, []ExtractedEntity{{Name: "PostgreSQL", Type: "database", Confidence: 0.9}}); err != nil {
+		t.Fatal(err)
 	}
 
 	// Verify the entity was stored.
@@ -57,15 +56,10 @@ func TestStoreAdapter_Methods(t *testing.T) {
 		t.Fatalf("GetEntityRecord: %v", err)
 	}
 	if record == nil {
-		t.Fatal("entity record should not be nil after UpsertEntity")
+		t.Fatal("entity record should not be nil after StoreEntities")
 	}
 	if record.Name != "PostgreSQL" {
 		t.Errorf("entity name = %q, want %q", record.Name, "PostgreSQL")
-	}
-
-	// LinkEngramToEntity should link a real engram.
-	if err := adapter.LinkEngramToEntity(ctx, ref, "PostgreSQL"); err != nil {
-		t.Errorf("LinkEngramToEntity should return nil, got %v", err)
 	}
 
 	// UpsertRelationship should store a relationship record.
@@ -134,8 +128,8 @@ func TestStoreAdapter_RejectsClearedEngram(t *testing.T) {
 	if err := adapter.UpdateEmbedding(ctx, ref, guardTestVec(384)); !errors.Is(err, storage.ErrNotFound) {
 		t.Errorf("UpdateEmbedding after clear: %v", err)
 	}
-	if err := adapter.LinkEngramToEntity(ctx, ref, "queue"); !errors.Is(err, storage.ErrNotFound) {
-		t.Errorf("LinkEngramToEntity after clear: %v", err)
+	if err := adapter.StoreEntities(ctx, ref, []ExtractedEntity{{Name: "queue"}}); !errors.Is(err, storage.ErrNotFound) {
+		t.Errorf("StoreEntities after clear: %v", err)
 	}
 	if err := adapter.UpsertRelationship(ctx, ref, ExtractedRelation{FromEntity: "queue", ToEntity: "database"}); !errors.Is(err, storage.ErrNotFound) {
 		t.Errorf("UpsertRelationship after clear: %v", err)
@@ -149,7 +143,7 @@ func TestStoreAdapter_RejectsClearedEngram(t *testing.T) {
 
 func TestStoreAdapter_UpdateDigest_NilResult(t *testing.T) {
 	store := openTestStore(t)
-	adapter := &pluginStoreAdapter{store: store}
+	adapter := NewStoreAdapter(store, nil)
 
 	if err := adapter.UpdateDigest(context.Background(), EngramRef{}, nil); err == nil {
 		t.Fatal("expected error for nil enrichment result")

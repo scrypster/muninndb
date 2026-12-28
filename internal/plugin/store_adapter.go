@@ -73,30 +73,12 @@ func (a *pluginStoreAdapter) UpdateDigest(ctx context.Context, ref EngramRef, re
 	return a.store.UpdateDigest(ctx, ref.WS, ref.ID, result.Summary, result.KeyPoints, result.MemoryType, result.TypeLabel)
 }
 
-func (a *pluginStoreAdapter) UpsertEntity(ctx context.Context, ref EngramRef, entity ExtractedEntity) error {
-	if err := a.store.RequireEngram(ref.WS, ref.ID); err != nil {
-		return err
+func (a *pluginStoreAdapter) StoreEntities(ctx context.Context, ref EngramRef, entities []ExtractedEntity) error {
+	records := make([]storage.EntityRecord, len(entities))
+	for i, entity := range entities {
+		records[i] = storage.EntityRecord{Name: entity.Name, Type: entity.Type, Confidence: entity.Confidence}
 	}
-	record := storage.EntityRecord{
-		Name:       entity.Name,
-		Type:       entity.Type,
-		Confidence: entity.Confidence,
-	}
-	return a.store.UpsertEntityRecord(ctx, ref.WS, record, a.source)
-}
-
-func (a *pluginStoreAdapter) LinkEngramToEntity(ctx context.Context, ref EngramRef, entityName string) error {
-	if err := a.store.RequireEngram(ref.WS, ref.ID); err != nil {
-		return err
-	}
-	return a.store.WriteEntityEngramLink(ctx, ref.WS, ref.ID, entityName)
-}
-
-func (a *pluginStoreAdapter) IncrementEntityCoOccurrence(ctx context.Context, ref EngramRef, nameA, nameB string) error {
-	if err := a.store.RequireEngram(ref.WS, ref.ID); err != nil {
-		return err
-	}
-	return a.store.IncrementEntityCoOccurrence(ctx, ref.WS, nameA, nameB)
+	return a.store.ApplyEntityStage(ctx, ref.WS, ref.ID, storage.EntityStage{Records: records, Source: a.source})
 }
 
 func (a *pluginStoreAdapter) UpsertRelationship(ctx context.Context, ref EngramRef, rel ExtractedRelation) error {

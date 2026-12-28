@@ -30,52 +30,12 @@ func PersistEnrichmentResult(ctx context.Context, store EnrichmentStore, ref Eng
 
 	var entitiesErr, relationshipsErr error
 	if stages&DigestEntities != 0 {
-		entitiesErr = persistEntityStage(ctx, store, ref, result.Entities)
+		entitiesErr = store.StoreEntities(ctx, ref, result.Entities)
 	}
 	if stages&DigestRelationships != 0 {
 		relationshipsErr = persistRelationshipStage(ctx, store, ref, result.Relationships)
 	}
 	return errors.Join(entitiesErr, relationshipsErr)
-}
-
-func persistEntityStage(ctx context.Context, store EnrichmentStore, ref EngramRef, entities []ExtractedEntity) error {
-	var linkedEntityNames []string
-	var errs []string
-
-	for _, entity := range entities {
-		if err := store.UpsertEntity(ctx, ref, entity); err != nil {
-			slog.Warn("enrich: failed to upsert entity", "id", ref.ID.String(), "name", entity.Name, "err", err)
-			errs = append(errs, fmt.Sprintf("upsert entity %q: %v", entity.Name, err))
-			continue
-		}
-		if err := store.LinkEngramToEntity(ctx, ref, entity.Name); err != nil {
-			slog.Warn("enrich: failed to link engram to entity", "id", ref.ID.String(), "name", entity.Name, "err", err)
-			errs = append(errs, fmt.Sprintf("link entity %q: %v", entity.Name, err))
-			continue
-		}
-		linkedEntityNames = append(linkedEntityNames, entity.Name)
-	}
-
-	for i := 0; i < len(linkedEntityNames); i++ {
-		for j := i + 1; j < len(linkedEntityNames); j++ {
-			if err := store.IncrementEntityCoOccurrence(ctx, ref, linkedEntityNames[i], linkedEntityNames[j]); err != nil {
-				slog.Warn("enrich: failed to increment entity co-occurrence",
-					"id", ref.ID.String(),
-					"name_a", linkedEntityNames[i],
-					"name_b", linkedEntityNames[j],
-					"err", err)
-				errs = append(errs, fmt.Sprintf("increment entity co-occurrence %q/%q: %v", linkedEntityNames[i], linkedEntityNames[j], err))
-			}
-		}
-	}
-
-	if len(errs) > 0 {
-		return fmt.Errorf("entities: %s", strings.Join(errs, "; "))
-	}
-	if err := store.SetDigestFlag(ctx, ref.ID, DigestEntities); err != nil {
-		return fmt.Errorf("set DigestEntities flag: %w", err)
-	}
-	return nil
 }
 
 func persistRelationshipStage(ctx context.Context, store EnrichmentStore, ref EngramRef, relationships []ExtractedRelation) error {

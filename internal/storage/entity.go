@@ -58,10 +58,10 @@ package storage
 //   Mutex: Per-pair lock via getCoOccurrenceLock prevents TOCTOU on increment
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -70,7 +70,6 @@ import (
 	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/vmihailenco/msgpack/v5"
-	"golang.org/x/text/unicode/norm"
 )
 
 // validEntityStates is the set of allowed lifecycle state values.
@@ -112,7 +111,16 @@ func (ps *PebbleStore) UpsertEntityRecord(ctx context.Context, ws [8]byte, recor
 	mu := ps.getEntityLock(ws, record.Name)
 	mu.Lock()
 	defer mu.Unlock()
+	return ps.writeEntityRecord(ctx, ps.db, ws, record, entityUpdate{source: source})
+}
 
+type entityUpdate struct {
+	source   string
+	linked   bool
+	explicit bool
+}
+
+func (ps *PebbleStore) writeEntityRecord(ctx context.Context, dst pebble.Writer, ws [8]byte, record EntityRecord, update entityUpdate) error {
 	nameHash := keys.EntityNameHash(record.Name)
 	key := keys.EntityKey(ws, nameHash)
 
@@ -123,12 +131,17 @@ func (ps *PebbleStore) UpsertEntityRecord(ctx context.Context, ws [8]byte, recor
 	}
 
 	if existing != nil {
+		if update.linked && !update.explicit {
+			return nil
+		}
 		// Preserve FirstSeen (set once, never overwritten).
 		if existing.FirstSeen != 0 {
 			record.FirstSeen = existing.FirstSeen
 		}
-		// Increment mention count.
-		record.MentionCount = existing.MentionCount + 1
+		record.MentionCount = existing.MentionCount
+		if !update.linked {
+			record.MentionCount++
+		}
 		// Preserve lifecycle state unless caller explicitly set it.
 		if record.State == "" {
 			record.State = existing.State
@@ -152,7 +165,7 @@ func (ps *PebbleStore) UpsertEntityRecord(ctx context.Context, ws [8]byte, recor
 		}
 	}
 
-	record.Source = source
+	record.Source = update.source
 	record.UpdatedAt = time.Now().UnixNano()
 
 	// Validate state — default to "active" if empty, error if unrecognized.
@@ -172,7 +185,7 @@ func (ps *PebbleStore) UpsertEntityRecord(ctx context.Context, ws [8]byte, recor
 	if err != nil {
 		return fmt.Errorf("entity record marshal: %w", err)
 	}
-	return ps.db.Set(key, val, pebble.NoSync)
+	return dst.Set(key, val, pebble.NoSync)
 }
 
 // GetEntityRecord reads a vault's entity record by name. Returns nil, nil if
@@ -204,20 +217,11 @@ func (ps *PebbleStore) GetEntityRecord(ctx context.Context, ws [8]byte, name str
 // (#683) — two vaults writing the same entity name touch different keys and must
 // not serialize on each other.
 func (ps *PebbleStore) getEntityLock(ws [8]byte, name string) *sync.Mutex {
-	normalized := strings.ToLower(strings.TrimSpace(norm.NFKC.String(name)))
-	stripeKey := make([]byte, 0, 8+len(normalized))
-	stripeKey = append(stripeKey, ws[:]...)
-	stripeKey = append(stripeKey, normalized...)
-	return ps.entityLocks.For(stripeKey)
+	return ps.entityLocks.For(keys.EntityKey(ws, keys.EntityNameHash(name)))
 }
 
-// getCoOccurrenceLock returns the stripe mutex for the given canonical hash pair.
-// hashA and hashB must already be canonicalized (hashA <= hashB).
-func (ps *PebbleStore) getCoOccurrenceLock(hashA, hashB [8]byte) *sync.Mutex {
-	var key [16]byte
-	copy(key[:8], hashA[:])
-	copy(key[8:], hashB[:])
-	return ps.coOccurrenceLocks.For(key[:])
+func (ps *PebbleStore) getCoOccurrenceLock(key []byte) *sync.Mutex {
+	return ps.coOccurrenceLocks.For(key)
 }
 
 // WriteEntityEngramLink writes a vault-scoped engram→entity link at 0x20
@@ -226,22 +230,26 @@ func (ps *PebbleStore) getCoOccurrenceLock(hashA, hashB [8]byte) *sync.Mutex {
 // Callers MUST call UpsertEntityRecord first — this method does not verify
 // the entity record exists.
 func (ps *PebbleStore) WriteEntityEngramLink(ctx context.Context, ws [8]byte, engramID ULID, entityName string) error {
-	nameHash := keys.EntityNameHash(entityName)
-	fwdKey := keys.EntityEngramLinkKey(ws, [16]byte(engramID), nameHash)
-	revKey := keys.EntityReverseIndexKey(nameHash, ws, [16]byte(engramID))
-
 	batch := ps.db.NewBatch()
 	defer batch.Close()
-	if err := batch.Set(fwdKey, []byte(entityName), nil); err != nil {
-		return fmt.Errorf("write entity link fwd: %w", err)
-	}
-	if err := batch.Set(revKey, nil, nil); err != nil {
-		return fmt.Errorf("write entity link rev: %w", err)
+	if err := writeEntityEngramLink(batch, ws, engramID, entityName); err != nil {
+		return err
 	}
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
 		return err
 	}
 	ps.replicateBatch(batch)
+	return nil
+}
+
+func writeEntityEngramLink(batch *pebble.Batch, ws [8]byte, id ULID, name string) error {
+	hash := keys.EntityNameHash(name)
+	if err := batch.Set(keys.EntityEngramLinkKey(ws, id, hash), []byte(name), nil); err != nil {
+		return fmt.Errorf("write entity link fwd: %w", err)
+	}
+	if err := batch.Set(keys.EntityReverseIndexKey(hash, ws, id), nil, nil); err != nil {
+		return fmt.Errorf("write entity link rev: %w", err)
+	}
 	return nil
 }
 
@@ -393,36 +401,28 @@ type coOccurrenceRecord struct {
 	Count uint32 `msgpack:"n"`
 }
 
+func coOccurrenceKey(ws [8]byte, a, b string) ([]byte, string, string) {
+	hashA, hashB := keys.EntityNameHash(a), keys.EntityNameHash(b)
+	if bytes.Compare(hashA[:], hashB[:]) > 0 {
+		return keys.CoOccurrenceKey(ws, hashB, hashA), b, a
+	}
+	return keys.CoOccurrenceKey(ws, hashA, hashB), a, b
+}
+
 // IncrementEntityCoOccurrence increments the co-occurrence count for a pair of
 // entity names within a vault. The pair is stored in canonical order
 // (nameHashA <= nameHashB byte-by-byte) so that (A,B) and (B,A) share the same key.
 // On first call the count is initialised to 1; subsequent calls increment by 1.
 // Safe for concurrent calls — uses per-pair locking to prevent TOCTOU races.
 func (ps *PebbleStore) IncrementEntityCoOccurrence(ctx context.Context, ws [8]byte, nameA, nameB string) error {
-	hashA := keys.EntityNameHash(nameA)
-	hashB := keys.EntityNameHash(nameB)
-
-	// Canonicalize pair order: ensure hashA <= hashB byte-by-byte.
-	canonA, canonB := nameA, nameB
-	for i := 0; i < 8; i++ {
-		if hashA[i] < hashB[i] {
-			break
-		}
-		if hashA[i] > hashB[i] {
-			// Swap so that the smaller hash comes first.
-			hashA, hashB = hashB, hashA
-			canonA, canonB = nameB, nameA
-			break
-		}
-	}
-
-	// Acquire per-pair mutex to prevent concurrent TOCTOU races.
-	mu := ps.getCoOccurrenceLock(hashA, hashB)
+	key, canonA, canonB := coOccurrenceKey(ws, nameA, nameB)
+	mu := ps.getCoOccurrenceLock(key)
 	mu.Lock()
 	defer mu.Unlock()
+	return ps.writeCoOccurrence(ps.db, key, canonA, canonB, true)
+}
 
-	key := keys.CoOccurrenceKey(ws, hashA, hashB)
-
+func (ps *PebbleStore) writeCoOccurrence(dst pebble.Writer, key []byte, canonA, canonB string, newPair bool) error {
 	// Read-before-write: load existing count.
 	existing, err := Get(ps.db, key)
 	if err != nil {
@@ -434,6 +434,9 @@ func (ps *PebbleStore) IncrementEntityCoOccurrence(ctx context.Context, ws [8]by
 		if err := msgpack.Unmarshal(existing, &rec); err != nil {
 			return fmt.Errorf("co-occurrence unmarshal: %w", err)
 		}
+		if !newPair && rec.Count > 0 {
+			return nil
+		}
 	} else {
 		rec.NameA = canonA
 		rec.NameB = canonB
@@ -444,7 +447,7 @@ func (ps *PebbleStore) IncrementEntityCoOccurrence(ctx context.Context, ws [8]by
 	if err != nil {
 		return fmt.Errorf("co-occurrence marshal: %w", err)
 	}
-	return ps.db.Set(key, val, pebble.NoSync)
+	return dst.Set(key, val, pebble.NoSync)
 }
 
 // ScanEntityClusters scans the 0x24 co-occurrence index for a vault and calls fn
@@ -942,26 +945,10 @@ func (ps *PebbleStore) DecrementEntityMentionCount(ctx context.Context, ws [8]by
 // Canonicalises pair order (hashA <= hashB) to match IncrementEntityCoOccurrence.
 // Safe for concurrent calls — uses per-pair locking.
 func (ps *PebbleStore) DecrementEntityCoOccurrence(ctx context.Context, ws [8]byte, nameA, nameB string) error {
-	hashA := keys.EntityNameHash(nameA)
-	hashB := keys.EntityNameHash(nameB)
-
-	// Canonicalize pair order: ensure hashA <= hashB byte-by-byte.
-	for i := 0; i < 8; i++ {
-		if hashA[i] < hashB[i] {
-			break
-		}
-		if hashA[i] > hashB[i] {
-			hashA, hashB = hashB, hashA
-			nameA, nameB = nameB, nameA
-			break
-		}
-	}
-
-	mu := ps.getCoOccurrenceLock(hashA, hashB)
+	key, _, _ := coOccurrenceKey(ws, nameA, nameB)
+	mu := ps.getCoOccurrenceLock(key)
 	mu.Lock()
 	defer mu.Unlock()
-
-	key := keys.CoOccurrenceKey(ws, hashA, hashB)
 
 	existing, err := Get(ps.db, key)
 	if err != nil {

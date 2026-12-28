@@ -26,23 +26,19 @@ type mockPluginStore struct {
 	updateEmbedErr  error
 	updateDigestErr error
 	checkDimErr     error
-	upsertEntityErr error
-	linkErr         error
-	coOccurErr      error
+	entitiesErr     error
 	upsertRelErr    error
 	hnswInsertErr   error
 	autoLinkErr     error
 
-	setFlagCalls      int
-	setFlags          []uint16
-	checkDimCalls     int
-	updateEmbedCalls  int
-	hnswInsertCalls   int
-	autoLinkCalls     int
-	upsertEntityCalls int
-	linkCalls         int
-	upsertRelCalls    int
-	coOccurCalls      int
+	setFlagCalls     int
+	setFlags         []uint16
+	checkDimCalls    int
+	updateEmbedCalls int
+	hnswInsertCalls  int
+	autoLinkCalls    int
+	entities         []ExtractedEntity
+	upsertRelCalls   int
 }
 
 func (m *mockPluginStore) PendingEngrams(context.Context, uint16, int) (storage.PendingWork, error) {
@@ -76,14 +72,12 @@ func (m *mockPluginStore) UpdateDigest(_ context.Context, _ EngramRef, _ *Enrich
 	return m.updateDigestErr
 }
 
-func (m *mockPluginStore) UpsertEntity(_ context.Context, _ EngramRef, _ ExtractedEntity) error {
-	m.upsertEntityCalls++
-	return m.upsertEntityErr
-}
-
-func (m *mockPluginStore) LinkEngramToEntity(_ context.Context, _ EngramRef, _ string) error {
-	m.linkCalls++
-	return m.linkErr
+func (m *mockPluginStore) StoreEntities(ctx context.Context, ref EngramRef, entities []ExtractedEntity) error {
+	if m.entitiesErr != nil {
+		return m.entitiesErr
+	}
+	m.entities = append(m.entities, entities...)
+	return m.SetDigestFlag(ctx, ref.ID, DigestEntities)
 }
 
 func (m *mockPluginStore) UpsertRelationship(_ context.Context, _ EngramRef, _ ExtractedRelation) error {
@@ -104,11 +98,6 @@ func (m *mockPluginStore) CheckEmbedDim(_ context.Context, _ EngramRef, _ int) e
 func (m *mockPluginStore) AutoLinkByEmbedding(_ context.Context, _ EngramRef, _ []float32) error {
 	m.autoLinkCalls++
 	return m.autoLinkErr
-}
-
-func (m *mockPluginStore) IncrementEntityCoOccurrence(_ context.Context, _ EngramRef, _, _ string) error {
-	m.coOccurCalls++
-	return m.coOccurErr
 }
 
 // ---------------------------------------------------------------------------
