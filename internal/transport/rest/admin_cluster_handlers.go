@@ -47,6 +47,26 @@ type testNodeResponse struct {
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
 
+func (s *Server) handleAdminClusterOverview(w http.ResponseWriter, r *http.Request) {
+	if s.coordinator == nil {
+		s.sendJSON(w, http.StatusOK, clusterDisabledResponse{Enabled: false})
+		return
+	}
+	var lifetime int
+	if manager := s.joinTokenManager(); manager != nil {
+		lifetime = int(manager.TTL().Seconds())
+	}
+	s.sendJSON(w, http.StatusOK, map[string]any{
+		"enabled":                true,
+		"info":                   s.clusterInfo(),
+		"health":                 s.clusterHealth(),
+		"consistency":            s.clusterConsistency(),
+		"tls_configured":         s.coordinator.TLSManager() != nil,
+		"secret_configured":      s.coordinator.ClusterSecret() != "",
+		"join_token_ttl_seconds": lifetime,
+	})
+}
+
 func (s *Server) handleAdminClusterToken(w http.ResponseWriter, r *http.Request) {
 	tm := s.joinTokenManager()
 	if tm == nil {

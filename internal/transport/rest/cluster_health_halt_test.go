@@ -150,6 +150,17 @@ func TestClusterHealth_ReplicaThatRefusedItsLeaderIsDown(t *testing.T) {
 			t.Errorf("reason does not mention %q: %s", want, resp.Reason)
 		}
 	}
+	w := httptest.NewRecorder()
+	srv.mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/admin/cluster/overview", nil))
+	var overview struct {
+		Health clusterHealthResponse `json:"health"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &overview); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != http.StatusOK || overview.Health.Status != "down" || overview.Health.Reason != resp.Reason {
+		t.Fatalf("console and health probe disagree: %d %+v", w.Code, overview.Health)
+	}
 }
 
 // silentSeed is a listener that accepts connections and never answers them: a

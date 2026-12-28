@@ -1,147 +1,152 @@
-import { test, expect } from './fixtures/auth.js'
+import type { Page } from "@playwright/test";
+import { test, expect } from "./fixtures/auth.js";
 
-test.describe('Cluster Settings: Persistence (#175 regression guard)', () => {
-  test('all four cluster settings fields persist after save via API', async ({ page }) => {
-    // Verify the settings API returns the expected defaults first.
-    const defaults = await page.evaluate(async () => {
-      const res = await fetch('/api/admin/cluster/settings')
-      return res.json()
-    })
-    expect(typeof defaults.heartbeat_ms).toBe('number')
-    expect(typeof defaults.sdown_beats).toBe('number')
-    expect(typeof defaults.ccs_interval_seconds).toBe('number')
-    expect(typeof defaults.reconcile_on_heal).toBe('boolean')
+const settingsURL = "/api/admin/cluster/settings";
+const overviewURL = "/api/admin/cluster/overview";
+const primary = {
+  enabled: true,
+  health: { status: "ok", role: "primary", is_leader: true, epoch: 1 },
+  info: {
+    node_id: "example-primary",
+    cortex_id: "example-primary",
+    epoch: 1,
+    role: "primary",
+    is_leader: true,
+    fencing_token: 1,
+    members: [
+      { node_id: "example-primary", role: "primary", last_seq: 20000 },
+      { node_id: "example-replica", role: "replica", last_seq: 20000 },
+    ],
+  },
+  consistency: { score: 1, assessment: "excellent", node_scores: {} },
+  join_token_ttl_seconds: 900,
+  tls_configured: false,
+  secret_configured: true,
+};
 
-    // Save new values for all four fields via the API directly.
-    const newSettings = {
-      heartbeat_ms: 750,
-      sdown_beats: 5,
-      ccs_interval_seconds: 60,
+async function openClusterSettings(page: Page) {
+  await page.locator(".sidebar-item").filter({ hasText: "Cluster" }).click();
+  await page
+    .locator("button:not(.sidebar-item)")
+    .filter({ hasText: /^\s*Settings\s*$/ })
+    .click();
+}
+
+test("all four cluster settings persist through the admin API", async ({
+  page,
+}) => {
+  const before = await page.request.get(settingsURL);
+  expect(before.ok()).toBe(true);
+  expect(await before.json()).toMatchObject({
+    heartbeat_ms: expect.any(Number),
+    sdown_beats: expect.any(Number),
+    ccs_interval_seconds: expect.any(Number),
+    reconcile_on_heal: expect.any(Boolean),
+  });
+  const data = {
+    heartbeat_ms: 750,
+    sdown_beats: 5,
+    ccs_interval_seconds: 60,
+    reconcile_on_heal: false,
+  };
+  const saved = await page.request.put(settingsURL, { data });
+  expect(saved.ok()).toBe(true);
+  expect(await saved.json()).toMatchObject({ saved: true });
+  expect(await (await page.request.get(settingsURL)).json()).toMatchObject(
+    data,
+  );
+});
+
+test("Cluster Settings reads saved values and persists edits after reload", async ({
+  page,
+}) => {
+  const overview = await page.request.get(overviewURL);
+  expect(overview.ok()).toBe(true);
+  if ((await overview.json()).enabled === false) {
+    await page.route(overviewURL, (route) => route.fulfill({ json: primary }));
+  }
+  const seed = await page.request.put(settingsURL, {
+    data: {
+      heartbeat_ms: 1234,
+      sdown_beats: 6,
+      ccs_interval_seconds: 55,
       reconcile_on_heal: false,
+    },
+  });
+  expect(seed.ok()).toBe(true);
+  await openClusterSettings(page);
+  const heartbeat = page.getByTestId("input-cluster-heartbeat-ms");
+  const beats = page.getByTestId("input-cluster-sdown-beats");
+  const interval = page.getByTestId("input-cluster-ccs-interval");
+  const reconcile = page.getByTestId("toggle-cluster-reconcile-heal");
+  await expect(heartbeat).toHaveValue("1234");
+  await expect(beats).toHaveValue("6");
+  await expect(interval).toHaveValue("55");
+  await expect(reconcile).toHaveAttribute("aria-pressed", "false");
+  await heartbeat.fill("850");
+  await beats.fill("8");
+  await interval.fill("35");
+  await reconcile.click();
+  await page.getByTestId("btn-save-cluster-settings").click();
+  await expect(page.getByTestId("cluster-settings-saved-msg")).toBeVisible();
+  await page.reload();
+  await openClusterSettings(page);
+  await expect(heartbeat).toHaveValue("850");
+  await expect(beats).toHaveValue("8");
+  await expect(interval).toHaveValue("35");
+  await expect(reconcile).toHaveAttribute("aria-pressed", "true");
+});
+
+test("the cluster overview distinguishes a stopped replica, a failed refresh and standalone mode", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let calls = 0;
+  await page.route(overviewURL, (route) => {
+    switch (++calls) {
+      case 1:
+        return route.fulfill({ json: primary });
+      case 2:
+        return route.fulfill({
+          json: {
+            ...primary,
+            info: {
+              ...primary.info,
+              node_id: "example-replica",
+              role: "replica",
+              is_leader: false,
+            },
+            health: {
+              status: "down",
+              role: "replica",
+              epoch: 1,
+              reason: "Replica stopped replicating",
+            },
+          },
+        });
+      case 3:
+        return route.fulfill({ status: 503 });
+      default:
+        return route.fulfill({ json: { enabled: false } });
     }
-    const saveResp = await page.evaluate(async (settings) => {
-      const res = await fetch('/api/admin/cluster/settings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify(settings),
-      })
-      return { status: res.status, body: await res.json() }
-    }, newSettings)
-    expect(saveResp.status).toBe(200)
-    expect(saveResp.body.saved).toBe(true)
-
-    // Read back from the GET endpoint — this is the core #175 regression guard.
-    // Before the fix, only heartbeat_ms was persisted; the other three were silently dropped.
-    const saved = await page.evaluate(async () => {
-      const res = await fetch('/api/admin/cluster/settings')
-      return res.json()
-    })
-    expect(saved.heartbeat_ms).toBe(750)
-    expect(saved.sdown_beats).toBe(5)          // failed before #175 fix
-    expect(saved.ccs_interval_seconds).toBe(60) // failed before #175 fix
-    expect(saved.reconcile_on_heal).toBe(false) // failed before #175 fix
-  })
-
-  test('GET settings endpoint reflects previously saved values', async ({ page }) => {
-    // Save known values, then GET and verify — end-to-end round-trip via HTTP.
-    await page.evaluate(async () => {
-      await fetch('/api/admin/cluster/settings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify({ heartbeat_ms: 900, sdown_beats: 4, ccs_interval_seconds: 20, reconcile_on_heal: true }),
-      })
-    })
-    const got = await page.evaluate(async () => {
-      const res = await fetch('/api/admin/cluster/settings', { credentials: 'same-origin' })
-      return res.json()
-    })
-    expect(got.heartbeat_ms).toBe(900)
-    expect(got.sdown_beats).toBe(4)
-    expect(got.ccs_interval_seconds).toBe(20)
-    expect(got.reconcile_on_heal).toBe(true)
-  })
-
-  test('cluster settings form fields are present and interact', async ({ page }) => {
-    // Navigate to Settings → Cluster tab (if visible).
-    // The cluster tab is only shown when cluster mode is enabled, so this test
-    // just checks that the form elements exist when the cluster section is shown.
-    // We navigate directly to verify the testids are wired correctly.
-    await page.goto('/')
-    await page.locator('.sidebar-item').filter({ hasText: 'Settings' }).click()
-
-    // If cluster is disabled the form is hidden — skip UI interaction in that case.
-    const clusterSection = page.locator('[data-testid="btn-save-cluster-settings"]')
-    const isVisible = await clusterSection.isVisible()
-    if (!isVisible) {
-      test.skip()
-      return
-    }
-
-    // When visible, verify all four inputs have the expected testids.
-    await expect(page.getByTestId('input-cluster-heartbeat-ms')).toBeVisible()
-    await expect(page.getByTestId('input-cluster-sdown-beats')).toBeVisible()
-    await expect(page.getByTestId('input-cluster-ccs-interval')).toBeVisible()
-    await expect(page.getByTestId('toggle-cluster-reconcile-heal')).toBeVisible()
-  })
-
-  test('cluster settings form loads server values when tab opens', async ({ page }) => {
-    // Pre-seed known values via API.
-    await page.evaluate(async () => {
-      await fetch('/api/admin/cluster/settings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify({ heartbeat_ms: 1234, sdown_beats: 6, ccs_interval_seconds: 55, reconcile_on_heal: false }),
-      })
-    })
-
-    await page.goto('/')
-    await page.locator('.sidebar-item').filter({ hasText: 'Settings' }).click()
-
-    // If cluster is disabled the form is hidden — skip.
-    const saveBtn = page.locator('[data-testid="btn-save-cluster-settings"]')
-    if (!(await saveBtn.isVisible())) { test.skip(); return }
-
-    // Switch to cluster settings sub-tab — this should trigger loadClusterSettings().
-    await page.locator('button', { hasText: 'Settings' }).filter({ hasNot: page.locator('.sidebar-item') }).click()
-
-    // Wait briefly for the async fetch to complete.
-    await page.waitForTimeout(300)
-
-    // The heartbeat_ms input should reflect the server-side value, not the hardcoded default.
-    const heartbeatInput = page.getByTestId('input-cluster-heartbeat-ms')
-    await expect(heartbeatInput).toHaveValue('1234')
-  })
-
-  test('cluster settings form save → reload → persisted (#175 UI regression guard)', async ({ page }) => {
-    await page.goto('/')
-    await page.locator('.sidebar-item').filter({ hasText: 'Settings' }).click()
-
-    // Skip when cluster is not enabled.
-    const saveBtn = page.locator('[data-testid="btn-save-cluster-settings"]')
-    if (!(await saveBtn.isVisible())) { test.skip(); return }
-
-    // Fill in all four fields and save.
-    await page.getByTestId('input-cluster-heartbeat-ms').fill('850')
-    await page.getByTestId('input-cluster-sdown-beats').fill('8')
-    await page.getByTestId('input-cluster-ccs-interval').fill('35')
-    await saveBtn.click()
-
-    // Saved message should appear.
-    await expect(page.getByTestId('cluster-settings-saved-msg')).toBeVisible()
-
-    // Reload and return to the same sub-tab.
-    await page.reload()
-    await page.locator('.sidebar-item').filter({ hasText: 'Settings' }).click()
-    if (!(await saveBtn.isVisible())) { test.skip(); return }
-    await page.locator('button', { hasText: 'Settings' }).filter({ hasNot: page.locator('.sidebar-item') }).click()
-    await page.waitForTimeout(300)
-
-    // Values should match what was saved — not the hardcoded defaults.
-    await expect(page.getByTestId('input-cluster-heartbeat-ms')).toHaveValue('850')
-    await expect(page.getByTestId('input-cluster-sdown-beats')).toHaveValue('8')
-    await expect(page.getByTestId('input-cluster-ccs-interval')).toHaveValue('35')
-  })
-})
+  });
+  await page.locator(".sidebar-item").filter({ hasText: "Cluster" }).click();
+  await expect(
+    page.getByText("example-primary · Epoch 1 · Healthy"),
+  ).toBeVisible();
+  const row = page.getByRole("row").filter({ hasText: "example-replica" });
+  await expect(row).toContainText("20000");
+  await expect(row).not.toContainText("down");
+  await page.clock.fastForward(5000);
+  await expect(
+    page.getByText(/example-replica .*Replica stopped replicating/),
+  ).toBeVisible();
+  await page.clock.fastForward(5000);
+  await expect(page.getByText(/Cluster status unavailable/)).toBeVisible();
+  const enable = page.getByRole("button", { name: "Enable Cluster Mode" });
+  await expect(enable).toBeHidden();
+  await page.clock.fastForward(5000);
+  await expect(enable).toBeVisible();
+  await page.clock.fastForward(30000);
+  expect(calls).toBe(4);
+});

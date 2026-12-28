@@ -2106,10 +2106,9 @@ components:
         reason:
           type: string
           description: >-
-            Why the status is not ok when the lag does not explain it. Set on a
-            replica that has stopped replicating because its leader refused it:
-            it holds an entry the leader does not. The status is then `down`
-            and the response is a 503.
+            Reason this node stopped replicating, when available. The health
+            probe returns 503 for a down node. The admin overview includes
+            the same status and reason in its successful response.
 
     ClusterNodesResponse:
       type: object
@@ -4133,6 +4132,39 @@ paths:
 
   # ── Admin — cluster ───────────────────────────────────────────────────────
 
+  /api/admin/cluster/overview:
+    get:
+      operationId: getAdminClusterOverview
+      tags: [cluster]
+      summary: "Read cluster membership, local health and consistency for the admin console."
+      security:
+        - AdminSession: []
+      responses:
+        "200":
+          description: "Standalone nodes return only enabled=false. A down node still reports its cluster state."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled]
+                properties:
+                  enabled:
+                    type: boolean
+                  info:
+                    $ref: "#/components/schemas/ClusterInfoResponse"
+                  health:
+                    $ref: "#/components/schemas/ClusterHealthResponse"
+                  consistency:
+                    $ref: "#/components/schemas/CognitiveConsistencyResponse"
+                  tls_configured:
+                    type: boolean
+                  secret_configured:
+                    type: boolean
+                  join_token_ttl_seconds:
+                    type: integer
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /api/admin/cluster/token:
     get:
       tags: [cluster]
@@ -4414,6 +4446,23 @@ paths:
           $ref: "#/components/responses/InternalServerError"
 
   /api/admin/cluster/settings:
+    get:
+      operationId: getAdminClusterSettings
+      tags: [cluster]
+      summary: "Read the persisted cluster settings."
+      security:
+        - AdminSession: []
+      responses:
+        "200":
+          description: "Current settings."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClusterSettingsRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
     put:
       tags: [cluster]
       summary: "Update cluster tuning settings (heartbeat, SDOWN threshold, etc.)."

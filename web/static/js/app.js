@@ -92,13 +92,14 @@ document.addEventListener('alpine:init', () => {
     sessionEntries: [],
 
     // Cluster
-    clusterEnabled: null,  // null=unknown, true=enabled, false=disabled
-    clusterNodes: [],
-    clusterHealth: null,
-    clusterCCS: null,
+    clusterState: 'loading',
+    cluster: {
+      info: { node_id: '', cortex_id: '', members: [], epoch: 0 },
+      health: { status: '', reason: '', replication_lag: 0 },
+      consistency: { score: 0 },
+    },
     clusterEvents: [],
-    _clusterNodesInterval: 0,
-    _clusterCCSInterval: 0,
+    _clusterTimer: 0,
 
     // Enable cluster form
     clusterEnableForm: { role: 'primary', bindAddr: '', clusterSecret: '', cortexAddr: '' },
@@ -111,9 +112,6 @@ document.addEventListener('alpine:init', () => {
     // Sub-tab nav
     clusterSubTab: 'overview',
 
-    // Security posture
-    clusterSecurityPosture: null,
-
     // Management tab
     showAddNodeModal: false,
     addNodeForm: { addr: '', token: '' },
@@ -123,7 +121,7 @@ document.addEventListener('alpine:init', () => {
     addNodeError: null,
     addNodeProgress: [],
     showRemoveNodeModal: false,
-    removeNodeTarget: null,
+    removeNodeTarget: '',
     removeNodeDrain: true,
     removeNodeLoading: false,
     removeNodeError: null,
@@ -142,6 +140,7 @@ document.addEventListener('alpine:init', () => {
     clusterTokenCopied: false,
     showRegenerateTokenConfirm: false,
     clusterSettings: { heartbeat_ms: 1000, sdown_beats: 3, ccs_interval_seconds: 30, reconcile_on_heal: true },
+    clusterSettingsReady: false,
     clusterSettingsSaving: false,
     clusterSettingsSaved: false,
 
@@ -412,8 +411,8 @@ document.addEventListener('alpine:init', () => {
       this._view.abort();
       this._view = new AbortController();
       window.clearInterval(this._obsInterval);
-      window.clearInterval(this._clusterNodesInterval);
-      window.clearInterval(this._clusterCCSInterval);
+      window.clearTimeout(this._clusterTimer);
+      this.clusterToken = null;
       this.stopClusterFeed();
       if (this.currentView !== 'dashboard') {
         this._activityFetchId++;
@@ -468,6 +467,8 @@ document.addEventListener('alpine:init', () => {
         this.graphLoaded = false;
         this.entityGraphLoaded = false;
       } else if (view === 'cluster') {
+        this.clusterState = 'loading';
+        this.clusterSubTab = 'overview';
         this.loadClusterDashboard();
       }
     },
@@ -2171,93 +2172,39 @@ document.addEventListener('alpine:init', () => {
 
     // ── Cluster ────────────────────────────────────────────────────────────
     async loadClusterDashboard() {
-      const { signal } = this._view;
-      await this._loadClusterInfo();
-
-      if (!signal.aborted && this.clusterEnabled) {
-        this._clusterNodesInterval = window.setInterval(() => this._loadClusterNodes(), 5000);
-        this._clusterCCSInterval = window.setInterval(() => this._loadClusterCCS(), 30000);
-      }
-    },
-
-    async _loadClusterInfo() {
+      if (this.currentView !== 'cluster') return;
+      window.clearTimeout(this._clusterTimer);
       const { signal } = this._view;
       try {
-        const info = await this.apiCall('/v1/cluster/info', { signal });
-        // If cluster is disabled, info has { enabled: false }
-        if (info.enabled === false) {
-          this.clusterEnabled = false;
+        const overview = await this.apiCall('/api/admin/cluster/overview', { signal });
+        if (signal.aborted) return;
+        if (overview.enabled === false) {
+          this.clusterState = 'disabled';
           return;
         }
-        this.clusterEnabled = true;
-        try {
-          const secResp = await fetch('/api/admin/cluster/token', { credentials: 'same-origin', signal });
-          if (secResp.ok) this.clusterSecurityPosture = await secResp.json();
-        } catch (err) {
-          if (signal.aborted) return;
-          console.warn('[muninn] cluster security posture fetch failed:', err);
+        if (!overview.enabled || !overview.health || !overview.consistency || !Array.isArray(overview.info?.members)) {
+          throw new Error('Incomplete cluster overview');
         }
-        await Promise.all([
-          this._loadClusterNodes(),
-          this._loadClusterCCS(),
-        ]);
+        const previous = this.cluster.info.epoch;
+        this.cluster = overview;
+        this.clusterState = 'enabled';
+        if (previous && overview.info.epoch > previous) this._recordFailoverEvent();
       } catch {
-        if (!signal.aborted) this.clusterEnabled = false;
+        if (signal.aborted) return;
+        this.clusterState = 'unavailable';
       }
+      this._clusterTimer = window.setTimeout(() => this.loadClusterDashboard(), 5000);
     },
 
-    async _loadClusterNodes() {
-      const { signal } = this._view;
-      try {
-        const health = await this.apiCall('/v1/cluster/health', { signal });
-        const prevEpoch = this.clusterHealth ? this.clusterHealth.epoch : null;
-        const newEpoch = health.epoch || 0;
-        this.clusterHealth = health;
-        if (prevEpoch !== null && newEpoch !== prevEpoch && newEpoch > 0) {
-          this._recordFailoverEvent(newEpoch, health);
-        }
-
-        const data = await this.apiCall('/v1/cluster/nodes', { signal });
-        this.clusterNodes = (data.nodes || []).map(n => ({
-          nodeId: n.node_id,
-          role: n.role,
-          status: this._nodeStatus(n, health),
-          epoch: newEpoch,
-          lag: n.last_seq,
-        }));
-      } catch (err) {
-        if (!signal.aborted) console.warn('[muninn] cluster nodes fetch failed:', err);
-      }
-    },
-
-    async _loadClusterCCS() {
-      const { signal } = this._view;
-      try {
-        this.clusterCCS = await this.apiCall('/v1/cluster/cognitive/consistency', { signal });
-      } catch (err) {
-        if (!signal.aborted) console.warn('[muninn] cluster CCS fetch failed:', err);
-      }
-    },
-
-    _nodeStatus(node, health) {
-      if (!health) return 'unknown';
-      if (health.status === 'down') return 'down';
-      if (node.role === 'primary' || node.role === 'cortex') return 'healthy';
-      const lag = node.last_seq || 0;
-      if (lag >= 10000) return 'down';
-      if (lag >= 1000) return 'degraded';
-      return 'healthy';
-    },
-
-    _recordFailoverEvent(epoch, health) {
+    _recordFailoverEvent() {
       const stored = JSON.parse(localStorage.getItem('muninnClusterEvents') || '[]');
       const ts = new Date().toISOString();
-      const cortexId = health.cortex_id || health.node_id || 'unknown';
+      const { epoch, cortex_id: cortexId } = this.cluster.info;
       const entry = {
         ts,
         epoch,
         cortexId,
-        label: '[' + ts + '] Epoch ' + epoch + ': ' + cortexId + ' became Cortex',
+        label: '[' + ts + '] Epoch ' + epoch + (cortexId ? ' led by ' + cortexId : ''),
       };
       stored.unshift(entry);
       const trimmed = stored.slice(0, 10);
@@ -2302,7 +2249,8 @@ document.addEventListener('alpine:init', () => {
             'Restart muninn on this node to start clustering',
           ];
         } else {
-          await this._loadClusterInfo();
+          await this.loadClusterDashboard();
+          if (this.clusterState !== 'enabled') return;
           this.clusterEnableProgress = ['Cluster active \u2713'];
         }
       } catch (e) {
@@ -2364,7 +2312,7 @@ document.addEventListener('alpine:init', () => {
       this.removeNodeError = null;
       try {
         const drain = this.removeNodeDrain ? '?drain=true' : '';
-        const resp = await fetch(`/api/admin/cluster/nodes/${this.removeNodeTarget.nodeId}${drain}`, {
+        const resp = await fetch(`/api/admin/cluster/nodes/${encodeURIComponent(this.removeNodeTarget)}${drain}`, {
           method: 'DELETE',
           credentials: 'same-origin',
         });
@@ -2373,8 +2321,8 @@ document.addEventListener('alpine:init', () => {
           throw new Error(err.error || 'Remove failed');
         }
         this.showRemoveNodeModal = false;
-        this.removeNodeTarget = null;
-        await this._loadClusterNodes();
+        this.removeNodeTarget = '';
+        await this.loadClusterDashboard();
       } catch (e) {
         this.removeNodeError = e.message;
       } finally {
@@ -2432,13 +2380,15 @@ document.addEventListener('alpine:init', () => {
     },
 
     async loadClusterToken() {
+      const { signal } = this._view;
       this.clusterTokenLoading = true;
       try {
-        const resp = await fetch('/api/admin/cluster/token', { credentials: 'same-origin' });
-        if (resp.ok) this.clusterToken = await resp.json();
-      } catch (err) {
-        console.warn('[muninn] cluster token load failed:', err);
-      } finally { this.clusterTokenLoading = false; }
+        this.clusterToken = await this.apiCall('/api/admin/cluster/token', { signal });
+      } catch {
+        this.clusterToken = null;
+      } finally {
+        this.clusterTokenLoading = false;
+      }
     },
 
     async regenerateToken() {
@@ -2482,39 +2432,35 @@ document.addEventListener('alpine:init', () => {
     },
 
     async loadClusterSettings() {
+      const { signal } = this._view;
+      this.clusterSettingsReady = false;
+      this.clusterSettingsSaved = false;
       try {
-        const resp = await fetch('/api/admin/cluster/settings', { credentials: 'same-origin' });
-        if (resp.ok) {
-          const data = await resp.json();
-          this.clusterSettings = {
-            heartbeat_ms: data.heartbeat_ms ?? this.clusterSettings.heartbeat_ms,
-            sdown_beats: data.sdown_beats ?? this.clusterSettings.sdown_beats,
-            ccs_interval_seconds: data.ccs_interval_seconds ?? this.clusterSettings.ccs_interval_seconds,
-            reconcile_on_heal: data.reconcile_on_heal ?? this.clusterSettings.reconcile_on_heal,
-          };
-        }
-      } catch (err) {
-        // Non-fatal — form shows defaults; user can still save.
+        this.clusterSettings = await this.apiCall('/api/admin/cluster/settings', { signal });
+        this.clusterSettingsReady = true;
+      } catch {
+        if (!signal.aborted) this.addNotification('error', 'Could not load cluster settings. Reopen Settings to retry.');
       }
     },
 
     async saveClusterSettings() {
+      if (!this.clusterSettingsReady || this.clusterSettingsSaving) return;
+      const { signal } = this._view;
       this.clusterSettingsSaving = true;
       this.clusterSettingsSaved = false;
       try {
-        const resp = await fetch('/api/admin/cluster/settings', {
+        await this.apiCall('/api/admin/cluster/settings', {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'same-origin',
-          body: JSON.stringify(this.clusterSettings)
+          body: JSON.stringify(this.clusterSettings),
+          signal,
         });
-        if (resp.ok) {
-          this.clusterSettingsSaved = true;
-          setTimeout(() => { this.clusterSettingsSaved = false; }, 2500);
-        }
+        this.clusterSettingsSaved = true;
+        window.setTimeout(() => { this.clusterSettingsSaved = false; }, 2500);
       } catch (err) {
-        this.addNotification('error', 'Failed to save cluster settings: ' + err.message);
-      } finally { this.clusterSettingsSaving = false; }
+        if (!signal.aborted) this.addNotification('error', 'Failed to save cluster settings: ' + String(err));
+      } finally {
+        this.clusterSettingsSaving = false;
+      }
     },
 
     async rotateTLS() {
@@ -2533,26 +2479,17 @@ document.addEventListener('alpine:init', () => {
       }
     },
 
-    clusterBannerClass() {
-      if (!this.clusterHealth) return 'cluster-banner-unknown';
-      const s = this.clusterHealth.status;
-      if (s === 'ok') return 'cluster-banner-ok';
-      if (s === 'degraded') return 'cluster-banner-degraded';
-      return 'cluster-banner-down';
-    },
-
     clusterBannerText() {
-      if (!this.clusterHealth) return 'Cluster status unknown';
-      const s = this.clusterHealth.status;
-      const n = this.clusterNodes.length;
-      if (s === 'ok') return 'Cluster healthy \u2014 ' + n + ' node' + (n !== 1 ? 's' : '');
-      if (s === 'degraded') return 'Cluster degraded \u2014 check replication lag';
-      return 'Cluster down \u2014 no quorum';
+      const { info, health } = this.cluster;
+      const label = info.node_id + ' · Epoch ' + info.epoch + ' · ';
+      if (health.status === 'ok') return label + 'Healthy';
+      if (health.reason) return label + health.reason;
+      if (health.replication_lag) return label + health.status + ' · ' + health.replication_lag + ' entries behind';
+      return label + health.status;
     },
 
     ccsScore() {
-      if (!this.clusterCCS) return 0;
-      return Math.round((this.clusterCCS.score || 0) * 100);
+      return Math.round(this.cluster.consistency.score * 100);
     },
 
     ccsBarColor() {
@@ -2560,12 +2497,6 @@ document.addEventListener('alpine:init', () => {
       if (pct >= 99) return '#22c55e';
       if (pct >= 90) return '#eab308';
       return '#ef4444';
-    },
-
-    nodeStatusBadgeClass(status) {
-      if (status === 'healthy') return 'badge-active';
-      if (status === 'degraded') return 'badge-warning';
-      return 'badge-dormant';
     },
 
     // ── Notifications ──────────────────────────────────────────────────────

@@ -10,6 +10,42 @@ import (
 	"github.com/scrypster/muninndb/internal/config"
 )
 
+func TestAdminClusterOverview(t *testing.T) {
+	s := newTestServer(t, nil)
+	read := func() []byte {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/admin/cluster/overview", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("overview: %d %s", w.Code, w.Body)
+		}
+		return w.Body.Bytes()
+	}
+	var standalone struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.Unmarshal(read(), &standalone); err != nil || standalone.Enabled == nil || *standalone.Enabled {
+		t.Fatalf("standalone must explicitly report clustering disabled: %+v, %v", standalone, err)
+	}
+
+	s.SetCoordinator(newTestCoordinatorWithSecret(t, "cluster-test"))
+	var overview struct {
+		Enabled     bool                         `json:"enabled"`
+		Info        clusterInfoResponse          `json:"info"`
+		Health      clusterHealthResponse        `json:"health"`
+		Consistency cognitiveConsistencyResponse `json:"consistency"`
+	}
+	if err := json.Unmarshal(read(), &overview); err != nil {
+		t.Fatal(err)
+	}
+	if !overview.Enabled || overview.Info.NodeID != "test-node" || len(overview.Info.Members) != 1 || overview.Info.Members[0].NodeID != overview.Info.NodeID {
+		t.Fatalf("missing local cluster member: %+v", overview)
+	}
+	if overview.Health.Role != overview.Info.Role || overview.Health.Status == "" || overview.Consistency.Assessment == "" {
+		t.Fatalf("incomplete overview: %+v", overview)
+	}
+}
+
 func TestAdminCluster_GetToken_NoCoordinator(t *testing.T) {
 	s := newTestServer(t, nil)
 	w := httptest.NewRecorder()

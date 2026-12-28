@@ -7154,7 +7154,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
 
           <!-- Cluster disabled state: Enable Cluster card -->
           <div
-            x-show="clusterEnabled === false"
+            x-show="clusterState === 'disabled'"
             style="
               display: flex;
               align-items: center;
@@ -7383,7 +7383,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
           </div>
 
           <!-- Cluster enabled content with sub-tabs -->
-          <div x-show="clusterEnabled === true">
+          <div x-show="clusterState === 'enabled'">
             <!-- Sub-tab nav -->
             <div
               style="
@@ -7445,8 +7445,8 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
               <!-- Health banner -->
               <div
                 :style="'display:flex;align-items:center;padding:0.75rem 1rem;border-radius:0.5rem;margin-bottom:1.5rem;font-weight:600;font-size:0.9375rem;' +
-            (clusterHealth && clusterHealth.status === 'ok' ? 'background:rgba(34,197,94,0.12);border:1px solid rgba(34,197,94,0.35);color:#22c55e;' :
-             clusterHealth && clusterHealth.status === 'degraded' ? 'background:rgba(234,179,8,0.12);border:1px solid rgba(234,179,8,0.35);color:#eab308;' :
+            (cluster.health && cluster.health.status === 'ok' ? 'background:rgba(34,197,94,0.12);border:1px solid rgba(34,197,94,0.35);color:#22c55e;' :
+             cluster.health && cluster.health.status === 'degraded' ? 'background:rgba(234,179,8,0.12);border:1px solid rgba(234,179,8,0.35);color:#eab308;' :
              'background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.35);color:#ef4444;')"
                 x-text="clusterBannerText()"
               ></div>
@@ -7475,7 +7475,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                     Cluster Members
                   </h3>
                   <div
-                    x-show="clusterNodes.length === 0"
+                    x-show="cluster.info.members.length === 0"
                     style="
                       color: var(--text-muted);
                       font-size: 0.875rem;
@@ -7485,7 +7485,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                     No nodes found.
                   </div>
                   <table
-                    x-show="clusterNodes.length > 0"
+                    x-show="cluster.info.members.length > 0"
                     style="
                       width: 100%;
                       border-collapse: collapse;
@@ -7524,16 +7524,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                             font-weight: 500;
                           "
                         >
-                          Status
-                        </th>
-                        <th
-                          style="
-                            padding: 0.5rem 0.75rem;
-                            color: var(--text-muted);
-                            font-weight: 500;
-                          "
-                        >
-                          Epoch
+                          Address
                         </th>
                         <th
                           style="
@@ -7542,12 +7533,15 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                             font-weight: 500;
                           "
                         >
-                          Replication Lag
+                          Last sequence
                         </th>
                       </tr>
                     </thead>
                     <tbody>
-                      <template x-for="n in clusterNodes" :key="n.nodeId">
+                      <template
+                        x-for="n in cluster.info.members"
+                        :key="n.node_id"
+                      >
                         <tr style="border-bottom: 1px solid var(--border)">
                           <td
                             style="
@@ -7556,7 +7550,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                               font-size: 0.75rem;
                               color: var(--text-secondary);
                             "
-                            x-text="n.nodeId"
+                            x-text="n.node_id"
                           ></td>
                           <td style="padding: 0.625rem 0.75rem">
                             <span
@@ -7565,32 +7559,16 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                               x-text="n.role"
                             ></span>
                           </td>
-                          <td style="padding: 0.625rem 0.75rem">
-                            <span
-                              :class="nodeStatusBadgeClass(n.status)"
-                              style="
-                                border-radius: 9999px;
-                                padding: 0.125rem 0.625rem;
-                                font-size: 0.75rem;
-                                font-weight: 600;
-                                text-transform: capitalize;
-                              "
-                              x-text="n.status"
-                            ></span>
-                          </td>
                           <td
-                            style="
-                              padding: 0.625rem 0.75rem;
-                              color: var(--text-secondary);
-                            "
-                            x-text="n.epoch"
+                            style="padding: 0.625rem 0.75rem"
+                            x-text="n.addr"
                           ></td>
                           <td
                             style="
                               padding: 0.625rem 0;
                               color: var(--text-secondary);
                             "
-                            x-text="n.lag"
+                            x-text="n.last_seq"
                           ></td>
                         </tr>
                       </template>
@@ -7641,7 +7619,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                         margin-top: 0.375rem;
                         text-transform: capitalize;
                       "
-                      x-text="clusterCCS ? clusterCCS.assessment : 'loading\u2026'"
+                      x-text="cluster.consistency ? cluster.consistency.assessment : 'loading\u2026'"
                     ></div>
                   </div>
                   <div
@@ -7670,7 +7648,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                     <span style="color: #22c55e">99%</span>
                   </div>
                   <div
-                    x-show="clusterCCS && clusterCCS.sampled_at"
+                    x-show="cluster.consistency && cluster.consistency.sampled_at"
                     style="
                       margin-top: 1rem;
                       font-size: 0.75rem;
@@ -7679,7 +7657,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                   >
                     Sampled:
                     <span
-                      x-text="clusterCCS ? new Date(clusterCCS.sampled_at).toLocaleTimeString() : ''"
+                      x-text="cluster.consistency ? new Date(cluster.consistency.sampled_at).toLocaleTimeString() : ''"
                     ></span>
                   </div>
                   <p
@@ -7767,42 +7745,10 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                     align-items: center;
                   "
                 >
-                  <div style="color: var(--text-muted)">mTLS</div>
+                  <div style="color: var(--text-muted)">Cluster TLS</div>
                   <div>
                     <span
-                      x-show="clusterHealth && clusterHealth.tls_enabled"
-                      style="
-                        border-radius: 9999px;
-                        padding: 0.125rem 0.625rem;
-                        font-size: 0.75rem;
-                        font-weight: 600;
-                        background: rgba(34, 197, 94, 0.15);
-                        color: #22c55e;
-                      "
-                      >Enabled</span
-                    >
-                    <span
-                      x-show="!clusterHealth || !clusterHealth.tls_enabled"
-                      style="
-                        border-radius: 9999px;
-                        padding: 0.125rem 0.625rem;
-                        font-size: 0.75rem;
-                        font-weight: 600;
-                        background: rgba(234, 179, 8, 0.15);
-                        color: #eab308;
-                      "
-                      >Disabled</span
-                    >
-                  </div>
-                  <div style="color: var(--text-muted)">Join Token</div>
-                  <div
-                    style="color: var(--text-secondary)"
-                    x-text="clusterSecurityPosture ? 'Valid for ' + Math.floor((clusterSecurityPosture.ttl_seconds || 0) / 60) + 'm' : '\u2014'"
-                  ></div>
-                  <div style="color: var(--text-muted)">Cluster Secret</div>
-                  <div>
-                    <span
-                      x-show="clusterSecurityPosture && clusterSecurityPosture.token"
+                      x-show="cluster.tls_configured"
                       style="
                         border-radius: 9999px;
                         padding: 0.125rem 0.625rem;
@@ -7814,7 +7760,41 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                       >Configured</span
                     >
                     <span
-                      x-show="!clusterSecurityPosture || !clusterSecurityPosture.token"
+                      x-show="!cluster.tls_configured"
+                      style="
+                        border-radius: 9999px;
+                        padding: 0.125rem 0.625rem;
+                        font-size: 0.75rem;
+                        font-weight: 600;
+                        background: rgba(234, 179, 8, 0.15);
+                        color: #eab308;
+                      "
+                      >Not configured</span
+                    >
+                  </div>
+                  <div style="color: var(--text-muted)">
+                    Join token lifetime
+                  </div>
+                  <div
+                    style="color: var(--text-secondary)"
+                    x-text="cluster.join_token_ttl_seconds ? Math.floor(cluster.join_token_ttl_seconds / 60) + 'm' : '\u2014'"
+                  ></div>
+                  <div style="color: var(--text-muted)">Cluster Secret</div>
+                  <div>
+                    <span
+                      x-show="cluster.secret_configured"
+                      style="
+                        border-radius: 9999px;
+                        padding: 0.125rem 0.625rem;
+                        font-size: 0.75rem;
+                        font-weight: 600;
+                        background: rgba(34, 197, 94, 0.15);
+                        color: #22c55e;
+                      "
+                      >Configured</span
+                    >
+                    <span
+                      x-show="!cluster.secret_configured"
                       style="
                         border-radius: 9999px;
                         padding: 0.125rem 0.625rem;
@@ -7826,10 +7806,6 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                       >Not set</span
                     >
                   </div>
-                  <div style="color: var(--text-muted)">
-                    In-flight Encryption
-                  </div>
-                  <div style="color: var(--text-secondary)">TLS 1.3</div>
                 </div>
               </div>
             </div>
@@ -7855,8 +7831,8 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                 </button>
                 <button
                   @click="showFailoverModal = true"
-                  :disabled="!clusterHealth || !clusterHealth.is_leader"
-                  :style="(!clusterHealth || !clusterHealth.is_leader) ? 'opacity:0.4;cursor:not-allowed;' : 'opacity:1;cursor:pointer;'"
+                  :disabled="!cluster.health || !cluster.health.is_leader"
+                  :style="(!cluster.health || !cluster.health.is_leader) ? 'opacity:0.4;cursor:not-allowed;' : 'opacity:1;cursor:pointer;'"
                   style="
                     padding: 0.5rem 1rem;
                     font-size: 0.875rem;
@@ -7912,13 +7888,16 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                           color: var(--text-muted);
                         "
                       >
-                        Lag
+                        Last sequence
                       </th>
                       <th style="padding: 0.75rem 1rem"></th>
                     </tr>
                   </thead>
                   <tbody>
-                    <template x-for="n in clusterNodes" :key="n.nodeId">
+                    <template
+                      x-for="n in cluster.info.members"
+                      :key="n.node_id"
+                    >
                       <tr style="border-bottom: 1px solid var(--border)">
                         <td
                           style="
@@ -7927,7 +7906,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                             font-size: 0.75rem;
                             color: var(--text-primary);
                           "
-                          x-text="n.nodeId"
+                          x-text="n.node_id"
                         ></td>
                         <td style="padding: 0.75rem 1rem">
                           <span
@@ -7942,11 +7921,11 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                             font-size: 0.75rem;
                             color: var(--text-muted);
                           "
-                          x-text="n.lag ?? '\u2014'"
+                          x-text="n.last_seq ?? '\u2014'"
                         ></td>
                         <td style="padding: 0.75rem 1rem; text-align: right">
                           <button
-                            @click="removeNodeTarget = n; removeNodeError = null; showRemoveNodeModal = true"
+                            @click="removeNodeTarget = n.node_id; removeNodeError = null; showRemoveNodeModal = true"
                             style="
                               padding: 0.25rem 0.75rem;
                               font-size: 0.75rem;
@@ -7962,7 +7941,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                         </td>
                       </tr>
                     </template>
-                    <tr x-show="clusterNodes.length === 0">
+                    <tr x-show="cluster.info.members.length === 0">
                       <td
                         colspan="4"
                         style="
@@ -8258,6 +8237,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                       x-model.number="clusterSettings.heartbeat_ms"
                       min="100"
                       max="10000"
+                      :disabled="!clusterSettingsReady || clusterSettingsSaving"
                       data-testid="input-cluster-heartbeat-ms"
                       style="
                         width: 6rem;
@@ -8303,6 +8283,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                       x-model.number="clusterSettings.sdown_beats"
                       min="1"
                       max="20"
+                      :disabled="!clusterSettingsReady || clusterSettingsSaving"
                       data-testid="input-cluster-sdown-beats"
                       style="
                         width: 6rem;
@@ -8348,6 +8329,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                       x-model.number="clusterSettings.ccs_interval_seconds"
                       min="5"
                       max="300"
+                      :disabled="!clusterSettingsReady || clusterSettingsSaving"
                       data-testid="input-cluster-ccs-interval"
                       style="
                         width: 6rem;
@@ -8388,8 +8370,12 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                         Run reconciliation after partition heals
                       </p>
                     </div>
-                    <div
+                    <button
+                      type="button"
+                      aria-label="Run reconciliation after partition heals"
+                      :aria-pressed="clusterSettings.reconcile_on_heal"
                       @click="clusterSettings.reconcile_on_heal = !clusterSettings.reconcile_on_heal"
+                      :disabled="!clusterSettingsReady || clusterSettingsSaving"
                       data-testid="toggle-cluster-reconcile-heal"
                       :style="clusterSettings.reconcile_on_heal ? 'background:var(--accent);' : 'background:var(--bg-elevated);border:1px solid var(--border);'"
                       style="
@@ -8402,7 +8388,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                         flex-shrink: 0;
                       "
                     >
-                      <div
+                      <span
                         :style="clusterSettings.reconcile_on_heal ? 'left:calc(100% - 1.25rem);' : 'left:0.25rem;'"
                         style="
                           width: 1rem;
@@ -8413,8 +8399,8 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                           top: 0.25rem;
                           transition: left 0.15s;
                         "
-                      ></div>
-                    </div>
+                      ></span>
+                    </button>
                   </div>
                 </div>
                 <div
@@ -8427,7 +8413,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                 >
                   <button
                     @click="saveClusterSettings()"
-                    :disabled="clusterSettingsSaving"
+                    :disabled="!clusterSettingsReady || clusterSettingsSaving"
                     data-testid="btn-save-cluster-settings"
                     style="
                       padding: 0.5rem 1rem;
@@ -8683,7 +8669,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                   Remove
                   <span
                     style="font-family: monospace; font-size: 0.75rem"
-                    x-text="removeNodeTarget && removeNodeTarget.nodeId"
+                    x-text="removeNodeTarget"
                   ></span>
                   from the cluster?
                 </p>
@@ -8717,7 +8703,7 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                   style="display: flex; gap: 0.75rem; justify-content: flex-end"
                 >
                   <button
-                    @click="showRemoveNodeModal = false; removeNodeTarget = null; removeNodeError = null"
+                    @click="showRemoveNodeModal = false; removeNodeTarget = ''; removeNodeError = null"
                     style="
                       padding: 0.5rem 1rem;
                       font-size: 0.875rem;
@@ -8828,12 +8814,12 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
                   >
                     <option value="">Select target...</option>
                     <template
-                      x-for="n in clusterNodes.filter(node => node.role === 'replica')"
-                      :key="n.nodeId"
+                      x-for="n in cluster.info.members.filter(node => node.role === 'replica')"
+                      :key="n.node_id"
                     >
                       <option
-                        :value="n.nodeId"
-                        x-text="`${n.nodeId} (lag: ${n.lag ?? '?'})`"
+                        :value="n.node_id"
+                        x-text="`${n.node_id} (sequence: ${n.last_seq ?? '?'})`"
                       ></option>
                     </template>
                   </select>
@@ -8955,10 +8941,13 @@ Authorization = "Bearer &lt;token from %USERPROFILE%\.muninn\mcp.token&gt;"</pre
 
           <!-- Unknown state (still loading) -->
           <div
-            x-show="clusterEnabled === null"
+            x-show="clusterState === 'loading'"
             style="color: var(--text-muted); font-size: 0.875rem; padding: 1rem"
           >
             Loading cluster status&#8230;
+          </div>
+          <div x-show="clusterState === 'unavailable'" role="alert">
+            Cluster status unavailable. Retrying in 5 seconds.
           </div>
         </div>
       </main>

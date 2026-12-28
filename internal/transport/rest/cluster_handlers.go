@@ -55,14 +55,17 @@ func (s *Server) handleClusterInfo(w http.ResponseWriter, r *http.Request) {
 		s.sendJSON(w, http.StatusOK, clusterDisabledResponse{Enabled: false})
 		return
 	}
+	s.sendJSON(w, http.StatusOK, s.clusterInfo())
+}
 
+func (s *Server) clusterInfo() clusterInfoResponse {
 	members := membersFromCoordinator(s.coordinator)
 	selfID := ""
 	if len(members) > 0 {
 		selfID = members[0].NodeID
 	}
 
-	resp := clusterInfoResponse{
+	return clusterInfoResponse{
 		NodeID:       selfID,
 		Role:         s.coordinator.Role().String(),
 		IsLeader:     s.coordinator.IsLeader(),
@@ -71,7 +74,6 @@ func (s *Server) handleClusterInfo(w http.ResponseWriter, r *http.Request) {
 		CortexID:     s.coordinator.CortexID(),
 		Members:      members,
 	}
-	s.sendJSON(w, http.StatusOK, resp)
 }
 
 // handleClusterHealth returns a health check suitable for load balancer probes.
@@ -82,6 +84,15 @@ func (s *Server) handleClusterHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	health := s.clusterHealth()
+	httpStatus := http.StatusOK
+	if health.Status == "down" {
+		httpStatus = http.StatusServiceUnavailable
+	}
+	s.sendJSON(w, httpStatus, health)
+}
+
+func (s *Server) clusterHealth() clusterHealthResponse {
 	role := s.coordinator.Role()
 	lag := s.coordinator.ReplicationLag()
 
@@ -94,20 +105,14 @@ func (s *Server) handleClusterHealth(w http.ResponseWriter, r *http.Request) {
 	if halted {
 		status = "down"
 	}
-	resp := clusterHealthResponse{
+	return clusterHealthResponse{
 		Status:         status,
 		Role:           role.String(),
-		IsLeader:       s.coordinator.IsLeader(),
+		IsLeader:       role == replication.RolePrimary,
 		Epoch:          s.coordinator.CurrentEpoch(),
 		ReplicationLag: lag,
 		Reason:         reason,
 	}
-
-	httpStatus := http.StatusOK
-	if status == "down" {
-		httpStatus = http.StatusServiceUnavailable
-	}
-	s.sendJSON(w, httpStatus, resp)
 }
 
 // handleClusterNodes returns the member list for cluster discovery.
@@ -158,14 +163,17 @@ func (s *Server) handleCognitiveConsistency(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	s.sendJSON(w, http.StatusOK, s.clusterConsistency())
+}
+
+func (s *Server) clusterConsistency() cognitiveConsistencyResponse {
 	result := s.coordinator.CognitiveConsistency()
-	resp := cognitiveConsistencyResponse{
+	return cognitiveConsistencyResponse{
 		Score:      result.Score,
 		Assessment: result.Assessment,
 		NodeScores: result.NodeScores,
 		SampledAt:  result.SampledAt.UTC().Format("2006-01-02T15:04:05.999999999Z"),
 	}
-	s.sendJSON(w, http.StatusOK, resp)
 }
 
 // clusterStatus derives the health status string from role and replication lag.

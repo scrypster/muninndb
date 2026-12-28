@@ -283,6 +283,7 @@ func NewServer(addr string, engine EngineAPI, authStore *auth.Store, sessionSecr
 	mux.HandleFunc("POST /api/admin/contradictions/resolve", s.withAdminMiddleware(s.withCortexWrite(s.handleResolveContradiction)))
 
 	// Cluster management — session auth required
+	mux.HandleFunc("GET /api/admin/cluster/overview", s.withAdminMiddleware(s.handleAdminClusterOverview))
 	mux.HandleFunc("GET /api/admin/cluster/token", s.withAdminMiddleware(s.handleAdminClusterToken))
 	mux.HandleFunc("POST /api/admin/cluster/token/regenerate", s.withAdminMiddleware(s.handleAdminClusterRegenerateToken))
 	mux.HandleFunc("POST /api/admin/cluster/enable", s.withAdminMiddleware(s.handleAdminClusterEnable))
