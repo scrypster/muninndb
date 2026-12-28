@@ -278,23 +278,25 @@ func (e *Engine) deleteVault(ctx context.Context, vaultName string, merging *vau
 	return nil
 }
 
-func (e *Engine) ensureVaultRegistered(name string) (bool, error) {
+func (e *Engine) beginRegisteredVault(name string) ([8]byte, func(), error) {
 	ws, release, err := e.vaults.Begin(name)
 	if err != nil {
-		return false, err
+		return [8]byte{}, nil, err
 	}
-	defer release()
-	if e.store.VaultNameExists(name) {
-		return true, nil
+	if !e.store.VaultNameExists(name) {
+		configured, err := e.authStore.HasVaultConfig(name)
+		if err == nil && !configured {
+			err = fmt.Errorf("vault %q: %w", name, ErrVaultNotFound)
+		}
+		if err == nil {
+			err = e.store.WriteVaultName(ws, name)
+		}
+		if err != nil {
+			release()
+			return [8]byte{}, nil, err
+		}
 	}
-	configured, err := e.authStore.HasVaultConfig(name)
-	if err != nil || !configured {
-		return false, err
-	}
-	if err := e.store.WriteVaultName(ws, name); err != nil {
-		return false, err
-	}
-	return true, nil
+	return ws, release, nil
 }
 
 func (e *Engine) RegisterVaultName(name string) error {
@@ -391,14 +393,8 @@ func (e *Engine) reclaimWorkflowVault(ctx context.Context, name string, now time
 		return errors.New("engine is shutting down")
 	}
 	defer e.endVaultOp()
-	mu := e.getVaultMutex(name)
-	if !mu.TryLock() {
-		return nil
-	}
-	defer mu.Unlock()
-
 	ws := e.store.VaultPrefix(name)
-	reclaimed, err := e.authStore.ReclaimWorkflowVault(e.store, name, now, func() (func(), error) {
+	_, err := e.authStore.ReclaimWorkflowVault(e.store, name, now, func() (func(), error) {
 		if e.jobManager != nil && e.jobManager.HasActiveJobUsing(name, nil) {
 			return nil, ErrVaultJobActive
 		}
@@ -411,11 +407,9 @@ func (e *Engine) reclaimWorkflowVault(ctx context.Context, name string, now time
 		return func() {
 			defer finish()
 			e.evictVault(name, ws)
+			e.vaultMu.Delete(name)
 		}, nil
 	})
-	if reclaimed {
-		e.vaultMu.Delete(name)
-	}
 	if errors.Is(err, ErrVaultJobActive) {
 		return nil
 	}

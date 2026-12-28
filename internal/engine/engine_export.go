@@ -23,17 +23,12 @@ func (e *Engine) ExportVault(ctx context.Context, vaultName, embedderModel strin
 	opCtx, stop := e.vaultOpContext(ctx)
 	defer stop()
 
-	found, err := e.ensureVaultRegistered(vaultName)
+	ws, release, err := e.beginRegisteredVault(vaultName)
 	if err != nil {
-		return nil, fmt.Errorf("export vault: vault lookup: %w", err)
+		return nil, fmt.Errorf("export vault: %w", err)
 	}
-	if !found {
-		return nil, fmt.Errorf("export vault %q: %w", vaultName, ErrVaultNotFound)
-	}
+	defer release()
 
-	// Use ResolveVaultPrefix so vaults whose name has been changed via RenameVault
-	// (ws ≠ siphash(currentName)) are exported via their actual stored workspace.
-	ws := e.store.ResolveVaultPrefix(vaultName)
 	opts := storage.ExportOpts{
 		EmbedderModel: embedderModel,
 		Dimension:     dimension,

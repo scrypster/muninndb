@@ -48,19 +48,16 @@ func (e *Engine) ResetRepairWatermark(ctx context.Context, vaultName string, whi
 	}
 	defer e.endVaultOp()
 
+	ws, release, err := e.beginRegisteredVault(vaultName)
+	if err != nil {
+		return fmt.Errorf("reset repair watermark: %w", err)
+	}
+	defer release()
+
 	mu := e.getVaultMutex(vaultName)
 	mu.Lock()
 	defer mu.Unlock()
 
-	found, err := e.ensureVaultRegistered(vaultName)
-	if err != nil {
-		return fmt.Errorf("reset repair watermark: vault lookup: %w", err)
-	}
-	if !found {
-		return fmt.Errorf("vault %q: %w", vaultName, ErrVaultNotFound)
-	}
-
-	ws := e.store.ResolveVaultPrefix(vaultName)
 	switch which {
 	case RepairWatermarkEvolve:
 		return e.store.DeleteEvolveRepairMark(ctx, ws)

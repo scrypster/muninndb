@@ -1401,7 +1401,11 @@ func (e *Engine) CountEmbedded(ctx context.Context, vault string) int64 {
 		}
 		return count
 	}
-	wsPrefix := e.store.ResolveVaultPrefix(vault)
+	wsPrefix, release, err := e.vaults.Begin(vault)
+	if err != nil {
+		return -1
+	}
+	defer release()
 	count, err := e.store.CountEmbeddedInVault(ctx, wsPrefix, DigestEmbed)
 	if err != nil {
 		return -1
@@ -3158,7 +3162,11 @@ func (e *Engine) SubscribeWithDeliver(ctx context.Context, req *mbp.SubscribeReq
 	// already used in storage/impl.go (binary.BigEndian.Uint32(wsPrefix[:4])).
 	// This is a compact routing key; the full 8-byte prefix is preserved in the
 	// workspace prefix used for storage lookups.
-	wsPrefix := e.store.ResolveVaultPrefix(req.Vault)
+	wsPrefix, release, err := e.vaults.Begin(req.Vault)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	vaultID := wsVaultID(wsPrefix)
 
 	sub := &trigger.Subscription{
@@ -3378,7 +3386,11 @@ func (e *Engine) AdjustConfidence(ctx context.Context, vault string, id storage.
 	if err := e.refuseWrite(ctx); err != nil {
 		return 0, err
 	}
-	wsPrefix := e.store.ResolveVaultPrefix(vault)
+	wsPrefix, release, err := e.vaults.Begin(vault)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
 
 	if math.IsNaN(float64(delta)) || math.IsInf(float64(delta), 0) {
 		return 0, fmt.Errorf("%w: delta is NaN or Inf", ErrInvalidArgument)
@@ -3587,25 +3599,33 @@ func (e *Engine) cleanSearchIndexesAfterHardDelete(wsPrefix [8]byte, id [16]byte
 // leak another vault's name, size or existence through Stat, whichever
 // transport it is and whether or not it remembered to filter (SEC-24).
 func (e *Engine) Stat(ctx context.Context, req *mbp.StatRequest) (*mbp.StatResponse, error) {
-	if !req.ServerWide {
-		return e.statVault(ctx, req.Vault), nil
+	if req.ServerWide && req.Vault == "" {
+		return e.statServer(e.engramCount.Load()), nil
 	}
-	return e.statServer(ctx, req.Vault), nil
+	vault := req.Vault
+	if vault == "" {
+		vault = "default"
+	}
+	ws, release, err := e.vaults.Begin(vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	count := e.store.GetVaultCount(ctx, ws)
+	if req.ServerWide {
+		return e.statServer(count), nil
+	}
+	return e.statVault(vault, count), nil
 }
 
 // statVault is the answer for a caller entitled to one vault. Every figure is
 // that vault's own: VaultCount is the one vault in scope, the coherence block
 // has at most its entry, and the store's on-disk size — one figure for every
 // vault — is left out.
-func (e *Engine) statVault(ctx context.Context, vault string) *mbp.StatResponse {
-	if vault == "" {
-		// An unnamed vault is the default vault, as everywhere else. It is
-		// never "all of them": that is what ServerWide is for.
-		vault = "default"
-	}
+func (e *Engine) statVault(vault string, engramCount int64) *mbp.StatResponse {
 	resp := &mbp.StatResponse{
 		Scope:       mbp.StatScopeVault,
-		EngramCount: e.store.GetVaultCount(ctx, e.store.ResolveVaultPrefix(vault)),
+		EngramCount: engramCount,
 		VaultCount:  1,
 	}
 	if e.coherence != nil {
@@ -3622,7 +3642,7 @@ func (e *Engine) statVault(ctx context.Context, vault string) *mbp.StatResponse 
 // statServer is the server-wide answer: every vault's coherence entry by name,
 // the vault count and the on-disk size. EngramCount is vault's own when a
 // vault is named and the server's total otherwise.
-func (e *Engine) statServer(ctx context.Context, vault string) *mbp.StatResponse {
+func (e *Engine) statServer(engramCount int64) *mbp.StatResponse {
 	vaultNames, _ := e.store.ListVaultNames()
 
 	// Count all vaults: data vaults + config-only (empty) vaults, deduplicated.
@@ -3643,12 +3663,6 @@ func (e *Engine) statServer(ctx context.Context, vault string) *mbp.StatResponse
 	vaultCount := len(vaultSet)
 	if vaultCount == 0 {
 		vaultCount = 1 // preserve the existing "minimum 1" semantics
-	}
-
-	engramCount := e.engramCount.Load()
-	if vault != "" {
-		wsPrefix := e.store.ResolveVaultPrefix(vault)
-		engramCount = e.store.GetVaultCount(ctx, wsPrefix)
 	}
 
 	resp := &mbp.StatResponse{

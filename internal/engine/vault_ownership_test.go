@@ -79,6 +79,10 @@ func TestRenamedVaultRefusesWritesThroughOriginalName(t *testing.T) {
 	require.ErrorIs(t, err, ErrVaultNameCollision)
 	id, err := storage.ParseULID(first.ID)
 	require.NoError(t, err)
+	_, err = eng.AdjustConfidence(ctx, original, id, -0.1, storage.ULID{}, false, "review", "operator")
+	assert.ErrorIs(t, err, ErrVaultNameCollision)
+	_, err = eng.ListEngrams(ctx, ListEngramsParams{Vault: original})
+	assert.ErrorIs(t, err, ErrVaultNameCollision)
 	_, err = eng.Forget(ctx, &mbp.ForgetRequest{Vault: original, ID: first.ID})
 	assert.ErrorIs(t, err, ErrVaultNameCollision)
 	_, err = eng.GetEngram(ctx, original, id)
@@ -255,4 +259,34 @@ func TestWorkflowReclamationDoesNotBlockUnrelatedVaults(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("another vault waited on the blocked processor")
 	}
+}
+
+type exportWriterFunc func([]byte) (int, error)
+
+func (write exportWriterFunc) Write(p []byte) (int, error) {
+	return write(p)
+}
+
+func TestExportProtectsWorkflowUntilLastWrite(t *testing.T) {
+	eng, _, _, cleanup := testEnvWithAuth(t)
+	defer cleanup()
+	ctx := t.Context()
+	const name = "wf-export"
+	start := time.Date(2099, 4, 2, 10, 0, 0, 0, time.UTC)
+	expiry := start.Add(time.Hour)
+	_, _, err := eng.CreateWorkflowVault(ctx, name, "export", start, expiry)
+	require.NoError(t, err)
+
+	var writes int
+	_, err = eng.ExportVault(ctx, name, "", 0, false, exportWriterFunc(func(data []byte) (int, error) {
+		writes++
+		eng.pruneVaults(ctx, []string{name}, expiry.Add(time.Second))
+		require.True(t, eng.VaultNameExists(name))
+		require.ErrorIs(t, eng.DeleteVault(ctx, name), auth.ErrVaultBusy)
+		return len(data), nil
+	}))
+	require.NoError(t, err)
+	require.Positive(t, writes)
+	eng.pruneVaults(ctx, []string{name}, expiry.Add(time.Second))
+	require.False(t, eng.VaultNameExists(name))
 }

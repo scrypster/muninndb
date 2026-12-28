@@ -32,24 +32,15 @@ func (e *Engine) ReindexFTSVault(ctx context.Context, vaultName string) (int64, 
 	opCtx, stop := e.vaultOpContext(ctx)
 	defer stop()
 
+	ws, release, err := e.beginRegisteredVault(vaultName)
+	if err != nil {
+		return 0, fmt.Errorf("reindex-fts: %w", err)
+	}
+	defer release()
+
 	mu := e.getVaultMutex(vaultName)
 	mu.Lock()
 	defer mu.Unlock()
-
-	found, err := e.ensureVaultRegistered(vaultName)
-	if err != nil {
-		return 0, fmt.Errorf("reindex-fts: vault lookup: %w", err)
-	}
-	if !found {
-		return 0, fmt.Errorf("vault %q: %w", vaultName, ErrVaultNotFound)
-	}
-
-	// Use ResolveVaultPrefix so a vault renamed via RenameVault
-	// (ws != siphash(currentName)) is reindexed at its actual stored workspace.
-	// With raw VaultPrefix(name) here, reindex on a renamed vault would scan an
-	// empty prefix and report success while reindexing nothing (issue #480,
-	// sibling of #454).
-	ws := e.store.ResolveVaultPrefix(vaultName)
 
 	// Prevent the FTS worker from submitting new jobs during the re-index window.
 	if e.ftsWorker != nil {

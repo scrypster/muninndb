@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/storage"
 )
@@ -31,31 +32,20 @@ func (e *Engine) StartReembedVault(ctx context.Context, vaultName, modelName str
 	}
 	defer e.endVaultOp()
 
-	mu := e.getVaultMutex(vaultName)
-	if !mu.TryLock() {
-		return nil, fmt.Errorf("vault %q: another operation is in progress", vaultName)
-	}
-	defer mu.Unlock()
-
-	// Verify vault exists.
-	names, err := e.store.ListVaultNames()
+	ws, release, err := e.vaults.Begin(vaultName)
 	if err != nil {
-		return nil, fmt.Errorf("reembed: list vault names: %w", err)
+		return nil, err
 	}
-	found := false
-	for _, n := range names {
-		if n == vaultName {
-			found = true
-			break
-		}
-	}
-	if !found {
+	defer release()
+
+	if !e.store.VaultNameExists(vaultName) {
 		return nil, fmt.Errorf("vault %q: %w", vaultName, ErrVaultNotFound)
 	}
-
-	// Use ResolveVaultPrefix so reembed targets the actual workspace of vaults
-	// that have been renamed (ws ≠ siphash(currentName)).
-	ws := e.store.ResolveVaultPrefix(vaultName)
+	mu := e.getVaultMutex(vaultName)
+	if !mu.TryLock() {
+		return nil, fmt.Errorf("vault %q: %w", vaultName, auth.ErrVaultBusy)
+	}
+	defer mu.Unlock()
 
 	// Count engrams to set progress totals.
 	engramCount := e.store.GetVaultCount(ctx, ws)

@@ -42,14 +42,18 @@ func (e *Engine) ExportGraph(ctx context.Context, vault string, includeEngrams b
 	opCtx, stop := e.vaultOpContext(ctx)
 	defer stop()
 
-	ws := e.store.ResolveVaultPrefix(vault)
+	ws, release, err := e.vaults.Begin(vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	// Deduplicate edges by (From, To, RelType): keep highest weight per triple.
 	type edgeKey struct{ From, To, RelType string }
 	edgeBest := make(map[edgeKey]GraphEdge)
 	nodeSet := make(map[string]struct{})
 
-	err := e.store.ScanRelationships(opCtx, ws, func(rec storage.RelationshipRecord) error {
+	err = e.store.ScanRelationships(opCtx, ws, func(rec storage.RelationshipRecord) error {
 		k := edgeKey{From: rec.FromEntity, To: rec.ToEntity, RelType: rec.RelType}
 		existing, seen := edgeBest[k]
 		if !seen || rec.Weight > existing.Weight {

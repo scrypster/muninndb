@@ -478,7 +478,11 @@ func (e *Engine) ResolveContradiction(ctx context.Context, vault, idA, idB strin
 	if err != nil {
 		return fmt.Errorf("parse id_b: %w", err)
 	}
-	ws := e.store.ResolveVaultPrefix(vault)
+	ws, release, err := e.vaults.Begin(vault)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := e.store.ResolveContradiction(ctx, ws, a, b); err != nil {
 		return err
 	}

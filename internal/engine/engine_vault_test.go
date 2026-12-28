@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -841,70 +843,38 @@ func TestDeleteVault_VaultMuEntryRemoved(t *testing.T) {
 	}
 }
 
-// TestEnsureVaultRegistered_AuthStoreOnly verifies that ensureVaultRegistered
-// returns true for a vault that exists only in the auth store (created via
-// `muninn vault create` before any engrams are written), and that the vault is
-// automatically written into the Pebble 0x0E name index so subsequent admin
-// operations can find it without a full lookup cycle.
-func TestEnsureVaultRegistered_AuthStoreOnly(t *testing.T) {
+func TestExportRegistersConfigOnlyVault(t *testing.T) {
 	eng, as, _, cleanup := testEnvWithAuth(t)
 	defer cleanup()
-	ctx := context.Background()
-	_ = ctx
-
-	const vaultName = "auth-only-vault"
-	if err := as.SetVaultConfig(auth.VaultConfig{Name: vaultName, Public: false}); err != nil {
-		t.Fatalf("SetVaultConfig: %v", err)
-	}
-
-	// Vault is NOT in the Pebble index yet — ListVaultNames should miss it.
-	names, err := eng.store.ListVaultNames()
-	if err != nil {
+	const name = "auth-only-vault"
+	if err := as.SetVaultConfig(auth.VaultConfig{Name: name}); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range names {
-		if n == vaultName {
-			t.Fatal("vault should not be in Pebble index before ensureVaultRegistered")
-		}
+	ctx := t.Context()
+	names, err := eng.ListVaults(ctx)
+	if err != nil || slices.Contains(names, name) {
+		t.Fatalf("vaults before export = %v, err = %v", names, err)
 	}
-
-	// ensureVaultRegistered must return true and repair the index.
-	found, err := eng.ensureVaultRegistered(vaultName)
-	if err != nil {
-		t.Fatalf("ensureVaultRegistered: %v", err)
-	}
-	if !found {
-		t.Fatal("expected found=true for vault in auth store")
-	}
-
-	// The vault must now appear in ListVaultNames.
-	names, err = eng.store.ListVaultNames()
-	if err != nil {
+	if _, err := eng.ExportVault(ctx, name, "", 0, false, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	found = false
-	for _, n := range names {
-		if n == vaultName {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("expected vault to be registered in Pebble index after ensureVaultRegistered")
+	names, err = eng.ListVaults(ctx)
+	if err != nil || !slices.Contains(names, name) {
+		t.Fatalf("vaults after export = %v, err = %v", names, err)
 	}
 }
 
-// TestEnsureVaultRegistered_Missing verifies that ensureVaultRegistered returns
-// false for a vault that exists in neither the Pebble index nor the auth store.
-func TestEnsureVaultRegistered_Missing(t *testing.T) {
+func TestMissingVaultIsAvailableAfterFailedReindex(t *testing.T) {
 	eng, _, _, cleanup := testEnvWithAuth(t)
 	defer cleanup()
-
-	found, err := eng.ensureVaultRegistered("does-not-exist")
-	if err != nil {
-		t.Fatalf("ensureVaultRegistered: %v", err)
+	const name = "wf-unregistered"
+	ctx := t.Context()
+	if _, err := eng.ReindexFTSVault(ctx, name); !errors.Is(err, ErrVaultNotFound) {
+		t.Fatalf("ReindexFTSVault: got %v, want ErrVaultNotFound", err)
 	}
-	if found {
-		t.Error("expected found=false for unknown vault")
+	start := time.Date(2099, 4, 2, 10, 0, 0, 0, time.UTC)
+	if _, _, err := eng.CreateWorkflowVault(ctx, name, "first", start, start.Add(time.Hour)); err != nil {
+		t.Fatal(err)
 	}
 }
 

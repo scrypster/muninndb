@@ -40,7 +40,11 @@ func (e *Engine) ListEngrams(ctx context.Context, params ListEngramsParams) (*Li
 		params.Limit = 20
 	}
 	params.Offset = max(0, params.Offset)
-	ws := e.store.ResolveVaultPrefix(params.Vault)
+	ws, release, err := e.vaults.Begin(params.Vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	scan, err := e.store.NewEngramScan(ctx, ws)
 	if err != nil {
 		return nil, err
