@@ -224,10 +224,7 @@ func TestReindexEngram_ScoreSurvivesRepeatedRetags(t *testing.T) {
 // be driven BELOW its true value, and uint32 underflow there is not a rounding
 // error — it is a sign flip in the score.
 //
-// Reaching the clamp needs a spurious decrement, which is reachable: the
-// write-path initial index is always an ftsWorker.Submit, and Submit returns
-// false when the queue is full (internal/index/fts/worker.go:145) or after Stop
-// (:133). An engram whose initial index job was dropped has postings for nothing,
+// An engram whose initial index job was dropped has postings for nothing,
 // so its tag tokens were never counted — yet a later retag hands ReindexEngram a
 // prev containing them, and the −1 lands on a df another engram legitimately
 // owns.

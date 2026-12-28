@@ -222,8 +222,9 @@ func (e *Engine) beginVaultClear(ctx context.Context, vaultName string, ws [8]by
 		return abort(err)
 	}
 	if scope == clearAllData && e.ftsWorker != nil {
-		e.ftsWorker.SetClearing(ws, true)
-		releases = append(releases, func() { e.ftsWorker.SetClearing(ws, false) })
+		if err := e.ftsWorker.FlushVault(ctx, ws); err != nil {
+			return abort(fmt.Errorf("clear vault %q: wait for keyword index: %w", vaultName, err))
+		}
 	}
 	if e.hnswRegistry != nil {
 		e.hnswRegistry.BeginClear(ws)

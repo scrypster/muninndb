@@ -48,10 +48,10 @@ func (e *Engine) ReindexFTSVault(ctx context.Context, vaultName string) (int64, 
 		return 0, fmt.Errorf("reindex-fts: %w", err)
 	}
 
-	// Prevent the FTS worker from submitting new jobs during the re-index window.
 	if e.ftsWorker != nil {
-		e.ftsWorker.SetClearing(ws, true)
-		defer e.ftsWorker.SetClearing(ws, false)
+		if err := e.ftsWorker.FlushVault(opCtx, ws); err != nil {
+			return 0, fmt.Errorf("reindex-fts: wait for keyword index: %w", err)
+		}
 	}
 
 	// Step 1: Delete existing FTS keys for this vault via range tombstones.

@@ -73,7 +73,8 @@ type PostingValue struct {
 // their half of that: a document's postings, document frequencies and corpus
 // statistics commit in one batch.
 type Index struct {
-	db *pebble.DB
+	db     *pebble.DB
+	writes indexWrites
 	// mu serializes the read-modify-write of the document-frequency and corpus
 	// stats keys across writers. Searches do not take it
 	// (TestSearch_CompletesWhileAWriterHoldsTheIndexLock).
@@ -99,12 +100,6 @@ type Index struct {
 // rate-limited.
 const statsBehindWarnInterval = 10 * time.Minute
 
-// unindexedEditGrace is how long after an in-place edit of a not-yet-indexed
-// memory a document count that is behind is taken as expected. The memory's
-// index job is queued and normally runs within the worker's 100 ms tick; a
-// minute leaves room for a backlog. It is a patience for a log line, not a
-// scoring constant: past it the same observation is reported, and the report
-// says to act only if it keeps appearing.
 const unindexedEditGrace = time.Minute
 
 func New(db *pebble.DB) *Index {
@@ -296,6 +291,7 @@ func (idx *Index) IndexEngram(ws [8]byte, id [16]byte, concept, createdBy, conte
 	// Acquire lock BEFORE reading current DF values to prevent lost-update races
 	// under concurrent IndexEngram calls.
 	idx.mu.Lock()
+	defer idx.mu.Unlock()
 
 	// Build a single batch containing both posting lists AND DF updates so that
 	// the two writes are committed atomically. A crash after the old two-phase
@@ -327,7 +323,6 @@ func (idx *Index) IndexEngram(ws [8]byte, id [16]byte, concept, createdBy, conte
 		// not be read would durably reset the word's frequency.
 		currentDF, _, err := readDF(idx.db, ws, term)
 		if err != nil {
-			idx.mu.Unlock()
 			return err
 		}
 		var dfBuf [8]byte
@@ -341,16 +336,13 @@ func (idx *Index) IndexEngram(ws [8]byte, id [16]byte, concept, createdBy, conte
 	// document the corpus size did not.
 	st, err := idx.statsWithDocument(ws, int(docLen))
 	if err != nil {
-		idx.mu.Unlock()
 		return err
 	}
 	batch.Set(keys.FTSStatsKey(ws), encodeStats(st), nil)
 
 	// Commit single atomic batch: postings, DF updates and corpus statistics
 	// land together.
-	err = batch.Commit(pebble.Sync)
-	idx.mu.Unlock()
-	return err
+	return batch.Commit(pebble.Sync)
 }
 
 // DeleteEngram removes FTS posting-list and trigram entries for an engram.
@@ -358,6 +350,7 @@ func (idx *Index) IndexEngram(ws [8]byte, id [16]byte, concept, createdBy, conte
 // Does NOT update global stats (stats are approximate; no need to recount on soft delete).
 func (idx *Index) DeleteEngram(ws [8]byte, id [16]byte, concept, createdBy, content string, tags []string) error {
 	// Collect all unique terms that were indexed for this engram.
+	idx.writes.waitForDocument(ws, id)
 	termSet := docTermSet(concept, createdBy, content, tags)
 
 	if len(termSet) == 0 {
@@ -365,7 +358,9 @@ func (idx *Index) DeleteEngram(ws [8]byte, id [16]byte, concept, createdBy, cont
 	}
 
 	idx.mu.Lock()
+	defer idx.mu.Unlock()
 	batch := idx.db.NewBatch()
+	defer batch.Close()
 
 	for term := range termSet {
 		// Delete posting-list keys for this engram across all fields.
@@ -382,9 +377,7 @@ func (idx *Index) DeleteEngram(ws [8]byte, id [16]byte, concept, createdBy, cont
 		}
 	}
 
-	err := batch.Commit(pebble.Sync)
-	idx.mu.Unlock()
-	return err
+	return batch.Commit(pebble.Sync)
 }
 
 // ReindexEngram atomically replaces every FTS entry for ONE engram: it drops the
@@ -451,6 +444,7 @@ func (idx *Index) DeleteEngram(ws [8]byte, id [16]byte, concept, createdBy, cont
 // to avoid; a correct AvgDocLen maintenance would need a delta-aware stats update
 // (deferred, #720).
 func (idx *Index) ReindexEngram(ws [8]byte, id [16]byte, prev, next Document) error {
+	idx.writes.waitForDocument(ws, id)
 	oldTerms := docTermSet(prev.Concept, prev.CreatedBy, prev.Content, prev.Tags)
 	newCounts, docLen := docTermCounts(next.Concept, next.CreatedBy, next.Content, next.Tags)
 
@@ -461,6 +455,7 @@ func (idx *Index) ReindexEngram(ws [8]byte, id [16]byte, prev, next Document) er
 	// Lock BEFORE the DF reads in adjustDF, as IndexEngram does: the read-modify-
 	// write on the term-stats key is a lost-update race otherwise.
 	idx.mu.Lock()
+	defer idx.mu.Unlock()
 	batch := idx.db.NewBatch()
 	defer batch.Close()
 
@@ -470,7 +465,6 @@ func (idx *Index) ReindexEngram(ws [8]byte, id [16]byte, prev, next Document) er
 	// index runs (see reportStatsBehind), so the edit is noted for the report.
 	indexed, err := idx.HasPostings(ws, id, prev)
 	if err != nil {
-		idx.mu.Unlock()
 		return fmt.Errorf("fts: read postings: %w", err)
 	}
 
@@ -503,7 +497,6 @@ func (idx *Index) ReindexEngram(ws [8]byte, id [16]byte, prev, next Document) er
 	for term := range newCounts {
 		if _, retained := oldTerms[term]; !retained {
 			if err := idx.adjustDF(batch, ws, term, 1); err != nil {
-				idx.mu.Unlock()
 				return err
 			}
 		}
@@ -511,14 +504,12 @@ func (idx *Index) ReindexEngram(ws [8]byte, id [16]byte, prev, next Document) er
 	for term := range oldTerms {
 		if _, retained := newCounts[term]; !retained {
 			if err := idx.adjustDF(batch, ws, term, -1); err != nil {
-				idx.mu.Unlock()
 				return err
 			}
 		}
 	}
 
 	err = batch.Commit(pebble.Sync)
-	idx.mu.Unlock()
 	if err == nil && !indexed {
 		idx.noteUnindexedEdit(ws)
 	}
@@ -578,11 +569,8 @@ func readDF(r pebble.Reader, ws [8]byte, term string) (df uint32, found bool, er
 //     so a genuine match is under-credited, never over-credited.
 //
 //   - BELOW its true value. ReindexEngram is the FIRST decrementing DF path in the
-//     codebase, so it is also the first way this can happen at all. Every
-//     write-path initial index is an ftsWorker.Submit
-//     (internal/engine/engine.go:1521 Write, :2063 the batch path, :3815 Evolve),
-//     and Submit returns false when the queue is full (worker.go:145) or after
-//     Stop (worker.go:133). An engram whose initial index job was DROPPED has no
+//     codebase, so it is also the first way this can happen at all.
+//     An engram whose initial index job was DROPPED has no
 //     postings, so its tag tokens were never counted — yet a later retag hands
 //     ReindexEngram a prev containing them, and the −1 lands on a df another
 //     engram legitimately owns. Measured:

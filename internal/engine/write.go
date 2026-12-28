@@ -213,9 +213,6 @@ func (e *Engine) finishWrite(ctx context.Context, p *preparedWrite) {
 		slog.Warn("engine: failed to persist vault name", "vault", p.vault, "err", err)
 	}
 	eng := p.eng
-	if e.ftsWorker != nil && !e.ftsWorker.Submit(keywordIndexJob(p.ws, eng.ID, eng)) {
-		slog.Warn("engine: FTS index job dropped", "id", eng.ID.String())
-	}
 	e.submitContradictions(p.ws, eng)
 	e.engramCount.Add(1)
 	if e.coherence != nil {

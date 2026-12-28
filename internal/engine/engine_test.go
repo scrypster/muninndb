@@ -298,7 +298,6 @@ func TestActivateReturnsResults(t *testing.T) {
 		}
 	}
 
-	// Allow async FTS worker to index the written engrams (worker flushes every 100ms).
 	awaitFTS(t, eng)
 
 	// Activate with a query that should match the Go engram

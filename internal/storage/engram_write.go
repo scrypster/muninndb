@@ -12,7 +12,7 @@ import (
 	"github.com/scrypster/muninndb/internal/wal"
 )
 
-func setEngramDefaults(eng *Engram) {
+func (eng *Engram) EnsureID() {
 	if eng.ID == (ULID{}) {
 		if !eng.CreatedAt.IsZero() {
 			eng.ID = NewULIDWithTime(eng.CreatedAt)
@@ -20,6 +20,10 @@ func setEngramDefaults(eng *Engram) {
 			eng.ID = NewULID()
 		}
 	}
+}
+
+func setEngramDefaults(eng *Engram) {
+	eng.EnsureID()
 	if eng.State == 0 {
 		eng.State = StateActive
 	}

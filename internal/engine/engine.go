@@ -1554,7 +1554,6 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		return nil, err
 	}
 	eng, vaultName := p.eng, p.vault
-	var id storage.ULID
 	if declaresSupersedes && !skipContentDedup(ctx) {
 		edges := eng.Associations
 		ordinary, declared, splitErr := splitInlineSupersedes(edges)
@@ -1564,13 +1563,16 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		eng.Associations = ordinary
 		err = e.commitNewEngramSuperseding(ctx, wsPrefix, eng, declared)
 		eng.Associations = edges
-		id = eng.ID
 	} else {
-		id, err = e.store.WriteEngram(ctx, wsPrefix, eng)
+		err = e.commitAndIndex(wsPrefix, func() error {
+			_, err := e.store.WriteEngram(ctx, wsPrefix, eng)
+			return err
+		}, eng)
 	}
 	if err != nil {
 		return nil, engramWriteError(err)
 	}
+	id := eng.ID
 	// Write-time twin check (COG-36): record what the embed hook cannot know
 	// (vault name, writer). No-op when the check is off.
 	e.noteTwinWrite(ctx, wsPrefix, vaultName, id, 0)
@@ -2018,7 +2020,7 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 		prepared = append(prepared, batchWrite{index: i, hash: contentHash, preparedWrite: p})
 	}
 
-	ids, commitErrors := e.store.WriteEngramBatch(ctx, items)
+	ids, commitErrors := e.commitWriteBatch(ctx, items)
 	twinBatch := e.nextTwinBatchID()
 	for j := range prepared {
 		p := &prepared[j]
@@ -4255,7 +4257,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 	if upsertKeyHash != nil {
 		batch.RepointUpsertKey(wsPrefix, *upsertKeyHash, newULID)
 	}
-	if err := batch.Commit(); err != nil {
+	if err := e.commitAndIndex(wsPrefix, batch.Commit, newEng); err != nil {
 		return nil, fmt.Errorf("evolve: batch commit: %w", clientEmbeddingError(err))
 	}
 
@@ -4413,11 +4415,6 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 	// two write paths from drifting again.
 	if fn, ok := e.onWrite.Load().(func()); ok && fn != nil {
 		fn()
-	}
-
-	// Submit new engram to async FTS worker.
-	if e.ftsWorker != nil {
-		e.ftsWorker.Submit(keywordIndexJob(wsPrefix, newULID, newEng))
 	}
 
 	return newEng, nil

@@ -181,7 +181,9 @@ func (e *Engine) reindexVault(ctx context.Context, ws [8]byte, job *vaultjob.Job
 	ctx, snapshot := e.store.NewSnapshotContext(ctx)
 	defer snapshot.Close()
 	if e.ftsWorker != nil {
-		if err := e.ftsWorker.Flush(10 * time.Second); err != nil {
+		wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := e.ftsWorker.FlushVault(wait, ws); err != nil {
 			return err
 		}
 	}

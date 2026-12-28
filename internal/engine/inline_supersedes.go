@@ -263,5 +263,5 @@ func (e *Engine) commitNewEngramSuperseding(ctx context.Context, ws [8]byte, eng
 			return inlineSupersedesRefused(edge.TargetID, err)
 		}
 	}
-	return batch.Commit()
+	return e.commitAndIndex(ws, batch.Commit, eng)
 }
