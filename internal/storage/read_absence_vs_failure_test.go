@@ -72,6 +72,23 @@ type absenceVsFailureCase struct {
 // requires every pointGet-routed reader to appear here.
 var absenceVsFailureCases = []absenceVsFailureCase{
 	{
+		method:         "SetDigestFlag",
+		routesPointGet: true,
+		faultPrefix:    prefix.DigestFlags,
+		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {
+			if err := s.SetDigestFlag(t.Context(), src, digestClassifiedFlag); err != nil {
+				t.Fatal(err)
+			}
+			return keys.DigestFlagsKey(src)
+		},
+		absent: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			return s.SetDigestFlag(context.Background(), dst, digestSummarizedFlag)
+		},
+		call: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			return s.SetDigestFlag(context.Background(), src, digestSummarizedFlag)
+		},
+	},
+	{
 		method:         "queueEmbedReset",
 		routesPointGet: true,
 		faultPrefix:    prefix.DigestFlags,

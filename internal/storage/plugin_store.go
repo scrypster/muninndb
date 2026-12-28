@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -125,17 +126,27 @@ func (ps *PebbleStore) SetDigestFlag(ctx context.Context, id ULID, flag uint16) 
 	unlock := ps.LockEngram(id)
 	defer unlock()
 
-	raw, err := ps.getDigestFlagsRaw([16]byte(id))
+	key := keys.DigestFlagsKey(id)
+	previous, err := ps.pointGet(key)
 	if err != nil {
-		if !errors.Is(err, pebble.ErrNotFound) {
-			return fmt.Errorf("SetDigestFlag: read current flags: %w", err)
-		}
-		raw = 0
+		return fmt.Errorf("SetDigestFlag: read current flags: %w", err)
 	}
-	raw |= flag
+	next := encodeDigestFlags(decodeDigestFlags(previous) | flag)
+	if bytes.Equal(previous, next) {
+		return nil
+	}
 	testRMWPoint("SetDigestFlag", [8]byte{}, id)
-	key := keys.DigestFlagsKey([16]byte(id))
-	return ps.db.Set(key, encodeDigestFlags(raw), pebble.NoSync)
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	if err := batch.Set(key, next, nil); err != nil {
+		return err
+	}
+	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
+		return fmt.Errorf("SetDigestFlag: commit: %w", err)
+	}
+	testCommittedPoint("SetDigestFlag", [8]byte{}, id)
+	ps.replicateBatch(batch)
+	return nil
 }
 
 // GetDigestFlags returns the current digest flags for an engram.
