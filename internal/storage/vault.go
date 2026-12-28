@@ -142,30 +142,21 @@ func (ps *PebbleStore) commitVaultBatch(batch *pebble.Batch) error {
 	return nil
 }
 
-func (ps *PebbleStore) InitializeVaults(knownNames func() ([]string, error)) (int64, error) {
-	counts, err := ps.scanVaultCounts()
-	if err != nil {
-		return 0, err
-	}
-	var total int64
-	for _, count := range counts {
-		total += count
-	}
+func (ps *PebbleStore) InitializeVaults(knownNames func() ([]string, error)) error {
 	if ps.readOnly {
-		return total, nil
+		return nil
 	}
-
 	var names map[[8]byte]string
-	for ws := range counts {
+	return ps.walkPopulatedVaults(func(ws [8]byte) error {
 		name, err := ps.vaultOwner(ws)
 		if err != nil {
-			return total, err
+			return err
 		}
 		if name == "" {
 			if names == nil {
 				known, err := knownNames()
 				if err != nil {
-					return total, err
+					return err
 				}
 				names = make(map[[8]byte]string, len(known)+1)
 				names[keys.VaultPrefix("default")] = "default"
@@ -177,15 +168,12 @@ func (ps *PebbleStore) InitializeVaults(knownNames func() ([]string, error)) (in
 			if name == "" {
 				name = fmt.Sprintf("vault-%x", ws)
 				if _, exists := names[keys.VaultPrefix(name)]; exists {
-					return total, ErrVaultNameCollision
+					return ErrVaultNameCollision
 				}
 			}
 		}
-		if err := ps.WriteVaultName(ws, name); err != nil {
-			return total, err
-		}
-	}
-	return total, nil
+		return ps.WriteVaultName(ws, name)
+	})
 }
 
 // VaultNameExists returns true if a vault with the given name is registered

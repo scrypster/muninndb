@@ -214,7 +214,6 @@ func (e *Engine) finishWrite(ctx context.Context, p *preparedWrite) {
 	}
 	eng := p.eng
 	e.submitContradictions(p.ws, eng)
-	e.engramCount.Add(1)
 	if e.coherence != nil {
 		e.coherence.GetOrCreate(p.vault).RecordWrite(eng.Confidence)
 	}

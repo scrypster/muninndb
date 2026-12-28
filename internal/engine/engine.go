@@ -69,7 +69,6 @@ type Engine struct {
 	ftsWorker    *fts.Worker // async FTS indexing — decoupled from write hot path
 	activation   *activation.ActivationEngine
 	triggers     *trigger.TriggerSystem
-	engramCount  atomic.Int64
 	// ──────────────────────────────────────────────────────────────────
 	// Cognitive Worker Subsystem
 	// ──────────────────────────────────────────────────────────────────
@@ -635,11 +634,9 @@ func NewEngine(cfg EngineConfig) *Engine {
 	if cfg.FTSIndex != nil {
 		e.ftsWorker = fts.NewWorker(cfg.FTSIndex)
 	}
-	count, err := store.InitializeVaults(cfg.AuthStore.KnownVaultNames)
-	if err != nil {
+	if err := store.InitializeVaults(cfg.AuthStore.KnownVaultNames); err != nil {
 		slog.Error("engine: initialize vaults", "err", err)
 	}
-	e.engramCount.Store(count)
 
 	// T1: Wire cognitive callbacks to trigger system.
 	// Initialization order note: HebbianWorker's background goroutine is already running
@@ -3424,17 +3421,6 @@ func (e *Engine) Forget(ctx context.Context, req *mbp.ForgetRequest) (*mbp.Forge
 		// survived, and autoassoc's tag search kept handing its ID to
 		// WriteAssociation on every later write sharing a tag. See STO-12.
 		e.cleanSearchIndexesAfterHardDelete(wsPrefix, [16]byte(id), eng)
-		// Decrement the global engram counter. Floor at zero to guard against
-		// counter skew in crash-recovery scenarios (mirrors ClearVault's guard).
-		for {
-			cur := e.engramCount.Load()
-			if cur <= 0 {
-				break
-			}
-			if e.engramCount.CompareAndSwap(cur, cur-1) {
-				break
-			}
-		}
 	} else if err := e.softForget(ctx, wsPrefix, id); err != nil {
 		return nil, err
 	}
@@ -3501,7 +3487,11 @@ func (e *Engine) cleanSearchIndexesAfterHardDelete(wsPrefix [8]byte, id [16]byte
 // transport it is and whether or not it remembered to filter (SEC-24).
 func (e *Engine) Stat(ctx context.Context, req *mbp.StatRequest) (*mbp.StatResponse, error) {
 	if req.ServerWide && req.Vault == "" {
-		return e.statServer(e.engramCount.Load()), nil
+		count, err := e.store.TotalEngramCount(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("server engram count: %w", err)
+		}
+		return e.statServer(count), nil
 	}
 	vault := req.Vault
 	if vault == "" {
@@ -4978,16 +4968,6 @@ func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Ti
 				// neither FTS nor HNSW, so it leaked dangling edges through
 				// BOTH amplifiers with no operator action at all.
 				e.cleanSearchIndexesAfterHardDelete(ws, [16]byte(id), victim)
-				// Decrement the global engram counter.
-				for {
-					cur := e.engramCount.Load()
-					if cur <= 0 {
-						break
-					}
-					if e.engramCount.CompareAndSwap(cur, cur-1) {
-						break
-					}
-				}
 				pruned++
 			}
 
@@ -5021,16 +5001,6 @@ func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Ti
 			}
 			// STO-12: same leak as the MaxEngrams path above.
 			e.cleanSearchIndexesAfterHardDelete(ws, [16]byte(id), victim)
-			// Decrement the global engram counter.
-			for {
-				cur := e.engramCount.Load()
-				if cur <= 0 {
-					break
-				}
-				if e.engramCount.CompareAndSwap(cur, cur-1) {
-					break
-				}
-			}
 			pruned++
 		}
 	}

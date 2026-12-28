@@ -259,35 +259,59 @@ func TestEngineDeleteVault_VaultNotListed(t *testing.T) {
 	}
 }
 
-func TestEngineDeleteVault_GlobalEngramCountDecreases(t *testing.T) {
-	eng, cleanup := testEnv(t)
+func TestServerCountAcrossRecordLifecycles(t *testing.T) {
+	e, cleanup := testEnv(t)
 	defer cleanup()
-	ctx := context.Background()
-
-	eng.Write(ctx, writeReq("vault-keep", "keep1", "c"))
-	eng.Write(ctx, writeReq("vault-keep", "keep2", "c"))
-	eng.Write(ctx, writeReq("vault-del", "del1", "c"))
-	eng.Write(ctx, writeReq("vault-del", "del2", "c"))
-	eng.Write(ctx, writeReq("vault-del", "del3", "c"))
-	awaitFTS(t, eng)
-
-	beforeCount := eng.engramCount.Load()
-	if err := eng.DeleteVault(ctx, "vault-del"); err != nil {
-		t.Fatalf("DeleteVault: %v", err)
+	ctx := t.Context()
+	check := func(want int64) {
+		t.Helper()
+		stats, err := e.Stat(ctx, &mbp.StatRequest{ServerWide: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stats.EngramCount != want {
+			t.Errorf("server reports %d records, want %d", stats.EngramCount, want)
+		}
 	}
-	afterCount := eng.engramCount.Load()
-
-	// Global engramCount must strictly decrease after deleting a non-empty vault.
-	if afterCount >= beforeCount {
-		t.Errorf("engramCount should decrease after DeleteVault: before=%d after=%d", beforeCount, afterCount)
+	page, err := e.Write(ctx, writeReq("drafts", "page", "outline"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Count must not go negative — the floor guard in ClearVault prevents this
-	// even in crash-recovery scenarios where the persistent count may diverge.
-	// We do not assert an exact -3 delta because the in-memory counter is seeded
-	// from a persistent scan at startup and can skew if prior tests left state.
-	if afterCount < 0 {
-		t.Errorf("engramCount went negative after DeleteVault: %d (floor guard failed)", afterCount)
+	tree, err := e.RememberTree(ctx, &RememberTreeRequest{
+		Vault: "notes",
+		Root: TreeNodeInput{
+			Concept:  "guide",
+			Content:  "instructions",
+			Children: []TreeNodeInput{{Concept: "summary", Content: "overview"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	check(3)
+	child, err := e.AddChild(ctx, "notes", tree.RootID, &AddChildInput{Concept: "appendix", Content: "reference"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(4)
+	if _, err := e.Evolve(ctx, "notes", child.ChildID, "additional reading", "revision", nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	check(5)
+	if _, err := e.Forget(ctx, &mbp.ForgetRequest{Vault: "drafts", ID: page.ID}); err != nil {
+		t.Fatal(err)
+	}
+	check(5)
+	for range 2 {
+		if _, err := e.Forget(ctx, &mbp.ForgetRequest{Vault: "drafts", ID: page.ID, Hard: true}); err != nil {
+			t.Fatal(err)
+		}
+		check(4)
+	}
+	if err := e.DeleteVault(ctx, "notes"); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
 }
 
 func TestEngineDeleteVault_RemovesEntityGraph(t *testing.T) {

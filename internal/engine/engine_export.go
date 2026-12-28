@@ -118,9 +118,6 @@ func (e *Engine) runImport(job *vaultjob.Job, wsTarget [8]byte, vaultName string
 
 	// Phase 1: import data from archive.
 	result, err := e.store.ImportVaultData(ctx, wsTarget, vaultName, opts, r)
-	if result != nil {
-		e.engramCount.Add(result.EngramCount)
-	}
 	if err != nil {
 		metrics.ImportJobsTotal.WithLabelValues("failed").Inc()
 		// Clean up the reserved vault name so it does not linger as a ghost entry.

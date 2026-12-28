@@ -152,7 +152,6 @@ func (e *Engine) copyVault(ctx context.Context, job *vaultjob.Job, source, targe
 		}
 	}
 	copied, err := copyData(ctx, source, target, job.CopyCurrent.Store)
-	e.engramCount.Add(copied)
 	if err != nil {
 		return fmt.Errorf("%s phase: %w", job.Operation, err)
 	}

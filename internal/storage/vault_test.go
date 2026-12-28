@@ -17,7 +17,8 @@ func TestInitializeVaults(t *testing.T) {
 		require.NoError(t, err)
 	}
 	for range 2 {
-		total, err := store.InitializeVaults(func() ([]string, error) { return nil, nil })
+		require.NoError(t, store.InitializeVaults(func() ([]string, error) { return nil, nil }))
+		total, err := store.TotalEngramCount(t.Context())
 		require.NoError(t, err)
 		require.Equal(t, int64(3), total)
 		names, err := store.ListVaultNames()

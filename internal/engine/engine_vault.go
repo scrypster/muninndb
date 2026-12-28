@@ -115,7 +115,7 @@ func (e *Engine) lockVaultForJob(name string) (func(), error) {
 
 // ClearVault removes all memories from a vault. The vault name remains registered.
 // It evicts all in-memory state (HNSW, novelty fingerprints, coherence
-// counters, activity tracking) and adjusts the global engramCount.
+// counters, activity tracking).
 func (e *Engine) ClearVault(ctx context.Context, vaultName string) error {
 	if err := e.refuseWrite(ctx); err != nil {
 		return err
@@ -157,27 +157,13 @@ func (e *Engine) clearVault(ctx context.Context, vaultName string, remove bool) 
 	}
 	defer finish()
 
-	var vaultCount int64
 	if remove {
-		vaultCount, err = e.store.DeleteVault(ctx, ws, vaultName, e.authStore.QueueVaultRetirement)
+		_, err = e.store.DeleteVault(ctx, ws, vaultName, e.authStore.QueueVaultRetirement)
 	} else {
-		vaultCount, err = e.store.ClearVault(ctx, ws)
+		_, err = e.store.ClearVault(ctx, ws)
 	}
 	if err != nil {
 		return fmt.Errorf("clear vault %q: %w", vaultName, err)
-	}
-
-	e.engramCount.Add(-vaultCount)
-
-	// Floor at zero — guards against counter skew in crash recovery scenarios.
-	for {
-		cur := e.engramCount.Load()
-		if cur >= 0 {
-			break
-		}
-		if e.engramCount.CompareAndSwap(cur, 0) {
-			break
-		}
 	}
 
 	e.evictVault(vaultName, ws)

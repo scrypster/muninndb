@@ -405,3 +405,40 @@ func vaultNameForLog(db *pebble.DB, ws [8]byte) string {
 	defer closer.Close()
 	return string(val)
 }
+
+func (ps *PebbleStore) walkPopulatedVaults(visit func([8]byte) error) error {
+	iter, err := PrefixIterator(ps.db, []byte{prefix.Engram})
+	if err != nil {
+		return err
+	}
+	defer iter.Close()
+	for valid := iter.First(); valid; {
+		key := iter.Key()
+		if len(key) < 25 {
+			valid = iter.Next()
+			continue
+		}
+		ws := [8]byte(key[1:9])
+		if err := visit(ws); err != nil {
+			return err
+		}
+		valid = iter.Next()
+		if valid && len(iter.Key()) >= 9 && [8]byte(iter.Key()[1:9]) == ws {
+			valid = iter.SeekGE(keys.PrefixUpperBound(iter.Key()[:9]))
+		}
+	}
+	return iter.Error()
+}
+
+func (ps *PebbleStore) TotalEngramCount(ctx context.Context) (int64, error) {
+	var total int64
+	err := ps.walkPopulatedVaults(func(ws [8]byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		count, err := ps.vaultCount(ctx, ws)
+		total += count
+		return err
+	})
+	return total, err
+}
