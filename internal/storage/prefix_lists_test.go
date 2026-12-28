@@ -81,6 +81,7 @@ func TestClearVaultDataPrefixes_Scope(t *testing.T) {
 		prefix.TermStats, prefix.Contradiction, prefix.StateIndex, prefix.TagIndex,
 		prefix.CreatorIndex, prefix.RelevanceBucket, prefix.Coherence, prefix.VaultWeights,
 		prefix.AssocWeightIndex, prefix.VaultCount, prefix.Provenance, prefix.BucketMigration,
+		prefix.Embedding, prefix.Episode, prefix.FTSVersion, prefix.Transition, prefix.EmbedModel, prefix.Ordinal,
 		prefix.Entity, prefix.EntityEngramLink, prefix.Relationship, prefix.LastAccess,
 		prefix.CoOccurrence,
 		prefix.ArchiveAssoc, prefix.RelEntityIndex, prefix.DreamState, prefix.ContentHash,

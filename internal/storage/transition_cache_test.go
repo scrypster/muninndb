@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestTransitionCache_IncrAndRead(t *testing.T) {
@@ -63,7 +65,7 @@ func TestTransitionCache_ReadThrough(t *testing.T) {
 	}
 
 	// Create a fresh cache over the same Pebble — simulates process restart.
-	cache := NewTransitionCache(store)
+	cache := NewTransitionCache(store, time.Now)
 	defer cache.Close()
 
 	targets, err := cache.GetTopTransitions(ctx, ws, [16]byte(src), 10)
@@ -97,7 +99,7 @@ func TestTransitionCache_MergeOnLoad(t *testing.T) {
 	}
 
 	// Create a fresh cache and Incr before any read (source not loaded yet).
-	cache := NewTransitionCache(store)
+	cache := NewTransitionCache(store, time.Now)
 	defer cache.Close()
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
@@ -123,7 +125,7 @@ func TestTransitionCache_FlushPersists(t *testing.T) {
 	src := NewULID()
 	dst := NewULID()
 
-	cache := NewTransitionCache(store)
+	cache := NewTransitionCache(store, time.Now)
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
@@ -135,7 +137,7 @@ func TestTransitionCache_FlushPersists(t *testing.T) {
 	cache.Close()
 
 	// Create a brand new cache — should read flushed data from Pebble.
-	cache2 := NewTransitionCache(store)
+	cache2 := NewTransitionCache(store, time.Now)
 	defer cache2.Close()
 
 	targets, err := cache2.GetTopTransitions(ctx, ws, [16]byte(src), 10)
@@ -190,7 +192,7 @@ func TestTransitionCache_CloseFlushes(t *testing.T) {
 	src := NewULID()
 	dst := NewULID()
 
-	cache := NewTransitionCache(store)
+	cache := NewTransitionCache(store, time.Now)
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
 
@@ -262,44 +264,64 @@ func TestTransitionCache_IncrAfterReadUpdates(t *testing.T) {
 
 func TestTransitionCache_EvictCold(t *testing.T) {
 	store := newTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := store.VaultPrefix("evict")
-
-	src := NewULID()
-	dst := NewULID()
-
-	cache := NewTransitionCache(store)
+	src, dst := NewULID(), NewULID()
+	fixed := time.Unix(1700000000, 0)
+	cache := NewTransitionCache(store, func() time.Time { return fixed })
 	defer cache.Close()
+	cache.Incr(ws, src, dst)
+	require.NoError(t, cache.Flush(ctx))
+	require.NoError(t, store.SetTransitionBatch(ctx, []TransitionSet{{WS: ws, Src: src, Dst: dst, Count: 7}}))
+	cache.evictCold(fixed.Add(time.Minute))
+	targets, err := cache.GetTopTransitions(ctx, ws, src, 10)
+	require.NoError(t, err)
+	require.Equal(t, []TransitionTarget{{ID: dst, Count: 7}}, targets)
+}
 
-	cache.Incr(ws, [16]byte(src), [16]byte(dst))
+func TestTransitionFlushBeforeFirstRead(t *testing.T) {
+	store := newTestStore(t)
+	ctx := t.Context()
+	ws := store.VaultPrefix("wood")
+	src, dst := NewULID(), NewULID()
+	require.NoError(t, store.SetTransitionBatch(ctx, []TransitionSet{{WS: ws, Src: src, Dst: dst, Count: 500}}))
+	cache := store.TransitionCache()
+	cache.IncrBy(ws, src, dst, 200)
+	require.NoError(t, cache.Flush(ctx))
+	want := []TransitionTarget{{ID: dst, Count: 700}}
+	saved, err := store.GetTopTransitions(ctx, ws, src, 1)
+	require.NoError(t, err)
+	require.Equal(t, want, saved)
+	live, err := cache.GetTopTransitions(ctx, ws, src, 1)
+	require.NoError(t, err)
+	require.Equal(t, want, live)
+}
 
-	// Force the source to be loaded so eviction can target it.
-	_, _ = cache.GetTopTransitions(ctx, ws, [16]byte(src), 10)
+type incrementDuringFlush struct {
+	*PebbleStore
+	onWrite func()
+}
 
-	// Flush so it's no longer dirty.
-	if err := cache.Flush(ctx); err != nil {
-		t.Fatal(err)
+func (s *incrementDuringFlush) SetTransitionBatch(ctx context.Context, sets []TransitionSet) error {
+	if s.onWrite != nil {
+		s.onWrite()
+		s.onWrite = nil
 	}
+	return s.PebbleStore.SetTransitionBatch(ctx, sets)
+}
 
-	// Backdate the lastRead timestamp to trigger eviction.
-	sk := makeSourceKey(ws, [16]byte(src))
-	if v, ok := cache.loaded.Load(sk); ok {
-		v.(*sourceEntry).lastRead.Store(time.Now().Add(-10 * time.Minute).UnixNano())
-	}
-
-	cache.evictCold()
-
-	// Source should be evicted from loaded map.
-	if _, ok := cache.loaded.Load(sk); ok {
-		t.Error("expected source to be evicted from loaded map")
-	}
-
-	// Reading again should reload from Pebble (data was flushed).
-	targets, err := cache.GetTopTransitions(ctx, ws, [16]byte(src), 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(targets) != 1 || targets[0].Count != 1 {
-		t.Errorf("after evict+reload: expected count 1, got %v", targets)
-	}
+func TestTransitionIncrementsDuringFlushAreSavedNextTime(t *testing.T) {
+	store := &incrementDuringFlush{PebbleStore: newTestStore(t)}
+	ctx := t.Context()
+	ws := store.VaultPrefix("field")
+	src, dst := NewULID(), NewULID()
+	cache := NewTransitionCache(store, time.Now)
+	defer cache.Close()
+	cache.IncrBy(ws, src, dst, 8)
+	store.onWrite = func() { cache.IncrBy(ws, src, dst, 200) }
+	require.NoError(t, cache.Flush(ctx))
+	require.NoError(t, cache.Flush(ctx))
+	saved, err := store.GetTopTransitions(ctx, ws, src, 1)
+	require.NoError(t, err)
+	require.Equal(t, []TransitionTarget{{ID: dst, Count: 208}}, saved)
 }

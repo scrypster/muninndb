@@ -689,10 +689,8 @@ type PASTransitionStore interface {
 	GetTopTransitions(ctx context.Context, ws [8]byte, srcID [16]byte, topK int) ([]storage.TransitionTarget, error)
 }
 
-// logItem is a queued activation log entry for the async drainer.
-// activations is the already-allocated result slice — the drainer extracts
-// ids and scores off the hot path, keeping Run() allocation-free for logging.
 type logItem struct {
+	log         *vaultLog
 	vaultID     uint32
 	activations []ScoredEngram
 }
@@ -791,7 +789,7 @@ func (e *ActivationEngine) drainLog() {
 			ids[i] = a.Engram.ID
 			scores[i] = a.Score
 		}
-		e.assocLog.Record(LogEntry{
+		item.log.record(LogEntry{
 			VaultID:   item.vaultID,
 			At:        time.Now(),
 			EngramIDs: ids,
@@ -820,12 +818,6 @@ func (e *ActivationEngine) WaitLogIdle() {
 }
 
 // ResetLog discards assocLog's recorded activation events for vaultID.
-// Test-only: see ActivationLog.ResetVault for the full rationale (a scripted
-// back-to-back harness modeling separate agent sessions compresses real
-// elapsed time, defeating the recency decay (recencyTau) that normally bounds
-// cross-call priming). Callers MUST call WaitLogIdle first if a just-run
-// Activate() may still have an entry in flight, or the drainer can
-// re-populate the vault's log immediately after this call clears it.
 func (e *ActivationEngine) ResetLog(vaultID uint32) {
 	e.assocLog.ResetVault(vaultID)
 }
@@ -878,6 +870,10 @@ const frameSize = 100
 
 // Run executes the 6-phase ACTIVATE pipeline.
 func (e *ActivationEngine) Run(ctx context.Context, req *ActivateRequest) (*ActivateResult, error) {
+	var history *vaultLog
+	if !req.ReadOnly {
+		history = e.assocLog.getOrCreate(req.VaultID)
+	}
 	start := time.Now()
 
 	if req.MaxResults <= 0 {
@@ -973,7 +969,6 @@ func (e *ActivationEngine) Run(ctx context.Context, req *ActivateRequest) (*Acti
 
 	slog.Info("activation complete", "profile", profileName, "results", len(result.Activations), "elapsed_ms", result.LatencyMs)
 
-	// Submit activation log entry to the async drainer — zero hot-path allocations.
 	// The drainer extracts ids/scores off the critical path.
 	// Non-blocking: drops if channel full (Hebbian recencyTau=3600s, 1ms lag is negligible).
 	if !req.ReadOnly && len(result.Activations) > 0 {
@@ -994,7 +989,7 @@ func (e *ActivationEngine) Run(ctx context.Context, req *ActivateRequest) (*Acti
 		logged := append(make([]ScoredEngram, 0, n), result.Activations[:n]...)
 		e.logWG.Add(1) // Add FIRST — visible to WaitLogIdle() (test-only); undone below on drop
 		select {
-		case e.logCh <- logItem{vaultID: req.VaultID, activations: logged}:
+		case e.logCh <- logItem{log: history, vaultID: req.VaultID, activations: logged}:
 			// Yield to allow the drainer goroutine to process immediately.
 			// Cost: ~1-5ns (no syscall). Ensures test consistency and reduces
 			// drainer queue depth in production under bursty load.

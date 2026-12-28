@@ -2463,10 +2463,17 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 	// fails the census immediately instead of silently ignoring an explicit
 	// req.ReadOnly from a full-mode credential.
 	var prevActivation []storage.ULID
+	var tw *cognitive.TransitionWorker
+	var recorder *storage.TransitionRecorder
 	if resolved.PredictiveActivation && !actReq.ReadOnly {
-		prevEntries := e.activation.AssocLog().RecentForVault(vaultID, 1)
-		if len(prevEntries) > 0 {
-			prevActivation = prevEntries[0].EngramIDs
+		e.cogMu.RLock()
+		tw = e.transitionWorker
+		e.cogMu.RUnlock()
+		if tw != nil {
+			recorder = e.store.TransitionCache().Recorder(wsPrefix)
+			if entries := e.activation.AssocLog().RecentForVault(vaultID, 1); len(entries) > 0 {
+				prevActivation = entries[0].EngramIDs
+			}
 		}
 	}
 
@@ -3021,25 +3028,16 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 	// actReq.ReadOnly is set (see the snapshot above), but the explicit check here
 	// is defense in depth: this write must not depend on an implementation detail
 	// of an earlier phase to stay suppressed under #598's contract.
-	if len(result.Activations) > 0 && len(prevActivation) > 0 && !actReq.ReadOnly {
-		e.cogMu.RLock()
-		tw := e.transitionWorker
-		e.cogMu.RUnlock()
-		if tw != nil {
-			prevEngrams := make([]cognitive.TransitionEngram, len(prevActivation))
-			for i, id := range prevActivation {
-				prevEngrams[i] = cognitive.TransitionEngram{ID: [16]byte(id)}
-			}
-			currEngrams := make([]cognitive.TransitionEngram, len(result.Activations))
-			for i, scored := range result.Activations {
-				currEngrams[i] = cognitive.TransitionEngram{ID: [16]byte(scored.Engram.ID)}
-			}
-			tw.Submit(cognitive.TransitionEvent{
-				WS:       wsPrefix,
-				Previous: prevEngrams,
-				Current:  currEngrams,
-			})
+	if tw != nil && len(result.Activations) > 0 && len(prevActivation) > 0 && !actReq.ReadOnly {
+		current := make([]storage.ULID, len(result.Activations))
+		for i, scored := range result.Activations {
+			current[i] = scored.Engram.ID
 		}
+		e.cogMu.RLock()
+		if e.transitionWorker == tw {
+			tw.Submit(cognitive.TransitionEvent{Recorder: recorder, Previous: prevActivation, Current: current})
+		}
+		e.cogMu.RUnlock()
 	}
 
 	// Note: co-activation is NOT fed to the confidence worker. Co-activation is

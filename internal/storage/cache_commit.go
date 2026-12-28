@@ -63,6 +63,9 @@ func (ps *PebbleStore) InvalidateAllCaches() {
 	if ps.countKeysUntrusted.Load() {
 		ps.dropAllCounters()
 	}
+	ps.transCache.persist.RLock()
+	defer ps.transCache.persist.RUnlock()
+	ps.transCache.invalidate([8]byte{}, false)
 	ps.invalidateAllCaches()
 }
 
@@ -172,6 +175,9 @@ func (ps *PebbleStore) invalidateRange(start, end []byte) {
 	if bytes.Compare(start, []byte{prefix.VaultNameIndex + 1}) < 0 && (len(end) == 0 || bytes.Compare(end, []byte{prefix.VaultMeta}) > 0) {
 		ps.invalidateVaultCaches()
 	}
+	if bytes.Compare(start, []byte{prefix.Transition + 1}) < 0 && (len(end) == 0 || bytes.Compare(end, []byte{prefix.Transition}) > 0) {
+		ps.transCache.invalidate(vaultOfRange(start, end))
+	}
 	lo, hi := []byte{prefix.Engram}, []byte{prefix.AssocRev + 1}
 	if bytes.Compare(start, hi) >= 0 || (len(end) > 0 && bytes.Compare(end, lo) <= 0) {
 		return // entirely outside 0x01..0x04
@@ -206,18 +212,10 @@ func (ps *PebbleStore) invalidateRange(start, end []byte) {
 // wider (several vaults, several prefixes, open-ended) is not scoped.
 func vaultOfRange(start, end []byte) ([8]byte, bool) {
 	var ws [8]byte
-	if len(start) < 9 || start[0] < prefix.Engram || start[0] > prefix.AssocRev || len(end) == 0 {
+	if len(start) < 9 || len(end) == 0 || bytes.Compare(end, keys.PrefixUpperBound(start[:9])) > 0 {
 		return ws, false
 	}
 	copy(ws[:], start[1:9])
-	upper, err := incrementWS(ws)
-	if err != nil {
-		return ws, false
-	}
-	limit := append([]byte{start[0]}, upper[:]...)
-	if bytes.Compare(end, limit) > 0 {
-		return ws, false
-	}
 	return ws, true
 }
 

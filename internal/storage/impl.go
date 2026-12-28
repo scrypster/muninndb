@@ -410,7 +410,7 @@ func NewPebbleStore(db *pebble.DB, cfg PebbleStoreConfig) *PebbleStore {
 	ps.recountedAtOpen = ps.reconcileCountsAtOpen()
 	ps.counterFlush = newCounterCoalescer(db, ps.liveVaultCount)
 	ps.provWork = newProvenanceWorker(prov)
-	ps.transCache = NewTransitionCache(ps)
+	ps.transCache = NewTransitionCache(ps, time.Now)
 	ps.archiveBloom = ps.RebuildArchiveBloom()
 	ps.repLogAppend = cfg.RepLogAppend
 	return ps

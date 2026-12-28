@@ -2,12 +2,9 @@ package storage
 
 import (
 	"context"
-	"github.com/scrypster/muninndb/internal/rankorder"
 	"log/slog"
 	"math"
-	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -16,50 +13,35 @@ const (
 	transitionEvictAge      = 5 * time.Minute
 )
 
-// transitionKey is the compound cache key: ws(8) + src(16) + dst(16) = 40 bytes.
-type transitionKey [40]byte
-
-// sourceKey is the per-source tracking key: ws(8) + src(16) = 24 bytes.
-type sourceKey [24]byte
-
-func makeTransitionKey(ws [8]byte, src, dst [16]byte) transitionKey {
-	var k transitionKey
-	copy(k[0:8], ws[:])
-	copy(k[8:24], src[:])
-	copy(k[24:40], dst[:])
-	return k
+type sourceTransitions struct {
+	targets  map[[16]byte]uint32
+	loaded   bool
+	changes  uint64
+	lastUsed time.Time
 }
 
-func makeSourceKey(ws [8]byte, src [16]byte) sourceKey {
-	var k sourceKey
-	copy(k[0:8], ws[:])
-	copy(k[8:24], src[:])
-	return k
+type TransitionRecorder struct {
+	cache    *TransitionCache
+	sources  map[[16]byte]*sourceTransitions
+	lastUsed time.Time
 }
 
-// sourceEntry tracks load state and last-read time for eviction.
-type sourceEntry struct {
-	lastRead atomic.Int64 // unix nanos
-}
-
-// TransitionCache is a read-through cache for PAS transition counts.
-// The in-memory layer is the single source of truth during runtime.
-// Pebble provides durability via periodic flushes.
 type TransitionCache struct {
-	counts sync.Map // transitionKey → *atomic.Uint32
-	loaded sync.Map // sourceKey → *sourceEntry
-	dirty  sync.Map // sourceKey → struct{}
-
-	store  TransitionStore
-	stopCh chan struct{}
-	doneCh chan struct{}
+	mu      sync.Mutex
+	vaults  map[[8]byte]*TransitionRecorder
+	persist sync.RWMutex
+	store   TransitionStore
+	now     func() time.Time
+	stop    sync.Once
+	stopCh  chan struct{}
+	doneCh  chan struct{}
 }
 
-// NewTransitionCache creates a cache backed by the given store and starts
-// the periodic flush goroutine.
-func NewTransitionCache(store TransitionStore) *TransitionCache {
+func NewTransitionCache(store TransitionStore, now func() time.Time) *TransitionCache {
 	tc := &TransitionCache{
+		vaults: make(map[[8]byte]*TransitionRecorder),
 		store:  store,
+		now:    now,
 		stopCh: make(chan struct{}),
 		doneCh: make(chan struct{}),
 	}
@@ -67,129 +49,100 @@ func NewTransitionCache(store TransitionStore) *TransitionCache {
 	return tc
 }
 
-// Incr atomically increments the transition count for (ws, src, dst) by 1.
-// O(1) — never touches Pebble.
+func (tc *TransitionCache) vaultLocked(ws [8]byte) *TransitionRecorder {
+	vault := tc.vaults[ws]
+	if vault == nil {
+		vault = &TransitionRecorder{cache: tc, sources: make(map[[16]byte]*sourceTransitions)}
+		tc.vaults[ws] = vault
+	}
+	vault.lastUsed = tc.now()
+	return vault
+}
+
+func (tc *TransitionCache) Recorder(ws [8]byte) *TransitionRecorder {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	return tc.vaultLocked(ws)
+}
+
+func (v *TransitionRecorder) sourceLocked(src [16]byte) *sourceTransitions {
+	entry := v.sources[src]
+	if entry == nil {
+		entry = &sourceTransitions{targets: make(map[[16]byte]uint32)}
+		v.sources[src] = entry
+	}
+	entry.lastUsed = v.lastUsed
+	return entry
+}
+
 func (tc *TransitionCache) Incr(ws [8]byte, src, dst [16]byte) {
 	tc.IncrBy(ws, src, dst, 1)
 }
 
-// IncrBy atomically increments the transition count for (ws, src, dst) by n.
-// O(1) — never touches Pebble. If the source hasn't been loaded from Pebble
-// yet, the delta is tracked and merged on the next GetTopTransitions call.
 func (tc *TransitionCache) IncrBy(ws [8]byte, src, dst [16]byte, n uint32) {
-	tk := makeTransitionKey(ws, src, dst)
-	val, _ := tc.counts.LoadOrStore(tk, &atomic.Uint32{})
-	val.(*atomic.Uint32).Add(n)
-
-	sk := makeSourceKey(ws, src)
-	tc.dirty.Store(sk, struct{}{})
+	tc.Recorder(ws).IncrBy(src, dst, n)
 }
 
-// GetTopTransitions returns the top-K transition targets for a source engram.
-// Uses the read-through cache: warm sources are served entirely from memory;
-// cold sources are loaded from Pebble on first access.
-func (tc *TransitionCache) GetTopTransitions(ctx context.Context, ws [8]byte, srcID [16]byte, topK int) ([]TransitionTarget, error) {
+func (v *TransitionRecorder) IncrBy(src, dst [16]byte, n uint32) {
+	v.cache.mu.Lock()
+	defer v.cache.mu.Unlock()
+	v.lastUsed = v.cache.now()
+	entry := v.sourceLocked(src)
+	entry.targets[dst] += n
+	entry.changes++
+}
+
+func (tc *TransitionCache) loadSource(ctx context.Context, ws [8]byte, src [16]byte) (*sourceTransitions, error) {
+	tc.mu.Lock()
+	entry := tc.vaultLocked(ws).sourceLocked(src)
+	loaded := entry.loaded
+	tc.mu.Unlock()
+	if loaded {
+		return entry, nil
+	}
+
+	rows, err := tc.store.GetTopTransitions(ctx, ws, src, math.MaxInt32)
+	if err != nil {
+		return nil, err
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if !entry.loaded {
+		for _, target := range rows {
+			entry.targets[target.ID] += target.Count
+		}
+		entry.loaded = true
+	}
+	return entry, nil
+}
+
+func (tc *TransitionCache) GetTopTransitions(ctx context.Context, ws [8]byte, src [16]byte, topK int) ([]TransitionTarget, error) {
 	if topK <= 0 {
 		return nil, nil
 	}
-
-	sk := makeSourceKey(ws, srcID)
-
-	// Touch last-read timestamp for eviction tracking.
-	if v, ok := tc.loaded.Load(sk); ok {
-		v.(*sourceEntry).lastRead.Store(time.Now().UnixNano())
-	} else {
-		// Cold miss — load from Pebble.
-		if err := tc.loadSource(ctx, ws, srcID); err != nil {
-			return nil, err
-		}
-	}
-
-	return tc.scanSource(ws, srcID, topK), nil
-}
-
-// loadSource reads all transition targets for a source from Pebble and
-// populates the in-memory cache. Any pre-existing in-memory deltas
-// (from Incr calls before the source was loaded) are preserved.
-func (tc *TransitionCache) loadSource(ctx context.Context, ws [8]byte, srcID [16]byte) error {
-	sk := makeSourceKey(ws, srcID)
-	se := &sourceEntry{}
-	se.lastRead.Store(time.Now().UnixNano())
-	if _, alreadyLoaded := tc.loaded.LoadOrStore(sk, se); alreadyLoaded {
-		return nil
-	}
-
-	targets, err := tc.store.GetTopTransitions(ctx, ws, srcID, math.MaxInt32)
+	entry, err := tc.loadSource(ctx, ws, src)
 	if err != nil {
-		tc.loaded.Delete(sk)
-		return err
+		return nil, err
 	}
-
-	for _, t := range targets {
-		tk := makeTransitionKey(ws, srcID, t.ID)
-		newVal := &atomic.Uint32{}
-		newVal.Store(t.Count)
-		existing, loaded := tc.counts.LoadOrStore(tk, newVal)
-		if loaded {
-			existing.(*atomic.Uint32).Add(t.Count)
+	tc.mu.Lock()
+	if vault := tc.vaults[ws]; vault == nil || vault.sources[src] != entry {
+		tc.mu.Unlock()
+		return nil, nil
+	}
+	targets := make([]TransitionTarget, 0, len(entry.targets))
+	for dst, count := range entry.targets {
+		if count != 0 {
+			targets = append(targets, TransitionTarget{ID: dst, Count: count})
 		}
 	}
-	return nil
+	tc.mu.Unlock()
+	return rankTransitions(targets, topK), nil
 }
 
-// scanSource iterates the in-memory counts for a single source and returns
-// the top-K targets sorted by count descending.
-func (tc *TransitionCache) scanSource(ws [8]byte, srcID [16]byte, topK int) []TransitionTarget {
-	var prefix transitionKey
-	copy(prefix[0:8], ws[:])
-	copy(prefix[8:24], srcID[:])
-
-	var targets []TransitionTarget
-	tc.counts.Range(func(key, val any) bool {
-		tk := key.(transitionKey)
-		if tk[0] != prefix[0] || tk[1] != prefix[1] || tk[2] != prefix[2] || tk[3] != prefix[3] ||
-			tk[4] != prefix[4] || tk[5] != prefix[5] || tk[6] != prefix[6] || tk[7] != prefix[7] {
-			return true
-		}
-		for i := 8; i < 24; i++ {
-			if tk[i] != prefix[i] {
-				return true
-			}
-		}
-		count := val.(*atomic.Uint32).Load()
-		if count == 0 {
-			return true
-		}
-		var dstID [16]byte
-		copy(dstID[:], tk[24:40])
-		targets = append(targets, TransitionTarget{ID: dstID, Count: count})
-		return true
-	})
-
-	// Equal counts break newest-first (rankorder): this list is cut at topK
-	// and feeds PAS candidate injection, which precedes recall's final sort.
-	sort.Slice(targets, func(i, j int) bool {
-		if targets[i].Count != targets[j].Count {
-			return targets[i].Count > targets[j].Count
-		}
-		return rankorder.Before(targets[i].ID, targets[j].ID)
-	})
-
-	if len(targets) > topK {
-		targets = targets[:topK]
-	}
-	if len(targets) == 0 {
-		return nil
-	}
-	return targets
-}
-
-// flushLoop runs the periodic flush ticker.
 func (tc *TransitionCache) flushLoop() {
 	defer close(tc.doneCh)
 	ticker := time.NewTicker(transitionFlushInterval)
 	defer ticker.Stop()
-
 	for {
 		select {
 		case <-tc.stopCh:
@@ -201,14 +154,9 @@ func (tc *TransitionCache) flushLoop() {
 	}
 }
 
-// flushAndEvict writes dirty sources to Pebble and evicts cold entries.
 func (tc *TransitionCache) flushAndEvict() {
 	defer func() {
-		if r := recover(); r != nil {
-			// Swallow closed-DB panics from Pebble during engine shutdown.
-			if IsClosedPanic(r) {
-				return
-			}
+		if r := recover(); r != nil && !IsClosedPanic(r) {
 			slog.Error("transition cache: flush panicked", "panic", r)
 		}
 	}()
@@ -218,110 +166,94 @@ func (tc *TransitionCache) flushAndEvict() {
 		slog.Warn("transition cache flush failed, skipping eviction", "error", err)
 		return
 	}
-	tc.evictCold()
+	tc.evictCold(tc.now().Add(-transitionEvictAge))
 }
 
-// Flush writes all dirty in-memory transition counts to Pebble.
-// Uses SetTransitionBatch (overwrite) since the cache holds merged totals.
 func (tc *TransitionCache) Flush(ctx context.Context) error {
-	var dirtySources []sourceKey
-	tc.dirty.Range(func(key, _ any) bool {
-		dirtySources = append(dirtySources, key.(sourceKey))
-		return true
-	})
+	tc.persist.Lock()
+	defer tc.persist.Unlock()
 
-	if len(dirtySources) == 0 {
+	type pendingSource struct {
+		ws      [8]byte
+		src     [16]byte
+		entry   *sourceTransitions
+		changes uint64
+	}
+	var pending []pendingSource
+	tc.mu.Lock()
+	for ws, vault := range tc.vaults {
+		for src, entry := range vault.sources {
+			if entry.changes != 0 {
+				pending = append(pending, pendingSource{ws: ws, src: src})
+			}
+		}
+	}
+	tc.mu.Unlock()
+	if len(pending) == 0 {
 		return nil
 	}
 
-	var sets []TransitionSet
-	for _, sk := range dirtySources {
-		var ws [8]byte
-		var srcID [16]byte
-		copy(ws[:], sk[0:8])
-		copy(srcID[:], sk[8:24])
-
-		tc.counts.Range(func(key, val any) bool {
-			tk := key.(transitionKey)
-			for i := 0; i < 24; i++ {
-				if tk[i] != sk[i] {
-					return true
-				}
-			}
-			count := val.(*atomic.Uint32).Load()
-			if count == 0 {
-				return true
-			}
-			var dst [16]byte
-			copy(dst[:], tk[24:40])
-			sets = append(sets, TransitionSet{
-				WS:    ws,
-				Src:   srcID,
-				Dst:   dst,
-				Count: count,
-			})
-			return true
-		})
-	}
-
-	if len(sets) == 0 {
-		return nil
+	sets := make([]TransitionSet, 0, len(pending))
+	for i, source := range pending {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entry, err := tc.loadSource(ctx, source.ws, source.src)
+		if err != nil {
+			return err
+		}
+		tc.mu.Lock()
+		for dst, count := range entry.targets {
+			sets = append(sets, TransitionSet{WS: source.ws, Src: source.src, Dst: dst, Count: count})
+		}
+		pending[i].entry = entry
+		pending[i].changes = entry.changes
+		tc.mu.Unlock()
 	}
 	if err := tc.store.SetTransitionBatch(ctx, sets); err != nil {
 		return err
 	}
-	for _, sk := range dirtySources {
-		tc.dirty.Delete(sk)
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	for _, source := range pending {
+		entry := source.entry
+		if entry.changes == source.changes {
+			entry.changes = 0
+		}
 	}
 	return nil
 }
 
-// evictCold removes entries for sources that haven't been read recently
-// and have no unflushed dirty data.
-func (tc *TransitionCache) evictCold() {
-	cutoff := time.Now().Add(-transitionEvictAge).UnixNano()
-
-	tc.loaded.Range(func(key, val any) bool {
-		sk := key.(sourceKey)
-		se := val.(*sourceEntry)
-
-		if se.lastRead.Load() > cutoff {
-			return true
-		}
-		if _, isDirty := tc.dirty.Load(sk); isDirty {
-			return true
-		}
-
-		tc.counts.Range(func(ck, _ any) bool {
-			tk := ck.(transitionKey)
-			for i := 0; i < 24; i++ {
-				if tk[i] != sk[i] {
-					return true
-				}
-			}
-			tc.counts.Delete(ck)
-			return true
-		})
-
-		// A concurrent Incr may have dirtied this source while we were
-		// deleting counts. Re-mark as loaded so the dirty data isn't orphaned.
-		if _, becameDirty := tc.dirty.Load(sk); becameDirty {
-			tc.loaded.Store(key, &sourceEntry{})
-			return true
-		}
-		tc.loaded.Delete(key)
-		return true
-	})
+func (tc *TransitionCache) FlushGuard() sync.Locker {
+	return tc.persist.RLocker()
 }
 
-// Close signals the flush goroutine to stop, performs a final flush,
-// and blocks until the goroutine exits.
-func (tc *TransitionCache) Close() {
-	select {
-	case <-tc.stopCh:
-		return
-	default:
-		close(tc.stopCh)
+func (tc *TransitionCache) invalidate(ws [8]byte, scoped bool) {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if scoped {
+		delete(tc.vaults, ws)
+	} else {
+		clear(tc.vaults)
 	}
+}
+
+func (tc *TransitionCache) evictCold(cutoff time.Time) {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	for ws, vault := range tc.vaults {
+		for src, entry := range vault.sources {
+			if entry.changes == 0 && entry.lastUsed.Before(cutoff) {
+				delete(vault.sources, src)
+			}
+		}
+		if len(vault.sources) == 0 && vault.lastUsed.Before(cutoff) {
+			delete(tc.vaults, ws)
+		}
+	}
+}
+
+func (tc *TransitionCache) Close() {
+	tc.stop.Do(func() { close(tc.stopCh) })
 	<-tc.doneCh
 }

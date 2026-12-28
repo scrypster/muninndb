@@ -13,9 +13,8 @@ const vaultLogCap = 1000 // per-vault ring buffer capacity
 // vaultLog is a per-vault ring buffer of activation events.
 type vaultLog struct {
 	mu      sync.RWMutex
-	entries [vaultLogCap]LogEntry
+	entries []LogEntry
 	head    int
-	count   int
 }
 
 // ActivationLog holds independent ring buffers per vault.
@@ -34,36 +33,31 @@ type LogEntry struct {
 }
 
 func (l *ActivationLog) getOrCreate(vaultID uint32) *vaultLog {
+	if existing, ok := l.vaults.Load(vaultID); ok {
+		return existing.(*vaultLog)
+	}
 	v, _ := l.vaults.LoadOrStore(vaultID, &vaultLog{})
 	return v.(*vaultLog)
 }
 
-// ResetVault discards all recorded activation events for vaultID. Test-only:
-// production callers never call this — phase4HebbianBoost's cross-activation
-// priming ("was this candidate's associated target recently activated") is
-// intentional, unbounded spreading activation across a vault's real timeline.
-// A scripted test harness that fires many calls back-to-back to model
-// SEPARATE, independently-dedup'd agent sessions (see prospective_harness_test.go)
-// compresses what would be minutes/hours of real elapsed time into
-// milliseconds, so the recency-weighted decay (recencyTau=3600s) never
-// meaningfully decays between "sessions" — every prior scripted call's results stay
-// maximally "recently activated" for the rest of the run, letting an armed
-// intention's own engram silently accumulate Hebbian boost from unrelated
-// earlier calls and outscore its own corroborator. See ActivationEngine.ResetLog.
 func (l *ActivationLog) ResetVault(vaultID uint32) {
 	l.vaults.Delete(vaultID)
 }
 
 // Record appends a new activation event to the vault-scoped ring buffer.
 func (l *ActivationLog) Record(entry LogEntry) {
-	vl := l.getOrCreate(entry.VaultID)
+	l.getOrCreate(entry.VaultID).record(entry)
+}
+
+func (vl *vaultLog) record(entry LogEntry) {
 	vl.mu.Lock()
-	vl.entries[vl.head] = entry
-	vl.head = (vl.head + 1) % vaultLogCap
-	if vl.count < vaultLogCap {
-		vl.count++
+	defer vl.mu.Unlock()
+	if len(vl.entries) < vaultLogCap {
+		vl.entries = append(vl.entries, entry)
+	} else {
+		vl.entries[vl.head] = entry
 	}
-	vl.mu.Unlock()
+	vl.head = (vl.head + 1) % vaultLogCap
 }
 
 // Recent returns the last n entries across all vaults, newest first.
@@ -74,7 +68,7 @@ func (l *ActivationLog) Recent(n int) []LogEntry {
 		vl := v.(*vaultLog)
 		vl.mu.RLock()
 		pos := (vl.head - 1 + vaultLogCap) % vaultLogCap
-		for i := 0; i < vl.count; i++ {
+		for i := 0; i < len(vl.entries); i++ {
 			all = append(all, vl.entries[pos])
 			pos = (pos - 1 + vaultLogCap) % vaultLogCap
 		}
@@ -102,7 +96,7 @@ func (l *ActivationLog) RecentForVault(vaultID uint32, n int) []LogEntry {
 	defer vl.mu.RUnlock()
 	result := make([]LogEntry, 0, n)
 	pos := (vl.head - 1 + vaultLogCap) % vaultLogCap
-	for i := 0; i < vl.count && len(result) < n; i++ {
+	for i := 0; i < len(vl.entries) && len(result) < n; i++ {
 		result = append(result, vl.entries[pos])
 		pos = (pos - 1 + vaultLogCap) % vaultLogCap
 	}

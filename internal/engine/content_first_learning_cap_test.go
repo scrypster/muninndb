@@ -2,25 +2,11 @@ package engine
 
 import (
 	"context"
-	"sync"
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/cognitive"
 	"github.com/scrypster/muninndb/internal/storage"
 )
-
-// cfTransitionCounter is a TransitionCacheStore that records every persisted
-// (src → dst) pair the PAS transition worker writes.
-type cfTransitionCounter struct {
-	mu    sync.Mutex
-	pairs map[[2][16]byte]uint32
-}
-
-func (c *cfTransitionCounter) IncrBy(_ [8]byte, src, dst [16]byte, n uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.pairs[[2][16]byte{src, dst}] += n
-}
 
 // TestContentFirst_OnlyServedRowsEnterLearningState — under content-first
 // order phase 6 hands every gated row to the engine (DeferTruncation), but a
@@ -34,8 +20,8 @@ func TestContentFirst_OnlyServedRowsEnterLearningState(t *testing.T) {
 	c := newCFEnv(t)
 	const vault = "trail-learning-cap"
 	cfBuild(c, vault)
-	counter := &cfTransitionCounter{pairs: map[[2][16]byte]uint32{}}
-	tw := cognitive.NewTransitionWorker(context.Background(), counter)
+	tw := cognitive.NewTransitionWorker(t.Context())
+	defer tw.Stop()
 	c.eng.SetTransitionWorker(tw)
 	var events []*storage.RecallEvent
 	c.eng.recallEventWriteHook = func(_ context.Context, _ [8]byte, _ storage.ULID, ev *storage.RecallEvent) error {
@@ -104,18 +90,24 @@ func TestContentFirst_OnlyServedRowsEnterLearningState(t *testing.T) {
 
 	second := served(c.recall(vault, "riprap drainage", l2, false)) // reads the log as PAS's previous set
 	tw.Stop()                                                       // flush
-	srcs := map[storage.ULID]bool{}
-	for k := range counter.pairs {
-		src, dst := storage.ULID(k[0]), storage.ULID(k[1])
-		srcs[src] = true
-		if !first[src] || !second[dst] {
-			t.Errorf("persisted transition %s → %s is not (served by recall 1) → (served by recall 2)", src, dst)
+	if err := c.store.TransitionCache().Flush(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	pairs := 0
+	for src := range served(all) {
+		targets, err := c.store.GetTopTransitions(t.Context(), ws, src, len(all))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, target := range targets {
+			dst := storage.ULID(target.ID)
+			if !first[src] || !second[dst] {
+				t.Errorf("transition %s → %s was not served by the two recalls", src, dst)
+			}
+			pairs++
 		}
 	}
-	if len(srcs) == 0 || len(srcs) > l1 {
-		t.Errorf("transition sources: %d distinct, want 1..%d (the rows recall 1 served)", len(srcs), l1)
-	}
-	if max := l1 * l2; len(counter.pairs) > max {
-		t.Errorf("%d transition pairs persisted, at most %d (served x served) allowed", len(counter.pairs), max)
+	if pairs == 0 || pairs > l1*l2 {
+		t.Errorf("got %d transition pairs, want 1..%d", pairs, l1*l2)
 	}
 }

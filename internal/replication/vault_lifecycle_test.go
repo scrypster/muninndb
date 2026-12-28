@@ -24,6 +24,7 @@ func vaultPeers(t *testing.T) (*storage.PebbleStore, *auth.Store, *storage.Pebbl
 		})
 		t.Cleanup(func() { require.NoError(t, ps.Close()) })
 		applier := NewApplier(db)
+		applier.SetApplyGuard(ps.TransitionCache().FlushGuard())
 		applier.SetCommitHooks(ps.InvalidateCommittedRepr, ps.InvalidateAllCaches)
 		return ps, auth.NewStore(db), applier, func(dst *Applier) { peer = dst }
 	}
@@ -43,11 +44,17 @@ func TestApplierVaultClearBeforeNameReuse(t *testing.T) {
 	got, err := second.GetEngram(ctx, ws, id)
 	require.NoError(t, err)
 	require.NotNil(t, got)
+	cache := second.TransitionCache()
+	cache.IncrBy(ws, id, [16]byte{1}, 1000)
 	_, err = first.ClearVault(ctx, ws)
 	require.NoError(t, err)
 	got, err = second.GetEngram(ctx, ws, id)
 	require.ErrorIs(t, err, storage.ErrNotFound)
 	require.Nil(t, got)
+	require.NoError(t, cache.Flush(ctx))
+	targets, err := second.GetTopTransitions(ctx, ws, id, 1)
+	require.NoError(t, err)
+	require.Empty(t, targets)
 }
 
 func TestApplierVaultRegistrationAfterFailback(t *testing.T) {
@@ -84,6 +91,7 @@ func TestApplierVaultNameResolutionAfterReplacement(t *testing.T) {
 	ps := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
 	defer ps.Close()
 	applier := NewApplier(db)
+	applier.SetApplyGuard(ps.TransitionCache().FlushGuard())
 	applier.SetCommitHooks(ps.InvalidateCommittedRepr, ps.InvalidateAllCaches)
 	const name = "renamed"
 	ws := ps.VaultPrefix("source")

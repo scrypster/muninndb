@@ -1434,7 +1434,7 @@ func runServer() {
 	confidenceWorkerImpl := cognitive.NewConfidenceWorker(cognitive.NewConfidenceStoreAdapter(store))
 
 	// Create PAS transition worker, wiring it to the TransitionCache.
-	transitionWorkerImpl := cognitive.NewTransitionWorker(ctx, store.TransitionCache())
+	transitionWorkerImpl := cognitive.NewTransitionWorker(ctx)
 	actEngine.SetTransitionStore(store.TransitionCache())
 
 	// Write-time twin check (COG-36): off | shadow | 1, default off. An
@@ -1498,7 +1498,7 @@ func runServer() {
 			conf := cognitive.NewConfidenceWorker(confidenceStore)
 			eng.SetCognitiveWorkers(cogHeb, contra.Worker, conf.Worker)
 
-			cogTransition = cognitive.NewTransitionWorker(ctx, store.TransitionCache())
+			cogTransition = cognitive.NewTransitionWorker(ctx)
 			eng.SetTransitionWorker(cogTransition)
 
 			var cogCtx context.Context

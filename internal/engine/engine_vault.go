@@ -225,6 +225,9 @@ func (e *Engine) evictVault(vaultName string, ws [8]byte) {
 	// Runs inside the processors' clear boundary, so no embed hook can
 	// re-insert a pre-clear vector after this.
 	e.resetTwinVault(ws)
+	if e.activation != nil {
+		e.activation.ResetLog(wsVaultID(ws))
+	}
 	if e.noveltyDet != nil {
 		e.noveltyDet.PurgeVault(binary.BigEndian.Uint32(ws[:4]))
 	}

@@ -5,8 +5,10 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/episodic"
 	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/stretchr/testify/require"
 )
 
 func TestClearVault_AllPrefixesGone(t *testing.T) {
@@ -20,11 +22,24 @@ func TestClearVault_AllPrefixesGone(t *testing.T) {
 	}
 
 	// Write an engram
-	id, err := store.WriteEngram(ctx, ws, &Engram{Concept: "test", Content: "content", Confidence: 1.0, Stability: 30})
+	id, err := store.WriteEngram(ctx, ws, &Engram{Concept: "test", Content: "content", Confidence: 1.0, Stability: 30, Embedding: []float32{1, 2}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = id
+	sessions := episodic.NewPebbleEpisodicStore(store.db)
+	episode, err := sessions.CreateEpisode(ctx, ws, "trip")
+	require.NoError(t, err)
+	_, err = sessions.AppendFrame(ctx, ws, episode.ID, id, "morning")
+	require.NoError(t, err)
+	require.NoError(t, store.SetFTSVersionMarker(ws, 1))
+	require.NoError(t, store.SetEmbedModel(ws, "sample"))
+	next, err := store.WriteEngram(ctx, ws, &Engram{Concept: "child", Content: "child"})
+	require.NoError(t, err)
+	require.NoError(t, store.WriteOrdinal(ctx, ws, id, next, 1))
+	cache := store.TransitionCache()
+	cache.Incr(ws, id, next)
+	require.NoError(t, cache.Flush(ctx))
+	cache.Incr(ws, id, next)
 
 	// Clear
 	n, err := store.ClearVault(ctx, ws)
@@ -35,30 +50,20 @@ func TestClearVault_AllPrefixesGone(t *testing.T) {
 		t.Errorf("expected vault count >= 1, got %d", n)
 	}
 
-	// All vault-scoped prefixes must be empty
-	vaultPrefixes := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-		0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x10, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
-		0x22, 0x25, 0x27, 0x2C}
-	for _, p := range vaultPrefixes {
-		lo := make([]byte, 9)
-		lo[0] = p
-		copy(lo[1:], ws[:])
-		wsPlus, err := incrementWS(ws)
-		if err != nil {
-			t.Fatalf("incrementWS: %v", err)
-		}
-		hi := make([]byte, 9)
-		hi[0] = p
-		copy(hi[1:], wsPlus[:])
-		iter, err := store.db.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: hi})
-		if err != nil {
-			t.Fatalf("NewIter for prefix 0x%02X: %v", p, err)
-		}
+	require.NoError(t, cache.Flush(ctx))
+	targets, err := cache.GetTopTransitions(ctx, ws, id, 1)
+	require.NoError(t, err)
+	require.Empty(t, targets)
+	for _, p := range clearVaultDataPrefixes {
+		iter, err := PrefixIterator(store.db, append([]byte{p}, ws[:]...))
+		require.NoError(t, err)
 		if iter.First() {
 			t.Errorf("prefix 0x%02X still has keys after ClearVault", p)
 		}
-		iter.Close()
+		require.NoError(t, iter.Close())
 	}
+	_, err = store.WriteEngram(ctx, ws, &Engram{Concept: "new", Content: "new", Embedding: []float32{1, 2, 3}})
+	require.NoError(t, err)
 
 	// 0x0E vault meta must still exist (Clear preserves name)
 	names, _ := store.ListVaultNames()

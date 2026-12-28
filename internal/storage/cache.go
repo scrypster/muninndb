@@ -211,13 +211,6 @@ func (c *L1Cache) DeleteByVault(ws [8]byte) {
 	})
 }
 
-// InvalidateVault is DeleteByVault for a committed range write: every stripe
-// is bumped first, so a fill in flight from before the write is rejected.
-func (c *L1Cache) InvalidateVault(ws [8]byte) {
-	c.guard.bumpAll()
-	c.DeleteByVault(ws)
-}
-
 // InvalidateAll drops every entry after bumping every stripe.
 func (c *L1Cache) InvalidateAll() {
 	c.guard.bumpAll()

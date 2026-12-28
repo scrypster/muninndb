@@ -4,105 +4,69 @@ import (
 	"context"
 	"log/slog"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
-const (
-	TransitionPassInterval = 30 * time.Second
-)
+const transitionPassInterval = 30 * time.Second
 
 // TransitionEvent records the sequential relationship between two activations.
 // Previous contains engram IDs from the prior activation; Current contains
 // engram IDs from the activation that just completed. The worker generates
 // all (prev[i] → curr[j]) transition pairs.
 type TransitionEvent struct {
-	WS       [8]byte
-	Previous []TransitionEngram
-	Current  []TransitionEngram
+	Recorder *storage.TransitionRecorder
+	Previous []storage.ULID
+	Current  []storage.ULID
 }
 
-// TransitionEngram is one engram in a transition event.
-type TransitionEngram struct {
-	ID [16]byte
-}
-
-// TransitionCacheStore is the storage interface the TransitionWorker writes to.
-// In production this is *storage.TransitionCache (the tiered cache).
-type TransitionCacheStore interface {
-	IncrBy(ws [8]byte, src, dst [16]byte, n uint32)
-}
-
-// TransitionWorker records sequential activation transitions for PAS.
-// It follows the same lifecycle pattern as HebbianWorker.
 type TransitionWorker struct {
 	*Worker[TransitionEvent]
-	store   TransitionCacheStore
-	stopCh  chan struct{}
-	doneCh  chan struct{}
-	stopCtx context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
-// NewTransitionWorker creates and starts a new TransitionWorker.
-func NewTransitionWorker(ctx context.Context, store TransitionCacheStore) *TransitionWorker {
-	tw := &TransitionWorker{
-		store:   store,
-		stopCh:  make(chan struct{}),
-		doneCh:  make(chan struct{}),
-		stopCtx: ctx,
-	}
-
-	tw.Worker = NewWorker[TransitionEvent](
-		5000, 200, TransitionPassInterval,
-		tw.processBatch,
-	)
+func NewTransitionWorker(ctx context.Context) *TransitionWorker {
+	ctx, cancel := context.WithCancel(ctx)
+	tw := &TransitionWorker{cancel: cancel, done: make(chan struct{})}
+	tw.Worker = NewWorker(5000, 200, transitionPassInterval, processTransitions)
 	go func() {
-		defer close(tw.doneCh)
-		ctx, cancel := context.WithCancel(tw.stopCtx)
-		go func() {
-			<-tw.stopCh
-			cancel()
-		}()
-		tw.Worker.Run(ctx) //nolint:errcheck
+		defer close(tw.done)
+		defer cancel()
+		_ = tw.Worker.Run(ctx)
 	}()
 	return tw
 }
 
-// Run bridges an external context to the auto-started worker's lifecycle.
 func (tw *TransitionWorker) Run(ctx context.Context) {
 	select {
 	case <-ctx.Done():
 		tw.Stop()
-	case <-tw.stopCh:
+	case <-tw.done:
 	}
-	<-tw.doneCh
 }
 
-// Stop signals the TransitionWorker to flush pending work and shut down.
 func (tw *TransitionWorker) Stop() {
-	select {
-	case <-tw.stopCh:
-	default:
-		close(tw.stopCh)
-	}
-	<-tw.doneCh
+	tw.cancel()
+	<-tw.done
 }
 
-func (tw *TransitionWorker) processBatch(ctx context.Context, batch []TransitionEvent) error {
+func processTransitions(_ context.Context, batch []TransitionEvent) error {
 	// Aggregate all (src → dst) pairs across the batch to minimize
 	// cache operations. Each event generates len(prev) × len(curr) pairs.
 	type transKey struct {
-		ws  [8]byte
-		src [16]byte
-		dst [16]byte
+		recorder *storage.TransitionRecorder
+		src, dst storage.ULID
 	}
 	counts := make(map[transKey]uint32)
 
 	for _, ev := range batch {
 		for _, prev := range ev.Previous {
 			for _, curr := range ev.Current {
-				if prev.ID == curr.ID {
+				if prev == curr {
 					continue
 				}
-				counts[transKey{ws: ev.WS, src: prev.ID, dst: curr.ID}]++
+				counts[transKey{recorder: ev.Recorder, src: prev, dst: curr}]++
 			}
 		}
 	}
@@ -112,7 +76,7 @@ func (tw *TransitionWorker) processBatch(ctx context.Context, batch []Transition
 	}
 
 	for k, n := range counts {
-		tw.store.IncrBy(k.ws, k.src, k.dst, n)
+		k.recorder.IncrBy(k.src, k.dst, n)
 	}
 
 	slog.Debug("transition: processed batch",

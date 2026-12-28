@@ -35,7 +35,6 @@ type TransitionTarget struct {
 // TransitionStore abstracts Pebble-backed transition persistence so the
 // TransitionCache can delegate cold reads and flush writes.
 type TransitionStore interface {
-	IncrTransitionBatch(ctx context.Context, updates []TransitionUpdate) error
 	SetTransitionBatch(ctx context.Context, sets []TransitionSet) error
 	GetTopTransitions(ctx context.Context, ws [8]byte, srcID [16]byte, topK int) ([]TransitionTarget, error)
 }
@@ -123,10 +122,7 @@ func (ps *PebbleStore) GetTopTransitions(ctx context.Context, ws [8]byte, srcID 
 	}
 
 	prefix := keys.TransitionPrefixForSrc(ws, srcID)
-	iter, err := ps.db.NewIter(&pebble.IterOptions{
-		LowerBound: prefix,
-		UpperBound: incrementPrefix(prefix),
-	})
+	iter, err := PrefixIterator(ps.db, prefix)
 	if err != nil {
 		return nil, fmt.Errorf("create transition iter: %w", err)
 	}
@@ -134,8 +130,14 @@ func (ps *PebbleStore) GetTopTransitions(ctx context.Context, ws [8]byte, srcID 
 
 	var targets []TransitionTarget
 	for iter.First(); iter.Valid(); iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		k := iter.Key()
-		v := iter.Value()
+		v, err := iter.ValueAndErr()
+		if err != nil {
+			return nil, err
+		}
 
 		// Extract dst ID from key: prefix is 25 bytes, dst starts at byte 25
 		if len(k) < 41 {
@@ -156,6 +158,13 @@ func (ps *PebbleStore) GetTopTransitions(ctx context.Context, ws [8]byte, srcID 
 		return nil, fmt.Errorf("transition iter: %w", err)
 	}
 
+	return rankTransitions(targets, topK), nil
+}
+
+func rankTransitions(targets []TransitionTarget, topK int) []TransitionTarget {
+	if len(targets) == 0 {
+		return nil
+	}
 	// Equal counts break newest-first (rankorder): this list is cut at topK
 	// and feeds PAS candidate injection, which precedes recall's final sort.
 	sort.Slice(targets, func(i, j int) bool {
@@ -169,18 +178,5 @@ func (ps *PebbleStore) GetTopTransitions(ctx context.Context, ws [8]byte, srcID 
 		targets = targets[:topK]
 	}
 
-	return targets, nil
-}
-
-// incrementPrefix returns a key that is the exclusive upper bound for a prefix scan.
-func incrementPrefix(prefix []byte) []byte {
-	upper := make([]byte, len(prefix))
-	copy(upper, prefix)
-	for i := len(upper) - 1; i >= 0; i-- {
-		upper[i]++
-		if upper[i] != 0 {
-			return upper
-		}
-	}
-	return append(prefix, 0)
+	return targets
 }

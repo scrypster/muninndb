@@ -118,7 +118,7 @@ func Open(dataDir string, opts ...func(*Options)) (*DB, error) {
 	hebbW := cognitive.NewHebbianWorker(cognitive.NewHebbianStoreAdapter(store))
 	contradW := cognitive.NewContradictWorker(cognitive.NewContradictStoreAdapter(store))
 	confidW := cognitive.NewConfidenceWorker(cognitive.NewConfidenceStoreAdapter(store))
-	transW := cognitive.NewTransitionWorker(ctx, store.TransitionCache())
+	transW := cognitive.NewTransitionWorker(ctx)
 	actEngine.SetTransitionStore(store.TransitionCache())
 
 	eng := engine.NewEngine(engine.EngineConfig{

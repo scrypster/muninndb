@@ -48,8 +48,15 @@ type Applier struct {
 	// applier writes behind its back. onCommitted receives the repr of every
 	// batch the applier commits; onReset is called when a snapshot has
 	// replaced local state wholesale (ResetTo). Both nil unless wired.
+	applyGuard  sync.Locker
 	onCommitted func(repr []byte)
 	onReset     func()
+}
+
+func (a *Applier) SetApplyGuard(guard sync.Locker) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.applyGuard = guard
 }
 
 // SetCommitHooks installs the post-commit hooks (see the Applier fields).
@@ -147,6 +154,10 @@ func (a *Applier) applyEntry(entry ReplicationEntry, sum uint32) (err error) {
 		}
 	}
 
+	if a.applyGuard != nil {
+		a.applyGuard.Lock()
+		defer a.applyGuard.Unlock()
+	}
 	// Use NoSync per entry — Pebble's WAL provides crash-safety without an fsync
 	// on every write. Syncing every entry would serialize on disk I/O, making
 	// replication throughput proportional to fsync latency (~1 IOPS per entry).

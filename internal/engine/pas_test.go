@@ -11,6 +11,7 @@ import (
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/stretchr/testify/require"
 )
 
 // testPASEnv wires up an Engine with PAS enabled:
@@ -40,7 +41,7 @@ func testPASEnv(t *testing.T) (*Engine, func()) {
 
 	eng := NewEngine(EngineConfig{Store: store, AuthStore: authStore, FTSIndex: ftsIdx, ActivationEngine: actEngine, TriggerSystem: trigSystem, Embedder: embedder})
 
-	tw := cognitive.NewTransitionWorker(context.Background(), store.TransitionCache())
+	tw := cognitive.NewTransitionWorker(t.Context())
 	eng.SetTransitionWorker(tw)
 
 	// Configure the test vault with PAS enabled.
@@ -132,7 +133,7 @@ func TestPAS_TransitionRecording(t *testing.T) {
 	tw := eng.transitionWorker
 	tw.Stop()
 	// Restart for subsequent operations.
-	newTw := cognitive.NewTransitionWorker(context.Background(), eng.store.TransitionCache())
+	newTw := cognitive.NewTransitionWorker(t.Context())
 	eng.SetTransitionWorker(newTw)
 	defer newTw.Stop()
 
@@ -207,7 +208,7 @@ func TestPAS_TransitionBoostInScoreComponents(t *testing.T) {
 	// Force-flush the transition worker to ensure all transitions are processed.
 	tw2 := eng.transitionWorker
 	tw2.Stop()
-	newTw2 := cognitive.NewTransitionWorker(context.Background(), eng.store.TransitionCache())
+	newTw2 := cognitive.NewTransitionWorker(t.Context())
 	eng.SetTransitionWorker(newTw2)
 	defer newTw2.Stop()
 
@@ -326,4 +327,53 @@ func TestPAS_VaultIsolation(t *testing.T) {
 		}
 	}
 	_ = resp1
+}
+
+type clearOnMatch func()
+
+func (f clearOnMatch) Match(*storage.Engram) bool {
+	f()
+	return true
+}
+
+func TestTransitionPendingAtClear(t *testing.T) {
+	e, cleanup := testPASEnv(t)
+	defer cleanup()
+	ws := e.store.VaultPrefix("test")
+	ctx := t.Context()
+	var ids []storage.ULID
+	terms := []string{"cedar forest hiking", "sunrise beach turtles"}
+	for _, term := range terms {
+		r, err := e.Write(ctx, &mbp.WriteRequest{Vault: "test", Concept: term, Content: term})
+		require.NoError(t, err)
+		id, err := storage.ParseULID(r.ID)
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+	e.WaitWriteTimeIdle()
+	for i, term := range terms {
+		r, err := e.Activate(ctx, &mbp.ActivateRequest{Vault: "test", Context: []string{term}, MaxResults: 1, Threshold: 0.01})
+		require.NoError(t, err)
+		require.Len(t, r.Activations, 1)
+		require.Equal(t, ids[i].String(), r.Activations[0].ID)
+		e.WaitWriteTimeIdle()
+	}
+	before := e.activation.AssocLog().RecentForVault(wsVaultID(ws), 5)
+	require.Len(t, before, 2)
+	query := &mbp.ActivateRequest{Vault: "test", Context: []string{terms[0]}, MaxResults: 1, Threshold: 0.01}
+	result, err := e.ActivateWithStructuredFilter(ctx, query, clearOnMatch(func() {
+		require.NoError(t, e.ClearVault(ctx, "test"))
+	}))
+	require.NoError(t, err)
+	require.Len(t, result.Activations, 1)
+	require.Equal(t, ids[0].String(), result.Activations[0].ID)
+	e.WaitWriteTimeIdle()
+	e.transitionWorker.Stop()
+	c := e.store.TransitionCache()
+	require.NoError(t, c.Flush(ctx))
+	transitions, err := e.store.GetTopTransitions(ctx, ws, ids[0], 10)
+	require.NoError(t, err)
+	after := e.activation.AssocLog().RecentForVault(wsVaultID(ws), 5)
+	require.Empty(t, transitions)
+	require.Empty(t, after)
 }

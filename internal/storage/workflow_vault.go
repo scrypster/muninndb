@@ -88,6 +88,8 @@ func (ps *PebbleStore) DeleteVaultIfEmpty(name string, batch *pebble.Batch, begi
 	if ps.counterFlush != nil {
 		ps.counterFlush.Delete(ws)
 	}
+	ps.transCache.persist.RLock()
+	defer ps.transCache.persist.RUnlock()
 	if err := ps.queueEmptyVaultClear(batch, ws); err != nil {
 		return false, err
 	}
@@ -110,6 +112,12 @@ func (ps *PebbleStore) queueEmptyVaultClear(batch *pebble.Batch, ws [8]byte) err
 			continue
 		}
 		start := append([]byte{p}, ws[:]...)
+		if p == prefix.Transition {
+			if err := batch.DeleteRange(start, keys.PrefixUpperBound(start), nil); err != nil {
+				return err
+			}
+			continue
+		}
 		found := iter.SeekGE(start) && bytes.HasPrefix(iter.Key(), start)
 		if err := iter.Error(); err != nil {
 			return err

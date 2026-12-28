@@ -130,6 +130,16 @@ type Entry struct {
 
 func All() []Entry { return registry }
 
+func VaultDataPrefixes() []byte {
+	var prefixes []byte
+	for _, entry := range registry {
+		if entry.Cat == "vault-scoped-data" || entry.Cat == "lease" {
+			prefixes = append(prefixes, entry.Byte)
+		}
+	}
+	return prefixes
+}
+
 // Category returns the partition category for a prefix (Task 5's per-list guards).
 func Category(b byte) string {
 	for _, e := range registry {
@@ -171,7 +181,7 @@ var registry = []Entry{
 	{Transition, "storage", "Transition", "vault-scoped-data"},
 	{EmbedModel, "storage", "EmbedModel", "vault-scoped-data"},
 	{Ordinal, "storage", "Ordinal", "vault-scoped-data"},
-	{Entity, "storage", "Entity", "global-by-ulid"},
+	{Entity, "storage", "Entity", "vault-scoped-data"},
 	{EntityEngramLink, "storage", "EntityEngramLink", "vault-scoped-data"},
 	{Relationship, "storage", "Relationship", "vault-scoped-data"},
 	{LastAccess, "storage", "LastAccess", "vault-scoped-data"},

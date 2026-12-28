@@ -85,7 +85,7 @@ func TestGetTopTransitions_TiedCountsAreNewestFirst(t *testing.T) {
 	if fmt.Sprint(render(got)) != fmt.Sprint(want) {
 		t.Errorf("pebble GetTopTransitions tied cut kept %v, want %v", render(got), want)
 	}
-	tc := NewTransitionCache(store)
+	tc := NewTransitionCache(store, time.Now)
 	defer tc.Close()
 	for run := 0; run < 10; run++ {
 		got, err := tc.GetTopTransitions(ctx, ws, src, 4)
