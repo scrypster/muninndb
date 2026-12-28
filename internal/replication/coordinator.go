@@ -882,10 +882,10 @@ func (c *ClusterCoordinator) ReplicationHalt() (reason string, halted bool) {
 	if c.applier == nil {
 		return "", false
 	}
-	rec, ok := c.applier.Halt()
-	if rec.Failed != nil {
-		return rec.Failed.err().Error(), true
+	if err := c.applier.applyFailure(); err != nil {
+		return err.Error(), true
 	}
+	rec, ok := c.applier.Halt()
 	if !ok || c.IsLeader() {
 		return "", false
 	}
@@ -1863,7 +1863,7 @@ func (c *ClusterCoordinator) takeLeaderRole(epoch uint64) error {
 		}
 		flip()
 	})
-	if was.Failed != nil {
+	if was.Failed != nil || errors.Is(err, errIncompleteSnapshot) {
 		return err
 	}
 	c.reportHaltAtPromotion(epoch, was, removed, err)

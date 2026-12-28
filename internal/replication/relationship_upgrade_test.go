@@ -392,21 +392,118 @@ func TestRelationshipUpgrade_UnknownLayout(t *testing.T) {
 	require.False(t, receiver.IsSnapshotComplete())
 }
 
-func TestSnapshot_IncompleteMigrationDoesNotPublish(t *testing.T) {
-	db := newTestDB(t)
-	legacy, _, _ := relationshipFixture(t, "uses", 2)
-	require.NoError(t, CheckAndSetSchemaVersion(db))
-	receiver := NewSnapshotReceiver(db)
-	require.NoError(t, receiver.WipeForResnapshot())
-	require.NoError(t, receiver.applyChunk([]mbp.KVPair{
-		{Key: snapCompleteKey, Value: []byte("leader")},
-		{Key: schemaVersionKey(), Value: binary.BigEndian.AppendUint64(nil, 1)},
-		{Key: legacy, Value: []byte{0xc1}},
-	}))
-	require.False(t, receiver.IsSnapshotComplete())
-	version, err := readSchemaVersion(db)
+func TestSnapshot_FailedMigrationRequiresCompleteRetry(t *testing.T) {
+	leader := newTestDB(t)
+	coord, db := newTestCoordinator(t, "replica")
+	log := NewReplicationLog(leader)
+	legacy, current, value := relationshipFixture(t, "uses", 2)
+	require.NoError(t, leader.Set(legacy, []byte{0xc1}, nil))
+	require.NoError(t, leader.Set(clusterEpochKey(), binary.BigEndian.AppendUint64(nil, 2), nil))
+	require.NoError(t, leader.Set(nodeRoleKey(), []byte("primary"), nil))
+	require.NoError(t, leader.Set(snapCompleteKey, binary.BigEndian.AppendUint64(nil, 999), nil))
+	require.NoError(t, leader.Set(schemaVersionKey(), binary.BigEndian.AppendUint64(nil, 1), nil))
+	seq, err := log.Append(OpSet, legacy, value)
 	require.NoError(t, err)
-	require.Equal(t, CurrentSchemaVersion, version)
-	require.Error(t, receiver.finishSnapshot(1))
-	require.False(t, receiver.IsSnapshotComplete())
+	epoch, applier := coord.epochStore, coord.applier
+	_, err = epoch.Advance(50)
+	require.NoError(t, err)
+	require.NoError(t, applier.Apply(ReplicationEntry{Seq: 40, Op: OpSet, Key: []byte("old"), Value: []byte("old")}))
+	cacheValid := true
+	applier.SetCommitHooks(nil, func() { cacheValid = false })
+	client := NewJoinClientWithDB(coord.cfg.NodeID, "", "", epoch, applier, db, coord.mgr)
+	join := func() error {
+		conn, done := mockCortexJoinWithSnapshot(t, leader, log, seq, 2)
+		_, err := client.joinConn(t.Context(), conn)
+		conn.Close()
+		<-done
+		return err
+	}
+	require.ErrorContains(t, join(), "version 7")
+	require.False(t, cacheValid)
+	reason, halted := coord.ReplicationHalt()
+	require.True(t, halted)
+	require.Contains(t, reason, "incomplete snapshot")
+	coord.Election().RegisterVoter(coord.cfg.NodeID)
+	require.ErrorContains(t, coord.Election().StartElection(t.Context()), "incomplete snapshot")
+	require.False(t, NewSnapshotReceiver(db).IsSnapshotComplete())
+	require.ErrorContains(t, CheckAndSetSchemaVersion(db), "incomplete snapshot")
+	stored, err := readSchemaVersion(db)
+	require.NoError(t, err)
+	require.Equal(t, CurrentSchemaVersion, stored)
+	reopened, err := NewEpochStore(db)
+	require.NoError(t, err)
+	require.Equal(t, uint64(50), reopened.Load())
+	role, err := reopened.LoadRole()
+	require.NoError(t, err)
+	require.Empty(t, role)
+	for _, a := range []*Applier{applier, NewApplier(db)} {
+		position, sum, known := a.LastAppliedMark()
+		require.Zero(t, position)
+		require.Zero(t, sum)
+		require.False(t, known)
+		require.Error(t, a.Apply(ReplicationEntry{Seq: 41, Op: OpSet, Key: []byte("skipped")}))
+	}
+	conn, requests := mockCortexJoin(t, mbp.JoinResponse{Accepted: true, Matched: true, Epoch: 51})
+	_, err = client.joinConn(t.Context(), conn)
+	conn.Close()
+	request := <-requests
+	require.Zero(t, request.LastApplied)
+	require.Empty(t, request.LastAppliedSum)
+	require.ErrorContains(t, err, "incomplete snapshot")
+	require.NoError(t, leader.Set(legacy, value, nil))
+	require.NoError(t, join())
+	require.True(t, NewSnapshotReceiver(db).IsSnapshotComplete())
+	require.NoError(t, CheckAndSetSchemaVersion(db))
+	require.Equal(t, uint64(2), epoch.Load())
+	_, halted = coord.ReplicationHalt()
+	require.False(t, halted)
+	require.Equal(t, seq, NewApplier(db).LastApplied())
+	requireRelationshipValue(t, db, legacy, nil)
+	requireRelationshipValue(t, db, current, value)
+	require.NoError(t, applier.Apply(ReplicationEntry{Seq: seq + 1, Op: OpSet, Key: []byte("after"), Value: value}))
+	requireRelationshipValue(t, db, []byte("after"), value)
+	require.NoError(t, coord.Election().StartElection(t.Context()))
+	require.True(t, coord.IsLeader())
+}
+
+func TestSnapshot_RejectsIncompleteTransfer(t *testing.T) {
+	pair := mbp.KVPair{Key: []byte("first"), Value: []byte("value")}
+	for _, tc := range []struct {
+		name  string
+		chunk mbp.SnapChunk
+	}{
+		{"missing keys", mbp.SnapChunk{LastChunk: true}},
+		{"skipped chunk", mbp.SnapChunk{ChunkNum: 1, LastChunk: true, Pairs: []mbp.KVPair{pair}}},
+		{"missing final chunk", mbp.SnapChunk{Pairs: []mbp.KVPair{pair}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newTestDB(t)
+			sender, receiver := snapPipeConn(t)
+			header, err := msgpack.Marshal(mbp.SnapHeader{SnapshotSeq: 1000, TotalKeys: 1})
+			require.NoError(t, err)
+			chunk, err := msgpack.Marshal(tc.chunk)
+			require.NoError(t, err)
+			done := make(chan error, 1)
+			go func() {
+				defer sender.Close()
+				err := sender.Send(mbp.TypeSnapHeader, header)
+				if err == nil {
+					_, _, err = sender.Receive()
+				}
+				if err == nil {
+					err = sender.Send(mbp.TypeSnapChunk, chunk)
+				}
+				if err == nil {
+					_ = sender.Send(mbp.TypeSnapComplete, nil)
+				}
+				done <- err
+			}()
+			_, err = NewSnapshotReceiver(db).Receive(t.Context(), receiver)
+			receiver.Close()
+			require.NoError(t, <-done)
+			require.Error(t, err)
+			require.ErrorContains(t, CheckAndSetSchemaVersion(db), "incomplete snapshot")
+			require.Zero(t, NewApplier(db).LastApplied())
+		})
+	}
 }

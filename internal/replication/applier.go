@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"log/slog"
 	"sync"
 
 	"github.com/cockroachdb/pebble"
@@ -34,7 +33,8 @@ type Applier struct {
 	lastSum uint32
 	hasSum  bool
 
-	halt *HaltRecord
+	halt            *HaltRecord
+	snapshotPending bool
 	// leading is set while this node holds the leader role (takeLead,
 	// stepDown). No refusal is recorded while it is set. ledEpoch is the
 	// highest epoch this process has led: a refusal from that term or an
@@ -65,6 +65,10 @@ func (a *Applier) SetCommitHooks(onCommitted func(repr []byte), onReset func()) 
 // It loads lastApplied from Pebble so a restarted replica resumes from where it left off.
 func NewApplier(db *pebble.DB) *Applier {
 	a := &Applier{db: db}
+	if _, err := snapshotState(db); err != nil {
+		a.snapshotPending = true
+		return a
+	}
 	val, closer, err := db.Get(lastAppliedKey())
 	if err == nil && len(val) >= 8 {
 		a.lastApplied = binary.BigEndian.Uint64(val)
@@ -93,6 +97,9 @@ func NewApplier(db *pebble.DB) *Applier {
 func (a *Applier) Apply(entry ReplicationEntry) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.snapshotPending {
+		return errIncompleteSnapshot
+	}
 	if a.halt != nil && a.halt.Position != positionFailedApply {
 		return ErrApplierHalted
 	}
@@ -309,62 +316,63 @@ func (a *Applier) HoldCursor(fn func(lastApplied uint64)) {
 	fn(a.lastApplied)
 }
 
-// ResetTo rebases the apply cursor onto seq, in memory and in Pebble, and is
-// the ONLY way the cursor moves other than applying an entry.
-//
-// It exists for exactly one caller: the join path, immediately after a full
-// snapshot has replaced this node's local state. The snapshot's SnapshotSeq is
-// the new authoritative baseline, and the cursor must follow it, including
-// DOWNWARDS, when the Cortex has been rebuilt or restored and its head is now
-// behind where this node had got to.
-//
-// Without this, the #631 failure is silent and total: WipeForResnapshot clears
-// the persisted cursor but Applier.lastApplied is in memory, so it survives at
-// its pre-rebuild value; Apply() then skips every entry with Seq <= that value
-// (the idempotence check), and ReplicationLag() returns 0 because it clamps at
-// cortexSeq <= lastApplied. The node reports a healthy lag of 0 and applies
-// nothing, forever.
-//
-// The stored cursor is ALWAYS rewritten, also when the in-memory value already
-// equals seq. A snapshot ships the Cortex's replication metadata, and that
-// includes the Cortex's own last_applied: its own cursor, twelve bytes, with a
-// checksum of an entry this node never applied. Leaving that in place would
-// hand this node the Cortex's cursor at its next restart.
-//
-// A recorded refusal (HaltRecord) goes in the same batch. It was a verdict on
-// the state the snapshot has just replaced.
+type snapshotPosition struct {
+	seq   uint64
+	epoch []byte
+}
+
 func (a *Applier) ResetTo(seq uint64) error {
+	return a.storeSnapshotPosition(&snapshotPosition{seq: seq})
+}
+
+func (a *Applier) storeSnapshotPosition(position *snapshotPosition) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-
-	// The snapshot replaced local state: anything derived from it is stale,
-	// whether or not the cursor moves.
+	if a.leading {
+		return errors.New("snapshot: cannot replace the leader's store")
+	}
+	batch := a.db.NewBatch()
+	defer batch.Close()
+	var seq uint64
+	var marker []byte
+	if position != nil {
+		seq = position.seq
+		if position.epoch != nil {
+			if err := batch.Set(clusterEpochKey(), position.epoch, nil); err != nil {
+				return err
+			}
+		}
+		marker = binary.BigEndian.AppendUint64(nil, seq)
+		if err := batch.Set(lastAppliedKey(), marker, nil); err != nil {
+			return err
+		}
+	} else {
+		if _, err := compatibleSchemaVersion(a.db); err != nil {
+			return err
+		}
+		if err := batch.Set(schemaVersionKey(), binary.BigEndian.AppendUint64(nil, CurrentSchemaVersion), nil); err != nil {
+			return err
+		}
+		if err := batch.Delete(lastAppliedKey(), nil); err != nil {
+			return err
+		}
+	}
+	if err := batch.Set(snapCompleteKey, marker, nil); err != nil {
+		return err
+	}
+	if err := batch.Delete(replHaltKey(), nil); err != nil {
+		return err
+	}
+	if err := batch.Commit(pebble.Sync); err != nil {
+		return fmt.Errorf("applier: persist snapshot position %d: %w", seq, err)
+	}
+	a.snapshotPending = position == nil
+	a.lastApplied, a.lastSum, a.hasSum = seq, 0, false
+	a.appliedSince = 0
+	a.halt = nil
 	if a.onReset != nil {
 		a.onReset()
 	}
-	// No entry was applied at the baseline, so there is no checksum for it:
-	// the cursor is written back as the bare sequence number.
-	buf := make([]byte, 8)
-	binary.BigEndian.PutUint64(buf, seq)
-	batch := a.db.NewBatch()
-	defer batch.Close()
-	if err := batch.Set(lastAppliedKey(), buf, nil); err != nil {
-		return fmt.Errorf("applier: reset cursor %d: %w", seq, err)
-	}
-	if err := batch.Delete(replHaltKey(), nil); err != nil {
-		return fmt.Errorf("applier: reset cursor %d: %w", seq, err)
-	}
-	if err := batch.Commit(pebble.Sync); err != nil {
-		return fmt.Errorf("applier: persist reset cursor %d: %w", seq, err)
-	}
-	if a.lastApplied != seq || a.halt != nil {
-		slog.Info("applier: apply cursor rebased onto snapshot baseline",
-			"previous", a.lastApplied, "baseline", seq, "refusal_lifted", a.halt != nil)
-	}
-	a.lastApplied = seq
-	a.hasSum = false
-	a.halt = nil
-	a.appliedSince = 0
 	return nil
 }
 

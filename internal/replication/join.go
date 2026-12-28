@@ -556,6 +556,9 @@ func NewJoinClient(localNodeID, localAddr, clusterSecret string, epochStore *Epo
 
 // NewJoinClientWithDB creates a JoinClient that can receive snapshots.
 func NewJoinClientWithDB(localNodeID, localAddr, clusterSecret string, epochStore *EpochStore, applier *Applier, db *pebble.DB, mgr *ConnManager) *JoinClient {
+	if applier == nil && db != nil {
+		applier = NewApplier(db)
+	}
 	c := NewJoinClient(localNodeID, localAddr, clusterSecret, epochStore, applier, mgr)
 	c.db = db
 	return c
@@ -722,6 +725,10 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 		return JoinResult{}, fmt.Errorf("join: unmarshal response: %w", err)
 	}
 
+	if !resp.NeedsSnapshot && errors.Is(c.applier.applyFailure(), errIncompleteSnapshot) {
+		return JoinResult{JoinResponse: resp}, errIncompleteSnapshot
+	}
+
 	// This node holds an entry the Cortex does not: refuse. Either the Cortex
 	// said so (Diverged), or its reported head is behind this node's position,
 	// whether it accepted or not. Checked before the generic rejection so the
@@ -767,17 +774,17 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 			return JoinResult{JoinResponse: resp}, fmt.Errorf("join: update epoch: %w", err)
 		}
 	case !resp.NeedsSnapshot:
+		const remedy = "keep this node out of service, preserve its data, compare histories and re-seed from the authoritative copy as described in docs/cluster-operations.md"
 		slog.Error("join: REFUSED — Cortex epoch is behind this node's epoch and no resnapshot was offered",
 			"node", c.localNodeID,
 			"local_epoch", localEpoch,
 			"cortex_epoch", resp.Epoch,
 			"cortex", resp.CortexID,
-			"remedy", "the Cortex was rebuilt or restored from backup; stop this node, delete its data directory, and restart it so it takes a fresh snapshot",
+			"remedy", remedy,
 		)
 		return JoinResult{JoinResponse: resp}, fmt.Errorf(
-			"%w: cortex %q is at epoch %d but this node is at epoch %d and no resnapshot was offered; "+
-				"joining would diverge silently — wipe this node's data directory to rejoin",
-			ErrEpochRegression, resp.CortexID, resp.Epoch, localEpoch)
+			"%w: cortex %q is at epoch %d but this node is at epoch %d. Please %s",
+			ErrEpochRegression, resp.CortexID, resp.Epoch, localEpoch, remedy)
 	default:
 		// Case 3 — adoption deferred until the snapshot has landed.
 	}
@@ -823,17 +830,6 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 			return result, fmt.Errorf("join: receive snapshot: %w", err)
 		}
 		result.StreamFromSeq = snapshotSeq
-
-		// The snapshot has replaced local state, so the snapshot's seq — not
-		// whatever this node had applied before — is the authoritative baseline.
-		// Rebase the apply cursor onto it. Applier.lastApplied is in memory and
-		// survives WipeForResnapshot; leaving it high makes Apply() skip every
-		// entry the (rebuilt) Cortex ships while ReplicationLag reports 0 (#631).
-		if c.applier != nil {
-			if err := c.applier.ResetTo(snapshotSeq); err != nil {
-				return result, fmt.Errorf("join: rebase apply cursor onto snapshot: %w", err)
-			}
-		}
 
 		// Case 3 from the epoch switch above: the Cortex is at a LOWER epoch and
 		// has now replaced our state, so adopt its epoch. Doing this here rather
@@ -934,18 +930,12 @@ func (c *JoinClient) upholdHalt(resp mbp.JoinResponse, lastApplied uint64) error
 	return rec.err()
 }
 
-// receiveSnapshot reads a snapshot stream from conn and applies it to the local DB.
-// Returns the SnapshotSeq from the snapshot header.
-// Falls back gracefully: if no db is configured, returns resp.SnapshotSeq without
-// writing any data (for testing / old-node compatibility).
 func (c *JoinClient) receiveSnapshot(ctx context.Context, conn net.Conn) (uint64, error) {
-	if c.db == nil {
-		return 0, fmt.Errorf("join: snapshot reception requires a DB")
+	if c.db == nil || c.applier == nil || c.applier.db != c.db {
+		return 0, fmt.Errorf("join: snapshot reception requires the applier's DB")
 	}
-
-	peer := &PeerConn{conn: conn}
-	recv := NewSnapshotReceiver(c.db)
-	return recv.Receive(ctx, peer)
+	recv := SnapshotReceiver{applier: c.applier}
+	return recv.Receive(ctx, &PeerConn{conn: conn})
 }
 
 // Leave sends a LeaveMessage to the Cortex before graceful shutdown.

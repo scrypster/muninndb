@@ -504,18 +504,20 @@ func TestSnapshotReceiver_WipeForResnapshot(t *testing.T) {
 		t.Fatalf("WipeForResnapshot: %v", err)
 	}
 
-	// 4. Verify the DB is empty (iterate and count = 0)
+	if recv.IsSnapshotComplete() || CheckAndSetSchemaVersion(db) == nil {
+		t.Fatal("a wiped database must stay unavailable until the snapshot completes")
+	}
 	iter, err = db.NewIter(nil)
 	if err != nil {
-		t.Fatalf("NewIter after wipe: %v", err)
+		t.Fatal(err)
 	}
-	countAfter := 0
+	defer iter.Close()
 	for valid := iter.First(); valid; valid = iter.Next() {
-		countAfter++
+		if !bytes.Equal(iter.Key(), snapCompleteKey) && !bytes.Equal(iter.Key(), schemaVersionKey()) {
+			t.Errorf("unexpected key after wipe: %x", iter.Key())
+		}
 	}
-	iter.Close()
-
-	if countAfter != 0 {
-		t.Errorf("after wipe: expected 0 keys, got %d", countAfter)
+	if err := iter.Error(); err != nil {
+		t.Fatal(err)
 	}
 }

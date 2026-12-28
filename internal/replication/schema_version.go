@@ -29,6 +29,13 @@ func CheckAndSetSchemaVersion(db *pebble.DB) error {
 }
 
 func CheckSchemaVersion(db *pebble.DB) (uint64, error) {
+	if _, err := snapshotState(db); err != nil {
+		return 0, err
+	}
+	return compatibleSchemaVersion(db)
+}
+
+func compatibleSchemaVersion(db *pebble.DB) (uint64, error) {
 	stored, err := readSchemaVersion(db)
 	if err != nil {
 		return 0, fmt.Errorf("schema version: read: %w", err)

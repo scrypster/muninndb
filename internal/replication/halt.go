@@ -85,9 +85,13 @@ func (a *Applier) applyFailure() error {
 	if a == nil {
 		return nil
 	}
-	rec, _ := a.Halt()
-	if rec.Failed != nil {
-		return rec.Failed.err()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.snapshotPending {
+		return errIncompleteSnapshot
+	}
+	if a.halt != nil && a.halt.Failed != nil {
+		return a.halt.Failed.err()
 	}
 	return nil
 }
@@ -237,6 +241,9 @@ func (a *Applier) upholdHalt(by string, epoch uint64) (HaltRecord, bool, error) 
 func (a *Applier) takeLead(epoch uint64, fn func(lastApplied uint64)) (was HaltRecord, removed bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.snapshotPending {
+		return HaltRecord{}, false, errIncompleteSnapshot
+	}
 	if a.halt != nil && a.halt.Failed != nil {
 		return *a.halt, false, a.halt.Failed.err()
 	}
