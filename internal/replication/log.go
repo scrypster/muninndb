@@ -43,27 +43,13 @@ func (l *ReplicationLog) ensureSeqInit() error {
 		return nil
 	}
 
-	val, closer, err := l.db.Get(seqCounterKey())
-	if err != nil && err != pebble.ErrNotFound {
+	seq, err := readMetadataUint64(l.db, seqCounterKey())
+	if err != nil {
 		return err
-	}
-	if closer != nil {
-		defer closer.Close()
-	}
-
-	if err == pebble.ErrNotFound || len(val) == 0 {
-		l.seq = 0
-	} else {
-		if len(val) >= 8 {
-			l.seq = binary.BigEndian.Uint64(val)
-		}
 	}
 	// An AdvanceTo that ran while the counter was unreadable left its target
 	// here. The stored value is the one from before that promotion.
-	if l.seq < l.floor {
-		l.seq = l.floor
-	}
-
+	l.seq = max(seq, l.floor)
 	l.init = true
 	return nil
 }

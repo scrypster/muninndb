@@ -87,13 +87,29 @@ func (a *Applier) applyFailure() error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.applyFailureLocked()
+}
+
+func (a *Applier) applyFailureLocked() error {
 	if a.snapshotPending {
 		return errIncompleteSnapshot
+	}
+	if err := a.halt.readError(); err != nil {
+		return err
 	}
 	if a.halt != nil && a.halt.Failed != nil {
 		return a.halt.Failed.err()
 	}
 	return nil
+}
+
+var errUnreadableMetadata = errors.New("replication: unreadable recovery metadata")
+
+func (r *HaltRecord) readError() error {
+	if r == nil || !r.placeholder {
+		return nil
+	}
+	return fmt.Errorf("%w: %s. Restart once the store is readable or re-seed from a verified copy", errUnreadableMetadata, r.Why)
 }
 
 // positionApplyCursor is HaltRecord.Position for a refusal judged at the
@@ -145,12 +161,26 @@ func loadHalt(get func(key []byte) ([]byte, io.Closer, error)) *HaltRecord {
 	}
 	defer closer.Close()
 	var rec HaltRecord
-	if err := msgpack.Unmarshal(val, &rec); err != nil || rec.Version != haltRecordVersion || (rec.Position == positionFailedApply && rec.Failed == nil) {
+	if err := msgpack.Unmarshal(val, &rec); err != nil || !rec.valid() {
 		slog.Error("applier: this node holds a refusal record this build cannot read; it stays refused",
 			"err", err, "version", rec.Version, "bytes", len(val))
 		return &HaltRecord{Why: unreadableHaltWhy, placeholder: true}
 	}
 	return &rec
+}
+
+func (r HaltRecord) valid() bool {
+	if r.Version != haltRecordVersion || (r.Failed != nil && r.Failed.Seq <= r.LastApplied) {
+		return false
+	}
+	switch r.Position {
+	case "", positionApplyCursor:
+		return r.Why != ""
+	case positionFailedApply:
+		return r.Failed != nil
+	default:
+		return false
+	}
 }
 
 // Halt returns the recorded refusal, if this node holds one. Thread-safe.
@@ -171,6 +201,9 @@ func (a *Applier) Halt() (HaltRecord, bool) {
 func (a *Applier) SetHalt(rec HaltRecord) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := a.halt.readError(); err != nil {
+		return err
+	}
 	if a.leading {
 		return errLeading
 	}
@@ -241,11 +274,8 @@ func (a *Applier) upholdHalt(by string, epoch uint64) (HaltRecord, bool, error) 
 func (a *Applier) takeLead(epoch uint64, fn func(lastApplied uint64)) (was HaltRecord, removed bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.snapshotPending {
-		return HaltRecord{}, false, errIncompleteSnapshot
-	}
-	if a.halt != nil && a.halt.Failed != nil {
-		return *a.halt, false, a.halt.Failed.err()
+	if err := a.applyFailureLocked(); err != nil {
+		return HaltRecord{}, false, err
 	}
 	a.leading = true
 	if epoch > a.ledEpoch {
@@ -279,6 +309,9 @@ func (a *Applier) stepDown() {
 func (a *Applier) ClearHalt() (was HaltRecord, cleared bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := a.halt.readError(); err != nil {
+		return *a.halt, false, err
+	}
 	if a.halt == nil || a.halt.Position == positionFailedApply {
 		return HaltRecord{}, false, nil
 	}

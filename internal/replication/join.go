@@ -718,8 +718,11 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 		return JoinResult{}, fmt.Errorf("join: unmarshal response: %w", err)
 	}
 
-	if !resp.NeedsSnapshot && errors.Is(c.applier.applyFailure(), errIncompleteSnapshot) {
-		return JoinResult{JoinResponse: resp}, errIncompleteSnapshot
+	if !resp.NeedsSnapshot {
+		err := c.applier.applyFailure()
+		if errors.Is(err, errIncompleteSnapshot) || errors.Is(err, errUnreadableMetadata) {
+			return JoinResult{JoinResponse: resp}, err
+		}
 	}
 
 	// This node holds an entry the Cortex does not: refuse. Either the Cortex

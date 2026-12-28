@@ -1812,6 +1812,7 @@ func (c *ClusterCoordinator) takeLeaderRole(epoch uint64) error {
 		flip()
 		return nil
 	}
+	promoted := false
 	was, removed, err := c.applier.takeLead(epoch, func(applied uint64) {
 		// Under the applier's hold: nothing is applied between this and the
 		// flip, so local state prepared here is still right when the role
@@ -1827,8 +1828,9 @@ func (c *ClusterCoordinator) takeLeaderRole(epoch uint64) error {
 				"node", c.cfg.NodeID, "epoch", epoch, "log_head_was", previous, "log_head", applied)
 		}
 		flip()
+		promoted = true
 	})
-	if was.Failed != nil || errors.Is(err, errIncompleteSnapshot) {
+	if !promoted {
 		return err
 	}
 	c.reportHaltAtPromotion(epoch, was, removed, err)

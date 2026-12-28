@@ -1236,6 +1236,10 @@ func runServer() {
 	var applier *replication.Applier
 	if clusterCfg.Enabled {
 		repLog = replication.NewReplicationLog(db)
+		if _, err := repLog.Head(); err != nil {
+			slog.Error("read replication log head", "err", err)
+			os.Exit(1)
+		}
 		applier = replication.NewApplier(db)
 		epochStore, err := replication.NewEpochStore(db)
 		if err != nil {

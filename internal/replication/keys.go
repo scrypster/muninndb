@@ -2,6 +2,10 @@ package replication
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
+
+	"github.com/cockroachdb/pebble"
 
 	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage/keys"
@@ -65,6 +69,21 @@ func metaKey(name string) []byte {
 	key := make([]byte, 0, 2+len(name))
 	key = append(key, prefix.Replication, subMeta)
 	return append(key, name...)
+}
+
+func readMetadataUint64(db *pebble.DB, key []byte) (uint64, error) {
+	value, closer, err := db.Get(key)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer closer.Close()
+	if len(value) != 8 {
+		return 0, fmt.Errorf("replication: invalid %s length %d, expected 8 bytes", key[2:], len(value))
+	}
+	return binary.BigEndian.Uint64(value), nil
 }
 
 // seqCounterKey stores the current head sequence number of the log.

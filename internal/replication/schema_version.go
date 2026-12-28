@@ -51,18 +51,7 @@ func compatibleSchemaVersion(db *pebble.DB) (uint64, error) {
 }
 
 func readSchemaVersion(db *pebble.DB) (uint64, error) {
-	val, closer, err := db.Get(schemaVersionKey())
-	if err == pebble.ErrNotFound {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	defer closer.Close()
-	if len(val) < 8 {
-		return 0, fmt.Errorf("schema version: corrupt value (len=%d)", len(val))
-	}
-	return binary.BigEndian.Uint64(val), nil
+	return readMetadataUint64(db, schemaVersionKey())
 }
 
 func writeSchemaVersion(db *pebble.DB, v uint64) error {

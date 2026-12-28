@@ -22,20 +22,11 @@ type EpochStore struct {
 // NewEpochStore creates an EpochStore, loading the current epoch from Pebble.
 // If no epoch is stored (first run), starts at 0.
 func NewEpochStore(db *pebble.DB) (*EpochStore, error) {
-	s := &EpochStore{db: db}
-
-	val, closer, err := db.Get(clusterEpochKey())
-	if err != nil && err != pebble.ErrNotFound {
+	current, err := readMetadataUint64(db, clusterEpochKey())
+	if err != nil {
 		return nil, err
 	}
-	if closer != nil {
-		defer closer.Close()
-	}
-	if err == nil && len(val) >= 8 {
-		s.current = binary.BigEndian.Uint64(val)
-	}
-
-	return s, nil
+	return &EpochStore{db: db, current: current}, nil
 }
 
 // Load returns the current epoch (in-memory cached value).

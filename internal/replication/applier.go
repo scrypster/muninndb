@@ -70,14 +70,19 @@ func NewApplier(db *pebble.DB) *Applier {
 		return a
 	}
 	val, closer, err := db.Get(lastAppliedKey())
-	if err == nil && len(val) >= 8 {
-		a.lastApplied = binary.BigEndian.Uint64(val)
-		if len(val) >= 12 {
-			a.lastSum, a.hasSum = binary.BigEndian.Uint32(val[8:12]), true
+	if err == nil {
+		defer closer.Close()
+		if len(val) != 8 && len(val) != 12 {
+			a.halt = &HaltRecord{placeholder: true, Why: fmt.Sprintf("invalid last_applied length %d, expected 8 or 12 bytes", len(val))}
+			return a
 		}
-	}
-	if closer != nil {
-		closer.Close()
+		a.lastApplied = binary.BigEndian.Uint64(val)
+		if len(val) == 12 {
+			a.lastSum, a.hasSum = binary.BigEndian.Uint32(val[8:]), true
+		}
+	} else if !errors.Is(err, pebble.ErrNotFound) {
+		a.halt = &HaltRecord{placeholder: true, Why: fmt.Sprintf("cannot read last_applied: %v", err)}
+		return a
 	}
 	a.halt = loadHalt(db.Get)
 	return a
