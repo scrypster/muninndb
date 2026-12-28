@@ -745,7 +745,7 @@ func (ps *PebbleStore) SoftDeleteLocked(ctx context.Context, ws [8]byte, id ULID
 	oldState := eng.State
 	eng.State = StateSoftDeleted
 	eng.UpdatedAt = time.Now()
-	raw, err := erf.Encode(toERFEngram(eng))
+	raw, err := encodeRecordV1(eng)
 	if err != nil {
 		return nil, fmt.Errorf("encode engram: %w", err)
 	}
@@ -860,8 +860,7 @@ func (ps *PebbleStore) UpdateTagsLocked(ctx context.Context, wsPrefix [8]byte, i
 	copy(eng.Tags, tags)
 	eng.UpdatedAt = time.Now()
 
-	erfEng := toERFEngram(eng)
-	erfBytes, err := erf.Encode(erfEng)
+	erfBytes, err := encodeRecordV1(eng)
 	if err != nil {
 		return fmt.Errorf("encode engram: %w", err)
 	}
@@ -1055,8 +1054,7 @@ func (ps *PebbleStore) UpdateConfidence(ctx context.Context, wsPrefix [8]byte, i
 	eng.UpdatedAt = time.Now()
 
 	// Re-encode full engram
-	erfEng := toERFEngram(eng)
-	erfBytes, err := erf.Encode(erfEng)
+	erfBytes, err := encodeRecordV1(eng)
 	if err != nil {
 		mu.Unlock()
 		return fmt.Errorf("encode engram: %w", err)
@@ -1192,8 +1190,7 @@ func (ps *PebbleStore) UpdateConfidenceWithContradiction(ctx context.Context, ws
 	eng.Confidence = newConf
 	eng.UpdatedAt = time.Now()
 
-	erfEng := toERFEngram(eng)
-	erfBytes, err := erf.Encode(erfEng)
+	erfBytes, err := encodeRecordV1(eng)
 	if err != nil {
 		mu.Unlock()
 		return 0, 0, fmt.Errorf("encode engram: %w", err)
@@ -1273,11 +1270,17 @@ func (ps *PebbleStore) UpdateConfidenceWithContradiction(ctx context.Context, ws
 	return prior, newConf, nil
 }
 
-// toERFEngram converts storage.Engram to erf.Engram.
-func toERFEngram(eng *Engram) *erf.Engram {
-	erfAssocs := make([]erf.Association, len(eng.Associations))
+func encodeRecordV2(eng *Engram) ([]byte, error) {
+	record := erfRecord(eng)
+	return erf.EncodeV2(&record)
+}
+
+func encodeRecordV1(eng *Engram) ([]byte, error) {
+	record := erfRecord(eng)
+	record.Embedding = eng.Embedding
+	record.Associations = make([]erf.Association, len(eng.Associations))
 	for i, a := range eng.Associations {
-		erfAssocs[i] = erf.Association{
+		record.Associations[i] = erf.Association{
 			TargetID:      [16]byte(a.TargetID),
 			RelType:       uint16(a.RelType),
 			Weight:        a.Weight,
@@ -1287,7 +1290,11 @@ func toERFEngram(eng *Engram) *erf.Engram {
 		}
 	}
 
-	return &erf.Engram{
+	return erf.Encode(&record)
+}
+
+func erfRecord(eng *Engram) erf.Engram {
+	return erf.Engram{
 		ID:             [16]byte(eng.ID),
 		CreatedAt:      eng.CreatedAt,
 		UpdatedAt:      eng.UpdatedAt,
@@ -1302,8 +1309,6 @@ func toERFEngram(eng *Engram) *erf.Engram {
 		CreatedBy:      eng.CreatedBy,
 		Content:        eng.Content,
 		Tags:           eng.Tags,
-		Associations:   erfAssocs,
-		Embedding:      eng.Embedding,
 		Summary:        eng.Summary,
 		KeyPoints:      eng.KeyPoints,
 		MemoryType:     uint8(eng.MemoryType),

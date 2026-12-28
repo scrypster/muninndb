@@ -356,7 +356,7 @@ func TestUpdateTags_RecachesCommittedRecord(t *testing.T) {
 // UpdateConfidence, TouchAccess, AdjustConfidence, CompareAndSet and
 // DeleteEngram all do.
 //
-// UpdateTags re-encodes the FULL record (toERFEngram → erf.Encode), so it writes
+// UpdateTags re-encodes the full record, so it writes
 // back every field from its snapshot — State included. Unlocked, that snapshot
 // can predate a committed SoftDelete, and the write-back resurrects the record
 // while the 0x0B state index still says soft_deleted: the #594 resurrection race

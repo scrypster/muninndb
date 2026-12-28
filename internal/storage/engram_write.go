@@ -38,7 +38,7 @@ func encodeNewEngram(eng *Engram) ([]byte, error) {
 			return nil, err
 		}
 	}
-	data, err := erf.EncodeV2(toERFEngram(eng))
+	data, err := encodeRecordV2(eng)
 	if err != nil {
 		return nil, fmt.Errorf("encode engram: %w", err)
 	}

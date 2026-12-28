@@ -806,8 +806,7 @@ func (ps *PebbleStore) UpdateDigest(ctx context.Context, ws [8]byte, id ULID, su
 	}
 	eng.UpdatedAt = time.Now()
 
-	erfEng := toERFEngram(eng)
-	erfBytes, err := erf.EncodeV2(erfEng)
+	erfBytes, err := encodeRecordV2(eng)
 	if err != nil {
 		return fmt.Errorf("UpdateDigest: encode engram: %w", err)
 	}

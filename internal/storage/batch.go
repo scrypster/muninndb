@@ -412,7 +412,7 @@ func (b *pebbleStoreBatch) applyMutationsLocked(ctx context.Context) (unlock fun
 		if w.touched {
 			w.eng.UpdatedAt = now
 		}
-		erfBytes, eerr := erf.EncodeV2(toERFEngram(w.eng))
+		erfBytes, eerr := encodeRecordV2(w.eng)
 		if eerr != nil {
 			unlock()
 			return nil, fmt.Errorf("%s: encode: %w", w.op, eerr)
