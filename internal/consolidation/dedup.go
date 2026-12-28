@@ -29,47 +29,14 @@ func (w *Worker) deduplicate(ctx context.Context, store *storage.PebbleStore, ws
 		return nil
 	}
 
-	// Find clusters of similar engrams (naive O(n²) pairwise comparison)
-	type cluster struct {
-		members []*storage.Engram // all members of the cluster
+	clusters, err := findDuplicateClusters(ctx, candidates, similarityThreshold)
+	if err != nil {
+		return err
 	}
-	visited := make(map[storage.ULID]bool)
-	var clusters []cluster
-
-	for i := range candidates {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if visited[candidates[i].ID] {
-			continue
-		}
-
-		clust := cluster{members: []*storage.Engram{candidates[i]}}
-		visited[candidates[i].ID] = true
-
-		// Find all engrams similar to this one
-		for j := i + 1; j < len(candidates); j++ {
-			if visited[candidates[j].ID] {
-				continue
-			}
-
-			sim := cosineSimilarity(candidates[i].Embedding, candidates[j].Embedding)
-			if sim >= similarityThreshold {
-				clust.members = append(clust.members, candidates[j])
-				visited[candidates[j].ID] = true
-			}
-		}
-
-		// Only record clusters with more than 1 member
-		if len(clust.members) > 1 {
-			clusters = append(clusters, clust)
-		}
-	}
-
 	report.DedupClusters = len(clusters)
 
 	// Process each cluster: keep representative, archive others
-	for _, clust := range clusters {
+	for _, members := range clusters {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -83,7 +50,7 @@ func (w *Worker) deduplicate(ctx context.Context, store *storage.PebbleStore, ws
 		// Elect representative: highest relevance * confidence
 		var representative *storage.Engram
 		maxScore := float64(-1)
-		for _, member := range clust.members {
+		for _, member := range members {
 			score := float64(member.Relevance) * float64(member.Confidence)
 			if score > maxScore {
 				maxScore = score
@@ -103,8 +70,8 @@ func (w *Worker) deduplicate(ctx context.Context, store *storage.PebbleStore, ws
 		// cross-label a fact the guard just declared distinct). Partition first so
 		// only true duplicates are absorbed; recall's supersedes-aware ranking /
 		// contradiction surfacing handle the separated pair.
-		absorbable := make([]*storage.Engram, 0, len(clust.members))
-		for _, member := range clust.members {
+		absorbable := make([]*storage.Engram, 0, len(members))
+		for _, member := range members {
 			if member.ID == representative.ID {
 				continue
 			}
@@ -201,29 +168,88 @@ func (w *Worker) deduplicate(ctx context.Context, store *storage.PebbleStore, ws
 	return nil
 }
 
-// cosineSimilarity computes the cosine similarity between two float32 vectors
-func cosineSimilarity(a, b []float32) float32 {
-	if len(a) != len(b) || len(a) == 0 {
+type measuredVector struct {
+	values    []float32
+	magnitude float64
+}
+
+func measureVector(values []float32) measuredVector {
+	var squared float64
+	for _, x := range values {
+		squared += float64(x) * float64(x)
+	}
+	return measuredVector{values: values, magnitude: math.Sqrt(squared)}
+}
+
+func (a measuredVector) cosine(b measuredVector) float32 {
+	if len(a.values) != len(b.values) || a.magnitude == 0 || b.magnitude == 0 {
 		return 0
 	}
+	var dot float64
+	for i, x := range a.values {
+		dot += float64(x) * float64(b.values[i])
+	}
+	return float32(dot / (a.magnitude * b.magnitude))
+}
 
-	var dotProduct, magA, magB float64
-	for i := range a {
-		fa := float64(a[i])
-		fb := float64(b[i])
-		dotProduct += fa * fb
-		magA += fa * fa
-		magB += fb * fb
+const cosineSampleStride = 8
+
+func (a measuredVector) canReach(b measuredVector, threshold float32) bool {
+	if len(a.values) != len(b.values) || a.magnitude == 0 || b.magnitude == 0 {
+		return false
+	}
+	scaleA, scaleB := 1/a.magnitude, 1/b.magnitude
+	var partialDistanceSquared float64
+	for i := 0; i < len(a.values); i += cosineSampleStride {
+		d := float64(a.values[i])*scaleA - float64(b.values[i])*scaleB
+		partialDistanceSquared += d * d
+	}
+	maxCosine := 1 - partialDistanceSquared/2
+	cosineRoundingMargin := float64(math.Nextafter32(1, 2) - 1)
+	return maxCosine+cosineRoundingMargin >= float64(threshold)
+}
+
+func findDuplicateClusters(ctx context.Context, candidates []*storage.Engram, threshold float32) ([][]*storage.Engram, error) {
+	vectors := make([]measuredVector, len(candidates))
+	for i, candidate := range candidates {
+		vectors[i] = measureVector(candidate.Embedding)
 	}
 
-	magA = math.Sqrt(magA)
-	magB = math.Sqrt(magB)
+	assigned := make([]bool, len(candidates))
+	var clusters [][]*storage.Engram
+	for i, anchor := range vectors {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if assigned[i] {
+			continue
+		}
 
-	if magA == 0 || magB == 0 {
-		return 0
+		var members []*storage.Engram
+		consecutiveFullComparisons := 0
+		for j := i + 1; j < len(vectors); j++ {
+			if assigned[j] {
+				continue
+			}
+			if consecutiveFullComparisons < cosineSampleStride && !anchor.canReach(vectors[j], threshold) {
+				consecutiveFullComparisons = 0
+				continue
+			}
+			consecutiveFullComparisons++
+			if anchor.cosine(vectors[j]) >= threshold {
+				if members == nil {
+					members = []*storage.Engram{candidates[i], candidates[j]}
+				} else {
+					members = append(members, candidates[j])
+				}
+				assigned[j] = true
+			}
+		}
+		if len(members) > 0 {
+			clusters = append(clusters, members)
+		}
 	}
-
-	return float32(dotProduct / (magA * magB))
+	return clusters, nil
 }
 
 // scanAllEngramIDs scans all engram IDs in a vault using pagination

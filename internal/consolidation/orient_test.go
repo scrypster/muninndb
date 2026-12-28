@@ -116,7 +116,7 @@ func TestDedup_ConfigurableThreshold(t *testing.T) {
 	})
 
 	// Verify similarity is in the expected range.
-	sim := cosineSimilarity(embedA, embedB)
+	sim := measureVector(embedA).cosine(measureVector(embedB))
 	if sim < 0.85 || sim > 0.95 {
 		t.Fatalf("test embeddings have cosine similarity %f, expected 0.85-0.95", sim)
 	}
