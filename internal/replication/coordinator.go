@@ -1262,12 +1262,18 @@ func (c *ClusterCoordinator) KnownNodes() []NodeInfo {
 	peers := c.msp.AllPeers()
 	nodes := make([]NodeInfo, 0, len(peers)+1)
 
-	// Include self
-	nodes = append(nodes, NodeInfo{
-		NodeID: c.cfg.NodeID,
-		Addr:   c.cfg.BindAddr,
-		Role:   c.Role(),
-	})
+	self := NodeInfo{NodeID: c.cfg.NodeID, Addr: c.cfg.BindAddr, Role: c.Role()}
+	switch self.Role {
+	case RolePrimary:
+		if c.repLog != nil {
+			self.LastSeq = c.repLog.CurrentSeq()
+		}
+	case RoleReplica, RoleObserver:
+		if c.applier != nil {
+			self.LastSeq = c.applier.LastApplied()
+		}
+	}
+	nodes = append(nodes, self)
 
 	for _, p := range peers {
 		nodes = append(nodes, NodeInfo{
@@ -1313,14 +1319,14 @@ func (c *ClusterCoordinator) ClusterMembers() []NodeInfo {
 // of the synthetic seed-<addr> MSP placeholders (#516). Used for status
 // reporting; the raw KnownNodes()/MSP view is left untouched for internal logic.
 func (c *ClusterCoordinator) ReconciledMembers() []NodeInfo {
-	base := c.KnownNodes()
-	members := base
+	members := c.KnownNodes()
 	if c.joinHandler != nil {
-		members = reconcileMembers(base, c.joinHandler.Members())
+		peers := reconcileMembers(members[1:], c.joinHandler.Members())
+		members = append(members[:1], peers...)
 	}
 	// Overlay the latest acked seq per replica (#516 part 3) so the reported
 	// last_seq reflects live progress, not the value captured at join time.
-	for i := range members {
+	for i := 1; i < len(members); i++ {
 		if v, ok := c.replicaSeqs.Load(members[i].NodeID); ok {
 			members[i].LastSeq = v.(uint64)
 		}
