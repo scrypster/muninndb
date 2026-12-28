@@ -2,11 +2,11 @@
 
 **Memory that strengthens with use, fades when unused, and pushes to you when it matters** — accessible over MCP, REST, gRPC, or SDK.
 
-*Provisional patent filed Feb 26, 2026 on the core cognitive primitives (engine-native Ebbinghaus decay, Hebbian learning, Bayesian confidence, semantic triggers). This helps protect the project so we can keep it open and innovative for everyone.*
+_Provisional patent filed Feb 26, 2026 on the core cognitive primitives (engine-native Ebbinghaus decay, Hebbian learning, Bayesian confidence, semantic triggers). This helps protect the project so we can keep it open and innovative for everyone._
 
 [![CI](https://github.com/scrypster/muninndb/actions/workflows/ci.yml/badge.svg)](https://github.com/scrypster/muninndb/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-BSL%201.1-blue)](LICENSE)
-[![Go](https://img.shields.io/badge/go-1.26.11%2B-00ADD8)](https://go.dev)
+[![Go](https://img.shields.io/badge/go-1.26.12%2B-00ADD8)](https://go.dev)
 [![Status](https://img.shields.io/badge/status-alpha-orange)](https://github.com/scrypster/muninndb/releases)
 
 > **Prerequisites:** None. Single binary, zero dependencies, zero configuration required.
@@ -82,6 +82,7 @@ Add to `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS)
 ```
 
 > **Note:** `"type"` is intentionally omitted. Claude Desktop v1.1.4010+ crashes on startup if `"type": "http"` is present in any `mcpServers` entry — the transport is inferred from the URL.
+
 </details>
 
 <details>
@@ -99,6 +100,7 @@ Add to `~/.claude.json`:
   }
 }
 ```
+
 </details>
 
 <details>
@@ -116,6 +118,7 @@ Add to `~/.cursor/mcp.json`:
   }
 }
 ```
+
 </details>
 
 <details>
@@ -153,6 +156,7 @@ Add to `~/.codeium/windsurf/mcp_config.json`:
   }
 }
 ```
+
 </details>
 
 <details>
@@ -170,6 +174,7 @@ Add to `.vscode/mcp.json` in your workspace:
   }
 }
 ```
+
 </details>
 
 <details>
@@ -195,6 +200,7 @@ Add to `~/.config/opencode/opencode.json` (macOS/Linux) or `%APPDATA%\opencode\o
 Omit the `headers` block if you are running MuninnDB without token authentication.
 
 > **Note:** OpenCode tools are exposed as `muninn_muninn_remember`, `muninn_muninn_recall`, etc. (server key + tool name prefix). Users preferring shorter names can register the server under the key `memory` instead, which yields `memory_muninn_remember`, `memory_muninn_recall`, etc.
+
 </details>
 
 <details>
@@ -247,9 +253,9 @@ MuninnDB exposes **35 MCP tools** — store, activate, search, batch insert, get
 
 ## What Just Happened
 
-Most databases store data and wait. MuninnDB stores *memory traces* — called **engrams** — and continuously works on them in the background. When you called `activate`, it ran a 6-phase pipeline: parallel full-text + vector search, fused the results, applied Hebbian co-activation boosts from past queries, injected predictive candidates from sequential patterns, walked the association graph, and scored everything with ACT-R temporal weighting — in under 20ms. (The graph walk is currently inert on real corpora and is being reconsidered — the association graph reaches your results through the Hebbian boost, not through hops. See `docs/internals/decision-record.md`, #801.)
+Most databases store data and wait. MuninnDB stores _memory traces_ — called **engrams** — and continuously works on them in the background. When you called `activate`, it ran a 6-phase pipeline: parallel full-text + vector search, fused the results, applied Hebbian co-activation boosts from past queries, injected predictive candidates from sequential patterns, walked the association graph, and scored everything with ACT-R temporal weighting — in under 20ms. (The graph walk is currently inert on real corpora and is being reconsidered — the association graph reaches your results through the Hebbian boost, not through hops. See `docs/internals/decision-record.md`, #801.)
 
-The Q3 incident surfaced because MuninnDB understood that *"payment retry logic"* and *"idempotency keys after a double-charge"* are part of the same conversation. You never wrote that relationship. It emerged from semantic proximity and how these concepts travel together. That is the difference between a database and memory.
+The Q3 incident surfaced because MuninnDB understood that _"payment retry logic"_ and _"idempotency keys after a double-charge"_ are part of the same conversation. You never wrote that relationship. It emerged from semantic proximity and how these concepts travel together. That is the difference between a database and memory.
 
 [Deep dive: How Memory Works →](docs/how-memory-works.md)
 
@@ -259,8 +265,8 @@ The Q3 incident surfaced because MuninnDB understood that *"payment retry logic"
 
 - **Temporal priority** — the database continuously recalculates what matters based on how recently and how often you've accessed each memory. Memories you use stay sharp. Memories you ignore fade naturally. The database moves while you sleep.
 - **Hebbian learning** — memories activated together automatically form associations. Edges strengthen with co-activation, fade when the pattern stops. You never define a schema of relationships.
-- **Predictive activation** — the database tracks sequential patterns across activations and learns to surface the *next* memory before you ask for it. Recall@10 improves 21% in workflow-oriented use cases.
-- **Semantic triggers** — subscribe to a context. The database pushes when something becomes relevant — not because you queried, but because *relevance changed*. No polling. No cron. The DB initiates.
+- **Predictive activation** — the database tracks sequential patterns across activations and learns to surface the _next_ memory before you ask for it. Recall@10 improves 21% in workflow-oriented use cases.
+- **Semantic triggers** — subscribe to a context. The database pushes when something becomes relevant — not because you queried, but because _relevance changed_. No polling. No cron. The DB initiates.
 - **Bayesian confidence** — every engram tracks how sure MuninnDB is. Reinforcing memories raise confidence; contradictions lower it. Grounded in evidence, not a label you assign.
 - **Plug-and-play AI onboarding** — call `muninn_guide` and the database tells your AI exactly how to use memory, customized to the vault's configuration. No manual prompt engineering.
 - **Retroactive enrichment** — add the embed or enrich plugin and every existing memory upgrades automatically in the background. No migration. No code change. The database improves what it already holds.
@@ -344,12 +350,14 @@ go get github.com/scrypster/muninndb/sdk/go/muninn
 **Node.js / TypeScript SDK:**
 
 ```typescript
-import { MuninnClient } from '@muninndb/client';
+import { MuninnClient } from "@muninndb/client";
 
-const client = new MuninnClient({ token: 'your-api-key' });
-const { id } = await client.write({ concept: 'auth architecture',
-    content: 'Short-lived JWTs, refresh in HttpOnly cookies' });
-const result = await client.activate({ context: ['login flow'] });
+const client = new MuninnClient({ token: "your-api-key" });
+const { id } = await client.write({
+  concept: "auth architecture",
+  content: "Short-lived JWTs, refresh in HttpOnly cookies",
+});
+const result = await client.activate({ context: ["login flow"] });
 ```
 
 ```bash
@@ -400,20 +408,20 @@ MuninnDB works out of the box with no configuration. The bundled local embedder 
 
 When you're ready to customize:
 
-| What | How |
-|------|-----|
-| Embedder: bundled (default) | On automatically — set `MUNINN_LOCAL_EMBED=0` to disable |
-| Embedder: Ollama | `MUNINN_OLLAMA_URL=ollama://localhost:11434/nomic-embed-text` |
-| Embedder: OpenAI | `MUNINN_OPENAI_KEY=sk-...` (+ optional `MUNINN_OPENAI_URL=http://localhost:8080/v1`; invalid override disables OpenAI init) |
-| Embedder: Voyage | `MUNINN_VOYAGE_KEY=pa-...` |
-| Embedder: Cohere | `MUNINN_COHERE_KEY=...` |
-| Embedder: Google (Gemini) | `MUNINN_GOOGLE_KEY=...` |
-| Embedder: Jina | `MUNINN_JINA_KEY=...` |
-| Embedder: Mistral | `MUNINN_MISTRAL_KEY=...` |
-| LLM enrichment | `MUNINN_ENRICH_URL=anthropic://claude-haiku-4-5-20251001` + `MUNINN_ANTHROPIC_KEY=sk-ant-...` |
-| Data directory | `MUNINNDB_DATA=/path/to/data` (default: `~/.muninn/data`) |
-| Memory limit | `MUNINN_MEM_LIMIT_GB=4` |
-| MBP connection limit | `MUNINN_MBP_MAX_CONNECTIONS=64` (default: derived from the memory limit, 16 at 4 GB) |
+| What                        | How                                                                                                                         |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Embedder: bundled (default) | On automatically — set `MUNINN_LOCAL_EMBED=0` to disable                                                                    |
+| Embedder: Ollama            | `MUNINN_OLLAMA_URL=ollama://localhost:11434/nomic-embed-text`                                                               |
+| Embedder: OpenAI            | `MUNINN_OPENAI_KEY=sk-...` (+ optional `MUNINN_OPENAI_URL=http://localhost:8080/v1`; invalid override disables OpenAI init) |
+| Embedder: Voyage            | `MUNINN_VOYAGE_KEY=pa-...`                                                                                                  |
+| Embedder: Cohere            | `MUNINN_COHERE_KEY=...`                                                                                                     |
+| Embedder: Google (Gemini)   | `MUNINN_GOOGLE_KEY=...`                                                                                                     |
+| Embedder: Jina              | `MUNINN_JINA_KEY=...`                                                                                                       |
+| Embedder: Mistral           | `MUNINN_MISTRAL_KEY=...`                                                                                                    |
+| LLM enrichment              | `MUNINN_ENRICH_URL=anthropic://claude-haiku-4-5-20251001` + `MUNINN_ANTHROPIC_KEY=sk-ant-...`                               |
+| Data directory              | `MUNINNDB_DATA=/path/to/data` (default: `~/.muninn/data`)                                                                   |
+| Memory limit                | `MUNINN_MEM_LIMIT_GB=4`                                                                                                     |
+| MBP connection limit        | `MUNINN_MBP_MAX_CONNECTIONS=64` (default: derived from the memory limit, 16 at 4 GB)                                        |
 
 **Docker:**
 
@@ -433,25 +441,25 @@ docker run -d \
 
 For an intent-organized reading guide, see [docs/index.md](docs/index.md).
 
-| | |
-|---|---|
-| [Quickstart](docs/quickstart.md) | Detailed install, Docker, embedder setup, first vault |
-| [How Memory Works](docs/how-memory-works.md) | The neuroscience behind why this works |
-| [Architecture](docs/architecture.md) | ERF format, 6-phase engine, wire protocols, cognitive workers |
-| [Capabilities](docs/capabilities.md) | Technical capability statement with code references for every feature |
-| [Cluster Operations](docs/cluster-operations.md) | Multi-node clustering, replication, and leader election |
-| [Cognitive Primitives](docs/cognitive-primitives.md) | Temporal scoring, Hebbian learning, Bayesian confidence, PAS |
-| [Engram](docs/engram.md) | Core data structure: fields, lifecycle states, and key-space layout |
-| [Entity Graph](docs/entity-graph.md) | Named entity extraction, relationships, and cross-vault entity index |
-| [Semantic Triggers](docs/semantic-triggers.md) | Push-based memory — how and why |
-| [Auth & Vaults](docs/auth.md) | Two-layer model, API keys, full vs. observe mode |
-| [Hierarchical Memory](docs/hierarchical-memory.md) | Tree-structured memory for outlines, plans, and task hierarchies |
-| [Index](docs/index.md) | Intent-organized reading guide |
-| [Plugins](docs/plugins.md) | Embed + enrich — retroactive enrichment without code changes |
-| [Retrieval Design](docs/retrieval-design.md) | The 6-phase ACTIVATE pipeline: how recall queries are processed |
-| [Self-Hosting](docs/self-hosting.md) | Deployment options, environment variables, and data directory setup |
-| [Feature Reference](docs/feature-reference.md) | Complete list of every feature, operation, and config option |
-| [vs. Other Databases](docs/vs-other-databases.md) | Full comparison with vector, graph, relational, document |
+|                                                      |                                                                       |
+| ---------------------------------------------------- | --------------------------------------------------------------------- |
+| [Quickstart](docs/quickstart.md)                     | Detailed install, Docker, embedder setup, first vault                 |
+| [How Memory Works](docs/how-memory-works.md)         | The neuroscience behind why this works                                |
+| [Architecture](docs/architecture.md)                 | ERF format, 6-phase engine, wire protocols, cognitive workers         |
+| [Capabilities](docs/capabilities.md)                 | Technical capability statement with code references for every feature |
+| [Cluster Operations](docs/cluster-operations.md)     | Multi-node clustering, replication, and leader election               |
+| [Cognitive Primitives](docs/cognitive-primitives.md) | Temporal scoring, Hebbian learning, Bayesian confidence, PAS          |
+| [Engram](docs/engram.md)                             | Core data structure: fields, lifecycle states, and key-space layout   |
+| [Entity Graph](docs/entity-graph.md)                 | Named entity extraction, relationships, and cross-vault entity index  |
+| [Semantic Triggers](docs/semantic-triggers.md)       | Push-based memory — how and why                                       |
+| [Auth & Vaults](docs/auth.md)                        | Two-layer model, API keys, full vs. observe mode                      |
+| [Hierarchical Memory](docs/hierarchical-memory.md)   | Tree-structured memory for outlines, plans, and task hierarchies      |
+| [Index](docs/index.md)                               | Intent-organized reading guide                                        |
+| [Plugins](docs/plugins.md)                           | Embed + enrich — retroactive enrichment without code changes          |
+| [Retrieval Design](docs/retrieval-design.md)         | The 6-phase ACTIVATE pipeline: how recall queries are processed       |
+| [Self-Hosting](docs/self-hosting.md)                 | Deployment options, environment variables, and data directory setup   |
+| [Feature Reference](docs/feature-reference.md)       | Complete list of every feature, operation, and config option          |
+| [vs. Other Databases](docs/vs-other-databases.md)    | Full comparison with vector, graph, relational, document              |
 
 ---
 
@@ -499,10 +507,10 @@ The bundled local embedder uses ONNX Runtime, which requires the Visual C++ Redi
 
 ---
 
-*Named after Muninn — one of Odin's two ravens, whose name means "memory" in Old Norse. Muninn flies across the nine worlds and returns what has been forgotten.*
+_Named after Muninn — one of Odin's two ravens, whose name means "memory" in Old Norse. Muninn flies across the nine worlds and returns what has been forgotten._
 
 Built by [MJ Bonanno](https://scrypster.com) · [muninndb.com](https://muninndb.com) · BSL 1.1
 
 ---
 
-*MuninnDB is patent pending (U.S. Provisional Patent Application No. 63/991,402) and licensed under BSL 1.1.*
+_MuninnDB is patent pending (U.S. Provisional Patent Application No. 63/991,402) and licensed under BSL 1.1._
