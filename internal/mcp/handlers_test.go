@@ -684,56 +684,6 @@ func TestHandleRetryEnrichEngineError(t *testing.T) {
 	}
 }
 
-// ── relTypeFromString ─────────────────────────────────────────────────────────
-
-func TestRelTypeFromString_AllTypes(t *testing.T) {
-	cases := []struct {
-		input string
-		want  uint16
-	}{
-		{"supports", uint16(storage.RelSupports)},
-		{"contradicts", uint16(storage.RelContradicts)},
-		{"depends_on", uint16(storage.RelDependsOn)},
-		{"supersedes", uint16(storage.RelSupersedes)},
-		{"relates_to", uint16(storage.RelRelatesTo)},
-		{"is_part_of", uint16(storage.RelIsPartOf)},
-		{"causes", uint16(storage.RelCauses)},
-		{"preceded_by", uint16(storage.RelPrecededBy)},
-		{"followed_by", uint16(storage.RelFollowedBy)},
-		{"created_by_person", uint16(storage.RelCreatedByPerson)},
-		{"belongs_to_project", uint16(storage.RelBelongsToProject)},
-		{"references", uint16(storage.RelReferences)},
-		{"implements", uint16(storage.RelImplements)},
-		{"blocks", uint16(storage.RelBlocks)},
-		{"resolves", uint16(storage.RelResolves)},
-		{"refines", uint16(storage.RelRefines)},
-	}
-	for _, tc := range cases {
-		t.Run(tc.input, func(t *testing.T) {
-			got := relTypeFromString(tc.input)
-			if got != tc.want {
-				t.Errorf("relTypeFromString(%q) = %d, want %d", tc.input, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestRelTypeFromString_UnknownDefaultsToRelatesTo(t *testing.T) {
-	got := relTypeFromString("foobar")
-	want := uint16(storage.RelRelatesTo)
-	if got != want {
-		t.Errorf("relTypeFromString(%q) = %d, want %d (RelRelatesTo)", "foobar", got, want)
-	}
-}
-
-func TestRelTypeFromString_EmptyDefaultsToRelatesTo(t *testing.T) {
-	got := relTypeFromString("")
-	want := uint16(storage.RelRelatesTo)
-	if got != want {
-		t.Errorf("relTypeFromString(%q) = %d, want %d (RelRelatesTo)", "", got, want)
-	}
-}
-
 // ── handleRecall profile wiring ───────────────────────────────────────────────
 
 // profileCapturingEngine records the Profile field from the last ActivateRequest.

@@ -318,7 +318,7 @@ func (a *mcpEngineAdapter) Traverse(ctx context.Context, vault string, req *Trav
 		result.Edges = append(result.Edges, TraversalEdge{
 			FromID:  e.From.String(),
 			ToID:    e.To.String(),
-			RelType: relTypeToString(e.RelType),
+			RelType: e.RelType.Name(),
 			Weight:  e.Weight,
 		})
 	}

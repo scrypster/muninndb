@@ -1736,9 +1736,10 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		if err != nil {
 			return nil, fmt.Errorf("%w: relationship target_id %q: %v", ErrInvalidID, rel.TargetID, err)
 		}
+		relType, _ := storage.LookupRelType(rel.Relation)
 		assocs = append(assocs, storage.Association{
 			TargetID:   targetID,
-			RelType:    storage.RelType(relTypeFromString(rel.Relation)),
+			RelType:    relType,
 			Weight:     rel.Weight,
 			Confidence: 1.0,
 			CreatedAt:  time.Now(),
@@ -2623,9 +2624,10 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 				errs[i] = fmt.Errorf("%w: relationship target_id %q: %v", ErrInvalidID, rel.TargetID, parseErr)
 				break
 			}
+			relType, _ := storage.LookupRelType(rel.Relation)
 			assocs = append(assocs, storage.Association{
 				TargetID:   targetID,
-				RelType:    storage.RelType(relTypeFromString(rel.Relation)),
+				RelType:    relType,
 				Weight:     rel.Weight,
 				Confidence: 1.0,
 				CreatedAt:  time.Now(),
@@ -4817,24 +4819,6 @@ func (e *Engine) ListDeleted(ctx context.Context, vault string, limit int) ([]st
 // which erases the class rather than shrinking its odds.
 func wsVaultID(ws [8]byte) uint32 {
 	return binary.BigEndian.Uint32(ws[:4])
-}
-
-// relTypeFromString converts a relation name string to a uint16 RelType value.
-func relTypeFromString(rel string) uint16 {
-	m := map[string]storage.RelType{
-		"supports": storage.RelSupports, "contradicts": storage.RelContradicts,
-		"depends_on": storage.RelDependsOn, "supersedes": storage.RelSupersedes,
-		"relates_to": storage.RelRelatesTo, "is_part_of": storage.RelIsPartOf,
-		"causes": storage.RelCauses, "preceded_by": storage.RelPrecededBy,
-		"followed_by": storage.RelFollowedBy, "created_by_person": storage.RelCreatedByPerson,
-		"belongs_to_project": storage.RelBelongsToProject, "references": storage.RelReferences,
-		"implements": storage.RelImplements, "blocks": storage.RelBlocks,
-		"resolves": storage.RelResolves, "refines": storage.RelRefines,
-	}
-	if v, ok := m[rel]; ok {
-		return uint16(v)
-	}
-	return uint16(storage.RelRelatesTo)
 }
 
 // hashString returns a simple hash of a string for concept/target matching.

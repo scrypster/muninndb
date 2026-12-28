@@ -876,15 +876,6 @@ func (s *MCPServer) handleLink(ctx context.Context, w http.ResponseWriter, id js
 		sendError(w, id, -32602, "invalid params: 'source_id', 'target_id', 'relation' are required")
 		return
 	}
-	weight := float32(0.8)
-	if wf, ok := args["weight"].(float64); ok {
-		if wf < 0 {
-			wf = 0
-		} else if wf > 1 {
-			wf = 1
-		}
-		weight = float32(wf)
-	}
 	if srcID == dstID {
 		// A memory cannot supersede, support, or contradict ITSELF. Accepting a
 		// self-link created an edge that annotated the memory as conflicting
@@ -894,23 +885,20 @@ func (s *MCPServer) handleLink(ctx context.Context, w http.ResponseWriter, id js
 		sendError(w, id, -32602, "invalid params: source_id and target_id are the same memory — a memory cannot be linked to itself")
 		return
 	}
-	relType, unknownRel := relTypeFromStringChecked(rel)
+	relType, known := storage.LookupRelType(rel)
 	_, err := s.engine.Link(ctx, &mbp.LinkRequest{
 		SourceID: srcID,
 		TargetID: dstID,
-		RelType:  relType,
-		Weight:   weight,
+		RelType:  uint16(relType),
+		Weight:   relationshipWeight(args, 0.8),
 		Vault:    vault,
 	})
 	if err != nil {
 		sendError(w, id, -32000, "tool error: "+err.Error())
 		return
 	}
-	// An unrecognised relation is still linked (as the inert relates_to) — but
-	// never silently. Tell the caller their declaration was not recorded, and
-	// name the valid relations, while they can still re-link.
-	if h := unknownRelationHint(unknownRel); h != "" {
-		sendResult(w, id, textContent(mustJSON(map[string]any{"ok": true, "hint": h})))
+	if !known {
+		sendResult(w, id, textContent(mustJSON(map[string]any{"ok": true, "hint": unknownRelationHint([]string{rel})})))
 		return
 	}
 	sendResult(w, id, textContent(`{"ok":true}`))
@@ -2128,12 +2116,15 @@ func (s *MCPServer) entityTypeResolver(ctx context.Context, vault string) entity
 // enrichment arguments were actually interpreted. Every field here is something
 // that used to happen silently.
 type enrichmentReport struct {
-	malformed       int      // items that carried no usable name at all
-	unresolvedNames []string // caller-supplied names with no known type -> "other"
-	coercedTypes    []string // caller-supplied types outside the 14 -> "other"
-	markup          int      // entities lifted out of [[...]] in the content
-	renamedKeys     []string // near-miss item keys accepted, e.g. entity_name -> name
-	unknownArgs     []string // near-miss top-level parameters that were ignored
+	unknownRelations    []string
+	incompleteRelations int
+	excessRelations     int
+	malformed           int      // items that carried no usable name at all
+	unresolvedNames     []string // caller-supplied names with no known type -> "other"
+	coercedTypes        []string // caller-supplied types outside the 14 -> "other"
+	markup              int      // entities lifted out of [[...]] in the content
+	renamedKeys         []string // near-miss item keys accepted, e.g. entity_name -> name
+	unknownArgs         []string // near-miss top-level parameters that were ignored
 }
 
 // nearMissArgs maps parameter names that evaluators actually sent to the ones
@@ -2164,6 +2155,15 @@ var entityTypeKeys = []string{"entity_type", "kind", "category"}
 
 func (r enrichmentReport) hint() string {
 	var parts []string
+	if len(r.unknownRelations) > 0 {
+		parts = append(parts, unknownRelationHint(r.unknownRelations))
+	}
+	if r.incompleteRelations > 0 {
+		parts = append(parts, fmt.Sprintf("Skipped %d relationship(s) missing target_id or relation.", r.incompleteRelations))
+	}
+	if r.excessRelations > 0 {
+		parts = append(parts, fmt.Sprintf("Skipped %d relationship(s) beyond the limit of %d.", r.excessRelations, maxInlineRelationships))
+	}
 	if r.malformed > 0 {
 		parts = append(parts, fmt.Sprintf(
 			"%d entity item(s) carried no usable name and were skipped — 'entities' accepts a bare string name (\"PostgreSQL\") or an object {\"name\":\"...\",\"type\":\"...\"}.",
@@ -2291,33 +2291,26 @@ func parseEnrichmentArgs(args map[string]any, req *mbp.WriteRequest, lookup enti
 		rep.markup = len(names)
 	}
 
-	if relsAny, ok := args["relationships"].([]any); ok {
-		for i, rAny := range relsAny {
-			if i >= 30 {
-				break
-			}
-			rMap, ok := rAny.(map[string]any)
-			if !ok {
-				continue
-			}
-			targetID, _ := rMap["target_id"].(string)
-			relation, _ := rMap["relation"].(string)
+	if rels, ok := args["relationships"].([]any); ok {
+		if len(rels) > maxInlineRelationships {
+			rep.excessRelations = len(rels) - maxInlineRelationships
+			rels = rels[:maxInlineRelationships]
+		}
+		for _, item := range rels {
+			fields, _ := item.(map[string]any)
+			targetID, _ := fields["target_id"].(string)
+			relation, _ := fields["relation"].(string)
 			if targetID == "" || relation == "" {
+				rep.incompleteRelations++
 				continue
 			}
-			weight := float32(0.9)
-			if w, ok := rMap["weight"].(float64); ok {
-				if w < 0 {
-					w = 0
-				} else if w > 1 {
-					w = 1
-				}
-				weight = float32(w)
+			if _, known := storage.LookupRelType(relation); !known {
+				rep.unknownRelations = append(rep.unknownRelations, relation)
 			}
 			req.Relationships = append(req.Relationships, mbp.InlineRelationship{
 				TargetID: targetID,
 				Relation: relation,
-				Weight:   weight,
+				Weight:   relationshipWeight(fields, 0.9),
 			})
 		}
 	}
@@ -2336,20 +2329,11 @@ func parseEnrichmentArgs(args map[string]any, req *mbp.WriteRequest, lookup enti
 			if fromEntity == "" || toEntity == "" || relType == "" {
 				continue
 			}
-			weight := float32(0.9)
-			if w, ok := eMap["weight"].(float64); ok {
-				if w < 0 {
-					w = 0
-				} else if w > 1 {
-					w = 1
-				}
-				weight = float32(w)
-			}
 			req.EntityRelationships = append(req.EntityRelationships, mbp.InlineEntityRelationship{
 				FromEntity: fromEntity,
 				ToEntity:   toEntity,
 				RelType:    relType,
-				Weight:     weight,
+				Weight:     relationshipWeight(eMap, 0.9),
 			})
 		}
 	}
@@ -2456,106 +2440,19 @@ func plausibleMarkupName(s string) bool {
 	return !strings.ContainsAny(s, "[]\n\r")
 }
 
-var relTypeMap = map[string]storage.RelType{
-	"supports":           storage.RelSupports,
-	"contradicts":        storage.RelContradicts,
-	"depends_on":         storage.RelDependsOn,
-	"supersedes":         storage.RelSupersedes,
-	"relates_to":         storage.RelRelatesTo,
-	"is_part_of":         storage.RelIsPartOf,
-	"causes":             storage.RelCauses,
-	"preceded_by":        storage.RelPrecededBy,
-	"followed_by":        storage.RelFollowedBy,
-	"created_by_person":  storage.RelCreatedByPerson,
-	"belongs_to_project": storage.RelBelongsToProject,
-	"references":         storage.RelReferences,
-	"implements":         storage.RelImplements,
-	"blocks":             storage.RelBlocks,
-	"resolves":           storage.RelResolves,
-	"refines":            storage.RelRefines,
+func relationshipWeight(args map[string]any, fallback float32) float32 {
+	if weight, ok := args["weight"].(float64); ok {
+		return float32(max(0, min(weight, 1)))
+	}
+	return fallback
 }
 
-// relTypeFromString converts a relation string to a uint16 RelType value.
-// Maps to the storage.RelType constants so round-tripping is consistent.
-// Unknown or empty strings default to storage.RelRelatesTo.
-//
-// Prefer relTypeFromStringChecked on any path that can report back to the
-// caller: this variant cannot tell them their relation was discarded.
-func relTypeFromString(rel string) uint16 {
-	v, _ := relTypeFromStringChecked(rel)
-	return v
-}
-
-// relTypeFromStringChecked is relTypeFromString plus the name of the relation
-// when it was NOT recognised, so the caller can be told rather than silently
-// handed an inert edge.
-//
-// An unrecognised relation still resolves to relates_to — storage behaviour is
-// unchanged and no link is rejected — but relates_to is the one relation with no
-// downstream consumer, so the coercion does not file the declaration in a
-// different bucket, it DELETES it. link(contradicts) mistyped as
-// "contradicted_by" produces no contradiction flag, no confidence update and no
-// adversarial-profile boost; a mistyped supersedes produces no ValidUntil stamp
-// and no chain demotion, leaving the stale fact leading recall.
-//
-// Empty is not reported: handleLink rejects a missing relation upstream, and the
-// engine's inline-relationship paths treat "" as "unspecified".
-func relTypeFromStringChecked(rel string) (relType uint16, unknown string) {
-	if v, ok := relTypeMap[rel]; ok {
-		return uint16(v), ""
+func unknownRelationHint(names []string) string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = fmt.Sprintf("%.80q", name)
 	}
-	if rel != "" {
-		unknown = rel
-	}
-	return uint16(storage.RelRelatesTo), unknown
-}
-
-// relationNames returns the recognised relation names in sorted order, so the
-// hint text is deterministic and adding a RelType cannot silently omit it.
-func relationNames() []string {
-	names := make([]string, 0, len(relTypeMap))
-	for k := range relTypeMap {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	return names
-}
-
-// unknownRelationHint renders the loud-but-graceful notice for a relation that
-// was not recognised. Empty rejected value → empty hint.
-//
-// Declarations are the scarcest resource in the system: measured on a real
-// 4,216-engram corpus (aggregate counts only), just 0.135% of association edges
-// were authored by an agent rather than by the Hebbian or cosine workers, and a
-// counterfactual replay recovered 0 of 114 declared supersessions from content
-// alone. Discarding one silently discards information nothing else can rebuild.
-func unknownRelationHint(rejected string) string {
-	if rejected == "" {
-		return ""
-	}
-	return fmt.Sprintf(
-		"Note: relation %q is not recognised, so this link was stored as \"relates_to\", which carries no "+
-			"meaning for recall — the relationship you intended was not recorded. Re-link with one of: %s.",
-		rejected, strings.Join(relationNames(), ", "))
-}
-
-// relTypeReverseMap is the inverse of relTypeMap, built once at package init.
-// Used by relTypeToString for O(1) deterministic lookup.
-var relTypeReverseMap = func() map[storage.RelType]string {
-	m := make(map[storage.RelType]string, len(relTypeMap))
-	for s, v := range relTypeMap {
-		m[v] = s
-	}
-	return m
-}()
-
-// relTypeToString converts a storage.RelType to its canonical string name.
-// Returns "" for unknown or zero-value types (e.g. synthetic entity-hop edges).
-func relTypeToString(r storage.RelType) string {
-	if s, ok := relTypeReverseMap[r]; ok {
-		return s
-	}
-	return ""
+	return fmt.Sprintf("Unrecognised relations (%s) default to %q. Choose one of %s.", joinCapped(quoted, 5), storage.RelRelatesTo.Name(), relationshipChoices)
 }
 
 func (s *MCPServer) handleSimilarEntities(ctx context.Context, w http.ResponseWriter, id json.RawMessage, vault string, args map[string]any) {

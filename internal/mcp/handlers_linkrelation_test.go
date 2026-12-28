@@ -1,131 +1,84 @@
 package mcp
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
-// muninn_link's `relation` argument was SILENTLY coerced to relates_to when it
-// was not one of the 16 recognised names — the same silent-substitution class as
-// the memory-type downgrade fixed in #742, still live on the verb that matters
-// most.
-//
-// relates_to is INERT: it is the one relation with no downstream consumer, so a
-// mistyped relation does not merely land in the wrong bucket — the declaration
-// evaporates. An agent that writes link(contradicts) but spells it
-// "contradicted_by" gets a silent success and no contradiction flag, no
-// confidence update, no adversarial-profile boost. An agent that means
-// supersedes and mistypes it gets no ValidUntil stamp and no chain demotion: the
-// stale fact keeps leading recall, which is the project's worst failure class.
-//
-// Why this verb specifically. Measured on a real 4,216-engram corpus (aggregate
-// counts only): only 4.81% of writes carry ANY agent declaration, and of 139,866
-// association edges just 189 (0.135%) were authored by an agent rather than by
-// the Hebbian or cosine workers. Declarations are the scarcest resource in the
-// system — and a counterfactual replay showed the content-based heuristic
-// recovers 0 of 114 declared supersessions, because the intent is not in the
-// content. Silently discarding one is discarding information nothing else can
-// reconstruct.
-//
-// Storage behaviour is unchanged: the link is still created, still as
-// relates_to. What changes is that the caller is TOLD, and given the valid
-// names, at the only moment they can still correct it.
-func TestRelTypeFromString_UnknownRelationIsReported(t *testing.T) {
-	tests := []struct {
-		name        string
-		rel         string
-		wantType    uint16
-		wantUnknown string
-	}{
-		{
-			// THE BUG: a plausible near-miss silently became inert relates_to.
-			name:        "unrecognised relation is reported",
-			rel:         "contradicted_by",
-			wantType:    uint16(storage.RelRelatesTo),
-			wantUnknown: "contradicted_by",
-		},
-		{
-			name:        "supersedes is silent",
-			rel:         "supersedes",
-			wantType:    uint16(storage.RelSupersedes),
-			wantUnknown: "",
-		},
-		{
-			name:        "contradicts is silent",
-			rel:         "contradicts",
-			wantType:    uint16(storage.RelContradicts),
-			wantUnknown: "",
-		},
-		{
-			// An explicit relates_to is a real choice, not a miss.
-			name:        "explicit relates_to is silent",
-			rel:         "relates_to",
-			wantType:    uint16(storage.RelRelatesTo),
-			wantUnknown: "",
-		},
-		{
-			// Empty is rejected upstream by the handler; treat as no report so
-			// the notice never fires on a path that already errors.
-			name:        "empty relation is silent",
-			rel:         "",
-			wantType:    uint16(storage.RelRelatesTo),
-			wantUnknown: "",
-		},
+func TestRememberReportsFallbackRelationOnEachWrite(t *testing.T) {
+	eng, srv, _, cleanup := newDebtServer(t)
+	defer cleanup()
+	target := callTool(t, srv, "muninn_remember", `{"vault":"clay","content":"Original glaze formula"}`)["id"].(string)
+	entry := func(content, relation string) string {
+		return fmt.Sprintf(`"content":%q,"relationships":[{"target_id":%q,"relation":%q}]`, content, target, relation)
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got, unknown := relTypeFromStringChecked(tc.rel)
-			if unknown != tc.wantUnknown {
-				t.Errorf("unknown relation reported = %q, want %q", unknown, tc.wantUnknown)
-			}
-			if got != tc.wantType {
-				t.Errorf("RelType = %d, want %d (storage behaviour must not change)", got, tc.wantType)
-			}
-			// The unchecked helper must keep behaving identically for every
-			// existing caller.
-			if plain := relTypeFromString(tc.rel); plain != tc.wantType {
-				t.Errorf("relTypeFromString drifted from the checked variant: %d vs %d", plain, tc.wantType)
-			}
-		})
-	}
-}
-
-// The hint has to name the valid relations, or the caller learns nothing
-// actionable — and it must say the link was stored as the inert relates_to, so
-// the caller understands a declaration was lost rather than merely renamed.
-func TestUnknownRelationHint_NamesTheValidRelations(t *testing.T) {
-	hint := unknownRelationHint("contradicted_by")
-	if hint == "" {
-		t.Fatal("unknownRelationHint returned empty for an unrecognised relation")
-	}
-	if !strings.Contains(hint, "contradicted_by") {
-		t.Errorf("hint must quote the rejected value; got %q", hint)
-	}
-	if !strings.Contains(hint, "relates_to") {
-		t.Errorf("hint must state the link was stored as relates_to; got %q", hint)
-	}
-	// Every relation the map accepts must be offered.
-	for rel := range relTypeMap {
-		if !strings.Contains(hint, rel) {
-			t.Errorf("hint must list the valid relation %q; got %q", rel, hint)
+	check := func(row map[string]any, rejected string, want storage.RelType) {
+		t.Helper()
+		hint, _ := row["hint"].(string)
+		if rejected != "" && (!strings.Contains(hint, rejected) || !strings.Contains(hint, "relates_to") || !strings.Contains(hint, "supersedes")) {
+			t.Errorf("missing fallback and valid alternatives for %q: %v", rejected, row)
+		}
+		if rejected == "" && strings.Contains(hint, "relates_to") {
+			t.Errorf("unrelated item inherited a warning: %v", row)
+		}
+		edges, err := eng.GetAssociations(t.Context(), "clay", row["id"].(string), 10)
+		if err != nil || len(edges) != 1 || edges[0].TargetID.String() != target || edges[0].RelType != want || edges[0].Weight != 0.9 {
+			t.Fatalf("stored edges %v, err=%v", edges, err)
 		}
 	}
-	if unknownRelationHint("") != "" {
-		t.Error("unknownRelationHint must be empty when nothing was rejected")
+	single := callTool(t, srv, "muninn_remember", `{"vault":"clay",`+entry("Firing chart", "superseded_by")+`}`)
+	check(single, "superseded_by", storage.RelRelatesTo)
+	batch := callTool(t, srv, "muninn_remember_batch", fmt.Sprintf(`{"vault":"clay","memories":[{%s},{%s}]}`, entry("Test tile", "proves"), entry("Clay source", "references")))
+	rows := batch["results"].([]any)
+	check(rows[0].(map[string]any), "proves", storage.RelRelatesTo)
+	check(rows[1].(map[string]any), "", storage.RelReferences)
+}
+
+func TestRememberReportsSkippedRelationships(t *testing.T) {
+	_, srv, _, cleanup := newDebtServer(t)
+	defer cleanup()
+	args := `{"vault":"clay","content":"Firing schedule","relationships":[` + strings.Repeat(`{"relation":"supports"},`, 30) + `{"relation":"references","target_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}]}`
+	row := callTool(t, srv, "muninn_remember", args)
+	hint, _ := row["hint"].(string)
+	if !strings.Contains(hint, "30") || !strings.Contains(hint, "target_id") || !strings.Contains(hint, "1 relationship") {
+		t.Fatalf("expected separate notices for missing fields and the extra item, got %v", row)
 	}
 }
 
-// Anti-drift pin: no relation the map accepts may ever be reported unknown. If
-// someone adds a RelType, this forces the hint vocabulary to learn it rather
-// than letting it become a new class of silently-discarded declaration.
-func TestRelTypeFromStringChecked_NoValidRelationIsReportedUnknown(t *testing.T) {
-	for rel := range relTypeMap {
-		t.Run(rel, func(t *testing.T) {
-			if _, unknown := relTypeFromStringChecked(rel); unknown != "" {
-				t.Errorf("valid relation %q was reported unknown (%q) — false alarm", rel, unknown)
-			}
-		})
+func TestDirectLinkConflictRecovery(t *testing.T) {
+	_, srv, _, cleanup := newDebtServer(t)
+	defer cleanup()
+	first := callTool(t, srv, "muninn_remember", `{"vault":"clay","content":"first"}`)["id"].(string)
+	second := callTool(t, srv, "muninn_remember", `{"vault":"clay","content":"second"}`)["id"].(string)
+	args := func(rel string) string {
+		return fmt.Sprintf(`{"vault":"clay","source_id":%q,"target_id":%q,"relation":%q}`, first, second, rel)
+	}
+	out := callTool(t, srv, "muninn_link", args("advances"))
+	if !strings.Contains(fmt.Sprint(out["hint"]), "advances") {
+		t.Errorf("fallback %v", out)
+	}
+	msg := callToolRPCError(t, srv, "muninn_link", args("supports"))
+	for _, part := range []string{"relates_to", "supports", "0.8", "different weight"} {
+		if !strings.Contains(msg, part) {
+			t.Errorf("missing %q: %q", part, msg)
+		}
+	}
+}
+
+func TestRememberBoundsRelationshipWarnings(t *testing.T) {
+	_, srv, _, cleanup := newDebtServer(t)
+	defer cleanup()
+	target := callTool(t, srv, "muninn_remember", `{"vault":"clay","content":"Stoneware"}`)["id"].(string)
+	rels := make([]string, 1000)
+	for i := range rels {
+		rels[i] = fmt.Sprintf(`{"target_id":%q,"relation":"replaces_%d_%s"}`, target, i, strings.Repeat("x", 160))
+	}
+	row := callTool(t, srv, "muninn_remember", `{"vault":"clay","content":"Porcelain","relationships":[`+strings.Join(rels, ",")+`]}`)
+	hint, _ := row["hint"].(string)
+	if len(hint) > 1024 || strings.Count(hint, "replaces_") != 5 || !strings.Contains(hint, "+25 more") || !strings.Contains(hint, "970 relationship") {
+		t.Fatalf("unexpected warning (%d bytes): %s", len(hint), hint)
 	}
 }

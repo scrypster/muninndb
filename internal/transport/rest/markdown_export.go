@@ -304,44 +304,13 @@ func memoryTypeLabelFromCode(code uint8) string {
 	}
 }
 
-// NOTE: mirrors storage.RelType constants; update both if new RelType values are added.
 func relTypeLabelFromCode(code uint16) string {
-	switch code {
-	case 0x0001:
-		return "supports"
-	case 0x0002:
-		return "contradicts"
-	case 0x0003:
-		return "depends_on"
-	case 0x0004:
-		return "supersedes"
-	case 0x0005:
-		return "relates_to"
-	case 0x0006:
-		return "is_part_of"
-	case 0x0007:
-		return "causes"
-	case 0x0008:
-		return "preceded_by"
-	case 0x0009:
-		return "followed_by"
-	case 0x000A:
-		return "created_by_person"
-	case 0x000B:
-		return "belongs_to_project"
-	case 0x000C:
-		return "references"
-	case 0x000D:
-		return "implements"
-	case 0x000E:
-		return "blocks"
-	case 0x000F:
-		return "resolves"
-	case 0x0010:
-		return "refines"
-	case 0x8000:
-		return "user_defined"
-	default:
-		return fmt.Sprintf("rel(%d)", code)
+	relation := storage.RelType(code)
+	if name := relation.Name(); name != "" {
+		return name
 	}
+	if relation == storage.RelUserDefined {
+		return "user_defined"
+	}
+	return fmt.Sprintf("rel(%d)", code)
 }

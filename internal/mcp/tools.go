@@ -2,6 +2,9 @@ package mcp
 
 import (
 	"fmt"
+	"strings"
+
+	"github.com/scrypster/muninndb/internal/storage"
 
 	"github.com/scrypster/muninndb/internal/storage/erf"
 )
@@ -76,6 +79,27 @@ const inlineRelationshipsDescription = "Relationships to existing memories. Crea
 const inlineSupersedesBatchNote = "A `supersedes` relationship on a new memory retires its target as muninn_link(relation=\"supersedes\") does; " +
 	"an item whose target is missing, forgotten, or already superseded fails alone (the error names the current version) and the rest of the batch is stored."
 
+var relationshipChoices = strings.Join(storage.RelationNames(), ", ")
+
+const maxInlineRelationships = 30
+const relationWeightRule = "Different relations from the same source to the same target need different weights."
+
+func inlineRelationshipSchema(description string) map[string]any {
+	return map[string]any{
+		"type":        "array",
+		"description": fmt.Sprintf("%s Only the first %d entries are processed.", description, maxInlineRelationships),
+		"items": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"target_id": map[string]any{"type": "string", "description": "ID of the target memory (ULID)."},
+				"relation":  map[string]any{"type": "string", "description": "Choose one of " + relationshipChoices + ". Unknown names default to relates_to."},
+				"weight":    map[string]any{"type": "number", "description": "Association weight 0.0-1.0 (default 0.9). " + relationWeightRule},
+			},
+			"required": []string{"target_id", "relation"},
+		},
+	}
+}
+
 func allToolDefinitions() []ToolDefinition {
 	contentDescription := fmt.Sprintf("The information to remember, up to %d UTF-8 bytes.", erf.MaxContentBytes) + contentMarkupTip
 	conceptDescription := fmt.Sprintf("Short label for this memory, up to %d UTF-8 bytes.", erf.MaxConceptBytes)
@@ -140,19 +164,7 @@ func allToolDefinitions() []ToolDefinition {
 						"description": entitiesArrayDescription,
 						"items":       entityItemsSchema(),
 					},
-					"relationships": map[string]any{
-						"type":        "array",
-						"description": inlineRelationshipsDescription,
-						"items": map[string]any{
-							"type": "object",
-							"properties": map[string]any{
-								"target_id": map[string]any{"type": "string", "description": "ID of the target memory (ULID)."},
-								"relation":  map[string]any{"type": "string", "description": "Relationship type (e.g. 'depends_on', 'supports', 'contradicts')."},
-								"weight":    map[string]any{"type": "number", "description": "Association weight 0.0-1.0 (default 0.9)."},
-							},
-							"required": []string{"target_id", "relation"},
-						},
-					},
+					"relationships": inlineRelationshipSchema(inlineRelationshipsDescription),
 					"entity_relationships": map[string]any{
 						"type":        "array",
 						"description": "Typed semantic relationships between named entities in this memory. Populates the entity knowledge graph directly — no LLM enrichment required. Example: [{\"from_entity\":\"PostgreSQL\",\"to_entity\":\"Redis\",\"rel_type\":\"caches_with\",\"weight\":0.9}]. Common rel_types: uses, depends_on, caches_with, manages, owns, contradicts, supports, extends, implements, belongs_to.",
@@ -215,19 +227,7 @@ func allToolDefinitions() []ToolDefinition {
 									"items":       entityItemsSchema(),
 									"description": entitiesArrayDescription + " These populate the knowledge graph that association, traversal, and cross-memory features depend on.",
 								},
-								"relationships": map[string]any{
-									"type": "array",
-									"items": map[string]any{
-										"type": "object",
-										"properties": map[string]any{
-											"target_id": map[string]any{"type": "string"},
-											"relation":  map[string]any{"type": "string"},
-											"weight":    map[string]any{"type": "number"},
-										},
-										"required": []string{"target_id", "relation"},
-									},
-									"description": "Relationships to existing memories. " + inlineSupersedesBatchNote,
-								},
+								"relationships": inlineRelationshipSchema("Relationships to existing memories. " + inlineSupersedesBatchNote),
 								"entity_relationships": map[string]any{
 									"type": "array",
 									"items": map[string]any{
@@ -389,7 +389,7 @@ func allToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "muninn_link",
-			Description: "Create or strengthen an association between two memories.",
+			Description: "Create or strengthen an association between two memories. " + relationWeightRule,
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -400,7 +400,7 @@ func allToolDefinitions() []ToolDefinition {
 						"type":        "string",
 						"description": "Type of relationship between the two memories. Choose the most specific type:\n• supports          — this memory provides evidence or backing for the other\n• contradicts       — this memory conflicts with or refutes the other\n• depends_on        — this memory requires the other to be understood or true first\n• supersedes        — this memory replaces or updates the other (other is now outdated)\n• relates_to        — general association when no specific type fits (safe default)\n• is_part_of        — this memory is a component or section of the other\n• causes            — this memory is a cause or contributing factor to the other\n• preceded_by       — this memory chronologically follows the other\n• followed_by       — this memory chronologically precedes the other\n• created_by_person — this memory was authored or owned by the person in the other\n• belongs_to_project — this memory belongs to the project or context in the other\n• references        — this memory cites or links to the other without strong semantic weight\n• implements        — this memory is the concrete realization of the other (e.g. code for a spec)\n• blocks            — this memory is an obstacle preventing progress on the other\n• resolves          — this memory is the solution or fix for the other\n• refines           — this memory is a near-duplicate refinement or correction of the other",
 					},
-					"weight": map[string]any{"type": "number", "description": "Association weight 0.0-1.0 (default 0.8)."},
+					"weight": map[string]any{"type": "number", "description": "Association weight 0.0-1.0 (default 0.8). " + relationWeightRule},
 				},
 				"required": []string{"source_id", "target_id", "relation"},
 			},

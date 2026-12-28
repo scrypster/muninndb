@@ -72,7 +72,7 @@ func declaresInlineSupersedes(req *mbp.WriteRequest) bool {
 		}
 	}
 	for i := range req.Relationships {
-		if storage.RelType(relTypeFromString(req.Relationships[i].Relation)) == storage.RelSupersedes {
+		if req.Relationships[i].Relation == storage.RelSupersedes.Name() {
 			return true
 		}
 	}
@@ -169,7 +169,7 @@ func (e *Engine) declaredSupersedes(req *mbp.WriteRequest, vaultName string) ([]
 	}
 	relationshipsIgnored := e.ResolveVaultPlasticity(vaultName).InlineEnrichment == "background_only"
 	for _, rel := range req.Relationships {
-		if storage.RelType(relTypeFromString(rel.Relation)) != storage.RelSupersedes {
+		if rel.Relation != storage.RelSupersedes.Name() {
 			continue
 		}
 		if relationshipsIgnored {
@@ -226,18 +226,9 @@ func splitInlineSupersedes(assocs []storage.Association) (rest []storage.Associa
 	return rest, nil
 }
 
-// relTypeName is the relation name a caller wrote for a relation type, for
-// error text: a refusal that says "relation 2" makes the caller look it up.
-// The inverse of relTypeFromString over the names it knows.
 func relTypeName(rt storage.RelType) string {
-	for _, name := range []string{
-		"supports", "contradicts", "depends_on", "supersedes", "relates_to", "is_part_of",
-		"causes", "preceded_by", "followed_by", "created_by_person", "belongs_to_project",
-		"references", "implements", "blocks", "resolves", "refines",
-	} {
-		if storage.RelType(relTypeFromString(name)) == rt {
-			return name
-		}
+	if name := rt.Name(); name != "" {
+		return name
 	}
 	return fmt.Sprintf("relation type %d", uint16(rt))
 }
