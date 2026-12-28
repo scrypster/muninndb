@@ -2,73 +2,32 @@ package engine
 
 import (
 	"context"
-	"os"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/scrypster/muninndb/internal/auth"
-	"github.com/scrypster/muninndb/internal/engine/activation"
-	"github.com/scrypster/muninndb/internal/engine/trigger"
-	"github.com/scrypster/muninndb/internal/index/fts"
+	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
-// testEnvWithInlineMode creates a fully functional Engine whose "test-vault"
-// vault is configured with the supplied inlineEnrichment mode string.
-// This requires wiring an auth.Store so resolveVaultPlasticity can read the
-// vault-level plasticity config.
-//
-// testEnv passes nil for auth.Store; this helper wires a real auth.Store so
-// the engine can read per-vault InlineEnrichment config via resolveVaultPlasticity.
-func testEnvWithInlineMode(t *testing.T, inlineEnrichment string) (*Engine, func()) {
+func testEnvWithInlineMode(t *testing.T, mode string) (*Engine, func()) {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "muninndb-enrichment-mode-test-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		os.RemoveAll(dir)
-		t.Fatal(err)
-	}
-
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
-
-	// Wire an auth.Store so the vault plasticity config is respected.
-	authStore := auth.NewStore(db)
-	ie := inlineEnrichment
+	e, authStore, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 	if err := authStore.SetVaultConfig(auth.VaultConfig{
-		Name:   "test-vault",
-		Public: true,
-		Plasticity: &auth.PlasticityConfig{
-			InlineEnrichment: &ie,
-		},
+		Name:       "test-vault",
+		Public:     true,
+		Plasticity: &auth.PlasticityConfig{InlineEnrichment: &mode},
 	}); err != nil {
-		store.Close()
-		os.RemoveAll(dir)
-		t.Fatalf("SetVaultConfig: %v", err)
+		cleanup()
+		t.Fatal(err)
 	}
-
-	embedder := &noopEmbedder{}
-	actEngine := activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder)
-	trigSystem := trigger.New(store, &ftsTrigAdapter{ftsIdx}, nil, embedder)
-	eng := NewEngine(EngineConfig{Store: store, AuthStore: authStore, FTSIndex: ftsIdx, ActivationEngine: actEngine, TriggerSystem: trigSystem, Embedder: embedder})
-
-	return eng, func() {
-		eng.Stop()
-		store.Close()
-		os.RemoveAll(dir)
-	}
+	return e, cleanup
 }
 
-// TestWrite_DisabledMode_CallerSummaryStored verifies that when the vault
-// InlineEnrichment mode is "disabled", a caller-provided Summary is still
-// persisted to the engram.
-//
-// BUG: currently the engine treats "disabled" like "background_only" and
-// silently drops caller enrichment data. This test FAILS before the fix.
 func TestWrite_DisabledMode_CallerSummaryStored(t *testing.T) {
 	eng, cleanup := testEnvWithInlineMode(t, "disabled")
 	defer cleanup()
@@ -97,11 +56,6 @@ func TestWrite_DisabledMode_CallerSummaryStored(t *testing.T) {
 	}
 }
 
-// TestWrite_BackgroundOnlyMode_CallerSummaryIgnored verifies that when the
-// vault InlineEnrichment mode is "background_only", caller-provided Summary is
-// NOT persisted (the LLM background enrichment wins instead).
-//
-// This is correct behavior and should PASS both before and after the fix.
 func TestWrite_BackgroundOnlyMode_CallerSummaryIgnored(t *testing.T) {
 	eng, cleanup := testEnvWithInlineMode(t, "background_only")
 	defer cleanup()
@@ -125,19 +79,11 @@ func TestWrite_BackgroundOnlyMode_CallerSummaryIgnored(t *testing.T) {
 		t.Fatalf("Read: %v", err)
 	}
 
-	// LLM enrichment would win in production; in tests the background worker is
-	// a no-op so summary will be empty either way.
 	if readResp.Summary != "" {
 		t.Errorf("Summary = %q, want empty string (background_only should ignore caller data)", readResp.Summary)
 	}
 }
 
-// TestWriteBatch_DisabledMode_CallerSummaryStored verifies that when the vault
-// InlineEnrichment mode is "disabled", a caller-provided Summary inside a
-// WriteBatch call is still persisted to each engram.
-//
-// BUG: currently the engine's WriteBatch switch also drops caller enrichment
-// data for "disabled" mode. This test FAILS before the fix.
 func TestWriteBatch_DisabledMode_CallerSummaryStored(t *testing.T) {
 	eng, cleanup := testEnvWithInlineMode(t, "disabled")
 	defer cleanup()
@@ -168,4 +114,96 @@ func TestWriteBatch_DisabledMode_CallerSummaryStored(t *testing.T) {
 	if readResp.Summary != "batch caller summary" {
 		t.Errorf("Summary = %q, want %q", readResp.Summary, "batch caller summary")
 	}
+}
+
+func TestWriteEntityRelationshipsRespectInlineMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode      string
+		wantFlags uint16
+	}{
+		{"caller_preferred", plugin.DigestRelationships},
+		{"caller_only", plugin.DigestRelationships | plugin.DigestEnrich},
+		{"disabled", plugin.DigestRelationships | plugin.DigestEnrich},
+		{"background_only", 0},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			e, cleanup := testEnvWithInlineMode(t, tc.mode)
+			defer cleanup()
+			const vault = "test-vault"
+			ws := e.store.ResolveVaultPrefix(vault)
+			req := &mbp.WriteRequest{Vault: vault, Concept: "ceramics", Content: "The gas kiln fires clay.", EntityRelationships: []mbp.InlineEntityRelationship{
+				{FromEntity: "kiln", ToEntity: "clay", RelType: "fires", Weight: 0.8},
+			}}
+			single, err := e.Write(t.Context(), req)
+			require.NoError(t, err)
+			req.Content = "The electric kiln also fires clay."
+			batch, errs := e.WriteBatch(t.Context(), []*mbp.WriteRequest{req})
+			require.NoError(t, errs[0])
+			e.WaitWriteTimeIdle()
+			for _, resp := range []*mbp.WriteResponse{single, batch[0]} {
+				id, err := storage.ParseULID(resp.ID)
+				require.NoError(t, err)
+				got := engramRelationships(t, e, ws, id)
+				if tc.mode == "background_only" {
+					assert.Empty(t, got)
+				} else {
+					require.Len(t, got, 1)
+					assert.Equal(t, "fires", got[0].RelType)
+					assert.Equal(t, float32(0.8), got[0].Weight)
+				}
+				assert.Equal(t, tc.wantFlags, digestFlags(t, e, id)&(plugin.DigestRelationships|plugin.DigestEnrich))
+			}
+		})
+	}
+}
+
+func TestCallerOnlySkipsEnrichmentForEachCallerStage(t *testing.T) {
+	e, cleanup := testEnvWithInlineMode(t, "caller_only")
+	defer cleanup()
+	const vault = "test-vault"
+	target, err := e.Write(t.Context(), &mbp.WriteRequest{Vault: vault, Concept: "kiln", Content: "The kiln is ready."})
+	require.NoError(t, err)
+	reqs := []*mbp.WriteRequest{
+		{Content: "Ceramic types.", TypeLabel: "fact"},
+		{Content: "The clay is dry.", Entities: []mbp.InlineEntity{{Name: "clay"}}},
+		{Content: "The clay is ready.", Summary: "Ready."},
+		{Content: "The firing schedule.", Relationships: []mbp.InlineRelationship{{TargetID: target.ID, Relation: "depends_on", Weight: 0.9}}},
+	}
+	for _, req := range reqs {
+		req.Vault = vault
+		req.Concept = "firing"
+	}
+	batch, errs := e.WriteBatch(t.Context(), reqs)
+	e.WaitWriteTimeIdle()
+	id, err := storage.ParseULID(target.ID)
+	require.NoError(t, err)
+	require.Zero(t, digestFlags(t, e, id)&plugin.DigestEnrich)
+	for i, resp := range batch {
+		require.NoError(t, errs[i])
+		id, err := storage.ParseULID(resp.ID)
+		require.NoError(t, err)
+		assert.NotZero(t, digestFlags(t, e, id)&plugin.DigestEnrich, reqs[i].Content)
+	}
+}
+
+func TestWritePartialEntityFailureKeepsStagePending(t *testing.T) {
+	db := openMemPebble(t)
+	e, _, store, cleanup := newEngineOverDB(t, db)
+	defer cleanup()
+	ws := store.ResolveVaultPrefix("default")
+	key := keys.EntityKey(ws, keys.EntityNameHash("broken"))
+	require.NoError(t, db.Set(key, []byte{0xc1}, nil))
+	req := &mbp.WriteRequest{
+		Vault: "default", Concept: "kiln", Content: "The kiln is broken.", Summary: "Needs repair.",
+		Entities: []mbp.InlineEntity{{Name: "broken"}, {Name: "kiln"}},
+	}
+	resp, err := e.Write(t.Context(), req)
+	require.NoError(t, err)
+	e.WaitWriteTimeIdle()
+	id, err := storage.ParseULID(resp.ID)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kiln"}, engramEntities(t, e, ws, id))
+	flags := digestFlags(t, e, id)
+	require.NotZero(t, flags&plugin.DigestSummarized)
+	require.Zero(t, flags&(plugin.DigestEntities|plugin.DigestEnrich))
 }

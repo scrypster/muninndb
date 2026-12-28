@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/storage"
@@ -174,5 +176,49 @@ func TestRememberTree_RegistersItsVault(t *testing.T) {
 	awaitFTS(t, eng)
 	if _, err := eng.ReindexFTSVault(ctx, vault); err != nil {
 		t.Errorf("the keyword index rebuild cannot reach a tree-only vault: %v", err)
+	}
+}
+
+func TestWritePathsKeepTagsAfterCallerReusesInput(t *testing.T) {
+	e, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	const vault = "kilns"
+	tags := []string{"unassigned"}
+	want := make(map[string]bool)
+	for i := range 10 {
+		tags[0] = "stoneware"
+		single, err := e.Write(ctx, &mbp.WriteRequest{Vault: vault, Concept: "kiln", Content: fmt.Sprintf("Gas firing %d", i), Tags: tags})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want[single.ID] = true
+
+		out, errs := e.WriteBatch(ctx, []*mbp.WriteRequest{{Vault: vault, Concept: "kiln", Content: fmt.Sprintf("Electric firing %d", i), Tags: tags}})
+		if errs[0] != nil {
+			t.Fatal(errs[0])
+		}
+		want[out[0].ID] = true
+
+		tree, err := e.RememberTree(ctx, &RememberTreeRequest{Vault: vault, Root: TreeNodeInput{Concept: "glaze", Content: fmt.Sprintf("Blend number %d", i), Tags: tags}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want[tree.RootID] = true
+
+		child, err := e.AddChild(ctx, vault, tree.RootID, &AddChildInput{Concept: "colour", Content: fmt.Sprintf("Sample %d", i), Tags: tags})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want[child.ChildID] = true
+		tags[0] = "porcelain"
+	}
+	e.WaitWriteTimeIdle()
+	ws := e.store.ResolveVaultPrefix(vault)
+	if got := keywordHolders(t, e, ws, "stoneware"); !maps.Equal(got, want) {
+		t.Errorf("original tag matched %d of %d writes", len(got), len(want))
+	}
+	if got := keywordHolders(t, e, ws, "porcelain"); len(got) != 0 {
+		t.Errorf("tag supplied after return matched %d writes", len(got))
 	}
 }

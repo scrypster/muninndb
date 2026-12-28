@@ -1635,127 +1635,12 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		_ = e.store.DeleteContentHash(ctx, wsPrefix, contentHash)
 	}
 
-	// Resolve inline enrichment mode for this vault.
-	vaultName := req.Vault
-	if vaultName == "" {
-		vaultName = "default"
-	}
-	resolved := e.ResolveVaultPlasticity(vaultName)
-	inlineMode := resolved.InlineEnrichment
-
-	// Determine which caller-provided enrichment fields to use based on mode.
-	callerSummary := ""
-	var callerEntities []mbp.InlineEntity
-	var callerRelationships []mbp.InlineRelationship
-
-	switch inlineMode {
-	case "background_only":
-		// background_only: background LLM runs and wins; ignore any caller-provided fields.
-	default:
-		// "caller_only", "caller_preferred", "disabled", and unknown modes:
-		// always store non-empty caller-provided fields.
-		callerSummary = req.Summary
-		callerEntities = req.Entities
-		callerRelationships = req.Relationships
-	}
-
-	// Resolve trust (S8): default inferred; "verified" gated to write/full creds.
-	trust, trustErr := resolveTrust(ctx, req.Trust)
-	if trustErr != nil {
-		return nil, trustErr
-	}
-
-	// Build storage.Engram from request
-	eng := &storage.Engram{
-		Concept:    req.Concept,
-		Content:    req.Content,
-		Tags:       req.Tags,
-		Confidence: confidenceFromRequest(req.Confidence),
-		Stability:  req.Stability,
-		Importance: importanceFromRequest(req.Importance),
-		Embedding:  req.Embedding,
-		MemoryType: storage.MemoryType(req.MemoryType),
-		TypeLabel:  req.TypeLabel,
-		Trust:      trust,
-	}
-
-	// Apply caller-provided summary directly to the engram.
-	if callerSummary != "" {
-		eng.Summary = callerSummary
-	}
-
-	// Set custom CreatedAt if provided; validate bounds to prevent provenance
-	// falsification and ULID overflow.
-	if req.CreatedAt != nil {
-		if err := validateCreatedAt(*req.CreatedAt); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
-		}
-		eng.CreatedAt = *req.CreatedAt
-	}
-
-	// Valid-time bounds (half-open [valid_from, valid_until)). ValidFrom
-	// defaults to CreatedAt at decode time, so leaving it unset is free.
-	if err := applyValidity(eng, req.ValidFrom, req.ValidUntil); err != nil {
+	p, err := e.prepareWrite(ctx, wsPrefix, req, writeStart)
+	if err != nil {
 		return nil, err
 	}
-
-	// Convert associations
-	assocs := make([]storage.Association, 0, len(req.Associations)+len(callerRelationships))
-	for _, a := range req.Associations {
-		targetID, err := storage.ParseULID(a.TargetID)
-		if err != nil {
-			return nil, fmt.Errorf("%w: association target_id %q: %v", ErrInvalidID, a.TargetID, err)
-		}
-		assocs = append(assocs, storage.Association{
-			TargetID:      targetID,
-			RelType:       storage.RelType(a.RelType),
-			Weight:        a.Weight,
-			Confidence:    a.Confidence,
-			CreatedAt:     time.Unix(0, a.CreatedAt),
-			LastActivated: a.LastActivated,
-		})
-	}
-	// relationships[] (mbp.WriteRequest.Relationships) is the OTHER inline
-	// edge field on a write, and until #817 a dangling target on it was
-	// refused differently from associations[] for the identical defect — a
-	// target naming a hard-deleted engram. associations[] failed the whole
-	// write (ErrDanglingEndpoint -> ErrInvalidID, 400) because it reaches
-	// checkInlineAssocTargets atomically through eng.Associations;
-	// relationships[] instead ran a POST-write loop of individual
-	// WriteAssociation calls that logged a WARN on refusal and returned 200
-	// regardless — silent for the MCP surface (muninn_link, muninn_remember)
-	// that is the most common agent path (#817). Folding relationships into
-	// this SAME eng.Associations slice, validated by the SAME atomic
-	// pre-write guard, closes the asymmetry by construction instead of
-	// duplicating the check or inventing a warnings field: a dangling
-	// relationships[] target now fails the whole write exactly like a
-	// dangling associations[] target, and a malformed target_id (previously
-	// silently skipped) does too, for the same reason. See CHANGELOG.
-	for _, rel := range callerRelationships {
-		targetID, err := storage.ParseULID(rel.TargetID)
-		if err != nil {
-			return nil, fmt.Errorf("%w: relationship target_id %q: %v", ErrInvalidID, rel.TargetID, err)
-		}
-		relType, _ := storage.LookupRelType(rel.Relation)
-		assocs = append(assocs, storage.Association{
-			TargetID:   targetID,
-			RelType:    relType,
-			Weight:     rel.Weight,
-			Confidence: 1.0,
-			CreatedAt:  time.Now(),
-		})
-	}
-	eng.Associations = assocs
-
-	// Refuse a mismatched caller-supplied embedding before anything is
-	// persisted (issue #582).
-	if err := e.validateClientEmbeddingDim(wsPrefix, req.Embedding); err != nil {
-		return nil, err
-	}
-
-	// Write to store
+	eng, vaultName := p.eng, p.vault
 	var id storage.ULID
-	var err error
 	if declaresSupersedes && !skipContentDedup(ctx) {
 		// COG-38: a NEW memory that declares an inline supersedes makes the
 		// declaration Link(supersedes) makes, so it goes through the same
@@ -1774,6 +1659,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		if supErr != nil {
 			return nil, supErr
 		}
+		assocs := eng.Associations
 		rest, splitErr := splitInlineSupersedes(assocs)
 		if splitErr != nil {
 			return nil, splitErr
@@ -1825,269 +1711,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		}
 	}
 
-	// When the caller provided an embedding, insert into HNSW inline so the
-	// vector is searchable immediately, then mark DigestEmbed so the
-	// retroactive processor does not overwrite it. Insert first: if it is
-	// refused (e.g. a dimension race lost against a concurrent first insert,
-	// #582), the engram stays unflagged and the retroactive processor embeds
-	// it with the server's own embedder instead — self-healing rather than a
-	// stranded, never-searchable memory.
-	if len(req.Embedding) > 0 {
-		if err := e.hnswRegistry.Insert(ctx, wsPrefix, [16]byte(id), req.Embedding); err != nil {
-			slog.Warn("engine: client embedding not inserted into HNSW; engram left for the retroactive processor", "id", id.String(), "err", err)
-		} else {
-			if err := e.store.SetDigestFlag(ctx, id, plugin.DigestEmbed); err != nil {
-				slog.Warn("engine: failed to set DigestEmbed flag", "id", id.String(), "err", err)
-			}
-		}
-	}
-
-	// Store caller-provided inline entities in the entity table (not as KeyPoints).
-	if len(callerEntities) > 0 {
-		var linkedEntityNames []string
-		for _, ent := range callerEntities {
-			typ := strings.ToLower(strings.TrimSpace(ent.Type))
-			if typ == "" {
-				typ = "other"
-			}
-			record := storage.EntityRecord{
-				Name:       ent.Name,
-				Type:       typ,
-				Confidence: 1.0,
-			}
-			if err := e.store.UpsertEntityRecord(ctx, wsPrefix, record, "inline"); err != nil {
-				slog.Warn("engine: failed to store inline entity", "name", ent.Name, "err", err)
-				continue
-			}
-			if err := e.store.WriteEntityEngramLink(ctx, wsPrefix, id, ent.Name); err != nil {
-				slog.Warn("engine: failed to link inline entity", "name", ent.Name, "err", err)
-				continue
-			}
-			linkedEntityNames = append(linkedEntityNames, ent.Name)
-		}
-		// Write co-occurrence pairs for entities co-appearing in this engram.
-		for i := 0; i < len(linkedEntityNames); i++ {
-			for j := i + 1; j < len(linkedEntityNames); j++ {
-				if err := e.store.IncrementEntityCoOccurrence(ctx, wsPrefix, linkedEntityNames[i], linkedEntityNames[j]); err != nil {
-					slog.Warn("engine: failed to increment co-occurrence", "vault", req.Vault, "engram", id.String(), "entity_a", linkedEntityNames[i], "entity_b", linkedEntityNames[j], "err", err)
-				}
-				if err := e.store.UpsertRelationshipRecord(ctx, wsPrefix, id, storage.RelationshipRecord{
-					FromEntity: linkedEntityNames[i],
-					ToEntity:   linkedEntityNames[j],
-					RelType:    "co_occurs_with",
-					Weight:     0.3,
-					Source:     "co-occurrence",
-				}); err != nil {
-					slog.Warn("engine: failed to upsert co_occurs_with relationship", "vault", req.Vault, "engram", id.String(), "entity_a", linkedEntityNames[i], "entity_b", linkedEntityNames[j], "err", err)
-				}
-			}
-		}
-		// Mark entities as caller-provided so the retroactive processor skips extraction.
-		_ = e.store.SetDigestFlag(ctx, id, plugin.DigestEntities)
-	}
-
-	// callerRelationships were already converted into eng.Associations above
-	// and written atomically with the engram itself, through the same
-	// checkInlineAssocTargets guard associations[] uses (#817) — nothing left
-	// to do here.
-
-	// Store caller-provided entity-to-entity relationships in the 0x21 relationship index.
-	wroteEntityRelationships := false
-	if len(req.EntityRelationships) > 0 {
-		for _, er := range req.EntityRelationships {
-			if er.FromEntity == "" || er.ToEntity == "" || er.RelType == "" {
-				continue
-			}
-			weight := er.Weight
-			if weight <= 0 {
-				weight = 0.9
-			}
-			if err := e.store.UpsertRelationshipRecord(ctx, wsPrefix, id, storage.RelationshipRecord{
-				FromEntity: er.FromEntity,
-				ToEntity:   er.ToEntity,
-				RelType:    er.RelType,
-				Weight:     weight,
-				Source:     "inline",
-			}); err != nil {
-				slog.Warn("engine: failed to store entity relationship", "vault", req.Vault, "engram", id.String(), "from", er.FromEntity, "to", er.ToEntity, "rel_type", er.RelType, "err", err)
-				continue
-			}
-			wroteEntityRelationships = true
-		}
-	}
-
-	// Mark per-stage digest flags for inline (caller-supplied) enrichment so
-	// GetEnrichmentCandidates does not report these memories as un-enriched (#500).
-	// Mirror the existing DigestEntities-on-inline pattern: only set a stage's flag
-	// when that stage's data is actually present from the caller.
-	//   - summary supplied        -> DigestSummarized
-	//   - entity relationships     -> DigestRelationships
-	//   - type/classification      -> DigestClassified (req.TypeLabel is set whenever
-	//                                 the caller supplies a type or type_label)
-	var inlineStageFlags uint16
-	if callerSummary != "" {
-		inlineStageFlags |= plugin.DigestSummarized
-	}
-	if wroteEntityRelationships {
-		inlineStageFlags |= plugin.DigestRelationships
-	}
-	if req.TypeLabel != "" {
-		inlineStageFlags |= plugin.DigestClassified
-	}
-	if inlineStageFlags != 0 {
-		if flagErr := e.store.SetDigestFlag(ctx, id, inlineStageFlags); flagErr != nil {
-			slog.Warn("engine: failed to set inline enrichment stage flags", "id", id.String(), "flags", inlineStageFlags, "error", flagErr)
-		}
-	}
-
-	// Determine if we should skip background enrichment.
-	// caller_only: skip if any caller data was provided
-	// caller_preferred: the retroactive processor checks per-field (handled there)
-	// disabled: skip entirely (no enrichment at all)
-	callerProvidedAny := callerSummary != "" || len(callerEntities) > 0
-	skipBackgroundEnrich := (inlineMode == "caller_only" && callerProvidedAny) || inlineMode == "disabled"
-
-	// If we should skip background enrichment, set the DigestEnrich flag now
-	// so the retroactive processor skips this engram.
-	if skipBackgroundEnrich {
-		if flagErr := e.store.SetDigestFlag(ctx, id, plugin.DigestEnrich); flagErr != nil {
-			slog.Warn("engine: failed to set enrich digest flag for inline enrichment", "id", id.String(), "error", flagErr)
-		}
-	}
-
-	// Persist vault name for discovery (idempotent, cheap)
-	if err := e.store.WriteVaultName(wsPrefix, vaultName); err != nil {
-		slog.Warn("engine: failed to persist vault name", "vault", vaultName, "err", err)
-	}
-
-	// Submit to async FTS worker — decoupled from write hot path.
-	// Engram is already durable; FTS visibility follows within ~100ms.
-	if e.ftsWorker != nil {
-		e.ftsWorker.Submit(keywordIndexJob(wsPrefix, id, eng))
-	}
-
-	// Submit to contradiction worker for post-write analysis.
-	_, contraW, _ := e.cogWorkers()
-	if contraW != nil {
-		contraAssocs := make([]cognitive.ContradictAssoc, len(eng.Associations))
-		for i, assoc := range eng.Associations {
-			contraAssocs[i] = cognitive.ContradictAssoc{
-				EngramID:   [16]byte(id),
-				TargetID:   assoc.TargetID,
-				TargetHash: hashString(assoc.TargetID.String()),
-				RelType:    uint16(assoc.RelType),
-			}
-		}
-		contraW.Submit(cognitive.ContradictItem{
-			WS:           wsPrefix,
-			EngramID:     [16]byte(id),
-			ConceptHash:  hashString(eng.Concept),
-			Associations: contraAssocs,
-			OnFound: func(ev cognitive.ContradictionEvent) {
-				if e.triggers != nil {
-					e.triggers.NotifyContradiction(wsVaultID(wsPrefix), wsPrefix, storage.ULID(ev.EngramA), storage.ULID(ev.EngramB), ev.Severity, "relation_matrix")
-				}
-				_, _, cw := e.cogWorkers()
-				if cw != nil {
-					cw.Submit(cognitive.ConfidenceUpdate{
-						WS:       wsPrefix,
-						EngramID: ev.EngramA,
-						Evidence: cognitive.EvidenceContradiction,
-						Source:   "contradiction_detected",
-					})
-					cw.Submit(cognitive.ConfidenceUpdate{
-						WS:       wsPrefix,
-						EngramID: ev.EngramB,
-						Evidence: cognitive.EvidenceContradiction,
-						Source:   "contradiction_detected",
-					})
-				}
-			},
-		})
-	}
-
-	e.engramCount.Add(1)
-
-	// Update coherence counters for the new engram (starts as an orphan).
-	if e.coherence != nil {
-		e.coherence.GetOrCreate(vaultName).RecordWrite(eng.Confidence)
-	}
-
-	// Write-time novelty detection: enqueue async — O(N) Jaccard scan runs off the hot path.
-	if e.noveltyDet != nil {
-		job := noveltyJob{
-			wsPrefix:  wsPrefix,
-			id:        id,
-			vaultID:   wsVaultID(wsPrefix),
-			concept:   eng.Concept,
-			content:   eng.Content,
-			vaultName: vaultName,
-		}
-		e.noveltyPending.Add(1)
-		select {
-		case <-e.stopCtx.Done():
-			// Engine shutting down — skip novelty detection to avoid send on closed channel.
-			e.noveltyPending.Add(-1)
-		case e.noveltyJobs <- job:
-		default:
-			// Queue full — drop novelty check rather than block write path.
-			e.noveltyPending.Add(-1)
-			e.noveltyJobsDropped.Add(1)
-			metrics.NoveltyDropsTotal.Inc()
-		}
-	}
-
-	// Write-time auto-association: find engrams with overlapping tags.
-	if e.autoAssoc != nil && len(eng.Tags) > 0 {
-		e.autoAssoc.Enqueue(autoassoc.Job{
-			WSPrefix: wsPrefix,
-			NewID:    id,
-			Tags:     eng.Tags,
-		})
-	}
-
-	// Write-time semantic neighbor linking: find semantically similar engrams via HNSW.
-	if e.neighborWorker != nil && len(eng.Embedding) > 0 {
-		e.neighborWorker.EnqueueNeighborJob(autoassoc.NeighborJob{
-			WS:        wsPrefix,
-			ID:        [16]byte(id),
-			Embedding: eng.Embedding,
-		})
-	}
-
-	// Fire goal auto-linking if this is a goal-type engram with an embedding.
-	if e.goalLinkWorker != nil && eng.MemoryType == storage.TypeGoal && len(eng.Embedding) > 0 {
-		goalEmb := append([]float32(nil), eng.Embedding...)
-		e.goalLinkWorker.EnqueueGoalJob(autoassoc.GoalJob{
-			WS:        wsPrefix,
-			ID:        [16]byte(id),
-			Embedding: goalEmb,
-		})
-	}
-
-	// Notify trigger system after the write is committed and counted.
-	// We copy the engram so the trigger worker goroutine has safe read-only access
-	// to the struct after Write() returns and the caller's stack frame is potentially
-	// reused. A shallow copy is safe because the trigger worker never mutates fields.
-	if e.triggers != nil {
-		vaultID := wsVaultID(wsPrefix)
-		engCopy := *eng // struct copy; deep-copy slices so trigger worker has independent data
-		engCopy.Tags = append([]string(nil), eng.Tags...)
-		engCopy.Associations = append([]storage.Association(nil), eng.Associations...)
-		if eng.Embedding != nil {
-			engCopy.Embedding = append([]float32(nil), eng.Embedding...)
-		}
-		e.triggers.NotifyWrite(vaultID, &engCopy, true)
-	}
-
-	// Notify background processors (e.g. embed worker) of the new engram.
-	if fn, ok := e.onWrite.Load().(func()); ok && fn != nil {
-		fn()
-	}
-
-	metrics.EngineWritesTotal.Inc()
-	observeWriteFloor(vaultName, inlineMode, eng)
-
+	e.finishWrite(ctx, &p)
 	d := time.Since(writeStart)
 	if e.latencyTracker != nil {
 		e.latencyTracker.Record(wsPrefix, "write", d)
@@ -2356,21 +1980,6 @@ const MaxBatchSize = 50
 // ErrBatchTooLarge is returned when a WriteBatch call exceeds MaxBatchSize items.
 var ErrBatchTooLarge = fmt.Errorf("batch size exceeds maximum of %d", MaxBatchSize)
 
-// preparedBatchItem holds all data needed for one item in a WriteBatch —
-// the prepared engram plus post-commit metadata. This avoids re-deriving
-// vault prefixes and enrichment fields after the batch commits.
-type preparedBatchItem struct {
-	wsPrefix                  [8]byte
-	vaultName                 string
-	eng                       *storage.Engram
-	inlineMode                string
-	callerSummary             string
-	callerEntities            []mbp.InlineEntity
-	callerEntityRelationships []mbp.InlineEntityRelationship
-	skipBackgroundEnrich      bool
-	contentHash               [32]byte // SHA-256 of content for dedup
-}
-
 // WriteBatch writes multiple engrams in a single Pebble batch commit, then
 // fans out all post-commit async work per item. This amortises the fsync cost
 // across N engrams instead of paying it per-engram.
@@ -2399,15 +2008,14 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 	responses := make([]*mbp.WriteResponse, n)
 	errs := make([]error, n)
 
-	// Phase 1: Prepare all engrams (pure computation, no I/O).
-	items := make([]storage.EngramBatchItem, n)
-	prepared := make([]preparedBatchItem, n)
-	validCount := 0
+	type batchWrite struct {
+		index int
+		hash  [32]byte
+		preparedWrite
+	}
+	items := make([]storage.EngramBatchItem, 0, n)
+	prepared := make([]batchWrite, 0, n)
 
-	// Track idempotency keys seen within this batch to prevent intra-batch duplicates.
-	// If two items share an op_id, the second is recorded here and resolved after Phase 2
-	// using the first item's committed ID. Cross-request TOCTOU is bounded to concurrent
-	// batches — the same known limitation as content-hash intra-batch dedup above.
 	seenOpIDs := make(map[string]int)      // op_id → original index of first occurrence
 	pendingDuplicates := make(map[int]int) // duplicate item index → first-occurrence index
 	// Exact-content duplicates WITHIN this batch (the store-level hash check
@@ -2428,18 +2036,8 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 		wsPrefix := e.store.ResolveVaultPrefix(req.Vault)
 		e.activity.Record(wsPrefix)
 
-		// ── Upsert mode: route through the per-item upsert path (#556) ──
-		// writeUpsert holds its own upsertKeyLock and delegates to Write or
-		// EvolveAt. Per-item — no cross-item atomicity,
-		// matching WriteBatch's existing per-item contract. Intra-batch same-key
-		// items dedup naturally: B sees A's just-committed forward-index entry.
 		if req.UpsertMode {
-			resp, err := e.writeUpsert(ctx, wsPrefix, req)
-			if err != nil {
-				errs[i] = err
-			} else {
-				responses[i] = resp
-			}
+			responses[i], errs[i] = e.writeUpsert(ctx, wsPrefix, req)
 			continue
 		}
 
@@ -2458,38 +2056,15 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 				responses[i] = &mbp.WriteResponse{ID: receipt.EngramID, Hint: "idempotent"}
 				continue
 			}
-			// Check for intra-batch duplicate: if this op_id was already queued in
-			// this batch, set a placeholder response now (to exclude the item from
-			// filteredItems / WriteEngramBatch) and record it for resolution after
-			// Phase 2 when the first occurrence's committed ID is known.
 			if firstIdx, seen := seenOpIDs[req.IdempotentID]; seen {
 				pendingDuplicates[i] = firstIdx
-				responses[i] = &mbp.WriteResponse{Hint: "pending_duplicate"}
 				continue
 			}
 			seenOpIDs[req.IdempotentID] = i
 		}
 
-		// ── Inline supersedes: one item at a time, through Write (COG-38) ──
-		// An item that declares a supersession retires another memory, so it
-		// needs what the bulk commit below cannot give it: the target's
-		// evolveLock, the fork guard, and the engram, edge and retirement in
-		// one atomic batch of its own. It is therefore written by Engine.Write
-		// — the same per-item routing the upsert branch above uses, and the
-		// same per-item contract — AFTER the bulk commit, so it sees every
-		// other item of this batch (content-hash dedup, op_id receipts) and
-		// every earlier superseding item (two items superseding one memory:
-		// the second is refused naming the first). Placed after the op_id
-		// block on purpose: an in-batch replay of an op_id stays a replay.
-		// The placeholder keeps the item out of the bulk commit.
-		//
-		// Two consequences for the caller: a superseding item's id sorts after
-		// the bulk items' whatever the request order, and a batch that
-		// contains one is several commits, not one — a crash can leave the
-		// bulk items stored and a superseding item not.
 		if declaresSupersedes {
 			routedSupersedes = append(routedSupersedes, i)
-			responses[i] = &mbp.WriteResponse{Hint: "pending_inline_supersedes"}
 			continue
 		}
 
@@ -2523,196 +2098,43 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 			k := batchContentKey{ws: wsPrefix, hash: contentHash}
 			if first, seen := firstByContent[k]; seen {
 				contentDuplicates[i] = first
-				// Placeholder so Phase 2 skips it; resolved after commit.
-				responses[i] = &mbp.WriteResponse{Hint: "pending_duplicate_content"}
 				continue
 			}
 			firstByContent[k] = i
 		}
 
-		vaultName := req.Vault
-		if vaultName == "" {
-			vaultName = "default"
-		}
-		resolved := e.ResolveVaultPlasticity(vaultName)
-		inlineMode := resolved.InlineEnrichment
-
-		var callerSummary string
-		var callerEntities []mbp.InlineEntity
-		var callerRelationships []mbp.InlineRelationship
-
-		switch inlineMode {
-		case "background_only":
-			// background_only: background LLM runs and wins; ignore any caller-provided fields.
-		default:
-			// "caller_only", "caller_preferred", "disabled", and unknown modes:
-			// always store non-empty caller-provided fields.
-			callerSummary = req.Summary
-			callerEntities = req.Entities
-			callerRelationships = req.Relationships
-		}
-
-		// Resolve trust (S8): default inferred; "verified" gated to write/full
-		// creds. A bad/ungated trust fails only this item, not the whole batch.
-		trust, trustErr := resolveTrust(ctx, req.Trust)
-		if trustErr != nil {
-			errs[i] = trustErr
-			continue
-		}
-
-		eng := &storage.Engram{
-			Concept:    req.Concept,
-			Content:    req.Content,
-			Tags:       req.Tags,
-			Confidence: confidenceFromRequest(req.Confidence),
-			Stability:  req.Stability,
-			Importance: importanceFromRequest(req.Importance),
-			Embedding:  req.Embedding,
-			MemoryType: storage.MemoryType(req.MemoryType),
-			TypeLabel:  req.TypeLabel,
-			Trust:      trust,
-		}
-
-		if callerSummary != "" {
-			eng.Summary = callerSummary
-		}
-		if req.CreatedAt != nil {
-			if validateErr := validateCreatedAt(*req.CreatedAt); validateErr != nil {
-				errs[i] = fmt.Errorf("%w: %v", ErrInvalidRequest, validateErr)
-				continue
-			}
-			eng.CreatedAt = *req.CreatedAt
-		}
-		if validityErr := applyValidity(eng, req.ValidFrom, req.ValidUntil); validityErr != nil {
-			errs[i] = validityErr
-			continue
-		}
-
-		assocs := make([]storage.Association, 0, len(req.Associations)+len(callerRelationships))
-		for _, a := range req.Associations {
-			targetID, parseErr := storage.ParseULID(a.TargetID)
-			if parseErr != nil {
-				errs[i] = fmt.Errorf("parse target id: %w", parseErr)
-				break
-			}
-			assocs = append(assocs, storage.Association{
-				TargetID:      targetID,
-				RelType:       storage.RelType(a.RelType),
-				Weight:        a.Weight,
-				Confidence:    a.Confidence,
-				CreatedAt:     time.Unix(0, a.CreatedAt),
-				LastActivated: a.LastActivated,
-			})
-		}
-		if errs[i] != nil {
-			continue
-		}
-		// relationships[] folded into the same eng.Associations slice as
-		// associations[] — see the single-write path's comment (#817). A
-		// dangling or malformed relationship target now fails only this
-		// item's write, the same as a dangling associations[] target above,
-		// instead of silently succeeding with the edge dropped.
-		for _, rel := range callerRelationships {
-			targetID, parseErr := storage.ParseULID(rel.TargetID)
-			if parseErr != nil {
-				errs[i] = fmt.Errorf("%w: relationship target_id %q: %v", ErrInvalidID, rel.TargetID, parseErr)
-				break
-			}
-			relType, _ := storage.LookupRelType(rel.Relation)
-			assocs = append(assocs, storage.Association{
-				TargetID:   targetID,
-				RelType:    relType,
-				Weight:     rel.Weight,
-				Confidence: 1.0,
-				CreatedAt:  time.Now(),
-			})
-		}
-		if errs[i] != nil {
-			continue
-		}
-		eng.Associations = assocs
-
-		callerProvidedAny := callerSummary != "" || len(callerEntities) > 0
-		skipBG := (inlineMode == "caller_only" && callerProvidedAny) || inlineMode == "disabled"
-
-		// Refuse a mismatched caller-supplied embedding before anything is
-		// persisted (issue #582).
-		if err := e.validateClientEmbeddingDim(wsPrefix, req.Embedding); err != nil {
-			errs[i] = err
-			continue
-		}
-
-		items[i] = storage.EngramBatchItem{WSPrefix: wsPrefix, Engram: eng}
-		prepared[i] = preparedBatchItem{
-			wsPrefix:                  wsPrefix,
-			vaultName:                 vaultName,
-			eng:                       eng,
-			inlineMode:                inlineMode,
-			callerSummary:             callerSummary,
-			callerEntities:            callerEntities,
-			callerEntityRelationships: req.EntityRelationships,
-			skipBackgroundEnrich:      skipBG,
-			contentHash:               contentHash,
-		}
-		validCount++
-	}
-
-	// Phase 2: Single Pebble batch commit for all valid (non-dedup'd) engrams.
-	// Build a filtered items slice excluding dedup'd and errored items so
-	// WriteEngramBatch never sees nil Engram pointers.
-	filteredItems := make([]storage.EngramBatchItem, 0, validCount)
-	filteredIdx := make([]int, 0, validCount) // maps filtered position → original index
-	for i := range reqs {
-		if responses[i] != nil || errs[i] != nil {
-			continue // dedup'd or errored in Phase 1
-		}
-		filteredIdx = append(filteredIdx, i)
-		filteredItems = append(filteredItems, items[i])
-	}
-	batchIDs, batchErrs := e.store.WriteEngramBatch(ctx, filteredItems)
-	ids := make([]storage.ULID, n)
-	// One id per WriteBatch call, so the shadow log can tell an intra-batch
-	// twin from a recent one (COG-36). 0 when the check is off.
-	twinBatch := e.nextTwinBatchID()
-	for fi, origIdx := range filteredIdx {
-		if batchErrs[fi] != nil {
-			errs[origIdx] = engramWriteError(batchErrs[fi])
-			continue
-		}
-		ids[origIdx] = batchIDs[fi]
-		if twinBatch != 0 {
-			e.noteTwinWrite(ctx, prepared[origIdx].wsPrefix, prepared[origIdx].vaultName, batchIDs[fi], twinBatch)
-		}
-		responses[origIdx] = &mbp.WriteResponse{
-			ID:        batchIDs[fi].String(),
-			CreatedAt: prepared[origIdx].eng.CreatedAt.UnixNano(),
-		}
-		// Store content hash → engram ID mapping for future dedup lookups.
-		if err := e.store.PutContentHash(ctx, prepared[origIdx].wsPrefix, prepared[origIdx].contentHash, batchIDs[fi]); err != nil {
-			slog.Warn("engine: batch: failed to store content hash", "id", batchIDs[fi].String(), "err", err)
-		}
-		// Store idempotency receipt if caller provided an op_id.
-		if reqs[origIdx].IdempotentID != "" {
-			if err := e.store.WriteIdempotency(ctx, reqs[origIdx].IdempotentID, batchIDs[fi].String()); err != nil {
-				slog.Warn("engine: batch: failed to store idempotency receipt", "op_id", reqs[origIdx].IdempotentID, "id", batchIDs[fi].String(), "err", err)
-			}
-		}
-	}
-
-	// Inline-supersedes items (COG-38), in request order, now that the bulk
-	// items are committed. Each is a complete single write — its own commit,
-	// receipt, content hash and post-commit hooks — so Phase 3 skips it. A
-	// refusal fails only its own item, with the error a single write returns.
-	// Before the two duplicate-resolution loops below, which read the
-	// first occurrence's final response.
-	for _, i := range routedSupersedes {
-		responses[i] = nil
-		resp, err := e.Write(ctx, reqs[i])
+		p, err := e.prepareWrite(ctx, wsPrefix, req, time.Now())
 		if err != nil {
 			errs[i] = err
 			continue
 		}
-		responses[i] = resp
+		items = append(items, storage.EngramBatchItem{WSPrefix: p.ws, Engram: p.eng})
+		prepared = append(prepared, batchWrite{index: i, hash: contentHash, preparedWrite: p})
+	}
+
+	ids, commitErrors := e.store.WriteEngramBatch(ctx, items)
+	twinBatch := e.nextTwinBatchID()
+	for j := range prepared {
+		p := &prepared[j]
+		i := p.index
+		if commitErrors[j] != nil {
+			errs[i] = engramWriteError(commitErrors[j])
+			continue
+		}
+		id := ids[j]
+		e.noteTwinWrite(ctx, p.ws, p.vault, id, twinBatch)
+		responses[i] = &mbp.WriteResponse{ID: id.String(), CreatedAt: p.eng.CreatedAt.UnixNano()}
+		if err := e.store.PutContentHash(ctx, p.ws, p.hash, id); err != nil {
+			slog.Warn("engine: failed to store content hash", "id", id.String(), "err", err)
+		}
+		if opID := reqs[i].IdempotentID; opID != "" {
+			if err := e.store.WriteIdempotency(ctx, opID, id.String()); err != nil {
+				slog.Warn("engine: failed to store idempotency receipt", "op_id", opID, "id", id.String(), "err", err)
+			}
+		}
+	}
+	for _, i := range routedSupersedes {
+		responses[i], errs[i] = e.Write(ctx, reqs[i])
 	}
 
 	// Intra-batch exact-content duplicates resolve to the first occurrence's
@@ -2737,258 +2159,11 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 		}
 	}
 
-	// Phase 3: Post-commit async work for each successfully written engram.
-	for i := range reqs {
-		if errs[i] != nil || responses[i] == nil {
-			continue
+	for j := range prepared {
+		if commitErrors[j] == nil {
+			e.finishWrite(ctx, &prepared[j].preparedWrite)
 		}
-		// Skip dedup'd items (they have no new engram to process).
-		if responses[i].Hint == "duplicate_content" || responses[i].Hint == "idempotent" {
-			continue
-		}
-		// Skip upsert-routed items — writeUpsert already committed them and ran
-		// their own hooks; prepared[i]/ids[i] were never populated for these.
-		// Rev 2 hints: upsert-created (miss/stale), upsert-evolved (content change),
-		// upsert-identical (no-op). v1 used upsert-merged; it is no longer produced
-		// but the check stays defensive against future hint names.
-		if responses[i].Hint == "upsert-created" || responses[i].Hint == "upsert-evolved" ||
-			responses[i].Hint == "upsert-identical" || responses[i].Hint == "upsert-merged" {
-			continue
-		}
-		// Skip inline-supersedes items — Engine.Write committed them and ran
-		// their hooks; prepared[i]/ids[i] were never populated (COG-38).
-		if prepared[i].eng == nil {
-			continue
-		}
-		p := &prepared[i]
-		id := ids[i]
-
-		// Store caller-provided inline entities in the entity table (not as KeyPoints).
-		if len(p.callerEntities) > 0 {
-			var linkedEntityNames []string
-			for _, ent := range p.callerEntities {
-				typ := strings.ToLower(strings.TrimSpace(ent.Type))
-				if typ == "" {
-					typ = "other"
-				}
-				record := storage.EntityRecord{
-					Name:       ent.Name,
-					Type:       typ,
-					Confidence: 1.0,
-				}
-				if err := e.store.UpsertEntityRecord(ctx, p.wsPrefix, record, "inline"); err != nil {
-					slog.Warn("engine: batch: failed to store inline entity", "name", ent.Name, "err", err)
-					continue
-				}
-				if err := e.store.WriteEntityEngramLink(ctx, p.wsPrefix, id, ent.Name); err != nil {
-					slog.Warn("engine: batch: failed to link inline entity", "name", ent.Name, "err", err)
-					continue
-				}
-				linkedEntityNames = append(linkedEntityNames, ent.Name)
-			}
-			// Write co-occurrence pairs for entities co-appearing in this engram.
-			for i := 0; i < len(linkedEntityNames); i++ {
-				for j := i + 1; j < len(linkedEntityNames); j++ {
-					if err := e.store.IncrementEntityCoOccurrence(ctx, p.wsPrefix, linkedEntityNames[i], linkedEntityNames[j]); err != nil {
-						slog.Warn("engine: batch: failed to increment co-occurrence", "vault", p.vaultName, "engram", id.String(), "entity_a", linkedEntityNames[i], "entity_b", linkedEntityNames[j], "err", err)
-					}
-					if err := e.store.UpsertRelationshipRecord(ctx, p.wsPrefix, id, storage.RelationshipRecord{
-						FromEntity: linkedEntityNames[i],
-						ToEntity:   linkedEntityNames[j],
-						RelType:    "co_occurs_with",
-						Weight:     0.3,
-						Source:     "co-occurrence",
-					}); err != nil {
-						slog.Warn("engine: batch: failed to upsert co_occurs_with relationship", "vault", p.vaultName, "engram", id.String(), "entity_a", linkedEntityNames[i], "entity_b", linkedEntityNames[j], "err", err)
-					}
-				}
-			}
-			// Mark entities as caller-provided so the retroactive processor skips extraction.
-			_ = e.store.SetDigestFlag(ctx, id, plugin.DigestEntities)
-		}
-
-		// callerRelationships were already folded into eng.Associations in
-		// Phase 1 and written atomically by WriteEngramBatch — nothing left
-		// to do here (#817).
-
-		// Store caller-provided entity-to-entity relationships in the 0x21 relationship index.
-		wroteEntityRelationships := false
-		if len(p.callerEntityRelationships) > 0 {
-			if err := e.store.RequireEngram(p.wsPrefix, id); err != nil {
-				slog.Warn("engine: batch: missing engram for entity relationships", "vault", p.vaultName, "engram", id.String(), "err", err)
-			} else {
-				for _, er := range p.callerEntityRelationships {
-					if er.FromEntity == "" || er.ToEntity == "" || er.RelType == "" {
-						continue
-					}
-					weight := er.Weight
-					if weight <= 0 {
-						weight = 0.9
-					}
-					if err := e.store.UpsertRelationshipRecord(ctx, p.wsPrefix, id, storage.RelationshipRecord{
-						FromEntity: er.FromEntity,
-						ToEntity:   er.ToEntity,
-						RelType:    er.RelType,
-						Weight:     weight,
-						Source:     "inline",
-					}); err != nil {
-						slog.Warn("engine: batch: failed to store entity relationship", "vault", p.vaultName, "engram", id.String(), "from", er.FromEntity, "to", er.ToEntity, "rel_type", er.RelType, "err", err)
-						continue
-					}
-					wroteEntityRelationships = true
-				}
-			}
-		}
-
-		// Mark per-stage digest flags for inline (caller-supplied) enrichment so
-		// GetEnrichmentCandidates does not report these memories as un-enriched (#500).
-		// Mirror the single-write path: only set a stage's flag when that stage's data
-		// is actually present from the caller.
-		var inlineStageFlags uint16
-		if p.callerSummary != "" {
-			inlineStageFlags |= plugin.DigestSummarized
-		}
-		if wroteEntityRelationships {
-			inlineStageFlags |= plugin.DigestRelationships
-		}
-		if p.eng.TypeLabel != "" {
-			inlineStageFlags |= plugin.DigestClassified
-		}
-		if inlineStageFlags != 0 {
-			if flagErr := e.store.SetDigestFlag(ctx, id, inlineStageFlags); flagErr != nil {
-				slog.Warn("engine: batch: failed to set inline enrichment stage flags", "id", id.String(), "flags", inlineStageFlags, "error", flagErr)
-			}
-		}
-
-		// When the caller provided an embedding, insert into HNSW inline first
-		// and only mark DigestEmbed on success — a refused insert (#582) leaves
-		// the engram for the retroactive processor to embed server-side.
-		if len(reqs[i].Embedding) > 0 {
-			if err := e.hnswRegistry.Insert(ctx, p.wsPrefix, [16]byte(id), reqs[i].Embedding); err != nil {
-				slog.Warn("engine: batch: client embedding not inserted into HNSW; engram left for the retroactive processor", "id", id.String(), "err", err)
-			} else {
-				if err := e.store.SetDigestFlag(ctx, id, plugin.DigestEmbed); err != nil {
-					slog.Warn("engine: batch: failed to set DigestEmbed flag", "id", id.String(), "err", err)
-				}
-			}
-		}
-
-		if p.skipBackgroundEnrich {
-			_ = e.store.SetDigestFlag(ctx, id, plugin.DigestEnrich)
-		}
-
-		if err := e.store.WriteVaultName(p.wsPrefix, p.vaultName); err != nil {
-			slog.Warn("engine: failed to persist vault name", "vault", p.vaultName, "err", err)
-		}
-
-		if e.ftsWorker != nil {
-			if !e.ftsWorker.Submit(keywordIndexJob(p.wsPrefix, id, p.eng)) {
-				slog.Warn("engine: FTS index job dropped in batch write", "id", id.String())
-			}
-		}
-
-		_, contraW, _ := e.cogWorkers()
-		if contraW != nil {
-			contraAssocs := make([]cognitive.ContradictAssoc, len(p.eng.Associations))
-			for j, assoc := range p.eng.Associations {
-				contraAssocs[j] = cognitive.ContradictAssoc{
-					EngramID:   [16]byte(id),
-					TargetID:   assoc.TargetID,
-					TargetHash: hashString(assoc.TargetID.String()),
-					RelType:    uint16(assoc.RelType),
-				}
-			}
-			wsPrefix := p.wsPrefix
-			contraW.Submit(cognitive.ContradictItem{
-				WS:           wsPrefix,
-				EngramID:     [16]byte(id),
-				ConceptHash:  hashString(p.eng.Concept),
-				Associations: contraAssocs,
-				OnFound: func(ev cognitive.ContradictionEvent) {
-					if e.triggers != nil {
-						e.triggers.NotifyContradiction(wsVaultID(wsPrefix), wsPrefix, storage.ULID(ev.EngramA), storage.ULID(ev.EngramB), ev.Severity, "relation_matrix")
-					}
-					_, _, cw := e.cogWorkers()
-					if cw != nil {
-						cw.Submit(cognitive.ConfidenceUpdate{WS: wsPrefix, EngramID: ev.EngramA, Evidence: cognitive.EvidenceContradiction, Source: "contradiction_detected"})
-						cw.Submit(cognitive.ConfidenceUpdate{WS: wsPrefix, EngramID: ev.EngramB, Evidence: cognitive.EvidenceContradiction, Source: "contradiction_detected"})
-					}
-				},
-			})
-		}
-
-		e.engramCount.Add(1)
-
-		if e.coherence != nil {
-			e.coherence.GetOrCreate(p.vaultName).RecordWrite(p.eng.Confidence)
-		}
-
-		if e.noveltyDet != nil {
-			job := noveltyJob{
-				wsPrefix:  p.wsPrefix,
-				id:        id,
-				vaultID:   wsVaultID(p.wsPrefix),
-				concept:   p.eng.Concept,
-				content:   p.eng.Content,
-				vaultName: p.vaultName,
-			}
-			e.noveltyPending.Add(1)
-			select {
-			case <-e.stopCtx.Done():
-				e.noveltyPending.Add(-1)
-			case e.noveltyJobs <- job:
-			default:
-				e.noveltyPending.Add(-1)
-				e.noveltyJobsDropped.Add(1)
-				metrics.NoveltyDropsTotal.Inc()
-			}
-		}
-
-		if e.autoAssoc != nil && len(p.eng.Tags) > 0 {
-			e.autoAssoc.Enqueue(autoassoc.Job{
-				WSPrefix: p.wsPrefix,
-				NewID:    id,
-				Tags:     p.eng.Tags,
-			})
-		}
-
-		if e.neighborWorker != nil && len(p.eng.Embedding) > 0 {
-			e.neighborWorker.EnqueueNeighborJob(autoassoc.NeighborJob{
-				WS:        p.wsPrefix,
-				ID:        [16]byte(id),
-				Embedding: p.eng.Embedding,
-			})
-		}
-
-		// Fire goal auto-linking if this is a goal-type engram with an embedding.
-		if e.goalLinkWorker != nil && p.eng.MemoryType == storage.TypeGoal && len(p.eng.Embedding) > 0 {
-			goalEmb := append([]float32(nil), p.eng.Embedding...)
-			e.goalLinkWorker.EnqueueGoalJob(autoassoc.GoalJob{
-				WS:        p.wsPrefix,
-				ID:        [16]byte(id),
-				Embedding: goalEmb,
-			})
-		}
-
-		if e.triggers != nil {
-			vaultID := wsVaultID(p.wsPrefix)
-			engCopy := *p.eng
-			engCopy.Tags = append([]string(nil), p.eng.Tags...)
-			engCopy.Associations = append([]storage.Association(nil), p.eng.Associations...)
-			if p.eng.Embedding != nil {
-				engCopy.Embedding = append([]float32(nil), p.eng.Embedding...)
-			}
-			e.triggers.NotifyWrite(vaultID, &engCopy, true)
-		}
-
-		if fn, ok := e.onWrite.Load().(func()); ok && fn != nil {
-			fn()
-		}
-
-		metrics.EngineWritesTotal.Inc()
-		observeWriteFloor(p.vaultName, p.inlineMode, p.eng)
 	}
-
 	return responses, errs
 }
 

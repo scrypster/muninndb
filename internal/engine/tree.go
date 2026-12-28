@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -140,7 +141,7 @@ func (e *Engine) RememberTree(ctx context.Context, req *RememberTreeRequest) (*R
 		eng := &storage.Engram{
 			Concept: item.input.Concept,
 			Content: item.input.Content,
-			Tags:    item.input.Tags,
+			Tags:    slices.Clone(item.input.Tags),
 			Trust:   storage.TrustInferred, // all new MCP writes default to inferred
 		}
 		if item.input.Type != "" {
@@ -284,8 +285,8 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 	child := &storage.Engram{
 		Concept:   input.Concept,
 		Content:   input.Content,
-		Tags:      input.Tags,
-		Embedding: input.Embedding,
+		Tags:      slices.Clone(input.Tags),
+		Embedding: slices.Clone(input.Embedding),
 		Trust:     storage.TrustInferred, // all new MCP writes default to inferred
 	}
 	if input.Type != "" {
@@ -378,10 +379,7 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 	}
 
 	if e.triggers != nil {
-		vaultID := wsVaultID(ws)
-		childCopy := *child
-		childCopy.Tags = append([]string(nil), child.Tags...)
-		e.triggers.NotifyWrite(vaultID, &childCopy, true)
+		e.triggers.NotifyWrite(wsVaultID(ws), child, true)
 	}
 
 	if fn, ok := e.onWrite.Load().(func()); ok && fn != nil {
