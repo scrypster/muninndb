@@ -1254,9 +1254,9 @@ func TestSmoke_RESTRoutes(t *testing.T) {
 
 	t.Run("POST /api/activate", func(t *testing.T) {
 		payload, _ := json.Marshal(map[string]any{
-			"vault":   "default",
-			"context": []string{"smoke test"},
-			"limit":   5,
+			"vault":       "default",
+			"context":     []string{"smoke test"},
+			"max_results": 5,
 		})
 		code, body := doRESTWithCookie(t, "POST", "/api/activate", payload, "muninn_session", adminCookie)
 		if code != http.StatusOK {
