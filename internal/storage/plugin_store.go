@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/prefix"
@@ -14,16 +15,45 @@ import (
 	"github.com/scrypster/muninndb/internal/types"
 )
 
-// CountWithoutFlag returns the number of engrams across all vaults that are
-// missing the given digest flag bit. Engrams that have any skipFlags bit set
-// are excluded from the count (e.g. permanently-failed engrams).
-func (ps *PebbleStore) CountWithoutFlag(ctx context.Context, flag, skipFlags uint16) (int64, error) {
-	it := ps.ScanWithoutFlag(ctx, flag, skipFlags)
-	var count int64
-	for it.Next() {
-		count++
+type PendingRange struct {
+	exclude      uint16
+	lower, upper []byte
+}
+
+type PendingWork struct {
+	Total  int64
+	Ranges []PendingRange
+}
+
+func (ps *PebbleStore) PendingEngrams(ctx context.Context, exclude uint16, limit int) (PendingWork, error) {
+	if limit <= 0 {
+		return PendingWork{}, fmt.Errorf("invalid pending range limit %d", limit)
 	}
-	return count, it.Close()
+	it := ps.ScanPending(ctx, PendingRange{
+		exclude: exclude,
+		lower:   []byte{prefix.Engram},
+		upper:   []byte{prefix.Meta},
+	})
+	var work PendingWork
+	var current *PendingRange
+	for it.nextCandidate() {
+		data := it.iter.Value()
+		if erf.CheckHeader(data) != nil || !erf.VerifyCRC32(data) {
+			continue
+		}
+		key := it.iter.Key()
+		if work.Total%int64(limit) == 0 || !bytes.Equal(current.lower[:9], key[:9]) {
+			work.Ranges = append(work.Ranges, PendingRange{
+				exclude: exclude,
+				lower:   bytes.Clone(key),
+				upper:   make([]byte, len(key)+1),
+			})
+			current = &work.Ranges[len(work.Ranges)-1]
+		}
+		copy(current.upper, key)
+		work.Total++
+	}
+	return work, it.Close()
 }
 
 // CountWithFlag returns the number of engrams across all vaults that have the
@@ -94,27 +124,12 @@ func (ps *PebbleStore) CountEmbeddedInVault(ctx context.Context, wsPrefix [8]byt
 	return count, ctx.Err()
 }
 
-// ScanWithoutFlag returns a forward-only iterator over all engrams that are
-// missing the given digest flag bit. Engrams that have any skipFlags bit set
-// are skipped during iteration.
-func (ps *PebbleStore) ScanWithoutFlag(ctx context.Context, flag, skipFlags uint16) *PluginEngramIterator {
-	lowerBound := []byte{prefix.Engram}
-	upperBound := []byte{prefix.Meta}
-
+func (ps *PebbleStore) ScanPending(ctx context.Context, span PendingRange) *PluginEngramIterator {
 	iter, err := ps.db.NewIter(&pebble.IterOptions{
-		LowerBound: lowerBound,
-		UpperBound: upperBound,
+		LowerBound: span.lower,
+		UpperBound: span.upper,
 	})
-	if err != nil {
-		return &PluginEngramIterator{iterErr: err}
-	}
-
-	return &PluginEngramIterator{
-		ctx:     ctx,
-		ps:      ps,
-		iter:    iter,
-		exclude: flag | skipFlags,
-	}
+	return &PluginEngramIterator{ctx: ctx, ps: ps, iter: iter, iterErr: err, span: span}
 }
 
 // SetDigestFlag sets a digest flag bit on an engram's digest flags record.
@@ -311,14 +326,13 @@ type PluginEngramIterator struct {
 	ps        *PebbleStore
 	iter      *pebble.Iterator
 	iterErr   error
-	exclude   uint16
+	span      PendingRange
 	started   bool
 	current   *Engram
 	currentWS [8]byte
 }
 
-func (it *PluginEngramIterator) Next() bool {
-	it.current = nil
+func (it *PluginEngramIterator) nextCandidate() bool {
 	for it.iterErr == nil {
 		if err := it.ctx.Err(); err != nil {
 			it.iterErr = err
@@ -343,22 +357,50 @@ func (it *PluginEngramIterator) Next() bool {
 			it.iterErr = err
 			return false
 		}
-		if flags&it.exclude != 0 {
+		if flags&it.span.exclude != 0 {
 			continue
 		}
+		data := it.iter.Value()
+		if len(data) < erf.FixedOverhead {
+			continue
+		}
+		state := LifecycleState(data[erf.OffsetState])
+		if state != StateSoftDeleted && state != StateArchived {
+			return true
+		}
+	}
+	return false
+}
+
+func (it *PluginEngramIterator) Next() bool {
+	it.current = nil
+	for it.nextCandidate() {
 		record, err := erf.Decode(it.iter.Value())
 		if err != nil {
 			continue
 		}
-		state := LifecycleState(record.State)
-		if state == StateSoftDeleted || state == StateArchived {
-			continue
-		}
 		it.current = fromERFEngram(record)
-		it.currentWS = [8]byte(key[1:9])
+		it.currentWS = [8]byte(it.iter.Key()[1:9])
 		return true
 	}
 	return false
+}
+
+func (it *PluginEngramIterator) SplitRemainder() []PendingRange {
+	if it.current == nil {
+		return nil
+	}
+	lower := append(bytes.Clone(it.iter.Key()), 0)
+	upper := it.span.upper
+	if bytes.Compare(lower, upper) >= 0 {
+		return nil
+	}
+	sum := new(big.Int).Add(new(big.Int).SetBytes(lower), new(big.Int).SetBytes(upper))
+	midpoint := sum.Rsh(sum, 1).Bytes()
+	return []PendingRange{
+		{exclude: it.span.exclude, lower: midpoint, upper: upper},
+		{exclude: it.span.exclude, lower: lower, upper: midpoint},
+	}
 }
 
 // Engram returns the current engram. Only valid after Next() returns true.

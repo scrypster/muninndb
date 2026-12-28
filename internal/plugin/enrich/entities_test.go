@@ -55,10 +55,10 @@ func (m *mockPluginStore) UpsertRelationship(_ context.Context, ref plugin.Engra
 }
 
 // Unused interface methods
-func (m *mockPluginStore) CountWithoutFlag(context.Context, uint16, uint16) (int64, error) {
-	return 0, nil
+func (m *mockPluginStore) PendingEngrams(context.Context, uint16, int) (storage.PendingWork, error) {
+	return storage.PendingWork{}, nil
 }
-func (m *mockPluginStore) ScanWithoutFlag(context.Context, uint16, uint16) plugin.EngramIterator {
+func (m *mockPluginStore) ScanPending(context.Context, storage.PendingRange) plugin.EngramIterator {
 	return nil
 }
 func (m *mockPluginStore) SetDigestFlag(context.Context, plugin.ULID, uint16) error    { return nil }

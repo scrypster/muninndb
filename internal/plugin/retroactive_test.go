@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/engine/circuit"
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // ---------------------------------------------------------------------------
@@ -135,39 +138,32 @@ func TestRetroactiveEnrichmentRetriesProviderConfigurationErrors(t *testing.T) {
 	}
 }
 
-// flagAwareStore faithfully models PebbleStore's flag-driven scan: it stores
-// per-engram digest flags and, on every pass, ScanWithoutFlag restarts from the
-// keyspace head and excludes engrams whose flags intersect flagBit or skipFlags.
-// This is the exact substrate the #587 wedge needs to reproduce — a content 4xx
-// that sorts first must LATCH so it is skipped next pass, otherwise it re-breaks
-// every pass and starves every follower.
 type flagAwareStore struct {
 	mockPluginStore
 	engrams []*Engram // fixed keyspace order
 	flags   map[ULID]uint16
+	pages   [][]*Engram
 }
 
 func newFlagAwareStore(engrams ...*Engram) *flagAwareStore {
 	return &flagAwareStore{engrams: engrams, flags: make(map[ULID]uint16)}
 }
 
-func (s *flagAwareStore) pending(flagBit, skipFlags uint16) []*Engram {
-	var out []*Engram
+func (s *flagAwareStore) PendingEngrams(_ context.Context, exclude uint16, limit int) (storage.PendingWork, error) {
+	var pending []*Engram
 	for _, e := range s.engrams {
-		if f := s.flags[e.ID]; f&flagBit != 0 || f&skipFlags != 0 {
-			continue
+		if s.flags[e.ID]&exclude == 0 {
+			pending = append(pending, e)
 		}
-		out = append(out, e)
 	}
-	return out
+	s.pages = slices.Collect(slices.Chunk(pending, limit))
+	return storage.PendingWork{Total: int64(len(pending)), Ranges: make([]storage.PendingRange, len(s.pages))}, nil
 }
 
-func (s *flagAwareStore) CountWithoutFlag(_ context.Context, flagBit, skipFlags uint16) (int64, error) {
-	return int64(len(s.pending(flagBit, skipFlags))), nil
-}
-
-func (s *flagAwareStore) ScanWithoutFlag(_ context.Context, flagBit, skipFlags uint16) EngramIterator {
-	return &mockIterator{engrams: s.pending(flagBit, skipFlags)}
+func (s *flagAwareStore) ScanPending(context.Context, storage.PendingRange) EngramIterator {
+	page := s.pages[0]
+	s.pages = s.pages[1:]
+	return &mockIterator{engrams: page}
 }
 
 func (s *flagAwareStore) SetDigestFlag(_ context.Context, id ULID, flag uint16) error {
@@ -179,46 +175,42 @@ func (s *flagAwareStore) GetDigestFlags(_ context.Context, id ULID) (uint16, err
 	return s.flags[id], nil
 }
 
-// TestRetroactiveProcessor_ContentFourxxLatchesAndFollowersDrain pins the #587
-// fix: a non-retryable content HTTP 400 on the engram that sorts FIRST must be
-// stamped DigestEnrichFailed and NOT break the pass, so the follower enriches.
-// Before the fix this wedged forever — the 400 broke every pass at the head and
-// no engram sorted after it was ever reached.
 func TestRetroactiveProcessor_ContentFourxxLatchesAndFollowersDrain(t *testing.T) {
-	first := &Engram{ID: ULID{1}, Concept: "content-400", Content: "oversized"}
-	second := &Engram{ID: ULID{2}, Concept: "enrichable", Content: "content"}
-	store := newFlagAwareStore(first, second)
+	synctest.Test(t, func(t *testing.T) {
+		rows := make([]*Engram, 1001)
+		for i := range rows {
+			rows[i] = &Engram{ID: ULID{byte(i >> 8), byte(i)}, Content: "oversized"}
+		}
+		follower := rows[1000]
+		follower.Content = "valid"
+		store := newFlagAwareStore(rows...)
+		enrich := &enrichMockForRetro{
+			enrichFunc: func(_ context.Context, e *Engram) (*EnrichmentResult, error) {
+				if e.Content == "oversized" {
+					return nil, fmt.Errorf("pipeline: %w", &ProviderError{StatusCode: 400})
+				}
+				return &EnrichmentResult{Summary: "enriched"}, nil
+			},
+		}
+		rp := NewRetroactiveProcessor(store, enrich, DigestEnrich)
+		rp.Start(t.Context())
+		defer rp.Stop()
+		synctest.Wait()
 
-	enrichPlugin := &enrichMockForRetro{
-		mockPlugin: mockPlugin{name: "enrich-content-400", tier: TierEnrich},
-		enrichFunc: func(_ context.Context, e *Engram) (*EnrichmentResult, error) {
-			if e.ID == first.ID {
-				return nil, fmt.Errorf("pipeline: %w", &ProviderError{
-					Provider:   "fake",
-					StatusCode: 400,
-					Retryable:  false,
-				})
+		if got := rp.Stats(); got.Processed != 1 || got.Total != 1 || got.Errors != 1000 || store.flags[follower.ID] != DigestEnrich {
+			t.Fatalf("before first poll: stats=%+v follower flags=%x", got, store.flags[follower.ID])
+		}
+		for _, row := range rows[:1000] {
+			if flag := store.flags[row.ID]; flag != DigestEnrichFailed {
+				t.Fatalf("rejected record %s flags=%x", row.ID, flag)
 			}
-			return &EnrichmentResult{Summary: "enriched"}, nil
-		},
-	}
-	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
-
-	// Multiple passes: even one pass suffices with the fix, but repeated passes
-	// prove the head engram does not re-break the batch.
-	for i := 0; i < 3; i++ {
-		rp.processBatch(context.Background())
-	}
-
-	if store.flags[first.ID]&DigestEnrichFailed == 0 {
-		t.Fatalf("first engram (content 400) was not latched with DigestEnrichFailed; flags=%#x", store.flags[first.ID])
-	}
-	if store.flags[second.ID]&DigestEnrich == 0 {
-		t.Fatalf("follower engram never enriched — batch wedged on the content 400 (#587); flags=%#x", store.flags[second.ID])
-	}
-	if rp.Stats().Processed != 1 {
-		t.Fatalf("processed = %d, want 1 (the follower)", rp.Stats().Processed)
-	}
+		}
+		rp.Notify()
+		synctest.Wait()
+		if enrich.callCount != len(rows) {
+			t.Fatalf("retried rejected records, got %d calls", enrich.callCount)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -291,28 +283,20 @@ func TestRetroactiveProcessor_Stats(t *testing.T) {
 // Start / Stop lifecycle
 // ---------------------------------------------------------------------------
 
-func TestRetroactiveProcessor_StartStop(t *testing.T) {
-	store := &mockPluginStore{countResult: 0}
-	p := &mockEmbedPlugin{mockPlugin: mockPlugin{name: "lifecycle", tier: TierEmbed}}
-	rp := NewRetroactiveProcessor(store, p, DigestEmbed)
-
-	ctx := context.Background()
-	rp.Start(ctx)
-
-	// Give the goroutine time to run the initial processBatch
-	time.Sleep(50 * time.Millisecond)
-
-	stats := rp.Stats()
-	if stats.PluginName != "lifecycle" {
-		t.Errorf("PluginName = %q, want %q", stats.PluginName, "lifecycle")
-	}
-
-	rp.Stop()
-
-	stats = rp.Stats()
-	if stats.Status != "stopped" {
-		t.Errorf("Status = %q, want %q", stats.Status, "stopped")
-	}
+func TestRetroactiveProcessor_NotifyWakeup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newFlagAwareStore()
+		rp := NewRetroactiveProcessor(store, &healthMockEmbed{name: "wake", dim: 8}, DigestEmbed)
+		rp.Start(t.Context())
+		synctest.Wait()
+		store.engrams = []*Engram{{ID: ULID{1}, Content: "document"}}
+		rp.Notify()
+		synctest.Wait()
+		rp.Stop()
+		if got := rp.Stats(); got.PluginName != "wake" || got.Status != "stopped" || store.flags[ULID{1}] != DigestEmbed {
+			t.Fatalf("after notifying idle worker: stats=%+v flags=%v", got, store.flags)
+		}
+	})
 }
 
 func TestRetroactiveProcessor_StopWithNilCancel(t *testing.T) {
@@ -333,9 +317,8 @@ func TestRetroactiveProcessor_ProcessBatchNoWork(t *testing.T) {
 	p := &mockEmbedPlugin{mockPlugin: mockPlugin{name: "noop", tier: TierEmbed}}
 	rp := NewRetroactiveProcessor(store, p, DigestEmbed)
 
-	ok := rp.processBatch(context.Background())
-	if !ok {
-		t.Error("processBatch should return true when there is no work")
+	if state := rp.processBatch(context.Background()); state != passIdle {
+		t.Errorf("pass state = %v, want passIdle", state)
 	}
 }
 
@@ -348,9 +331,8 @@ func TestRetroactiveProcessor_ProcessBatchCountError(t *testing.T) {
 	p := &mockEmbedPlugin{mockPlugin: mockPlugin{name: "fail", tier: TierEmbed}}
 	rp := NewRetroactiveProcessor(store, p, DigestEmbed)
 
-	ok := rp.processBatch(context.Background())
-	if ok {
-		t.Error("processBatch should return false on count error")
+	if state := rp.processBatch(context.Background()); state != passFailed {
+		t.Errorf("pass state = %v, want passFailed", state)
 	}
 }
 
@@ -363,9 +345,8 @@ func TestRetroactiveProcessor_ProcessBatchNilIterator(t *testing.T) {
 	p := &mockEmbedPlugin{mockPlugin: mockPlugin{name: "niliter", tier: TierEmbed}}
 	rp := NewRetroactiveProcessor(store, p, DigestEmbed)
 
-	ok := rp.processBatch(context.Background())
-	if ok {
-		t.Error("processBatch should return false when iterator is nil")
+	if state := rp.processBatch(context.Background()); state != passFailed {
+		t.Errorf("pass state = %v, want passFailed", state)
 	}
 }
 
@@ -384,9 +365,8 @@ func TestRetroactiveProcessor_ProcessBatchEnrich(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
 
-	ok := rp.processBatch(context.Background())
-	if !ok {
-		t.Error("processBatch should return true on success")
+	if state := rp.processBatch(context.Background()); state != passComplete {
+		t.Errorf("pass state = %v, want passComplete", state)
 	}
 	if enrichPlugin.callCount != 1 {
 		t.Errorf("expected 1 enrich call, got %d", enrichPlugin.callCount)
@@ -421,9 +401,8 @@ func TestRetroactiveProcessor_ProcessBatchEnrichWithEntities(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
 
-	ok := rp.processBatch(context.Background())
-	if !ok {
-		t.Error("processBatch should return true")
+	if state := rp.processBatch(context.Background()); state != passComplete {
+		t.Errorf("pass state = %v, want passComplete", state)
 	}
 }
 
@@ -441,9 +420,8 @@ func TestRetroactiveProcessor_ProcessBatchEmbed(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, embedPlugin, DigestEmbed)
 
-	ok := rp.processBatch(context.Background())
-	if !ok {
-		t.Error("processBatch should return true")
+	if state := rp.processBatch(context.Background()); state != passComplete {
+		t.Errorf("pass state = %v, want passComplete", state)
 	}
 	if store.updateEmbedCalls != 1 {
 		t.Errorf("expected 1 UpdateEmbedding call, got %d", store.updateEmbedCalls)
@@ -470,9 +448,8 @@ func TestRetroactiveProcessor_ProcessBatchEmbedUpdateError(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, embedPlugin, DigestEmbed)
 
-	ok := rp.processBatch(context.Background())
-	if !ok {
-		t.Error("processBatch should return true even with embed errors")
+	if state := rp.processBatch(context.Background()); state != passComplete {
+		t.Errorf("pass state = %v, want passComplete", state)
 	}
 
 	stats := rp.Stats()
@@ -496,9 +473,8 @@ func TestRetroactiveProcessor_ProcessBatchEnrichError(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
 
-	ok := rp.processBatch(context.Background())
-	if !ok {
-		t.Error("processBatch should return true even with enrich errors")
+	if state := rp.processBatch(context.Background()); state != passComplete {
+		t.Errorf("pass state = %v, want passComplete", state)
 	}
 
 	stats := rp.Stats()
@@ -527,9 +503,8 @@ func TestRetroactiveProcessor_ProcessBatchEnrichNilResult(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
 
-	ok := rp.processBatch(context.Background())
-	if !ok {
-		t.Error("processBatch should return true even with enrich errors")
+	if state := rp.processBatch(context.Background()); state != passComplete {
+		t.Errorf("pass state = %v, want passComplete", state)
 	}
 
 	stats := rp.Stats()
@@ -564,9 +539,8 @@ func TestRetroactiveProcessor_ProcessBatchEntityPersistenceError(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
 
-	ok := rp.processBatch(context.Background())
-	if !ok {
-		t.Error("processBatch should return true even with enrich errors")
+	if state := rp.processBatch(context.Background()); state != passComplete {
+		t.Errorf("pass state = %v, want passComplete", state)
 	}
 
 	stats := rp.Stats()
@@ -593,9 +567,8 @@ func TestRetroactiveProcessor_ProcessBatchSetFlagError(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
 
-	ok := rp.processBatch(context.Background())
-	if !ok {
-		t.Error("processBatch should return true even with flag errors")
+	if state := rp.processBatch(context.Background()); state != passComplete {
+		t.Errorf("pass state = %v, want passComplete", state)
 	}
 
 	stats := rp.Stats()
@@ -625,9 +598,8 @@ func TestRetroactiveProcessor_ProcessBatchCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // cancel immediately
 
-	ok := rp.processBatch(ctx)
-	if !ok {
-		t.Error("processBatch should return true on cancellation")
+	if state := rp.processBatch(ctx); state != passInvalidated {
+		t.Errorf("pass state = %v, want passInvalidated", state)
 	}
 }
 
@@ -663,67 +635,6 @@ func TestRetroactiveProcessor_ProcessEnrichEngramEnrich(t *testing.T) {
 	err := rp.processEnrichEngram(context.Background(), EngramRef{ID: eng.ID}, eng)
 	if err != nil {
 		t.Errorf("processEnrichEngram enrich should succeed, got %v", err)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// backoff
-// ---------------------------------------------------------------------------
-
-func TestRetroactiveProcessor_BackoffFirstError(t *testing.T) {
-	rp := NewRetroactiveProcessor(&mockPluginStore{}, &mockEmbedPlugin{
-		mockPlugin: mockPlugin{name: "b", tier: TierEmbed},
-	}, DigestEmbed)
-
-	start := time.Now()
-	rp.backoff(context.Background(), 1)
-	elapsed := time.Since(start)
-
-	// First error: no extra wait
-	if elapsed > 100*time.Millisecond {
-		t.Errorf("backoff(1) should not wait, took %v", elapsed)
-	}
-}
-
-func TestRetroactiveProcessor_BackoffContextCancel(t *testing.T) {
-	rp := NewRetroactiveProcessor(&mockPluginStore{}, &mockEmbedPlugin{
-		mockPlugin: mockPlugin{name: "bc", tier: TierEmbed},
-	}, DigestEmbed)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	start := time.Now()
-	rp.backoff(ctx, 3)
-	elapsed := time.Since(start)
-
-	if elapsed > 100*time.Millisecond {
-		t.Errorf("backoff with cancelled context should return immediately, took %v", elapsed)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Start with Notify wakeup
-// ---------------------------------------------------------------------------
-
-func TestRetroactiveProcessor_NotifyWakeup(t *testing.T) {
-	store := &mockPluginStore{countResult: 0}
-	p := &mockEmbedPlugin{mockPlugin: mockPlugin{name: "wake", tier: TierEmbed}}
-	rp := NewRetroactiveProcessor(store, p, DigestEmbed)
-
-	ctx := context.Background()
-	rp.Start(ctx)
-	time.Sleep(20 * time.Millisecond)
-
-	// Notify should wake the loop and trigger a processBatch
-	rp.Notify()
-	time.Sleep(20 * time.Millisecond)
-
-	rp.Stop()
-
-	stats := rp.Stats()
-	if stats.Status != "stopped" {
-		t.Errorf("Status = %q, want %q", stats.Status, "stopped")
 	}
 }
 
@@ -968,9 +879,8 @@ func TestRetroactiveProcessor_ProcessBatchNilEngram(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
 
-	ok := rp.processBatch(context.Background())
-	if !ok {
-		t.Error("processBatch should return true")
+	if state := rp.processBatch(context.Background()); state != passComplete {
+		t.Errorf("pass state = %v, want passComplete", state)
 	}
 	// Only the non-nil engram should be processed
 	if enrichPlugin.callCount != 1 {
@@ -997,9 +907,8 @@ func TestRetroactiveProcessor_CircuitOpen_NoEnrichFailedFlag(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
 
-	ok := rp.processBatch(context.Background())
-	if !ok {
-		t.Error("processBatch should return true even when circuit is open")
+	if state := rp.processBatch(context.Background()); state != passFailed {
+		t.Errorf("pass state = %v, want passFailed", state)
 	}
 
 	stats := rp.Stats()
@@ -1036,9 +945,8 @@ func TestRetroactiveProcessor_PersistenceError_NoEnrichFailedFlag(t *testing.T) 
 	}
 	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
 
-	ok := rp.processBatch(context.Background())
-	if !ok {
-		t.Error("processBatch should return true even with persistence errors")
+	if state := rp.processBatch(context.Background()); state != passComplete {
+		t.Errorf("pass state = %v, want passComplete", state)
 	}
 
 	// Storage error: DigestEnrichFailed must NOT be set — the engram should be
@@ -1066,7 +974,7 @@ func TestRetroactiveProcessorScanFailure(t *testing.T) {
 	s := &mockPluginStore{countResult: 1, scanResult: &mockIterator{closeErr: errors.New("failed to read the next block")}}
 	p := &mockEmbedPlugin{mockPlugin: mockPlugin{name: "scan", tier: TierEmbed}}
 	rp := NewRetroactiveProcessor(s, p, DigestEmbed)
-	if rp.processBatch(t.Context()) {
+	if rp.processBatch(t.Context()) != passFailed {
 		t.Fatal("a failed scan reported a successful pass")
 	}
 }

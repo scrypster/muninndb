@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/erf"
@@ -117,13 +119,13 @@ func benchmarkRetroactivePass(b *testing.B, history int, stage string) {
 	}
 
 	b.StartTimer()
-	ok := processor.processBatch(ctx)
+	state := processor.processBatch(ctx)
 	registry.WaitPersisted()
 	b.StopTimer()
 
 	stats := processor.Stats()
-	if !ok || stats.Total != pending || stats.Processed != pending || stats.Errors != 0 {
-		b.Fatalf("pass success=%t stats=%+v", ok, stats)
+	if state != passComplete || stats.Total != pending || stats.Processed != pending || stats.Errors != 0 {
+		b.Fatalf("pass state=%v stats=%+v", state, stats)
 	}
 	if stage == "embed" {
 		if embed.texts != pending || registry.VaultVectors(ws) != pending {
@@ -174,4 +176,87 @@ func benchmarkRetroactivePass(b *testing.B, history int, stage string) {
 	}
 	b.ReportMetric(float64(stats.Processed), "rows/op")
 	b.ReportMetric(float64(stats.Errors), "errors/op")
+}
+
+func BenchmarkRetroactiveBacklog(b *testing.B) {
+	for _, n := range []int{1000, 10000} {
+		b.Run(fmt.Sprintf("pending=%d", n), func(b *testing.B) {
+			b.StopTimer()
+			for range b.N {
+				benchmarkRetroactiveBacklog(b, n)
+			}
+		})
+	}
+}
+
+func benchmarkRetroactiveBacklog(b *testing.B, n int) {
+	ctx := b.Context()
+	db, err := storage.OpenPebble(b.TempDir(), storage.DefaultOptions())
+	if err != nil {
+		b.Fatal(err)
+	}
+	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 10000})
+	defer store.Close()
+	ws := keys.VaultPrefix("backlog")
+	ids := seedPending(b, db, ws, 1, 1, n)
+	if err := db.Flush(); err != nil {
+		b.Fatal(err)
+	}
+	enrich := &enrichMockForRetro{
+		mockPlugin: mockPlugin{name: "enrich", tier: TierEnrich},
+		enrichFunc: func(_ context.Context, e *Engram) (*EnrichmentResult, error) {
+			return &EnrichmentResult{Summary: e.Concept, MemoryType: "fact"}, nil
+		},
+	}
+	rp := NewRetroactiveProcessor(NewStoreAdapter(store, nil), enrich, DigestEnrich)
+
+	b.StartTimer()
+	for i := 0; i < n; i += maxBatchSize {
+		rp.processBatch(ctx)
+	}
+	b.StopTimer()
+
+	stats := rp.Stats()
+	if stats.Errors != 0 || stats.Processed != int64(n) || stats.Total != int64(n) || enrich.callCount != n {
+		b.Fatalf("provider calls=%d stats=%+v", enrich.callCount, stats)
+	}
+	for i, id := range ids {
+		got, err := store.GetEngramUncached(ctx, ws, id)
+		if err != nil || got.Summary != fmt.Sprintf("service %d", i) {
+			b.Fatalf("row %d missing summary: %v", i, err)
+		}
+		flags, err := store.GetDigestFlags(ctx, id)
+		if err != nil || flags != DigestEnrich|DigestClassified|DigestSummarized {
+			b.Fatalf("row %d flags=%x: %v", i, flags, err)
+		}
+	}
+	b.ReportMetric(float64(stats.Processed), "rows/op")
+	b.ReportMetric(float64(stats.Errors), "errors/op")
+}
+
+func seedPending(t testing.TB, db *pebble.DB, ws [8]byte, start, step, n int) []ULID {
+	t.Helper()
+	eng := erf.Engram{
+		CreatedAt: time.Unix(1700000000, 0), State: uint8(storage.StateActive),
+		Content: strings.Repeat("The queue writes to the database. ", 24), Tags: []string{"queue", "database"},
+	}
+	batch := db.NewBatch()
+	defer batch.Close()
+	ids := make([]ULID, n)
+	for i := range ids {
+		binary.BigEndian.PutUint64(ids[i][8:], uint64(start+i*step))
+		eng.ID = ids[i]
+		eng.Concept = fmt.Sprintf("service %d", i)
+		raw, err := erf.EncodeV2(&eng)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := batch.Set(keys.EngramKey(ws, eng.ID), raw, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := batch.Commit(nil); err != nil {
+		t.Fatal(err)
+	}
+	return ids
 }

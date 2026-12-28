@@ -52,7 +52,7 @@ func TestRetroactiveProcessor_WriteTwinHookOffIsInert(t *testing.T) {
 				hooked++
 			})
 		}
-		if !rp.processBatch(ctx) {
+		if rp.processBatch(ctx) != passComplete {
 			t.Fatal("pass failed")
 		}
 		if p.sawActive != wired || (hooked == 1) != wired {

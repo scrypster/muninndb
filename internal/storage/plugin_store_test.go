@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -15,9 +16,7 @@ import (
 // flagged engram in CountWithFlag tests.
 const digestFlagAll = uint16(0xFF)
 
-// TestCountWithoutFlag writes 3 engrams, sets the digest flag on 1, and
-// verifies CountWithoutFlag returns 2 (the unflagged ones).
-func TestCountWithoutFlag(t *testing.T) {
+func TestPendingEngramsExcludesCompleted(t *testing.T) {
 	store := newTestStore(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("count-without-flag-vault")
@@ -40,13 +39,13 @@ func TestCountWithoutFlag(t *testing.T) {
 		t.Fatalf("SetDigestFlag: %v", err)
 	}
 
-	count, err := store.CountWithoutFlag(ctx, flag, 0)
+	work, err := store.PendingEngrams(ctx, flag, 1)
 	if err != nil {
-		t.Fatalf("CountWithoutFlag: %v", err)
+		t.Fatalf("PendingEngrams: %v", err)
 	}
 	// 2 of 3 engrams lack the flag.
-	if count != 2 {
-		t.Errorf("CountWithoutFlag: got %d, want 2", count)
+	if work.Total != 2 || len(work.Ranges) != 2 {
+		t.Errorf("pending = %d in %d ranges, want two single records", work.Total, len(work.Ranges))
 	}
 }
 
@@ -364,11 +363,21 @@ func TestPendingCountTracksScan(t *testing.T) {
 	if err := ps.db.Set(keys.EngramKey(ws, NewULID()), []byte("broken"), nil); err != nil {
 		t.Fatal(err)
 	}
-	n, err := ps.CountWithoutFlag(ctx, 1, 0)
-	if err != nil || n != 1 {
-		t.Errorf("corrupt record counted as pending, n=%d, error=%v", n, err)
+	raw, closer, err := ps.db.Get(keys.EngramKey(ws, id))
+	if err != nil {
+		t.Fatal(err)
 	}
-	it := ps.ScanWithoutFlag(ctx, 1, 0)
+	corrupt := bytes.Clone(raw)
+	closer.Close()
+	corrupt[len(corrupt)-1] ^= 1
+	if err := ps.db.Set(keys.EngramKey(ws, NewULID()), corrupt, nil); err != nil {
+		t.Fatal(err)
+	}
+	work, err := ps.PendingEngrams(ctx, 1, 10)
+	if err != nil || work.Total != 1 || len(work.Ranges) != 1 {
+		t.Fatalf("pending = %d in %d ranges, error=%v", work.Total, len(work.Ranges), err)
+	}
+	it := ps.ScanPending(ctx, work.Ranges[0])
 	if !it.Next() || it.Engram().ID != id || it.Next() {
 		t.Error("should yield only the valid pending record")
 	}
@@ -377,10 +386,10 @@ func TestPendingCountTracksScan(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := ps.CountWithoutFlag(cancelled, 1, 0); !errors.Is(err, context.Canceled) {
+	if _, err := ps.PendingEngrams(cancelled, 1, 10); !errors.Is(err, context.Canceled) {
 		t.Errorf("count error=%v", err)
 	}
-	it = ps.ScanWithoutFlag(cancelled, 1, 0)
+	it = ps.ScanPending(cancelled, work.Ranges[0])
 	if it.Next() {
 		t.Error("scanner processed work after cancellation")
 	}

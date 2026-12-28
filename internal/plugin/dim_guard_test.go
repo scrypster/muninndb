@@ -117,8 +117,8 @@ func TestRetroactiveProcessor_DimMismatchSkipsBeforeInference(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, embedPlugin, DigestEmbed)
 
-	if ok := rp.processBatch(context.Background()); !ok {
-		t.Error("processBatch should return true")
+	if state := rp.processBatch(t.Context()); state != passComplete {
+		t.Errorf("dimension mismatch interrupted pass: %v", state)
 	}
 
 	if store.checkDimCalls != 1 {
@@ -153,8 +153,8 @@ func TestRetroactiveProcessor_DimMismatchAtWriteLeftPending(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, embedPlugin, DigestEmbed)
 
-	if ok := rp.processBatch(context.Background()); !ok {
-		t.Error("processBatch should return true")
+	if state := rp.processBatch(t.Context()); state != passComplete {
+		t.Errorf("dimension mismatch interrupted pass: %v", state)
 	}
 
 	if store.hnswInsertCalls != 0 {

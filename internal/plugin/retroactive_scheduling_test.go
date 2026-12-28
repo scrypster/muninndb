@@ -1,0 +1,190 @@
+package plugin
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
+)
+
+func TestRetroactiveProviderOutageWithWrites(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		row := &Engram{ID: ULID{2}, Content: "document"}
+		store := newFlagAwareStore(&Engram{ID: ULID{1}, Content: "first"}, row)
+		attempts := 0
+		enrich := &enrichMockForRetro{enrichFunc: func(_ context.Context, item *Engram) (*EnrichmentResult, error) {
+			if item.ID != row.ID {
+				return &EnrichmentResult{Summary: "first"}, nil
+			}
+			attempts++
+			if attempts <= 80 {
+				return nil, &ProviderError{StatusCode: 503, Retryable: true}
+			}
+			return &EnrichmentResult{Summary: "ready"}, nil
+		}}
+		rp := NewRetroactiveProcessor(store, enrich, DigestEnrich)
+		rp.Start(t.Context())
+		defer rp.Stop()
+		synctest.Wait()
+
+		retrySeconds := []int{3, 6, 12, 24, 48, 96, 192, 300}
+		for attempt := 1; attempt <= 80; attempt++ {
+			delay := time.Duration(retrySeconds[min(attempt-1, len(retrySeconds)-1)]) * time.Second
+			for range 3 {
+				rp.Notify()
+				synctest.Wait()
+			}
+			time.Sleep(delay - time.Nanosecond)
+			synctest.Wait()
+			if got := rp.Stats(); got.Errors != int64(attempt) || got.Processed != 1 {
+				t.Fatalf("before retry %d: stats=%+v", attempt, got)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+		}
+		if got := rp.Stats(); got.Processed != 2 || got.Errors != 80 || attempts != 81 || store.flags[row.ID] != DigestEnrich {
+			t.Fatalf("after provider recovery: stats=%+v flags=%v", got, store.flags)
+		}
+	})
+}
+
+func TestRetroactiveDimensionReadFailure(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		err        error
+		wantChecks int
+		wantErrors int64
+	}{
+		{"disk error", errors.New("cannot read record"), 1, 1},
+		{"concurrent delete", fmt.Errorf("record removed: %w", storage.ErrNotFound), 2, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				embed := &mockEmbedPlugin{}
+				store := newFlagAwareStore(&Engram{ID: ULID{1}}, &Engram{ID: ULID{2}})
+				store.checkDimErr = test.err
+				rp := NewRetroactiveProcessor(store, embed, DigestEmbed)
+				rp.Start(t.Context())
+				defer rp.Stop()
+				synctest.Wait()
+				if test.wantErrors != 0 {
+					rp.Notify()
+					synctest.Wait()
+				}
+				if got := rp.Stats(); got.Errors != test.wantErrors || got.Processed != 0 {
+					t.Fatalf("before retry: stats=%+v", got)
+				}
+				time.Sleep(3 * time.Second)
+				synctest.Wait()
+				if got := rp.Stats(); got.Errors != 2*test.wantErrors || store.checkDimCalls != 2*test.wantChecks || embed.embedCalls != 0 || len(store.flags) != 0 {
+					t.Fatalf("stats=%+v checks=%d calls=%d flags=%v", got, store.checkDimCalls, embed.embedCalls, store.flags)
+				}
+			})
+		})
+	}
+}
+
+func TestRetroactivePendingRowsDoNotStarveLaterVaults(t *testing.T) {
+	store, registry, db := openTestStoreWithHNSW(t)
+	t.Cleanup(registry.Close)
+	ctx := t.Context()
+	first, later := [8]byte{1}, [8]byte{2}
+	seedPending(t, db, first, 1, 1, 1001)
+	last, err := store.WriteEngram(ctx, later, &Engram{Concept: "source", Content: "valid"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp := NewRetroactiveProcessor(NewStoreAdapter(store, registry), &selectiveEmbedder{}, DigestEmbed)
+	rp.processBatch(ctx)
+	if got := rp.Stats(); got.Errors != 1000 || got.Processed != 0 {
+		t.Fatalf("first pass: %+v", got)
+	}
+	rp.processBatch(ctx)
+	registry.WaitPersisted()
+	flags, err := store.GetDigestFlags(ctx, last)
+	if err != nil || flags != DigestEmbed || registry.VaultVectors(later) != 1 {
+		t.Fatalf("later vault: flags=%x err=%v stats=%+v", flags, err, rp.Stats())
+	}
+	failed, err := store.CountWithFlag(ctx, DigestEmbedFailed)
+	if got := rp.Stats(); err != nil || failed != 0 || got.Errors != 1001 || got.Processed != 1 || got.Total != 1002 {
+		t.Fatalf("after two passes: permanently failed=%d err=%v stats=%+v", failed, err, got)
+	}
+}
+
+type selectiveEmbedder struct{ mockEmbedPlugin }
+
+func (e *selectiveEmbedder) Embed(_ context.Context, texts []string) ([]float32, error) {
+	vectors := make([]float32, len(texts)*e.Dimension())
+	for i, text := range texts {
+		if text == "source valid" {
+			vectors[i*e.Dimension()] = 1
+		}
+	}
+	return vectors, nil
+}
+
+func TestRetroactiveGrowthDuringSweep(t *testing.T) {
+	store, reg, db := openTestStoreWithHNSW(t)
+	t.Cleanup(reg.Close)
+	ctx := t.Context()
+	first, last := [8]byte{1}, [8]byte{2}
+	seedPending(t, db, first, 1, 1, 1000)
+	tail := seedPending(t, db, first, 1001, 100000, 3)
+	follower := seedPending(t, db, last, 300001, 1, 1)[0]
+	p := &enrichMockForRetro{enrichErr: ErrNothingToEnrich}
+	rp := NewRetroactiveProcessor(NewStoreAdapter(store, reg), p, DigestEnrich)
+	rp.processBatch(ctx)
+	seedPending(t, db, first, 201002, 1, 1003)
+	for i := range 3 {
+		seedPending(t, db, first, 1002+i*1000, 1, 1000)
+		before := p.callCount
+		rp.processBatch(ctx)
+		if calls := p.callCount - before; calls > 1000 {
+			t.Fatalf("pass after insert %d attempted %d rows", i, calls)
+		}
+	}
+	for _, id := range append(tail, follower) {
+		if flags, err := store.GetDigestFlags(ctx, id); err != nil || flags != DigestEnrich {
+			t.Errorf("original row %s after four passes: flags=%x err=%v", id, flags, err)
+		}
+	}
+	for range 3 {
+		rp.processBatch(ctx)
+	}
+	completed, err := store.CountWithFlag(ctx, DigestEnrich)
+	if got := rp.Stats(); err != nil || completed != 5007 || got.Processed != completed || got.Total != completed || p.callCount != 5007 || got.Errors != 0 {
+		t.Fatalf("after drain: completed=%d err=%v calls=%d stats=%+v", completed, err, p.callCount, got)
+	}
+}
+
+func TestRetroactiveInvalidRowsBackOffWhileIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newFlagAwareStore(&Engram{ID: ULID{1}, Content: "invalid"})
+		rp := NewRetroactiveProcessor(store, &selectiveEmbedder{}, DigestEmbed)
+		rp.Start(t.Context())
+		defer rp.Stop()
+		synctest.Wait()
+		time.Sleep(7 * time.Second)
+		synctest.Wait()
+		if got := rp.Stats(); got.Errors != 2 {
+			t.Fatalf("after seven idle seconds: %+v", got)
+		}
+		store.engrams = append(store.engrams, &Engram{ID: ULID{2}, Concept: "source", Content: "valid"})
+		rp.Notify()
+		synctest.Wait()
+		if got := rp.Stats(); got.Processed != 1 || got.Errors != 3 {
+			t.Fatalf("after write: %+v", got)
+		}
+		for range 10 {
+			rp.Notify()
+			synctest.Wait()
+		}
+		if got := rp.Stats(); got.Errors != 3 {
+			t.Fatalf("retries after write burst: %+v", got)
+		}
+	})
+}

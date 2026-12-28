@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // ---------------------------------------------------------------------------
@@ -43,11 +45,15 @@ type mockPluginStore struct {
 	coOccurCalls      int
 }
 
-func (m *mockPluginStore) CountWithoutFlag(_ context.Context, _, _ uint16) (int64, error) {
-	return m.countResult, m.countErr
+func (m *mockPluginStore) PendingEngrams(context.Context, uint16, int) (storage.PendingWork, error) {
+	work := storage.PendingWork{Total: m.countResult}
+	if work.Total > 0 {
+		work.Ranges = []storage.PendingRange{{}}
+	}
+	return work, m.countErr
 }
 
-func (m *mockPluginStore) ScanWithoutFlag(_ context.Context, _, _ uint16) EngramIterator {
+func (m *mockPluginStore) ScanPending(context.Context, storage.PendingRange) EngramIterator {
 	return m.scanResult
 }
 
@@ -131,6 +137,8 @@ func (m *mockIterator) Engram() *Engram {
 	}
 	return m.engrams[m.index-1]
 }
+
+func (m *mockIterator) SplitRemainder() []storage.PendingRange { return nil }
 
 func (m *mockIterator) CurrentWS() [8]byte { return m.ws }
 

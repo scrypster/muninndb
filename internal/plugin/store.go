@@ -1,6 +1,10 @@
 package plugin
 
-import "context"
+import (
+	"context"
+
+	"github.com/scrypster/muninndb/internal/storage"
+)
 
 type EngramRef struct {
 	WS [8]byte
@@ -10,18 +14,8 @@ type EngramRef struct {
 // PluginStore is the storage interface the plugin system needs.
 // A subset of EngineStore — plugins never see the full store surface.
 type PluginStore interface {
-	// CountWithoutFlag returns the number of engrams missing the given digest flag.
-	// skipFlags causes engrams that have any of those bits set to be excluded
-	// from the count (e.g. pass DigestEmbedFailed to exclude permanently-failed engrams).
-	// Used by RetroactiveProcessor to calculate total work.
-	CountWithoutFlag(ctx context.Context, flag, skipFlags uint16) (int64, error)
-
-	// ScanWithoutFlag returns an iterator over engrams missing the given digest flag.
-	// skipFlags causes engrams that have any of those bits set to be skipped
-	// (e.g. pass DigestEmbedFailed to skip permanently-failed engrams).
-	// Iterates in vault then ULID order. Must be resumable: if the server
-	// restarts, calling ScanWithoutFlag again yields only unprocessed engrams.
-	ScanWithoutFlag(ctx context.Context, flag, skipFlags uint16) EngramIterator
+	PendingEngrams(ctx context.Context, exclude uint16, limit int) (storage.PendingWork, error)
+	ScanPending(ctx context.Context, span storage.PendingRange) EngramIterator
 
 	// SetDigestFlag sets a digest flag bit on an engram's metadata.
 	SetDigestFlag(ctx context.Context, id ULID, flag uint16) error
@@ -79,6 +73,8 @@ type EngramIterator interface {
 	// CurrentWS returns the vault workspace prefix of the current engram.
 	// Only valid after Next() returns true.
 	CurrentWS() [8]byte
+
+	SplitRemainder() []storage.PendingRange
 
 	// Close releases the underlying Pebble iterator.
 	Close() error

@@ -175,13 +175,8 @@ func (h *AdminHandler) handleAdd(w http.ResponseWriter, ctx context.Context, req
 		flagBit = DigestEnrich
 	}
 
-	var skipFlags uint16
-	if flagBit == DigestEmbed {
-		skipFlags = DigestEmbedFailed
-	} else {
-		skipFlags = DigestEnrichFailed
-	}
-	total, err := h.store.CountWithoutFlag(ctx, flagBit, skipFlags)
+	processor := NewRetroactiveProcessor(h.store, plugin, flagBit)
+	total, err := processor.plan(ctx)
 	if err != nil {
 		slog.Warn("failed to count unprocessed engrams", "error", err)
 		total = 0
@@ -189,7 +184,6 @@ func (h *AdminHandler) handleAdd(w http.ResponseWriter, ctx context.Context, req
 
 	// Start retroactive processor
 	h.mu.Lock()
-	processor := NewRetroactiveProcessor(h.store, plugin, flagBit)
 	processor.Start(ctx)
 	h.procs[plugin.Name()] = processor
 	h.mu.Unlock()

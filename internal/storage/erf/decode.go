@@ -21,20 +21,27 @@ type recordFields struct {
 	extensions   []byte
 }
 
-func readRecord(data, scratch []byte) (fields recordFields, err error) {
+func CheckHeader(data []byte) error {
 	if len(data) < FixedOverhead {
-		return fields, errors.New("data too short for ERF record")
+		return errors.New("data too short for ERF record")
 	}
 
 	if !VerifyCRC16(data[0:8]) {
-		return fields, errors.New("erf crc16 check failed")
+		return errors.New("erf crc16 check failed")
 	}
 
 	ver := data[4]
 	if ver != Version && ver != Version2 {
-		return fields, fmt.Errorf("unsupported erf version 0x%02x", ver)
+		return fmt.Errorf("unsupported erf version 0x%02x", ver)
 	}
 
+	return nil
+}
+
+func readRecord(data, scratch []byte) (fields recordFields, err error) {
+	if err := CheckHeader(data); err != nil {
+		return fields, err
+	}
 	flags := data[5]
 
 	// Read offset table

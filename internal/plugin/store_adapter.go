@@ -20,12 +20,12 @@ func NewStoreAdapter(store *storage.PebbleStore, hnsw *hnswpkg.Registry) PluginS
 	return &pluginStoreAdapter{store: store, hnsw: hnsw}
 }
 
-func (a *pluginStoreAdapter) CountWithoutFlag(ctx context.Context, flag, skipFlags uint16) (int64, error) {
-	return a.store.CountWithoutFlag(ctx, flag, skipFlags)
+func (a *pluginStoreAdapter) PendingEngrams(ctx context.Context, exclude uint16, limit int) (storage.PendingWork, error) {
+	return a.store.PendingEngrams(ctx, exclude, limit)
 }
 
-func (a *pluginStoreAdapter) ScanWithoutFlag(ctx context.Context, flag, skipFlags uint16) EngramIterator {
-	return a.store.ScanWithoutFlag(ctx, flag, skipFlags)
+func (a *pluginStoreAdapter) ScanPending(ctx context.Context, span storage.PendingRange) EngramIterator {
+	return a.store.ScanPending(ctx, span)
 }
 
 func (a *pluginStoreAdapter) SetDigestFlag(ctx context.Context, id ULID, flag uint16) error {

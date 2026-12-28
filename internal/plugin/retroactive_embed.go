@@ -9,7 +9,7 @@ import (
 	"net/http"
 )
 
-func (rp *RetroactiveProcessor) embedBatch(ctx context.Context, generations map[[8]byte]uint64, embedder EmbedPlugin, batch []pendingEngram) batchProgress {
+func (rp *RetroactiveProcessor) embedBatch(ctx context.Context, embedder EmbedPlugin, batch []pendingEngram) batchProgress {
 	guards := make(map[[8]byte]*retroactiveVaultGuard)
 	live := make([]pendingEngram, 0, len(batch))
 	texts := make([]string, 0, len(batch))
@@ -17,7 +17,7 @@ func (rp *RetroactiveProcessor) embedBatch(ctx context.Context, generations map[
 		ws := item.ref.WS
 		guard, seen := guards[ws]
 		if !seen {
-			guard, _ = rp.lockCurrentVault(ws, generations)
+			guard, _ = rp.lockCurrentVault(ws)
 			guards[ws] = guard
 			if guard != nil {
 				defer guard.release()
@@ -28,14 +28,17 @@ func (rp *RetroactiveProcessor) embedBatch(ctx context.Context, generations map[
 			texts = append(texts, item.eng.Concept+" "+item.eng.Content)
 		}
 	}
-	progress := batchProgress{stop: len(live) != len(batch)}
+	progress := batchProgress{}
+	if len(live) != len(batch) {
+		progress.state = passInvalidated
+	}
 	if len(live) == 0 {
 		return progress
 	}
 	if err := rp.embedTexts(ctx, embedder, live, texts, &progress); err != nil {
 		slog.Warn("retroactive processor: embedding batch left pending", "provider", embedder.Name(), "count", len(live), "error", err)
 		progress.failed = len(live) - progress.completed
-		progress.stop = true
+		progress.state = passFailed
 	}
 	return progress
 }
@@ -66,6 +69,8 @@ func (rp *RetroactiveProcessor) embedTexts(ctx context.Context, embedder EmbedPl
 		slog.Warn("retroactive processor: embedding input rejected", "engram_id", id.String(), "error", err)
 		if flagErr := rp.store.SetDigestFlag(ctx, id, DigestEmbedFailed); flagErr != nil {
 			slog.Warn("retroactive processor: cannot record rejected input", "engram_id", id.String(), "error", flagErr)
+		} else {
+			progress.latched++
 		}
 		progress.failed++
 		return nil

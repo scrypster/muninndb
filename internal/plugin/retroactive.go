@@ -12,6 +12,7 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/engine/circuit"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // errLLMFailed is an unexported sentinel wrapping errors that originate from
@@ -21,45 +22,31 @@ import (
 // LLM call). Only the enrich path uses this sentinel.
 var errLLMFailed = errors.New("enrich: llm call failed")
 
-// pollInterval is how often the processor checks for newly written, unembedded engrams.
-const pollInterval = 3 * time.Second
-
-// maxBatchSize caps the number of engrams processed in a single pass.
-// This bounds iterator lifetime during bulk imports and keeps the hot path
-// responsive; any remaining unprocessed engrams are picked up on the next tick.
-const maxBatchSize = 1000
-
-// maxBackoff is the upper bound for exponential back-off when the store
-// returns persistent errors on CountWithoutFlag / ScanWithoutFlag.
-const maxBackoff = 5 * time.Minute
-
-// maxIdleInterval is the upper bound for poll back-off when CountWithoutFlag
-// reports pending items but the scan produces no actual work (phantom count).
-// The processor resets to pollInterval as soon as real work is done or Notify()
-// is called.
-const maxIdleInterval = 3 * time.Minute
+const (
+	pollInterval    = 3 * time.Second
+	maxBatchSize    = 1000
+	maxBackoff      = 5 * time.Minute
+	maxIdleInterval = 3 * time.Minute
+)
 
 // RetroactiveProcessor processes engrams asynchronously with a registered plugin.
 // It scans for engrams missing a digest flag and calls the plugin to process them.
-// The processor runs continuously: it does an initial pass at startup, then polls
-// every pollInterval seconds. Callers can call Notify() to wake it immediately
-// (e.g. after a new engram is written) without waiting for the next poll.
 type RetroactiveProcessor struct {
-	store    PluginStore
-	plugin   Plugin
-	flagBit  uint16 // DigestEmbed or DigestEnrich
-	stats    RetroactiveStats
-	statsMu  sync.RWMutex
-	cancelFn context.CancelFunc
-	wg       sync.WaitGroup
-	notifyCh chan struct{} // buffered(1); non-blocking send from Notify()
+	store       PluginStore
+	plugin      Plugin
+	flagBit     uint16 // DigestEmbed or DigestEnrich
+	stats       RetroactiveStats
+	statsMu     sync.RWMutex
+	cancelFn    context.CancelFunc
+	wg          sync.WaitGroup
+	pending     []storage.PendingRange
+	generations map[[8]byte]uint64
+	unresolved  int64
+	notifyCh    chan struct{} // buffered(1); non-blocking send from Notify()
 
 	// vaultGuards establish a clear boundary. Plugin calls hold a per-vault
 	// admission through persistence; ClearVault invalidates the generation,
-	// closes admission, and waits for admitted calls to drain. Scope note: an
-	// invalidation aborts the whole cross-vault pass (ScanWithoutFlag is
-	// global), so unrelated vaults' pending work waits until the next pass —
-	// their admissions are untouched, but the sweep serving them is not.
+	// closes admission, and waits for admitted calls to drain.
 	// Sizing: the map holds one entry per vault EVER SCANNED, not ever
 	// cleared — lockCurrentVault creates entries on the scan path.
 	vaultGuards sync.Map // map[[8]byte]*retroactiveVaultGuard
@@ -125,9 +112,6 @@ func NewRetroactiveProcessor(store PluginStore, p Plugin, flagBit uint16) *Retro
 	}
 }
 
-// Notify wakes the processor to run a scan immediately, without waiting for
-// the next poll tick. Safe to call concurrently; drops the signal if the
-// channel is already full (i.e. a scan is already pending).
 func (rp *RetroactiveProcessor) Notify() {
 	select {
 	case rp.notifyCh <- struct{}{}:
@@ -255,11 +239,11 @@ func (rp *RetroactiveProcessor) snapshotVaultGenerations() map[[8]byte]uint64 {
 	return snapshot
 }
 
-func (rp *RetroactiveProcessor) lockCurrentVault(ws [8]byte, snapshot map[[8]byte]uint64) (*retroactiveVaultGuard, bool) {
+func (rp *RetroactiveProcessor) lockCurrentVault(ws [8]byte) (*retroactiveVaultGuard, bool) {
 	guard := rp.vaultGuard(ws)
 	guard.mu.Lock()
 	defer guard.mu.Unlock()
-	if guard.clearing || guard.generation.Load() != snapshot[ws] {
+	if guard.clearing || guard.generation.Load() != rp.generations[ws] {
 		return nil, false
 	}
 	guard.readers++
@@ -319,104 +303,68 @@ func (rp *RetroactiveProcessor) skipFlags() uint16 {
 
 func (rp *RetroactiveProcessor) run(ctx context.Context) {
 	defer rp.wg.Done()
-
 	rp.statsMu.Lock()
 	rp.stats.PluginName = rp.plugin.Name()
 	rp.stats.Status = "running"
 	rp.stats.StartedAt = time.Now()
 	rp.statsMu.Unlock()
+	defer func() {
+		rp.statsMu.Lock()
+		rp.stats.Status = "stopped"
+		rp.statsMu.Unlock()
+	}()
 
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
+	idle, retry := pollInterval, pollInterval
+	for ctx.Err() == nil {
+		select {
+		case <-rp.notifyCh:
+		default:
+		}
+		before := rp.Stats().Processed
+		state := rp.processBatch(ctx)
+		for state == passComplete && len(rp.pending) > 0 && ctx.Err() == nil {
+			state = rp.processBatch(ctx)
+		}
+		if state == passFailed {
+			if retry > pollInterval {
+				slog.Warn("retroactive processor: backing off", "plugin", rp.plugin.Name(), "backoff", retry)
+			}
+			rp.wait(ctx, retry, retry)
+			retry = min(2*retry, maxBackoff)
+			idle = pollInterval
+			continue
+		}
 
-	var consecutiveErrors int
-	var consecutiveIdle int
-
-	// Initial pass immediately on start.
-	if rp.processBatch(ctx) {
-		consecutiveErrors = 0
-	} else {
-		consecutiveErrors++
+		retry = pollInterval
+		var cooldown time.Duration
+		if state == passComplete && rp.unresolved > 0 {
+			cooldown = pollInterval
+		}
+		delay := pollInterval
+		if state == passIdle || state == passComplete && rp.Stats().Processed == before {
+			delay = idle
+			idle = min(2*idle, maxIdleInterval)
+		} else {
+			idle = pollInterval
+		}
+		rp.wait(ctx, cooldown, delay)
 	}
+}
 
-	for {
+func (rp *RetroactiveProcessor) wait(ctx context.Context, cooldown, interval time.Duration) {
+	if cooldown > 0 {
 		select {
 		case <-ctx.Done():
-			rp.statsMu.Lock()
-			rp.stats.Status = "stopped"
-			rp.statsMu.Unlock()
 			return
-		case <-rp.notifyCh:
-			// Explicit wakeup (new engram written) — always run immediately.
-			if rp.processBatchIdle(ctx, &consecutiveIdle) {
-				consecutiveErrors = 0
-			} else {
-				consecutiveErrors++
-				rp.backoff(ctx, consecutiveErrors)
-			}
-			// Reset to fast polling on explicit notify.
-			if consecutiveIdle == 0 {
-				ticker.Reset(pollInterval)
-			}
-		case <-ticker.C:
-			prevProcessed := rp.Stats().Processed
-			if rp.processBatch(ctx) {
-				consecutiveErrors = 0
-				if rp.Stats().Processed == prevProcessed {
-					// Ran successfully but did no actual work — back off.
-					consecutiveIdle++
-					newInterval := pollInterval * time.Duration(1<<min(consecutiveIdle, 6))
-					if newInterval > maxIdleInterval {
-						newInterval = maxIdleInterval
-					}
-					ticker.Reset(newInterval)
-				} else {
-					// Real work done — reset to fast polling.
-					if consecutiveIdle > 0 {
-						consecutiveIdle = 0
-						ticker.Reset(pollInterval)
-					}
-				}
-			} else {
-				consecutiveErrors++
-				rp.backoff(ctx, consecutiveErrors)
-			}
+		case <-time.After(cooldown):
 		}
 	}
-}
-
-// processBatchIdle wraps processBatch and updates the idle counter.
-// Used by the Notify path where we always want to run but still track idle state.
-func (rp *RetroactiveProcessor) processBatchIdle(ctx context.Context, consecutiveIdle *int) bool {
-	prev := rp.Stats().Processed
-	ok := rp.processBatch(ctx)
-	if ok && rp.Stats().Processed > prev {
-		*consecutiveIdle = 0
-	} else if ok {
-		(*consecutiveIdle)++
-	}
-	return ok
-}
-
-// backoff sleeps for an exponentially increasing duration (capped at maxBackoff)
-// when the store returns persistent errors, preventing log floods.
-// Returns early if ctx is cancelled.
-func (rp *RetroactiveProcessor) backoff(ctx context.Context, consecutiveErrors int) {
-	if consecutiveErrors <= 1 {
-		return // first error: no extra wait, let the normal ticker handle it
-	}
-	// 2^(n-1) * pollInterval, capped at maxBackoff
-	wait := pollInterval * (1 << (consecutiveErrors - 1))
-	if wait > maxBackoff {
-		wait = maxBackoff
-	}
-	slog.Warn("retroactive processor: backing off due to store errors",
-		"plugin", rp.plugin.Name(),
-		"consecutive_errors", consecutiveErrors,
-		"backoff", wait)
-	select {
-	case <-ctx.Done():
-	case <-time.After(wait):
+	if interval > cooldown {
+		select {
+		case <-ctx.Done():
+		case <-rp.notifyCh:
+		case <-time.After(interval - cooldown):
+		}
 	}
 }
 
@@ -425,141 +373,191 @@ type pendingEngram struct {
 	eng *Engram
 }
 
+type passState uint8
+
+const (
+	passComplete passState = iota
+	passIdle
+	passInvalidated
+	passFailed
+)
+
 type batchProgress struct {
 	completed int
 	failed    int
-	stop      bool
+	latched   int
+	state     passState
 }
 
-func (rp *RetroactiveProcessor) processBatch(ctx context.Context) (success bool) {
-	generations := rp.snapshotVaultGenerations()
+func (rp *RetroactiveProcessor) plan(ctx context.Context) (int64, error) {
+	work, err := rp.store.PendingEngrams(ctx, rp.flagBit|rp.skipFlags(), maxBatchSize)
+	if err != nil {
+		return 0, err
+	}
+	rp.pending = work.Ranges
+	rp.unresolved = 0
+	if work.Total > 0 {
+		rp.generations = rp.snapshotVaultGenerations()
+	}
+	rp.statsMu.Lock()
+	rp.stats.Total = rp.stats.Processed + work.Total
+	rp.statsMu.Unlock()
+	return work.Total, nil
+}
+
+func (rp *RetroactiveProcessor) processBatch(ctx context.Context) passState {
 	rp.statsMu.Lock()
 	rp.stats.RatePerSec = 0
 	rp.stats.ETASeconds = 0
 	rp.stats.Status = "idle"
 	rp.statsMu.Unlock()
 
-	skip := rp.skipFlags()
-	total, err := rp.store.CountWithoutFlag(ctx, rp.flagBit, skip)
-	if ctx.Err() != nil {
-		return true
-	}
-	if err != nil {
-		slog.Error("retroactive processor: count failed", "plugin", rp.plugin.Name(), "error", err)
-		return false
+	if len(rp.pending) == 0 {
+		total, err := rp.plan(ctx)
+		if ctx.Err() != nil {
+			return passInvalidated
+		}
+		if err != nil {
+			slog.Error("retroactive processor: count failed", "plugin", rp.plugin.Name(), "error", err)
+			return passFailed
+		}
+		if total == 0 {
+			return passIdle
+		}
 	}
 
-	rp.statsMu.Lock()
-	rp.stats.Total = rp.stats.Processed + total
-	rp.statsMu.Unlock()
-	if total == 0 {
-		return true
-	}
-	iter := rp.store.ScanWithoutFlag(ctx, rp.flagBit, skip)
-	if iter == nil {
-		slog.Error("retroactive processor: failed to create iterator", "plugin", rp.plugin.Name())
-		return false
-	}
 	start := time.Now()
 	if rp.onEmbedded != nil {
 		rp.passStartNs.Store(start.UnixNano())
 		defer rp.passStartNs.Store(0)
 	}
-	var attempted, processed, mismatches int
+	var processed, mismatches int
 	rp.statsMu.Lock()
 	rp.stats.Status = "running"
 	rp.statsMu.Unlock()
-	defer func() {
-		rp.statsMu.Lock()
-		rp.stats.Status = "idle"
-		rp.statsMu.Unlock()
-		if err := iter.Close(); err != nil && ctx.Err() == nil {
-			slog.Error("retroactive processor: scan failed", "plugin", rp.plugin.Name(), "error", err)
-			success = false
-		}
-		if processed > 0 {
-			slog.Info("retroactive processor: complete", "plugin", rp.plugin.Name(), "pass_processed", processed, "total_processed", rp.Stats().Processed)
-		}
-	}()
-
-	embedder, _ := rp.plugin.(EmbedPlugin)
-	size := 1
-	if embedder != nil {
-		size = min(maxBatchSize, max(1, embedder.MaxBatchSize()))
-	}
-	batch := make([]pendingEngram, 0, size)
-	flush := func() bool {
-		var progress batchProgress
-		if embedder == nil {
-			progress = rp.enrichOne(ctx, generations, batch[0])
-		} else {
-			progress = rp.embedBatch(ctx, generations, embedder, batch)
-		}
-		attempted += len(batch)
-		batch = batch[:0]
+	record := func(progress batchProgress) passState {
 		processed += progress.completed
-		rp.recordProgress(progress, processed, total, time.Since(start))
-		return progress.stop
+		rp.unresolved += int64(progress.failed - progress.latched)
+		rp.recordProgress(progress, processed, time.Since(start))
+		return progress.state
 	}
-
-	for iter.Next() {
-		if ctx.Err() != nil {
-			return true
-		}
-		if attempted+len(batch) == maxBatchSize {
-			if len(batch) > 0 && flush() {
-				return true
-			}
-			if processed > 0 {
-				rp.Notify()
-			}
-			break
-		}
-		eng := iter.Engram()
-		if eng == nil {
-			continue
-		}
-		ref := EngramRef{WS: iter.CurrentWS(), ID: eng.ID}
-		if embedder != nil {
-			if err := rp.store.CheckEmbedDim(ctx, ref, embedder.Dimension()); err != nil {
-				if _, mismatch := errors.AsType[*hnswpkg.DimMismatchError](err); mismatch {
-					mismatches++
-				} else {
-					slog.Warn("retroactive processor: cannot check embedding dimension", "engram_id", ref.ID.String(), "error", err)
-					rp.recordProgress(batchProgress{failed: 1}, processed, total, time.Since(start))
-				}
-				continue
-			}
-		}
-		batch = append(batch, pendingEngram{ref: ref, eng: eng})
-		if len(batch) == size && flush() {
-			break
-		}
+	embedder, _ := rp.plugin.(EmbedPlugin)
+	var batch []pendingEngram
+	if embedder != nil {
+		size := min(maxBatchSize, max(1, embedder.MaxBatchSize()))
+		batch = make([]pendingEngram, 0, size)
 	}
-	if len(batch) > 0 && ctx.Err() == nil {
-		flush()
+	flush := func() passState {
+		progress := rp.embedBatch(ctx, embedder, batch)
+		batch = batch[:0]
+		return record(progress)
+	}
+	state := rp.scanPending(ctx, func(item pendingEngram) passState {
+		if embedder == nil {
+			return record(rp.enrichOne(ctx, item))
+		}
+		if err := rp.store.CheckEmbedDim(ctx, item.ref, embedder.Dimension()); err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				return passComplete
+			}
+			if _, mismatch := errors.AsType[*hnswpkg.DimMismatchError](err); mismatch {
+				mismatches++
+				rp.unresolved++
+				return passComplete
+			}
+			slog.Warn("retroactive processor: cannot check embedding dimension", "engram_id", item.ref.ID.String(), "error", err)
+			return record(batchProgress{failed: 1, state: passFailed})
+		}
+		batch = append(batch, item)
+		if len(batch) == cap(batch) {
+			return flush()
+		}
+		return passComplete
+	})
+	if state == passComplete && len(batch) > 0 && ctx.Err() == nil {
+		state = flush()
+	}
+	if ctx.Err() != nil {
+		state = passInvalidated
+	}
+	if state != passComplete || len(rp.pending) == 0 {
+		rp.pending = nil
+		rp.generations = nil
 	}
 	if mismatches > 0 {
 		slog.Warn("retroactive processor: vault embedding dimension mismatch, run muninn vault reembed", "plugin", rp.plugin.Name(), "skipped", mismatches)
 	}
-	return true
+	rp.statsMu.Lock()
+	rp.stats.Status = "idle"
+	if state == passComplete && len(rp.pending) == 0 {
+		rp.stats.Total = rp.stats.Processed + rp.unresolved
+	}
+	rp.statsMu.Unlock()
+	if processed > 0 {
+		slog.Info("retroactive processor: complete", "plugin", rp.plugin.Name(), "pass_processed", processed, "total_processed", rp.Stats().Processed)
+	}
+	return state
 }
 
-func (rp *RetroactiveProcessor) recordProgress(progress batchProgress, processed int, total int64, elapsed time.Duration) {
+func (rp *RetroactiveProcessor) scanPending(ctx context.Context, visit func(pendingEngram) passState) passState {
+	left := maxBatchSize
+	for left > 0 && len(rp.pending) > 0 {
+		iter := rp.store.ScanPending(ctx, rp.pending[0])
+		if iter == nil {
+			slog.Error("retroactive processor: failed to create iterator", "plugin", rp.plugin.Name())
+			return passFailed
+		}
+		rp.pending = rp.pending[1:]
+		state := passComplete
+		for left > 0 && iter.Next() {
+			if ctx.Err() != nil {
+				break
+			}
+			left--
+			eng := iter.Engram()
+			if eng == nil {
+				continue
+			}
+			ref := EngramRef{WS: iter.CurrentWS(), ID: eng.ID}
+			state = visit(pendingEngram{ref: ref, eng: eng})
+			if state != passComplete {
+				break
+			}
+		}
+		if left == 0 && state == passComplete {
+			rp.pending = append(rp.pending, iter.SplitRemainder()...)
+		}
+		err := iter.Close()
+		if ctx.Err() != nil {
+			return passInvalidated
+		}
+		if err != nil {
+			slog.Error("retroactive processor: scan failed", "plugin", rp.plugin.Name(), "error", err)
+			return passFailed
+		}
+		if state != passComplete {
+			return state
+		}
+	}
+	return passComplete
+}
+
+func (rp *RetroactiveProcessor) recordProgress(progress batchProgress, processed int, elapsed time.Duration) {
 	rp.statsMu.Lock()
 	defer rp.statsMu.Unlock()
 	rp.stats.Errors += int64(progress.failed)
 	rp.stats.Processed += int64(progress.completed)
+	rp.stats.Total = max(rp.stats.Processed, rp.stats.Total-int64(progress.latched))
 	if processed > 0 && elapsed > 0 {
 		rp.stats.RatePerSec = float64(processed) / elapsed.Seconds()
-		rp.stats.ETASeconds = int64(float64(max(0, total-int64(processed))) / rp.stats.RatePerSec)
+		rp.stats.ETASeconds = int64(float64(rp.stats.Total-rp.stats.Processed) / rp.stats.RatePerSec)
 	}
 }
 
-func (rp *RetroactiveProcessor) enrichOne(ctx context.Context, generations map[[8]byte]uint64, item pendingEngram) batchProgress {
-	guard, current := rp.lockCurrentVault(item.ref.WS, generations)
+func (rp *RetroactiveProcessor) enrichOne(ctx context.Context, item pendingEngram) batchProgress {
+	guard, current := rp.lockCurrentVault(item.ref.WS)
 	if !current {
-		return batchProgress{stop: true}
+		return batchProgress{state: passInvalidated}
 	}
 	defer guard.release()
 
@@ -572,14 +570,17 @@ func (rp *RetroactiveProcessor) enrichOne(ctx context.Context, generations map[[
 	}
 
 	slog.Warn("retroactive processor: enrichment failed", "plugin", rp.plugin.Name(), "engram_id", item.ref.ID.String(), "error", err)
+	progress := batchProgress{failed: 1}
 	if errors.Is(err, errLLMFailed) {
 		if flagErr := rp.store.SetDigestFlag(ctx, item.ref.ID, DigestEnrichFailed); flagErr != nil {
 			slog.Warn("retroactive processor: cannot record failed enrichment", "engram_id", item.ref.ID.String(), "error", flagErr)
+		} else {
+			progress.latched = 1
 		}
-		return batchProgress{failed: 1}
+	} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, circuit.ErrOpen) || IsProviderError(err) {
+		progress.state = passFailed
 	}
-	stop := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, circuit.ErrOpen) || IsProviderError(err)
-	return batchProgress{failed: 1, stop: stop}
+	return progress
 }
 
 func (rp *RetroactiveProcessor) processEnrichEngram(ctx context.Context, ref EngramRef, eng *Engram) error {

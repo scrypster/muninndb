@@ -38,8 +38,8 @@ type scanSignalingStore struct {
 	once    sync.Once
 }
 
-func (s *scanSignalingStore) ScanWithoutFlag(ctx context.Context, flag, skipFlags uint16) EngramIterator {
-	iter := s.PluginStore.ScanWithoutFlag(ctx, flag, skipFlags)
+func (s *scanSignalingStore) ScanPending(ctx context.Context, span storage.PendingRange) EngramIterator {
+	iter := s.PluginStore.ScanPending(ctx, span)
 	s.once.Do(func() { close(s.scanned) })
 	return iter
 }
@@ -106,7 +106,7 @@ func TestRetroactiveProcessor_ConcurrentVaultClearInvalidatesActivePass(t *testi
 	}
 	processor := NewRetroactiveProcessor(NewStoreAdapter(store, registry), provider, DigestEnrich)
 
-	passDone := make(chan bool, 1)
+	passDone := make(chan passState, 1)
 	go func() { passDone <- processor.processBatch(ctx) }()
 	<-provider.firstStarted
 
@@ -133,7 +133,7 @@ func TestRetroactiveProcessor_ConcurrentVaultClearInvalidatesActivePass(t *testi
 	if err := <-clearDone; err != nil {
 		t.Fatalf("ClearVault: %v", err)
 	}
-	if ok := <-passDone; !ok {
+	if <-passDone == passFailed {
 		t.Fatal("pre-clear processor pass reported a systemic store failure")
 	}
 
@@ -152,7 +152,7 @@ func TestRetroactiveProcessor_ConcurrentVaultClearInvalidatesActivePass(t *testi
 	if err != nil {
 		t.Fatalf("WriteEngram(post-clear): %v", err)
 	}
-	if ok := processor.processBatch(ctx); !ok {
+	if processor.processBatch(ctx) != passComplete {
 		t.Fatal("post-clear processor pass reported a systemic store failure")
 	}
 
@@ -186,7 +186,7 @@ func TestRetroactiveProcessor_ConcurrentVaultClearInvalidatesEmbeddingMicroBatch
 	}
 	processor := NewRetroactiveProcessor(NewStoreAdapter(store, registry), provider, DigestEmbed)
 
-	passDone := make(chan bool, 1)
+	passDone := make(chan passState, 1)
 	go func() { passDone <- processor.processBatch(ctx) }()
 	<-provider.firstStarted
 
@@ -209,7 +209,7 @@ func TestRetroactiveProcessor_ConcurrentVaultClearInvalidatesEmbeddingMicroBatch
 	if err := <-clearDone; err != nil {
 		t.Fatalf("ClearVault: %v", err)
 	}
-	if ok := <-passDone; !ok {
+	if <-passDone == passFailed {
 		t.Fatal("pre-clear embedding pass reported a systemic store failure")
 	}
 	if calls := provider.calls(); calls != 1 {
@@ -226,7 +226,7 @@ func TestRetroactiveProcessor_ConcurrentVaultClearInvalidatesEmbeddingMicroBatch
 	if err != nil {
 		t.Fatalf("WriteEngram(post-clear): %v", err)
 	}
-	if ok := processor.processBatch(ctx); !ok {
+	if processor.processBatch(ctx) != passComplete {
 		t.Fatal("post-clear embedding pass reported a systemic store failure")
 	}
 	if calls := provider.calls(); calls != 2 {
@@ -264,7 +264,7 @@ func TestRetroactiveProcessor_PassOpenedDuringVaultClearIsInvalidated(t *testing
 	if err != nil {
 		t.Fatalf("BeginVaultClear: %v", err)
 	}
-	passDone := make(chan bool, 1)
+	passDone := make(chan passState, 1)
 	go func() { passDone <- processor.processBatch(ctx) }()
 	<-adapter.scanned
 
@@ -273,7 +273,7 @@ func TestRetroactiveProcessor_PassOpenedDuringVaultClearIsInvalidated(t *testing
 		t.Fatalf("ClearVault: %v", err)
 	}
 	finishClear()
-	if ok := <-passDone; !ok {
+	if <-passDone == passFailed {
 		t.Fatal("pass opened during clear reported a systemic store failure")
 	}
 	if calls := provider.calls(); len(calls) != 0 {
@@ -309,7 +309,7 @@ func TestRetroactiveProcessor_VaultClearDoesNotWaitForAnotherVaultCall(t *testin
 		releaseFirst: make(chan struct{}),
 	}
 	processor := NewRetroactiveProcessor(NewStoreAdapter(store, registry), provider, DigestEnrich)
-	passDone := make(chan bool, 1)
+	passDone := make(chan passState, 1)
 	go func() { passDone <- processor.processBatch(ctx) }()
 	<-provider.firstStarted
 
@@ -326,7 +326,7 @@ func TestRetroactiveProcessor_VaultClearDoesNotWaitForAnotherVaultCall(t *testin
 	finishClear()
 
 	close(provider.releaseFirst)
-	if ok := <-passDone; !ok {
+	if <-passDone == passFailed {
 		t.Fatal("active vault pass reported a systemic store failure")
 	}
 	if calls := provider.calls(); len(calls) != 1 {
@@ -355,8 +355,8 @@ func TestRetroactiveProcessor_ProviderFailureReleasesVaultClearAdmission(t *test
 	}
 	processor := NewRetroactiveProcessor(NewStoreAdapter(store, registry), provider, DigestEnrich)
 
-	if ok := processor.processBatch(ctx); !ok {
-		t.Fatal("provider failure should stop only the current pass")
+	if processor.processBatch(ctx) != passFailed {
+		t.Fatal("provider failure should trigger backoff")
 	}
 
 	clearAcquired := make(chan struct{})
@@ -394,7 +394,7 @@ func TestRetroactiveProcessor_CancelledVaultClearAbortsBoundary(t *testing.T) {
 		releaseFirst: make(chan struct{}),
 	}
 	processor := NewRetroactiveProcessor(NewStoreAdapter(store, registry), provider, DigestEnrich)
-	passDone := make(chan bool, 1)
+	passDone := make(chan passState, 1)
 	go func() { passDone <- processor.processBatch(ctx) }()
 	<-provider.firstStarted
 
@@ -419,7 +419,7 @@ func TestRetroactiveProcessor_CancelledVaultClearAbortsBoundary(t *testing.T) {
 	}
 
 	close(provider.releaseFirst)
-	if ok := <-passDone; !ok {
+	if <-passDone == passFailed {
 		t.Fatal("processor pass reported a systemic store failure")
 	}
 
@@ -430,31 +430,16 @@ func TestRetroactiveProcessor_CancelledVaultClearAbortsBoundary(t *testing.T) {
 	finishClear()
 }
 
-// scanCountingStore counts ScanWithoutFlag invocations. It exists for the
-// self-notify pin below: pass COUNT is the observable, so the wrapper counts
-// rather than signals (its sibling scanSignalingStore signals first-scan).
 type scanCountingStore struct {
 	PluginStore
 	scans atomic.Int64
 }
 
-func (s *scanCountingStore) ScanWithoutFlag(ctx context.Context, flag, skipFlags uint16) EngramIterator {
+func (s *scanCountingStore) ScanPending(ctx context.Context, span storage.PendingRange) EngramIterator {
 	s.scans.Add(1)
-	return s.PluginStore.ScanWithoutFlag(ctx, flag, skipFlags)
+	return s.PluginStore.ScanPending(ctx, span)
 }
 
-// TestRetroactiveProcessor_InvalidatedPassDoesNotSelfNotify pins the feedback
-// loop found in review: an invalidated pass used to call rp.Notify on itself,
-// so a held clear boundary turned the processor into a hot loop (~175k
-// passes/sec measured, per processor, starving unrelated vaults' scans since
-// ScanWithoutFlag is global). The clear's finish closure and cancellation arm
-// are the ONLY wake points an invalidation may rely on.
-//
-// The observable is pass count over a real-time window while the boundary is
-// held: with the self-notify deleted the window sees the initial pass plus the
-// single explicit notify; with it restored the count is in the tens of
-// thousands. The generous bound is deliberate — this pins the absence of a
-// runaway, not a precise schedule (pollInterval is 3s, far past the window).
 func TestRetroactiveProcessor_InvalidatedPassDoesNotSelfNotify(t *testing.T) {
 	store, registry, _ := openTestStoreWithHNSW(t)
 	ctx := context.Background()
@@ -527,7 +512,7 @@ func TestRetroactiveProcessor_SameIDInAnotherVault(t *testing.T) {
 		},
 	}
 	for _, rp := range []*RetroactiveProcessor{embed.rp, NewRetroactiveProcessor(adapter, enrich, DigestEnrich)} {
-		if !rp.processBatch(ctx) || rp.Stats().Processed != 1 || rp.Stats().Errors != 0 {
+		if rp.processBatch(ctx) != passComplete || rp.Stats().Processed != 1 || rp.Stats().Errors != 0 {
 			t.Fatalf("processing failed: %+v", rp.Stats())
 		}
 	}
