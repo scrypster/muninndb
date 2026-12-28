@@ -861,6 +861,7 @@ func TestIntegration_QuorumLossDemotion(t *testing.T) {
 	// Register both B and C as MSP peers on A so LivePeers() is aware of them.
 	nodeA.coord.msp.AddPeer("node-B", "pipe", RoleReplica)
 	nodeA.coord.msp.AddPeer("node-C", "pipe", RoleReplica)
+	nodeA.coord.checkQuorumHealth()
 
 	// Simulate quorum loss: mark both peers SDOWN on A's MSP.
 	// After this, A has 1 live node (itself) out of a required quorum of 2
