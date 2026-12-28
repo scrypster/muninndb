@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -120,6 +121,32 @@ func TestMCPEngineAdapterTraverseDefaultMaxHops(t *testing.T) {
 func TestAdapterImplementsEngineInterface(t *testing.T) {
 	// Compile-time check: mcpEngineAdapter must implement EngineInterface.
 	var _ EngineInterface = (*mcpEngineAdapter)(nil)
+}
+
+type rejectingRelationshipStore struct{ plugin.PluginStore }
+
+func (rejectingRelationshipStore) UpsertRelationship(context.Context, plugin.EngramRef, plugin.ExtractedRelation) error {
+	return errors.New("relationship rejected")
+}
+
+func TestRetryEnrichDoesNotMarkFailedGraphStageComplete(t *testing.T) {
+	eng, _, cleanup := newRealEngineAdapter(t)
+	defer cleanup()
+	ctx := t.Context()
+	store := eng.Store()
+	ws := store.ResolveVaultPrefix("target")
+	id, err := store.WriteEngram(ctx, ws, &storage.Engram{Concept: "pipeline"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := NewEngineAdapter(eng, retryEnricher{}, rejectingRelationshipStore{plugin.NewStoreAdapter(store, nil)})
+	if result, err := adapter.RetryEnrich(ctx, "target", id.String()); err == nil || !strings.Contains(err.Error(), "relationship rejected") || result != nil {
+		t.Errorf("failed relationship reported as persisted: result=%+v, error=%v", result, err)
+	}
+	flags, err := store.GetDigestFlags(ctx, id)
+	if err != nil || flags != plugin.DigestEntities|plugin.DigestSummarized {
+		t.Errorf("stage flags=%#x, want only summary and entities, err=%v", flags, err)
+	}
 }
 
 type retryEnricher struct{}

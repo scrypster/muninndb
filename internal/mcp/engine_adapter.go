@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/auth"
@@ -423,49 +422,8 @@ func (a *mcpEngineAdapter) RetryEnrich(ctx context.Context, vault, id string) (*
 		return nil, fmt.Errorf("retry enrich: enrich failed: %w", err)
 	}
 
-	// Persist the full enrichment result: summary, key points, entities, relationships.
-	// Unlike the retroactive processor, RetryEnrich is a forced manual re-run: it does
-	// not check existing DigestEntities/DigestRelationships flags before writing.
-	// This is intentional — the caller explicitly requested re-enrichment.
-	if err := a.pStore.UpdateDigest(ctx, ref, result); err != nil {
-		return nil, fmt.Errorf("retry enrich: persist digest: %w", err)
-	}
-
-	// Persist entities, links, and co-occurrence pairs.
-	var linkedEntityNames []string
-	for _, entity := range result.Entities {
-		if err := a.pStore.UpsertEntity(ctx, ref, entity); err != nil {
-			slog.Warn("retry enrich: failed to upsert entity", "id", id, "name", entity.Name, "err", err)
-			continue
-		}
-		if err := a.pStore.LinkEngramToEntity(ctx, ref, entity.Name); err != nil {
-			slog.Warn("retry enrich: failed to link engram to entity — entity upserted but not linked",
-				"id", id, "name", entity.Name, "err", err)
-			continue
-		}
-		linkedEntityNames = append(linkedEntityNames, entity.Name)
-	}
-	for i := 0; i < len(linkedEntityNames); i++ {
-		for j := i + 1; j < len(linkedEntityNames); j++ {
-			_ = a.pStore.IncrementEntityCoOccurrence(ctx, ref, linkedEntityNames[i], linkedEntityNames[j])
-		}
-	}
-	if len(result.Entities) > 0 {
-		if err := a.pStore.SetDigestFlag(ctx, ref.ID, plugin.DigestEntities); err != nil {
-			slog.Warn("retry enrich: failed to set DigestEntities flag", "id", id, "err", err)
-		}
-	}
-
-	// Persist relationships.
-	for _, rel := range result.Relationships {
-		if err := a.pStore.UpsertRelationship(ctx, ref, rel); err != nil {
-			slog.Warn("retry enrich: failed to upsert relationship", "id", id, "err", err)
-		}
-	}
-	if len(result.Relationships) > 0 {
-		if err := a.pStore.SetDigestFlag(ctx, ref.ID, plugin.DigestRelationships); err != nil {
-			slog.Warn("retry enrich: failed to set DigestRelationships flag", "id", id, "err", err)
-		}
+	if err := plugin.PersistEnrichmentResult(ctx, a.pStore, ref, result); err != nil {
+		return nil, fmt.Errorf("retry enrich: %w", err)
 	}
 
 	return &RetryEnrichResult{
