@@ -250,6 +250,10 @@ func TestEnrichService_HTTP429Then200HonorsRetryAfter(t *testing.T) {
 	if _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); !plugin.IsRetryableProviderError(err) {
 		t.Fatalf("first Enrich error = %v, want typed 429", err)
 	}
+	throttledAt := readNow()
+	if _, err := es.Enrich(t.Context(), eng, plugin.DigestEntities); !errors.Is(err, ErrNothingToEnrich) || !readNow().Equal(throttledAt) {
+		t.Fatalf("disabled stage waited for a throttled provider: elapsed=%s, err=%v", readNow().Sub(throttledAt), err)
+	}
 	result, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages)
 	if err != nil || result == nil || result.Summary != "recovered" {
 		t.Fatalf("recovery result = (%#v, %v)", result, err)
@@ -441,8 +445,14 @@ func TestEnrichService_AuthenticationFailureStillOpensCircuit(t *testing.T) {
 	if _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); err == nil || plugin.IsRetryableProviderError(err) {
 		t.Fatalf("first Enrich error = %v, want observable non-retryable auth failure", err)
 	}
+	if _, err := es.Enrich(t.Context(), eng, plugin.DigestEntities); !errors.Is(err, ErrNothingToEnrich) {
+		t.Fatalf("disabled stage consulted the open circuit: %v", err)
+	}
+	if _, err := es.Enrich(t.Context(), &storage.Engram{Summary: "inline"}, plugin.AllEnrichmentStages); !errors.Is(err, ErrNothingToEnrich) {
+		t.Fatalf("completed stage consulted the open circuit: %v", err)
+	}
 	if _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); !errors.Is(err, circuit.ErrOpen) {
-		t.Fatalf("second Enrich error = %v, want circuit.ErrOpen", err)
+		t.Fatalf("active stage error = %v, want circuit.ErrOpen", err)
 	}
 }
 

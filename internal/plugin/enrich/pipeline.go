@@ -123,6 +123,10 @@ func (p *EnrichmentPipeline) recordComplete(ctx context.Context, callType string
 	}
 }
 
+func (p *EnrichmentPipeline) stagesFor(eng *storage.Engram, requested plugin.EnrichmentStages) plugin.EnrichmentStages {
+	return requested.MissingFrom(eng) & p.settings.Load().mask
+}
+
 func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram, requested plugin.EnrichmentStages) (result *plugin.EnrichmentResult, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -131,7 +135,7 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram, reque
 		}
 	}()
 
-	stages := requested.MissingFrom(eng) & p.settings.Load().mask
+	stages := p.stagesFor(eng, requested)
 	if stages == 0 {
 		return nil, ErrNothingToEnrich
 	}

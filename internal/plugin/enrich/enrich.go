@@ -230,6 +230,12 @@ func (s *EnrichService) Enrich(ctx context.Context, eng *storage.Engram, stages 
 	if s.pipeline == nil {
 		return nil, fmt.Errorf("enrich service not initialized")
 	}
+	if eng == nil {
+		return nil, fmt.Errorf("enrich: nil engram")
+	}
+	if s.pipeline.stagesFor(eng, stages) == 0 {
+		return nil, ErrNothingToEnrich
+	}
 	admissionGen, err := s.waitForProvider(ctx)
 	if err != nil {
 		return nil, err
