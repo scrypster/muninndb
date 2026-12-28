@@ -13,6 +13,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 
 	"github.com/scrypster/muninndb/internal/config"
+	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
 // A real three-node cluster inside one test process.
@@ -497,4 +498,27 @@ func TestGracefulFailover_AcknowledgesBeforeStoppingFollowerStream(t *testing.T)
 	if leader.coord.IsLeader() || !target.coord.IsLeader() {
 		t.Fatal("handoff acknowledged without transferring leadership")
 	}
+}
+
+func TestReelectedPrimaryResumesReplicationToConnectedReplica(t *testing.T) {
+	nodes := newCluster(t, []string{"leader", "replica"}, []string{"primary", "replica"})
+	leader, replica := nodes[0], nodes[1]
+	replica.start()
+	leader.start()
+	waitUntil(t, leader.coord.IsLeader, func() string { return "no leader" })
+	leader.write("before-vote", "first")
+	waitUntil(t, func() bool { return replica.has("before-vote") }, func() string { return "no replication" })
+
+	epoch := leader.coord.CurrentEpoch() + 1
+	vote := leader.coord.Election().HandleVoteRequest(mbp.VoteRequest{CandidateID: replica.id, Epoch: epoch})
+	if !vote.Granted {
+		t.Fatal("candidate lost its vote before dropping out")
+	}
+	waitUntil(t, func() bool {
+		return leader.coord.IsLeader() && leader.coord.CurrentEpoch() > epoch
+	}, func() string { return "no new election after the unclaimed vote" })
+	leader.write("after-reelection", "second")
+	waitUntil(t, func() bool { return replica.has("after-reelection") }, func() string {
+		return fmt.Sprintf("replica still at %d after re-election", replica.applier.LastApplied())
+	})
 }

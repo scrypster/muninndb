@@ -17,7 +17,7 @@ func TestLeadTerm_ClaimDemotionGoesToFollowing(t *testing.T) {
 
 func TestLeadTerm_QuorumLossGoesToWaiting(t *testing.T) {
 	coord, _ := newTestCoordinator(t, "primary")
-	coord.pushRoleEvent(roleEvent{promoted: false, cause: causeQuorumLoss})
+	coord.pushRoleEvent(roleEvent{promoted: false, cause: causeNoLeader})
 	if mode := coord.leadTerm(context.Background()); mode != modeWaitingQuorum {
 		t.Errorf("quorum-loss demotion → got mode %d, want modeWaitingQuorum", mode)
 	}
@@ -59,7 +59,7 @@ func TestWaitQuorumTerm_ReelectsWhenQuorumPresent(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	coord.pushRoleEvent(roleEvent{promoted: false, cause: causeQuorumLoss}) // wake immediately
+	coord.pushRoleEvent(roleEvent{promoted: false, cause: causeNoLeader}) // wake immediately
 
 	mode := coord.waitQuorumTerm(ctx)
 	if mode != modeLeading {
@@ -67,5 +67,25 @@ func TestWaitQuorumTerm_ReelectsWhenQuorumPresent(t *testing.T) {
 	}
 	if !coord.IsLeader() {
 		t.Error("expected to be leader after re-election")
+	}
+}
+
+func TestWaitQuorumTermRetriesAnUnansweredElection(t *testing.T) {
+	coord, _ := newTestCoordinator(t, "primary")
+	coord.cfg.HeartbeatMS = 10
+	e := coord.Election()
+	e.RegisterVoter(coord.cfg.NodeID)
+	e.RegisterVoter("unavailable")
+	if err := e.StartElection(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if coord.IsLeader() {
+		t.Fatal("elected without a majority")
+	}
+	e.UnregisterVoter("unavailable")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if mode := coord.waitQuorumTerm(ctx); mode != modeLeading || coord.CurrentEpoch() != 2 {
+		t.Fatalf("next round did not elect a leader, mode=%v epoch=%d", mode, coord.CurrentEpoch())
 	}
 }

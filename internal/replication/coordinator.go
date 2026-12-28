@@ -46,8 +46,8 @@ const (
 type demotionCause uint8
 
 const (
-	causeClaim      demotionCause = iota // another node legitimately leads (claim/handoff)
-	causeQuorumLoss                      // pre-emptive self-demotion; no other leader exists
+	causeClaim demotionCause = iota // another node legitimately leads (claim/handoff)
+	causeNoLeader
 )
 
 // runMode is a state of the post-leadership supervisor loop (#522 Step 3).
@@ -99,6 +99,7 @@ type ClusterCoordinator struct {
 	election     *Election
 	joinHandler  *JoinHandler
 	joinClient   *JoinClient
+	upstream     atomic.Pointer[JoinResult]
 	tokenManager *JoinTokenManager
 	tls          *ClusterTLS
 
@@ -308,17 +309,16 @@ func NewClusterCoordinator(
 
 	// Wire election callbacks
 	election.canLead = applier.applyFailure
-	election.OnPromoted = func(epoch uint64) {
-		c.handlePromotion(epoch)
-	}
+	election.prepareClaim = c.promoteIfElected
+	election.OnPromoted = c.notifyCurrentPromotion
 	election.OnDemoted = func() {
-		// OnDemoted is fired only by HandleCortexClaim, which has already set
-		// currentLeader to the claimant — a known leader exists.
+		if election.CurrentLeader() == "" {
+			c.handleDemotion(causeNoLeader)
+			return
+		}
 		c.handleDemotion(causeClaim)
 	}
-	election.OnNewLeader = func(leaderID string, epoch uint64) {
-		c.handleNewLeader(leaderID, epoch)
-	}
+	election.OnNewLeader = c.handleNewLeader
 
 	// Wire MSP callbacks: trigger a failover election only when the LEADER goes
 	// ODOWN. A non-leader (lobe) dying while a healthy leader is known must not
@@ -746,11 +746,12 @@ func (c *ClusterCoordinator) runAsLobe(ctx context.Context) error {
 // Lobe and Observer roles. The Cortex streams replication frames over the SAME
 // connection used for the join handshake (#448 Bug 2), so the role keeps that
 // connection open and reads from it; if the stream drops, it rejoins.
-func (c *ClusterCoordinator) streamReplication(ctx context.Context, role string, seeds []string) error {
+func (c *ClusterCoordinator) streamReplication(ctx context.Context, role string) error {
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		seeds := c.followSeeds()
 		resp, err := c.joinWithRetry(ctx, seeds, role)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -791,6 +792,7 @@ func (c *ClusterCoordinator) streamReplication(ctx context.Context, role string,
 		}
 		if resp.CortexID != "" && resp.Conn != nil {
 			c.mgr.RegisterConn(resp.CortexID, cortexAddr, resp.Conn)
+			c.upstream.Store(&resp)
 			c.reconcileJoinedPeer(resp.CortexID, cortexAddr, RolePrimary)
 			// Adopt the Cortex named by the JoinResponse as our leader, so the
 			// election layer knows currentLeader even if its CortexClaim broadcast
@@ -807,6 +809,7 @@ func (c *ClusterCoordinator) streamReplication(ctx context.Context, role string,
 		}
 
 		streamErr := c.streamFromCortex(ctx, resp.Conn, resp.CortexID)
+		c.upstream.Store(nil)
 
 		if resp.Conn != nil {
 			c.mgr.EvictIfConn(resp.CortexID, resp.Conn)
@@ -1060,7 +1063,7 @@ func (c *ClusterCoordinator) runAsObserver(ctx context.Context) error {
 	}
 
 	// Observers never lead, so they don't need the supervisor — just stream.
-	return c.streamReplication(ctx, "observer", c.cfg.Seeds)
+	return c.streamReplication(ctx, "observer")
 }
 
 // supervise runs the post-leadership state machine that replaces the terminal
@@ -1117,7 +1120,7 @@ func (c *ClusterCoordinator) leadTerm(ctx context.Context) runMode {
 			if ev.promoted {
 				continue // already leading; ignore a duplicate promote
 			}
-			if ev.cause == causeQuorumLoss {
+			if ev.cause == causeNoLeader {
 				return modeWaitingQuorum
 			}
 			return modeFollowing
@@ -1133,7 +1136,7 @@ func (c *ClusterCoordinator) followTerm(ctx context.Context) runMode {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = c.streamReplication(termCtx, "lobe", c.followSeeds())
+		_ = c.streamReplication(termCtx, "lobe")
 	}()
 	defer func() { termCancel(); <-done }()
 
@@ -1187,6 +1190,7 @@ func (c *ClusterCoordinator) waitQuorumTerm(ctx context.Context) runMode {
 		if !c.electing.Load() && c.aliveVoters() >= c.election.Quorum() && (nextElection.IsZero() || !time.Now().Before(nextElection)) {
 			// Yield if the ODOWN-triggered failover driver is already electing, so
 			// the two drivers don't race the same node into split candidacies (#531 PR1).
+			c.election.ResetCandidate()
 			if err := c.election.StartElection(ctx); err != nil {
 				slog.Warn("cluster: re-election attempt failed", "node", c.cfg.NodeID, "err", err)
 			}
@@ -1421,7 +1425,7 @@ func (c *ClusterCoordinator) checkQuorumHealth() {
 		// with the quorum-loss cause so the supervisor enters WAITING_QUORUM and
 		// resumes leadership when quorum returns (#522 Step 3).
 		c.election.StepDown()
-		c.handleDemotion(causeQuorumLoss)
+		c.handleDemotion(causeNoLeader)
 	}
 }
 
@@ -1788,10 +1792,13 @@ func (c *ClusterCoordinator) promoteIfElected(epoch uint64) error {
 	return nil
 }
 
-func (c *ClusterCoordinator) notifyPromotion(epoch uint64) {
-	if !c.IsLeader() {
-		return
+func (c *ClusterCoordinator) notifyCurrentPromotion(epoch uint64) {
+	if c.IsLeader() && c.CurrentEpoch() == epoch {
+		c.notifyPromotion(epoch)
 	}
+}
+
+func (c *ClusterCoordinator) notifyPromotion(epoch uint64) {
 	c.pushRoleEvent(roleEvent{promoted: true})
 	c.invokeOnBecameCortex(epoch)
 }
@@ -2022,6 +2029,13 @@ func (c *ClusterCoordinator) handleDemotion(cause demotionCause) {
 // handleNewLeader is called when another node becomes Cortex.
 func (c *ClusterCoordinator) handleNewLeader(leaderID string, epoch uint64) {
 	slog.Info("cluster: new leader detected", "leader", leaderID, "epoch", epoch)
+	stream := c.upstream.Load()
+	if stream == nil || epoch < stream.Epoch {
+		return
+	}
+	if epoch != stream.Epoch || leaderID != stream.CortexID {
+		c.mgr.EvictIfConn(stream.CortexID, stream.Conn)
+	}
 }
 
 // startStreamerForLobe starts a NetworkStreamer for a newly joined Lobe.
@@ -2542,7 +2556,7 @@ func (c *ClusterCoordinator) HandleHandoff(fromNodeID string, payload []byte) er
 	if err := c.promoteIfElected(newEpoch); err != nil {
 		return errors.Join(err, c.epochStore.PersistRole(""))
 	}
-	defer c.notifyPromotion(newEpoch)
+	defer c.notifyCurrentPromotion(newEpoch)
 	c.election.broadcastClaim(newEpoch)
 
 	// Send HANDOFF_ACK back to the old Cortex.

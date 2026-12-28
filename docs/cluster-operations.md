@@ -512,13 +512,10 @@ endpoint, treats the 503 as a failed request and keeps whatever it showed last. 
 **Other gaps on the failover path.** None of these is changed by the numbering fix or by the
 refusal:
 
-- **After a graceful failover, the other Lobes do not switch by themselves.** The handoff target
-  becomes the Cortex and the old Cortex rejoins it as a Lobe, but any other Lobe keeps reading
-  from its connection to the old Cortex, which no longer sends anything. It receives none of
-  the new Cortex's writes until that connection closes, in practice until the old Cortex is
-  stopped or restarted. Its health reads `ok` with lag 0 in the meantime. When the connection
-  does close, the Lobe joins the new Cortex and is sent what the new Cortex's log still holds.
-  After a graceful failover, restart the demoted node promptly.
+- **A Lobe can miss a change of leader.** An upgraded Lobe rejoins when it receives
+  a claim for a different leader or a newer epoch. A Lobe that misses the claim
+  can stay attached to the demoted node and report `ok` with lag 0 while receiving
+  no writes. Restart the demoted node promptly and verify a write on each Lobe.
 - **`POST /api/admin/cluster/failover` can answer 500 although the handoff took effect.** The
   response says only that an internal error occurred. The old Cortex's log says
   `graceful failover: HANDOFF_ACK timeout (5s)`. Check `GET /v1/cluster/health` on the target
@@ -573,7 +570,10 @@ curl -X POST -H "Authorization: Bearer $MUNINN_CLUSTER_SECRET" \
   http://127.0.0.1:8475/v1/replication/promote
 ```
 
-Use when the Cortex has failed and you need a new leader elected. The Lobe with quorum votes will become Cortex.
+Use when the Cortex has failed. A primary that votes in a higher epoch steps
+down even if the candidate cannot reach a majority. Reads can still succeed and
+health can report `ok` while writes return HTTP 421. Restore voter connectivity
+and check for one leader and a common epoch before resuming traffic.
 
 ---
 
