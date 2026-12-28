@@ -228,6 +228,17 @@ func TestBulkRepeatSourceSeparatesVaultsAndRejectsConflict(t *testing.T) {
 	if !errors.Is(errs[4], ErrAssocRelTypeCollision) {
 		t.Errorf("accepted overlapping source and key: %v", errs)
 	}
+	conflicts := []EngramBatchItem{item(other, RelSupports), item(ws, RelContradicts)}
+	for _, conflict := range conflicts {
+		eng := conflict.Engram
+		eng.Associations = append(eng.Associations, Association{TargetID: dst, RelType: RelSupports, Weight: 0.3})
+	}
+	_, errs = store.WriteEngramBatch(ctx, conflicts)
+	for i, err := range errs {
+		if !errors.Is(err, ErrAssocRelTypeCollision) {
+			t.Errorf("item %d conflicts with a stored edge, got %v", i, err)
+		}
+	}
 	for vault, want := range map[[8]byte]RelType{ws: RelSupports, other: RelContradicts} {
 		edges, err := store.GetAssociations(ctx, vault, []ULID{src}, 10)
 		if err != nil || len(edges[src]) != 1 || edges[src][0].RelType != want {

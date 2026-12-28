@@ -521,6 +521,7 @@ func (ps *PebbleStore) commitEngrams(items []EngramBatchItem, ids []ULID, errs [
 	siblings := make(map[address]sibling)
 	dimensions := make(embeddingWrites)
 	var pairs stripeSet
+	var multipleEdges bool
 	for _, item := range items {
 		eng := item.Engram
 		if len(eng.Embedding) > 0 {
@@ -532,6 +533,7 @@ func (ps *PebbleStore) commitEngrams(items []EngramBatchItem, ids []ULID, errs [
 			siblings[key] = sibling{repeated: seen}
 		}
 		setEngramDefaults(eng)
+		multipleEdges = multipleEdges || len(eng.Associations) > 1
 		for _, edge := range eng.Associations {
 			pairs.add(assocPairLockKey(item.WSPrefix, eng.ID, edge.TargetID))
 		}
@@ -543,6 +545,13 @@ func (ps *PebbleStore) commitEngrams(items []EngramBatchItem, ids []ULID, errs [
 	if len(pairs.indices) > 0 {
 		unlock := pairs.lock(&ps.assocGuardLocks)
 		defer unlock()
+	}
+	var edges *pebble.Iterator
+	if len(items) > 1 && multipleEdges {
+		if it, err := PrefixIterator(ps.db, []byte{prefix.AssocFwd}); err == nil {
+			edges = it
+			defer edges.Close()
+		}
 	}
 	repeatedClaims := make(pendingAssociations)
 
@@ -573,7 +582,7 @@ func (ps *PebbleStore) commitEngrams(items []EngramBatchItem, ids []ULID, errs [
 		if state.repeated {
 			prior = repeatedClaims
 		}
-		if err := ps.checkInlineAssociations(ws, eng, prior); err != nil {
+		if err := ps.checkInlineAssociations(ws, eng, prior, edges); err != nil {
 			errs[i] = err
 			continue
 		}

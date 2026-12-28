@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"maps"
@@ -104,9 +105,15 @@ func (p pendingAssociations) check(slot associationSlot, next associationClaim) 
 	return nil
 }
 
-func (ps *PebbleStore) checkInlineAssociations(ws [8]byte, eng *Engram, prior pendingAssociations) error {
+func (ps *PebbleStore) checkInlineAssociations(ws [8]byte, eng *Engram, prior pendingAssociations, edges *pebble.Iterator) error {
 	if len(eng.Associations) == 0 {
 		return nil
+	}
+	checkStored := true
+	if edges != nil && len(eng.Associations) > 1 {
+		source := keys.AssocFwdPrefixForID(ws, eng.ID)
+		found := edges.SeekGE(source)
+		checkStored = edges.Error() != nil || (found && bytes.HasPrefix(edges.Key(), source))
 	}
 	local := make(pendingAssociations, len(eng.Associations))
 	for i := range eng.Associations {
@@ -119,8 +126,10 @@ func (ps *PebbleStore) checkInlineAssociations(ws [8]byte, eng *Engram, prior pe
 		if err := prior.check(slot, next); err != nil {
 			return err
 		}
-		if err := checkRelTypeCollision(ps.db, ws, eng.ID, edge.Weight, edge.TargetID, edge.RelType); err != nil {
-			return err
+		if checkStored {
+			if err := checkRelTypeCollision(ps.db, ws, eng.ID, edge.Weight, edge.TargetID, edge.RelType); err != nil {
+				return err
+			}
 		}
 		local[slot] = next
 	}
