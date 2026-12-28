@@ -219,18 +219,11 @@ func splitInlineSupersedes(assocs []storage.Association) (rest []storage.Associa
 		for j := range rest {
 			if rest[j].TargetID == assocs[i].TargetID && sameAssocKeyWeight(rest[j].Weight, assocs[i].Weight) {
 				return nil, fmt.Errorf("%w: write refused, nothing was stored: it declares both supersedes (weight %v) and %s (weight %v) toward %s, and those two weights are the same position in an association key, which has no relation in it — one edge would silently replace the other (%w). Give the two relations weights that differ between 0 and 1, or declare one",
-					ErrInvalidRequest, assocs[i].Weight, relTypeName(rest[j].RelType), rest[j].Weight, assocs[i].TargetID.String(), storage.ErrAssocRelTypeCollision)
+					ErrInvalidRequest, assocs[i].Weight, rest[j].RelType.Label(), rest[j].Weight, assocs[i].TargetID.String(), storage.ErrAssocRelTypeCollision)
 			}
 		}
 	}
 	return rest, nil
-}
-
-func relTypeName(rt storage.RelType) string {
-	if name := rt.Name(); name != "" {
-		return name
-	}
-	return fmt.Sprintf("relation type %d", uint16(rt))
 }
 
 // lockSupersedeTargets takes the evolveLock of every declared target and returns

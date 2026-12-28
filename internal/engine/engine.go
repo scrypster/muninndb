@@ -1788,21 +1788,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		id, err = e.store.WriteEngram(ctx, wsPrefix, eng)
 	}
 	if err != nil {
-		// An inline association naming an engram that no longer exists is the
-		// caller's mistake, not a storage fault — the same class as the
-		// unparseable target_id refused a few lines above, and refused the same
-		// way. Mapped to ErrInvalidID so the transports answer 400 rather than
-		// 500 (STO-12).
-		if errors.Is(err, storage.ErrDanglingEndpoint) {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidID, err)
-		}
-		// A refused supersedes declaration already says what was refused and
-		// why; it is not a storage fault and is returned as it is.
-		var refused *inlineSupersedesError
-		if errors.As(err, &refused) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("write engram: %w", err)
+		return nil, engramWriteError(err)
 	}
 	// Write-time twin check (COG-36): record what the embed hook cannot know
 	// (vault name, writer). No-op when the check is off.
@@ -2682,14 +2668,7 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 	twinBatch := e.nextTwinBatchID()
 	for fi, origIdx := range filteredIdx {
 		if batchErrs[fi] != nil {
-			// STO-12, same mapping as Engine.Write: a dangling inline
-			// association target is a bad request, and it fails only its own
-			// item — the rest of the batch is unaffected.
-			if errors.Is(batchErrs[fi], storage.ErrDanglingEndpoint) {
-				errs[origIdx] = fmt.Errorf("%w: %v", ErrInvalidID, batchErrs[fi])
-			} else {
-				errs[origIdx] = fmt.Errorf("write engram: %w", batchErrs[fi])
-			}
+			errs[origIdx] = engramWriteError(batchErrs[fi])
 			continue
 		}
 		ids[origIdx] = batchIDs[fi]
@@ -4017,7 +3996,20 @@ func (e *Engine) Unsubscribe(ctx context.Context, subID string) error {
 	return nil
 }
 
-// Link implements mbp.EngineAPI.Link.
+func engramWriteError(err error) error {
+	var refused *inlineSupersedesError
+	switch {
+	case errors.Is(err, storage.ErrAssocRelTypeCollision):
+		return fmt.Errorf("%w: write refused, nothing was stored: %w", ErrInvalidRequest, err)
+	case errors.Is(err, storage.ErrDanglingEndpoint):
+		return fmt.Errorf("%w: %v", ErrInvalidID, err)
+	case errors.As(err, &refused):
+		return err
+	default:
+		return fmt.Errorf("write engram: %w", err)
+	}
+}
+
 // linkCollisionError is the refusal a caller sees when a link would replace an
 // edge of another relation stored under the same key (STO-15). A link's key
 // holds its direction and its weight but not its relation, so two relations
@@ -4028,7 +4020,7 @@ func (e *Engine) Unsubscribe(ctx context.Context, subID string) error {
 // 409 and gRPC FailedPrecondition on.
 func linkCollisionError(c *storage.AssocRelTypeCollisionError) error {
 	return fmt.Errorf("link refused, nothing was written: %s already has a %s link to %s at weight %v, and a link is stored under a key that holds its direction and weight but not its relation, so a %s link at that weight would replace it (%w). Write the %s link at a different weight",
-		c.Src.String(), relTypeName(c.Existing), c.Dst.String(), c.Weight, relTypeName(c.New), storage.ErrAssocRelTypeCollision, relTypeName(c.New))
+		c.Src.String(), c.Existing.Label(), c.Dst.String(), c.Weight, c.New.Label(), storage.ErrAssocRelTypeCollision, c.New.Label())
 }
 
 func (e *Engine) Link(ctx context.Context, req *mbp.LinkRequest) (*mbp.LinkResponse, error) {

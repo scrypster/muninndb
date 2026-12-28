@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 )
@@ -39,6 +40,13 @@ func (r RelType) Name() string {
 		return ""
 	}
 	return relationNames[r]
+}
+
+func (r RelType) Label() string {
+	if name := r.Name(); name != "" {
+		return name
+	}
+	return fmt.Sprintf("relation type %d", r)
 }
 
 func LookupRelType(name string) (RelType, bool) {

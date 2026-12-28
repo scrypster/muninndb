@@ -72,14 +72,9 @@ type pendingStamp struct {
 }
 
 type batchAssocEdge struct {
-	ws  [8]byte
-	src ULID
-	dst ULID
-	// guarded marks an edge queued through WriteAssociation, the batch path the
-	// STO-15 collision guard covers. weight and relType are what it queued,
-	// kept so Commit can repeat the check under the pair's guard lock. The
-	// inline edges WriteEngram queues were never guarded and are not re-checked.
-	guarded bool
+	ws      [8]byte
+	src     ULID
+	dst     ULID
 	weight  float32
 	relType RelType
 }
@@ -134,7 +129,7 @@ func (b *pebbleStoreBatch) WriteEngramOpDetails(ctx context.Context, wsPrefix [8
 		}
 	}
 
-	// STO-12: the inline-Associations loop below is a creator, checked before
+	// STO-12: the inline write is a creator, checked before
 	// anything is queued. Engrams already queued in this batch count as live —
 	// same exception, and the same queue-order requirement, as
 	// pebbleStoreBatch.WriteAssociation.
@@ -147,6 +142,9 @@ func (b *pebbleStoreBatch) WriteEngramOpDetails(ctx context.Context, wsPrefix [8
 	data, err := encodeNewEngram(eng)
 	if err != nil {
 		return err
+	}
+	for _, assoc := range eng.Associations {
+		b.assocEdges = append(b.assocEdges, batchAssocEdge{ws: wsPrefix, src: eng.ID, dst: assoc.TargetID, weight: assoc.Weight, relType: assoc.RelType})
 	}
 	if queueEngram(b.batch, wsPrefix, eng, data) {
 		b.contradictsQueued = append(b.contradictsQueued, wsPrefix)
@@ -189,7 +187,7 @@ func (b *pebbleStoreBatch) WriteAssociation(ctx context.Context, ws [8]byte, src
 	if assoc.RelType == RelContradicts {
 		b.contradictsQueued = append(b.contradictsQueued, ws)
 	}
-	b.assocEdges = append(b.assocEdges, batchAssocEdge{ws: ws, src: src, dst: dst, guarded: true, weight: assoc.Weight, relType: assoc.RelType})
+	b.assocEdges = append(b.assocEdges, batchAssocEdge{ws: ws, src: src, dst: dst, weight: assoc.Weight, relType: assoc.RelType})
 	return nil
 }
 
@@ -198,27 +196,24 @@ func (b *pebbleStoreBatch) WriteAssociation(ctx context.Context, ws [8]byte, src
 // check against committed state. On success the locks are held and the caller
 // releases them after the commit; on a collision they are released here and
 // the batch must not be committed.
-//
-// lockMany takes the stripes in ascending order, so two batches cannot deadlock
-// each other, and the direct PebbleStore.WriteAssociation path holds a single
-// stripe. Edges queued in THIS batch are not visible to the check (same scope
-// as the queue-time check: callers queue at most one edge per pair).
 func (b *pebbleStoreBatch) recheckAssocCollisionsLocked() (unlock func(), err error) {
-	var lockKeys [][]byte
-	for _, e := range b.assocEdges {
-		if e.guarded {
-			lockKeys = append(lockKeys, assocPairLockKey(e.ws, e.src, e.dst))
-		}
-	}
-	if len(lockKeys) == 0 {
+	if len(b.assocEdges) == 0 {
 		return func() {}, nil
 	}
-	unlock = b.ps.assocGuardLocks.lockMany(lockKeys)
+	var pairs stripeSet
+	pending := make(pendingAssociations, len(b.assocEdges))
 	for _, e := range b.assocEdges {
-		if !e.guarded {
-			continue
+		slot := associationSlot{e.ws, e.src, e.dst, keys.WeightComplement(e.weight)}
+		next := associationClaim{e.relType, e.weight}
+		if err := pending.check(slot, next); err != nil {
+			return nil, err
 		}
-		if err := checkRelTypeCollision(b.ps.db, e.ws, [16]byte(e.src), e.weight, [16]byte(e.dst), e.relType); err != nil {
+		pending[slot] = next
+		pairs.add(assocPairLockKey(e.ws, e.src, e.dst))
+	}
+	unlock = pairs.lock(&b.ps.assocGuardLocks)
+	for _, e := range b.assocEdges {
+		if err := checkRelTypeCollision(b.ps.db, e.ws, e.src, e.weight, e.dst, e.relType); err != nil {
 			unlock()
 			return nil, err
 		}
@@ -536,9 +531,6 @@ func (b *pebbleStoreBatch) Commit() error {
 	if err != nil {
 		return err // not committed; Discard still releases the batch
 	}
-	// STO-15: the collision check ran when each edge was QUEUED. Repeat it now
-	// against what has committed since, and hold the pairs' guard locks through
-	// the commit and the replication append, so nothing lands in between.
 	unlockAssocGuard, err := b.recheckAssocCollisionsLocked()
 	if err != nil {
 		unlockMutations()

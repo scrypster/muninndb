@@ -458,48 +458,13 @@ func (ps *PebbleStore) VaultPrefix(vault string) [8]byte {
 // WriteEngram atomically writes the full engram record and metadata-only copy in a single Pebble batch.
 // Also writes association forward/reverse keys and secondary index entries.
 func (ps *PebbleStore) WriteEngram(ctx context.Context, wsPrefix [8]byte, eng *Engram) (ULID, error) {
-	// The vault's count lock, shared, from before the commit until the count
-	// is updated, and before any other lock (vault_count.go).
-	hold := ps.holdCounts(ctx, wsPrefix)
-	defer hold.release()
-	setEngramDefaults(eng)
-
-	// STO-12: inline associations are a creator. Checked BEFORE anything is
-	// encoded or queued, so a refusal is a clean no-op rather than a partly
-	// written engram. No sibling set: this call makes exactly one engram live.
-	if err := ps.checkInlineAssocTargets(wsPrefix, [16]byte(eng.ID), eng.Associations, nil); err != nil {
-		return ULID{}, err
+	var ids [1]ULID
+	var errs [1]error
+	ps.writeEngrams(ctx, []EngramBatchItem{{WSPrefix: wsPrefix, Engram: eng}}, ids[:], errs[:])
+	if errs[0] != nil {
+		return ULID{}, errs[0]
 	}
-
-	data, err := encodeNewEngram(eng)
-	if err != nil {
-		return ULID{}, err
-	}
-	batch := ps.db.NewBatch()
-	defer batch.Close()
-	hasContradiction := queueEngram(batch, wsPrefix, eng, data)
-
-	// Commit — default: one fsync per user-submitted engram (pebble.Sync).
-	// User content is the irreplaceable asset; immediate durability is the
-	// correct tradeoff for a write-light memory store.
-	// When noSyncEngrams=true, walSyncer provides WAL durability within 10ms,
-	// batching fsyncs across all concurrent NoSync writes at lower I/O cost.
-	syncOption := pebble.Sync
-	if ps.noSyncEngrams {
-		syncOption = pebble.NoSync
-	}
-	if h := ps.writeBeforeCommitForTest; h != nil {
-		h()
-	}
-	if err := ps.commitBatch(batch, syncOption); err != nil {
-		return ULID{}, fmt.Errorf("commit batch: %w", err)
-	}
-	if hasContradiction {
-		ps.noteContradictsWrite(wsPrefix, RelContradicts)
-	}
-	ps.replicateBatch(batch)
-	ps.finishEngramWrite(hold, wsPrefix, eng, "create", stampWriterIdentity(ctx, nil))
-	return eng.ID, nil
+	return ids[0], nil
 }
 
 // EngramBatchItem pairs a vault workspace prefix with the engram to write.
@@ -520,69 +485,91 @@ type EngramBatchItem struct {
 // Returns a slice of (ULID, error) per item. If the batch commit itself fails,
 // all items receive the commit error.
 func (ps *PebbleStore) WriteEngramBatch(ctx context.Context, items []EngramBatchItem) ([]ULID, []error) {
-	// Count locks of every vault in the batch, shared, before any other lock
-	// and before the commit (vault_count.go).
-	batchWS := make([][8]byte, 0, len(items))
-	for i := range items {
-		batchWS = append(batchWS, items[i].WSPrefix)
+	ids := make([]ULID, len(items))
+	errs := make([]error, len(items))
+	if len(items) > 0 {
+		ps.writeEngrams(ctx, items, ids, errs)
 	}
-	hold := ps.holdCounts(ctx, batchWS...)
+	return ids, errs
+}
+
+func (ps *PebbleStore) writeEngrams(ctx context.Context, items []EngramBatchItem, ids []ULID, errs []error) {
+	vaults := make([][8]byte, len(items))
+	for i, item := range items {
+		vaults[i] = item.WSPrefix
+	}
+	hold := ps.holdCounts(ctx, vaults...)
 	defer hold.release()
-	// Vaults with a RelContradicts edge queued in this batch. The generation is
-	// bumped only AFTER the commit — see noteContradictsWrite.
-	contradictsQueued := map[[8]byte]struct{}{}
-	n := len(items)
-	ids := make([]ULID, n)
-	errs := make([]error, n)
 
-	if n == 0 {
-		return ids, errs
+	ps.commitEngrams(items, ids, errs)
+	for i, item := range items {
+		if errs[i] == nil {
+			ps.finishEngramWrite(hold, item.WSPrefix, item.Engram, "create", stampWriterIdentity(ctx, nil))
+		}
 	}
+}
 
+func (ps *PebbleStore) commitEngrams(items []EngramBatchItem, ids []ULID, errs []error) {
 	batch := ps.db.NewBatch()
 	defer batch.Close()
+	contradictsQueued := make(map[[8]byte]struct{})
 
-	// STO-12 sibling set for the inline-association guard: every CALLER-SUPPLIED
-	// id in this call, which the single commit below makes live atomically.
-	// Built up front from the whole slice rather than accumulated as the loop
-	// walks it, so the guard is ORDER-INDEPENDENT — an item may name a sibling
-	// that appears later. (pebbleStoreBatch cannot do this: its WriteAssociation
-	// is called before the later WriteEngram exists to be seen. See
-	// TestSTO12_BatchAssociationGuardIsQueueOrderDependent.)
-	// Auto-assigned ids are deliberately absent: a caller cannot reference an id
-	// the store has not generated yet.
-	sameCall := make(map[[24]byte]struct{}, len(items))
-	for i := range items {
-		if items[i].Engram != nil && items[i].Engram.ID != (ULID{}) {
-			var k [24]byte
-			copy(k[:8], items[i].WSPrefix[:])
-			copy(k[8:], items[i].Engram.ID[:])
-			sameCall[k] = struct{}{}
+	type address struct {
+		ws [8]byte
+		id ULID
+	}
+	type sibling struct {
+		repeated bool
+		accepted bool
+	}
+	siblings := make(map[address]sibling)
+	var pairs stripeSet
+	for _, item := range items {
+		eng := item.Engram
+		if len(items) > 1 && eng.ID != (ULID{}) {
+			key := address{item.WSPrefix, eng.ID}
+			_, seen := siblings[key]
+			siblings[key] = sibling{repeated: seen}
+		}
+		setEngramDefaults(eng)
+		for _, edge := range eng.Associations {
+			pairs.add(assocPairLockKey(item.WSPrefix, eng.ID, edge.TargetID))
 		}
 	}
-	inSameCall := func(ws [8]byte) func([16]byte) bool {
-		return func(id [16]byte) bool {
-			var k [24]byte
-			copy(k[:8], ws[:])
-			copy(k[8:], id[:])
-			_, ok := sameCall[k]
+	if len(pairs.indices) > 0 {
+		unlock := pairs.lock(&ps.assocGuardLocks)
+		defer unlock()
+	}
+	repeatedClaims := make(pendingAssociations)
+
+	for i, item := range items {
+		eng, ws := item.Engram, item.WSPrefix
+		sameCall := func(id [16]byte) bool {
+			_, ok := siblings[address{ws, id}]
 			return ok
 		}
-	}
-
-	for i := range items {
-		eng := items[i].Engram
-		ws := items[i].WSPrefix
-
-		setEngramDefaults(eng)
+		if err := ps.checkInlineAssocTargets(ws, eng.ID, eng.Associations, sameCall); err != nil {
+			errs[i] = err
+			continue
+		}
 		data, err := encodeNewEngram(eng)
 		if err != nil {
 			errs[i] = err
 			continue
 		}
-		if err := ps.checkInlineAssocTargets(ws, eng.ID, eng.Associations, inSameCall(ws)); err != nil {
+		key := address{ws, eng.ID}
+		state, supplied := siblings[key]
+		var prior pendingAssociations
+		if state.repeated {
+			prior = repeatedClaims
+		}
+		if err := ps.checkInlineAssociations(ws, eng, prior); err != nil {
 			errs[i] = err
 			continue
+		}
+		if supplied {
+			state.accepted = true
+			siblings[key] = state
 		}
 		if queueEngram(batch, ws, eng, data) {
 			contradictsQueued[ws] = struct{}{}
@@ -590,72 +577,28 @@ func (ps *PebbleStore) WriteEngramBatch(ctx context.Context, items []EngramBatch
 		ids[i] = eng.ID
 	}
 
-	// STO-12, second half of the sameCall exception. sameCall promises that
-	// every caller-supplied id in this call is made live by the single commit
-	// below — but the per-item validations above can `continue` without ever
-	// queueing that item's 0x01 key, so an item the guard accepted as a live
-	// endpoint may never commit. A referrer naming it would otherwise commit
-	// three association rows pointing at nothing, with a nil error of its own.
-	//
-	// THE PREDICATE IS ENGRAM EXISTENCE, NOT THE BATCH OUTCOME. A refused item
-	// is not necessarily a dead endpoint: a refused UPDATE of an engram that is
-	// already in Pebble leaves that engram's 0x01 record exactly where it was,
-	// so a referrer's edge to it is legitimate and deleting it is unrecoverable
-	// data loss (the hole above only leaks a dangling row, which the deferred
-	// integrity pass can repair — losing a live edge has no repair). The
-	// committed-sibling check covers the same id appearing twice in one call,
-	// once successfully.
-	//
-	// Repaired after the loop rather than by accumulating sameCall as the loop
-	// walks: an incremental set would make the guard queue-order dependent (the
-	// documented pebbleStoreBatch limitation) and refuse the legitimate
-	// referrer-first ordering. Pebble applies a batch in order, so a Delete
-	// queued here wins over a Set queued earlier for the same key, whatever the
-	// item order was.
-	committedIDs := make(map[[24]byte]struct{})
-	for i := range items {
-		if errs[i] != nil || items[i].Engram == nil {
-			continue
+	var missing map[address]bool
+	for key, state := range siblings {
+		if !state.accepted && !ps.engramExists(key.ws, key.id) {
+			if missing == nil {
+				missing = make(map[address]bool)
+			}
+			missing[key] = true
 		}
-		var k [24]byte
-		copy(k[:8], items[i].WSPrefix[:])
-		copy(k[8:], items[i].Engram.ID[:])
-		committedIDs[k] = struct{}{}
 	}
-	failedIDs := make(map[[24]byte]struct{})
-	for i := range items {
-		if errs[i] == nil || items[i].Engram == nil || items[i].Engram.ID == (ULID{}) {
-			continue
-		}
-		var k [24]byte
-		copy(k[:8], items[i].WSPrefix[:])
-		copy(k[8:], items[i].Engram.ID[:])
-		if _, ok := committedIDs[k]; ok {
-			continue // another item in this call makes the same id live
-		}
-		if ps.engramExists(items[i].WSPrefix, [16]byte(items[i].Engram.ID)) {
-			continue // a refused UPDATE — the endpoint is live and its edges are real
-		}
-		failedIDs[k] = struct{}{}
-	}
-	if len(failedIDs) > 0 {
-		for i := range items {
-			if errs[i] != nil || items[i].Engram == nil {
+	if len(missing) > 0 {
+		for i, item := range items {
+			if errs[i] != nil {
 				continue
 			}
-			ws := items[i].WSPrefix
-			id16 := [16]byte(items[i].Engram.ID)
-			for _, assoc := range items[i].Engram.Associations {
-				var k [24]byte
-				copy(k[:8], ws[:])
-				copy(k[8:], assoc.TargetID[:])
-				if _, dead := failedIDs[k]; !dead {
-					continue
+			ws, src := item.WSPrefix, item.Engram.ID
+			for _, edge := range item.Engram.Associations {
+				dst := edge.TargetID
+				if missing[address{ws, dst}] {
+					batch.Delete(keys.AssocFwdKey(ws, src, edge.Weight, dst), nil)
+					batch.Delete(keys.AssocRevKey(ws, dst, edge.Weight, src), nil)
+					batch.Delete(keys.AssocWeightIndexKey(ws, src, dst), nil)
 				}
-				dst := [16]byte(assoc.TargetID)
-				batch.Delete(keys.AssocFwdKey(ws, id16, assoc.Weight, dst), nil)
-				batch.Delete(keys.AssocRevKey(ws, dst, assoc.Weight, id16), nil)
-				batch.Delete(keys.AssocWeightIndexKey(ws, id16, dst), nil)
 			}
 		}
 	}
@@ -664,13 +607,19 @@ func (ps *PebbleStore) WriteEngramBatch(ctx context.Context, items []EngramBatch
 	if ps.noSyncEngrams {
 		syncOption = pebble.NoSync
 	}
+	if batch.Empty() {
+		return
+	}
+	if h := ps.writeBeforeCommitForTest; h != nil && len(items) == 1 {
+		h()
+	}
 	if commitErr := ps.commitBatch(batch, syncOption); commitErr != nil {
 		for i := range errs {
 			if errs[i] == nil {
 				errs[i] = fmt.Errorf("commit batch: %w", commitErr)
 			}
 		}
-		return ids, errs
+		return
 	}
 
 	for ws := range contradictsQueued {
@@ -678,17 +627,6 @@ func (ps *PebbleStore) WriteEngramBatch(ctx context.Context, items []EngramBatch
 	}
 	ps.replicateBatch(batch)
 
-	// Post-commit: vault counters, WAL/MOL, provenance — per item.
-	for i := range items {
-		if errs[i] != nil {
-			continue
-		}
-		eng := items[i].Engram
-		ws := items[i].WSPrefix
-
-		ps.finishEngramWrite(hold, ws, eng, "create", stampWriterIdentity(ctx, nil))
-	}
-	return ids, errs
 }
 
 // WriteCoherence persists vault coherence counters to Pebble.

@@ -82,3 +82,27 @@ func TestRememberBoundsRelationshipWarnings(t *testing.T) {
 		t.Fatalf("unexpected warning (%d bytes): %s", len(hint), hint)
 	}
 }
+
+func TestRememberRefusesSameWeightForDifferentRelations(t *testing.T) {
+	eng, srv, _, cleanup := newDebtServer(t)
+	defer cleanup()
+	target := callTool(t, srv, "muninn_remember", `{"vault":"clay","content":"Clay sample"}`)["id"].(string)
+	conflict := fmt.Sprintf(`[{"target_id":%q,"relation":"supports"},{"target_id":%q,"relation":"depends_on"}]`, target, target)
+	batch := callTool(t, srv, "muninn_remember_batch", fmt.Sprintf(`{"vault":"clay","memories":[{"content":"Tile sample","relationships":%s},{"content":"Slip sample"}]}`, conflict))
+	rows := batch["results"].([]any)
+	if rows[0].(map[string]any)["status"] != "error" || rows[1].(map[string]any)["status"] != "ok" {
+		t.Errorf("expected only the conflicting item to fail: %v", batch)
+	}
+	msg := callToolRPCError(t, srv, "muninn_remember", fmt.Sprintf(`{"vault":"clay","content":"Mixing chart","relationships":%s}`, conflict))
+	for _, part := range []string{"supports", "depends_on", "0.9"} {
+		if !strings.Contains(msg, part) {
+			t.Errorf("refusal %q must name %q", msg, part)
+		}
+	}
+	fixed := strings.Replace(conflict, `"depends_on"`, `"depends_on","weight":0.4`, 1)
+	saved := callTool(t, srv, "muninn_remember", fmt.Sprintf(`{"vault":"clay","content":"Mixing chart","relationships":%s}`, fixed))
+	edges, err := eng.GetAssociations(t.Context(), "clay", saved["id"].(string), 10)
+	if err != nil || len(edges) != 2 || edges[0].RelType != storage.RelSupports || edges[1].RelType != storage.RelDependsOn {
+		t.Fatalf("writing corrected weights: edges=%v err=%v", edges, err)
+	}
+}

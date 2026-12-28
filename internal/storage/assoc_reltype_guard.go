@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/storage/keys"
@@ -28,17 +29,16 @@ var ErrAssocRelTypeCollision = errors.New("association write would replace a dif
 // AssocRelTypeCollisionError is the ErrAssocRelTypeCollision a guarded write
 // returns, with the two relations it names, so a caller that answers a person
 // (engine.Link) can name them instead of printing their numbers. errors.Is
-// against ErrAssocRelTypeCollision holds through it, and its text is the one
-// the guard has always returned.
+// against ErrAssocRelTypeCollision holds through it.
 type AssocRelTypeCollisionError struct {
-	Existing, New RelType
-	Weight        float32
-	Src, Dst      ULID
+	Existing, New          RelType
+	ExistingWeight, Weight float32
+	Src, Dst               ULID
 }
 
 func (e *AssocRelTypeCollisionError) Error() string {
-	return fmt.Sprintf("%v: existing rel_type %v at weight %v between %s and %s, new rel_type %v",
-		ErrAssocRelTypeCollision, e.Existing, e.Weight, e.Src.String(), e.Dst.String(), e.New)
+	return fmt.Sprintf("%v: %s (weight %v) and %s (weight %v) from %s to %s use the same key. Give them different weights between 0 and 1",
+		ErrAssocRelTypeCollision, e.New.Label(), e.Weight, e.Existing.Label(), e.ExistingWeight, e.Src, e.Dst)
 }
 
 func (e *AssocRelTypeCollisionError) Unwrap() error { return ErrAssocRelTypeCollision }
@@ -75,5 +75,57 @@ func checkRelTypeCollision(db *pebble.DB, wsPrefix [8]byte, src [16]byte, weight
 	if relType == newRelType {
 		return nil
 	}
-	return &AssocRelTypeCollisionError{Existing: relType, New: newRelType, Weight: weight, Src: ULID(src), Dst: ULID(dst)}
+	return &AssocRelTypeCollisionError{
+		Existing: relType, ExistingWeight: keys.WeightFromComplement(keys.WeightComplement(weight)),
+		New: newRelType, Weight: weight, Src: ULID(src), Dst: ULID(dst),
+	}
+}
+
+type associationSlot struct {
+	ws       [8]byte
+	src, dst ULID
+	weight   [4]byte
+}
+
+type associationClaim struct {
+	relation RelType
+	weight   float32
+}
+
+type pendingAssociations map[associationSlot]associationClaim
+
+func (p pendingAssociations) check(slot associationSlot, next associationClaim) error {
+	if prev, ok := p[slot]; ok && prev.relation != next.relation {
+		return &AssocRelTypeCollisionError{
+			Existing: prev.relation, ExistingWeight: prev.weight, New: next.relation, Weight: next.weight,
+			Src: slot.src, Dst: slot.dst,
+		}
+	}
+	return nil
+}
+
+func (ps *PebbleStore) checkInlineAssociations(ws [8]byte, eng *Engram, prior pendingAssociations) error {
+	if len(eng.Associations) == 0 {
+		return nil
+	}
+	local := make(pendingAssociations, len(eng.Associations))
+	for i := range eng.Associations {
+		edge := &eng.Associations[i]
+		slot := associationSlot{ws, eng.ID, edge.TargetID, keys.WeightComplement(edge.Weight)}
+		next := associationClaim{edge.RelType, edge.Weight}
+		if err := local.check(slot, next); err != nil {
+			return err
+		}
+		if err := prior.check(slot, next); err != nil {
+			return err
+		}
+		if err := checkRelTypeCollision(ps.db, ws, eng.ID, edge.Weight, edge.TargetID, edge.RelType); err != nil {
+			return err
+		}
+		local[slot] = next
+	}
+	if prior != nil {
+		maps.Copy(prior, local)
+	}
+	return nil
 }

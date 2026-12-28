@@ -2,7 +2,7 @@ package storage
 
 import (
 	"hash/fnv"
-	"sort"
+	"slices"
 	"sync"
 )
 
@@ -35,23 +35,35 @@ func stripeIndex(key []byte) uint32 {
 // is what keeps two multi-stripe holders from deadlocking each other. The
 // stripes are not reentrant: the caller must hold none of them already.
 func (s *stripedMutex) lockMany(keys [][]byte) (unlock func()) {
-	idx := make([]uint32, 0, len(keys))
-	seen := make(map[uint32]struct{}, len(keys))
+	var stripes stripeSet
 	for _, k := range keys {
-		i := stripeIndex(k)
-		if _, dup := seen[i]; dup {
-			continue
-		}
-		seen[i] = struct{}{}
-		idx = append(idx, i)
+		stripes.add(k)
 	}
-	sort.Slice(idx, func(a, b int) bool { return idx[a] < idx[b] })
-	for _, i := range idx {
-		s.mu[i].Lock()
+	return stripes.lock(s)
+}
+
+type stripeSet struct {
+	seen    [lockStripes]bool
+	indices []uint32
+}
+
+func (s *stripeSet) add(key []byte) {
+	index := stripeIndex(key)
+	if !s.seen[index] {
+		s.seen[index] = true
+		s.indices = append(s.indices, index)
+	}
+}
+
+func (s *stripeSet) lock(m *stripedMutex) func() {
+	indices := s.indices
+	slices.Sort(indices)
+	for _, index := range indices {
+		m.mu[index].Lock()
 	}
 	return func() {
-		for j := len(idx) - 1; j >= 0; j-- {
-			s.mu[idx[j]].Unlock()
+		for i := len(indices) - 1; i >= 0; i-- {
+			m.mu[indices[i]].Unlock()
 		}
 	}
 }

@@ -99,3 +99,139 @@ func TestWriteAssociation_DifferentWeightNoCollision(t *testing.T) {
 		t.Fatalf("distinct-weight write must not be refused: %v", err)
 	}
 }
+
+func TestQueuedAssociationCollisions(t *testing.T) {
+	ctx := t.Context()
+	store := newTestStore(t)
+	ws := store.VaultPrefix("ceramics")
+	dst := writeRMWFixture(t, store, ws, "sample")
+	first := Association{TargetID: dst, RelType: RelSupports, Weight: 1}
+	other := Association{TargetID: dst, RelType: RelDependsOn, Weight: 2}
+	for _, kind := range []string{"single", "bulk", "inline and explicit", "explicit pair"} {
+		t.Run(kind, func(t *testing.T) {
+			eng := &Engram{ID: NewULID(), Concept: "schedule", Content: "glaze", Associations: []Association{first, other}}
+			var err error
+			switch kind {
+			case "single":
+				_, err = store.WriteEngram(ctx, ws, eng)
+			case "bulk":
+				_, errs := store.WriteEngramBatch(ctx, []EngramBatchItem{{WSPrefix: ws, Engram: eng}, {WSPrefix: ws, Engram: &Engram{Concept: "neighbor", Content: "safe"}}})
+				err = errs[0]
+				if errs[1] != nil {
+					t.Errorf("unrelated bulk item: %v", errs[1])
+				}
+			default:
+				b := store.NewBatch()
+				defer b.Discard()
+				eng.Associations = eng.Associations[:1]
+				if kind == "explicit pair" {
+					eng.Associations = nil
+				}
+				if err := b.WriteEngram(ctx, ws, eng); err != nil {
+					t.Fatal(err)
+				}
+				if kind == "explicit pair" {
+					if err := b.WriteAssociation(ctx, ws, eng.ID, dst, &first); err != nil {
+						t.Fatal(err)
+					}
+				}
+				err = b.WriteAssociation(ctx, ws, eng.ID, dst, &other)
+				if err == nil {
+					err = b.Commit()
+				}
+			}
+			if !errors.Is(err, ErrAssocRelTypeCollision) {
+				t.Errorf("expected collision, got %v", err)
+			}
+			if _, err := store.GetEngramUncached(ctx, ws, eng.ID); !errors.Is(err, ErrNotFound) {
+				t.Errorf("conflicting write committed source %s", eng.ID)
+			}
+		})
+	}
+}
+
+func TestInlineWritesHonorExistingTypesAndEvictWarmLists(t *testing.T) {
+	for _, mode := range []string{"single", "bulk", "atomic"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			store := newTestStore(t)
+			ws := store.VaultPrefix("ceramics")
+			dst := writeRMWFixture(t, store, ws, "target")
+			src := writeRMWFixture(t, store, ws, "source")
+			anchor := writeRMWFixture(t, store, ws, "anchor")
+			if err := store.WriteAssociation(ctx, ws, src, anchor, &Association{RelType: RelRelatesTo, Weight: 0.3}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.WriteAssociation(ctx, ws, anchor, dst, &Association{RelType: RelRelatesTo, Weight: 0.3}); err != nil {
+				t.Fatal(err)
+			}
+			checkLists := func(n int) {
+				t.Helper()
+				if fwd, err := store.GetAssociations(ctx, ws, []ULID{src}, 10); err != nil || len(fwd[src]) != n {
+					t.Errorf("forward want %d, got %v, %v", n, fwd[src], err)
+				}
+				if rev, err := store.GetRankingNeighbors(ctx, ws, []ULID{dst}, 10); err != nil || len(rev[dst]) != n {
+					t.Errorf("reverse want %d, got %v, %v", n, rev, err)
+				}
+			}
+			write := func(typ RelType) error {
+				eng := &Engram{ID: src, Concept: "source", Content: "sample", Associations: []Association{{TargetID: dst, RelType: typ, Weight: 0.8}}}
+				switch mode {
+				case "single":
+					_, err := store.WriteEngram(ctx, ws, eng)
+					return err
+				case "bulk":
+					_, errs := store.WriteEngramBatch(ctx, []EngramBatchItem{{WSPrefix: ws, Engram: eng}})
+					return errs[0]
+				default:
+					batch := store.NewBatch()
+					defer batch.Discard()
+					if err := batch.WriteEngram(ctx, ws, eng); err != nil {
+						return err
+					}
+					return batch.Commit()
+				}
+			}
+			checkLists(1)
+			if err := write(RelRelatesTo); err != nil {
+				t.Fatal(err)
+			}
+			checkLists(2)
+			if err := write(RelContradicts); !errors.Is(err, ErrAssocRelTypeCollision) {
+				t.Errorf("conflict with stored relation: %v", err)
+			}
+			if err := write(RelRelatesTo); err != nil {
+				t.Fatalf("same relation refused: %v", err)
+			}
+		})
+	}
+}
+
+func TestBulkRepeatSourceSeparatesVaultsAndRejectsConflict(t *testing.T) {
+	ctx := t.Context()
+	store := newTestStore(t)
+	ws, other := store.VaultPrefix("ceramics"), store.VaultPrefix("glass")
+	src, dst := NewULID(), NewULID()
+	item := func(vault [8]byte, kind RelType) EngramBatchItem {
+		return EngramBatchItem{WSPrefix: vault, Engram: &Engram{ID: src, Concept: "sample", Associations: []Association{{TargetID: dst, RelType: kind, Weight: 0.8}}}}
+	}
+	_, errs := store.WriteEngramBatch(ctx, []EngramBatchItem{
+		{WSPrefix: ws, Engram: &Engram{ID: dst, Concept: "first"}},
+		{WSPrefix: other, Engram: &Engram{ID: dst, Concept: "second"}},
+		item(ws, RelSupports), item(other, RelContradicts), item(ws, RelContradicts),
+	})
+	for i, err := range errs[:4] {
+		if err != nil {
+			t.Errorf("item %d: %v", i, err)
+		}
+	}
+	if !errors.Is(errs[4], ErrAssocRelTypeCollision) {
+		t.Errorf("accepted overlapping source and key: %v", errs)
+	}
+	for vault, want := range map[[8]byte]RelType{ws: RelSupports, other: RelContradicts} {
+		edges, err := store.GetAssociations(ctx, vault, []ULID{src}, 10)
+		if err != nil || len(edges[src]) != 1 || edges[src][0].RelType != want {
+			t.Errorf("want %d, got %v, %v", want, edges, err)
+		}
+	}
+}
