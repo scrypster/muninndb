@@ -27,20 +27,13 @@ const (
 	PhaseDone     Phase = "done"
 )
 
-// Job represents a single vault clone or merge operation.
-// ID, Operation, Source, Target, CopyTotal, IndexTotal, and StartedAt are
-// write-once at creation time and safe to read without a lock.
-// Status, Phase, Err, and CompletedAt are mutable and protected by mu.
-// CopyCurrent and IndexCurrent use atomic operations.
 type Job struct {
 	// Immutable after Create — no lock needed.
-	ID         string
-	Operation  string // "clone" | "merge"
-	Source     string
-	Target     string
-	CopyTotal  int64
-	IndexTotal int64
-	StartedAt  time.Time
+	ID        string
+	Operation string
+	Source    string
+	Target    string
+	StartedAt time.Time
 
 	// Mutable fields — protected by mu.
 	mu          sync.RWMutex
@@ -48,6 +41,8 @@ type Job struct {
 	phase       Phase
 	err         string
 	completedAt time.Time
+	copyTotal   int64
+	indexTotal  int64
 
 	CopyCurrent  atomic.Int64
 	IndexCurrent atomic.Int64
@@ -89,18 +84,10 @@ func (j *Job) SetPhase(p Phase) {
 	j.mu.Unlock()
 }
 
-// Pct returns the combined completion percentage across both phases, clamped to 100.
-func (j *Job) Pct() float64 {
-	total := float64(j.CopyTotal + j.IndexTotal)
-	if total == 0 {
-		return 0
-	}
-	done := float64(j.CopyCurrent.Load() + j.IndexCurrent.Load())
-	result := done / total * 100
-	if result > 100 {
-		result = 100
-	}
-	return result
+func (j *Job) SetTotals(copyTotal, indexTotal int64) {
+	j.mu.Lock()
+	j.copyTotal, j.indexTotal = copyTotal, indexTotal
+	j.mu.Unlock()
 }
 
 // StatusSnapshot is a JSON-serializable point-in-time view of a Job.
@@ -121,9 +108,17 @@ type StatusSnapshot struct {
 // Snapshot returns a StatusSnapshot of the job at this instant.
 func (j *Job) Snapshot() StatusSnapshot {
 	j.mu.RLock()
-	status := j.status
-	phase := j.phase
-	errStr := j.err
+	snapshot := StatusSnapshot{
+		JobID:        j.ID,
+		Operation:    j.Operation,
+		Status:       string(j.status),
+		Phase:        string(j.phase),
+		CopyTotal:    j.copyTotal,
+		CopyCurrent:  j.CopyCurrent.Load(),
+		IndexTotal:   j.indexTotal,
+		IndexCurrent: j.IndexCurrent.Load(),
+		Error:        j.err,
+	}
 	completedAt := j.completedAt
 	j.mu.RUnlock()
 
@@ -131,19 +126,12 @@ func (j *Job) Snapshot() StatusSnapshot {
 	if !completedAt.IsZero() {
 		elapsed = completedAt.Sub(j.StartedAt)
 	}
-	return StatusSnapshot{
-		JobID:        j.ID,
-		Operation:    j.Operation,
-		Status:       string(status),
-		Phase:        string(phase),
-		CopyTotal:    j.CopyTotal,
-		CopyCurrent:  j.CopyCurrent.Load(),
-		IndexTotal:   j.IndexTotal,
-		IndexCurrent: j.IndexCurrent.Load(),
-		Pct:          j.Pct(),
-		ElapsedMs:    elapsed.Milliseconds(),
-		Error:        errStr,
+	snapshot.ElapsedMs = elapsed.Milliseconds()
+	if total := snapshot.CopyTotal + snapshot.IndexTotal; total > 0 {
+		done := snapshot.CopyCurrent + snapshot.IndexCurrent
+		snapshot.Pct = min(100, float64(done)/float64(total)*100)
 	}
+	return snapshot
 }
 
 // Manager tracks active and completed vault jobs.

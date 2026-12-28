@@ -131,12 +131,11 @@ func (e *Engine) runImport(job *vaultjob.Job, wsTarget [8]byte, vaultName string
 		e.jobManager.Fail(job, fmt.Errorf("import phase: %w", err))
 		return
 	}
+	job.SetTotals(result.EngramCount, result.EngramCount)
 	job.CopyCurrent.Store(result.EngramCount)
-	job.CopyTotal = result.EngramCount
 
 	// Phase 2: Re-index FTS and HNSW for imported vault.
 	job.SetPhase(vaultjob.PhaseIndexing)
-	job.IndexTotal = result.EngramCount
 	if err := e.reindexVault(ctx, wsTarget, job); err != nil {
 		metrics.ImportJobsTotal.WithLabelValues("failed").Inc()
 		e.jobManager.Fail(job, fmt.Errorf("index phase: %w", err))

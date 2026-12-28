@@ -83,8 +83,7 @@ func (e *Engine) StartClone(ctx context.Context, sourceVault, newName string) (*
 
 	// Count engrams in source to set CopyTotal/IndexTotal for progress tracking.
 	sourceCount := e.store.GetVaultCount(ctx, wsSource)
-	job.CopyTotal = sourceCount
-	job.IndexTotal = sourceCount
+	job.SetTotals(sourceCount, sourceCount)
 
 	if !e.spawnJob(func() { e.runClone(job, wsSource, wsTarget, newName) }) {
 		e.jobManager.Fail(job, fmt.Errorf("engine is shutting down"))
@@ -221,8 +220,7 @@ func (e *Engine) StartMerge(ctx context.Context, sourceVault, targetVault string
 	wsTarget := e.store.ResolveVaultPrefix(targetVault)
 
 	sourceCount := e.store.GetVaultCount(ctx, wsSource)
-	job.CopyTotal = sourceCount
-	job.IndexTotal = sourceCount
+	job.SetTotals(sourceCount, sourceCount)
 
 	if !e.spawnJob(func() { e.runMerge(job, wsSource, wsTarget, deleteSource) }) {
 		e.jobManager.Fail(job, fmt.Errorf("engine is shutting down"))

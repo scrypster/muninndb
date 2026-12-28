@@ -54,8 +54,7 @@ func (e *Engine) StartReembedVault(ctx context.Context, vaultName, modelName str
 	if err != nil {
 		return nil, fmt.Errorf("reembed: create job: %w", err)
 	}
-	job.CopyTotal = engramCount // "copy" phase = flag clearing
-	job.IndexTotal = 0          // no separate index phase; RetroactiveProcessor handles it
+	job.SetTotals(engramCount, 0)
 
 	if !e.spawnJob(func() { e.runReembed(job, ws, vaultName) }) {
 		e.jobManager.Fail(job, fmt.Errorf("engine is shutting down"))

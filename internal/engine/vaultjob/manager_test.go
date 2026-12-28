@@ -3,8 +3,8 @@ package vaultjob
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
-	"time"
 )
 
 func TestJobManager_Create_ReturnsJob(t *testing.T) {
@@ -91,10 +91,11 @@ func TestJobManager_Fail_SetsStatusError(t *testing.T) {
 }
 
 func TestJob_Pct_BothPhases(t *testing.T) {
-	j := &Job{CopyTotal: 100, IndexTotal: 100}
+	j := &Job{}
+	j.SetTotals(100, 100)
 	j.CopyCurrent.Store(50)
 	j.IndexCurrent.Store(25)
-	pct := j.Pct()
+	pct := j.Snapshot().Pct
 	expected := 37.5
 	if pct != expected {
 		t.Errorf("expected %.1f%%, got %.1f%%", expected, pct)
@@ -103,7 +104,7 @@ func TestJob_Pct_BothPhases(t *testing.T) {
 
 func TestJob_Pct_ZeroTotal(t *testing.T) {
 	j := &Job{}
-	if pct := j.Pct(); pct != 0 {
+	if pct := j.Snapshot().Pct; pct != 0 {
 		t.Errorf("expected 0%% for zero total, got %.1f%%", pct)
 	}
 }
@@ -111,7 +112,7 @@ func TestJob_Pct_ZeroTotal(t *testing.T) {
 func TestJob_Snapshot_ReflectsCurrentState(t *testing.T) {
 	m := NewManager()
 	j, _ := m.Create("clone", "src", "dst")
-	j.CopyTotal = 100
+	j.SetTotals(100, 0)
 	j.CopyCurrent.Store(30)
 
 	snap := j.Snapshot()
@@ -126,6 +127,32 @@ func TestJob_Snapshot_ReflectsCurrentState(t *testing.T) {
 	}
 	if snap.ElapsedMs < 0 {
 		t.Error("elapsed should be non-negative")
+	}
+}
+
+func TestJob_SnapshotWhileSettingTotals(t *testing.T) {
+	job := &Job{}
+	var writers sync.WaitGroup
+	writers.Go(func() {
+		job.SetTotals(200, 200)
+		job.CopyCurrent.Store(200)
+		job.SetPhase(PhaseIndexing)
+		for i := int64(1); i <= 200; i++ {
+			job.IndexCurrent.Store(i)
+		}
+	})
+	defer writers.Wait()
+	for range 200 {
+		snap := job.Snapshot()
+		if snap.CopyTotal != snap.IndexTotal {
+			t.Fatalf("published partial totals: %+v", snap)
+		}
+		if snap.IndexTotal != 0 {
+			want := float64(snap.CopyCurrent+snap.IndexCurrent) / 400 * 100
+			if snap.Pct != want {
+				t.Fatalf("progress disagrees with counts: %+v, want %.2f%%", snap, want)
+			}
+		}
 	}
 }
 
@@ -164,6 +191,3 @@ func TestJobManager_Close_Idempotent(t *testing.T) {
 	}()
 	m.Close()
 }
-
-// Ensure the unused time import doesn't cause issues — used in Snapshot test implicitly.
-var _ = time.Now
