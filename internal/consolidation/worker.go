@@ -16,8 +16,7 @@ type EngineInterface interface {
 	Store() *storage.PebbleStore
 	// ListVaults returns all vault names
 	ListVaults(ctx context.Context) ([]string, error)
-	// UpdateLifecycleState transitions an engram to a named lifecycle state
-	UpdateLifecycleState(ctx context.Context, vault, id, state string) error
+	MergeDuplicates(ctx context.Context, ws [8]byte, cluster storage.DuplicateCluster) (int, error)
 }
 
 // Worker is the main consolidation worker that periodically runs a 5-phase
@@ -26,13 +25,6 @@ type Worker struct {
 	Engine   EngineInterface
 	Schedule time.Duration // frequency of consolidation runs (default 6h)
 	// MaxDedup is a HARD cap on pairs merged per run (default 100) — #728.
-	// runPhase2Dedup trims a cluster's absorbable set to the remaining
-	// budget before archiving anything from it, so report.MergedEngrams
-	// never exceeds MaxDedup even when a single duplicate cluster is larger
-	// than the whole per-run budget. Members left over from a trimmed
-	// cluster are simply left live; the NEXT run re-clusters and finishes
-	// them (their already-merged siblings are gone from the scan by then),
-	// so nothing is lost, only deferred across runs.
 	MaxDedup          int
 	MaxTransitive     int     // max inferred edges per run (default 1000)
 	DryRun            bool    // if true, no mutations occur
@@ -40,7 +32,6 @@ type Worker struct {
 	MinDedupVaultSize int     // minimum active engrams required to run Phase 2 dedup (default 20)
 }
 
-// NewWorker creates a new consolidation worker with sensible defaults.
 const defaultMinDedupVaultSize = 20
 
 func NewWorker(engine EngineInterface) *Worker {

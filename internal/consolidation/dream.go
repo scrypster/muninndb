@@ -100,7 +100,7 @@ func (w *Worker) DreamOnce(ctx context.Context, opts DreamOpts) (*DreamReport, e
 		if len(candidates) < minSize {
 			slog.Info("dream: skipping phase 2 dedup — vault below minimum size",
 				"vault", vault, "engrams_with_embed", len(candidates), "min", minSize)
-		} else if err := dw.deduplicate(ctx, store, wsPrefix, report, vault, candidates); err != nil {
+		} else if err := dw.deduplicate(ctx, wsPrefix, report, candidates); err != nil {
 			slog.Warn("dream: phase 2 (dedup) failed", "vault", vault, "error", err)
 			report.Errors = append(report.Errors, "phase2_dedup: "+err.Error())
 		}

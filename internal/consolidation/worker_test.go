@@ -261,8 +261,8 @@ func (c *countingEngineInterface) ListVaults(ctx context.Context) ([]string, err
 	return c.vaults, nil
 }
 
-func (c *countingEngineInterface) UpdateLifecycleState(ctx context.Context, vault, id, state string) error {
-	return nil
+func (c *countingEngineInterface) MergeDuplicates(ctx context.Context, ws [8]byte, cluster storage.DuplicateCluster) (int, error) {
+	return 0, nil
 }
 
 // TestNewWorker verifies constructor defaults.
@@ -423,8 +423,8 @@ func (p *panicEngineInterface) ListVaults(ctx context.Context) ([]string, error)
 	return nil, nil
 }
 
-func (p *panicEngineInterface) UpdateLifecycleState(ctx context.Context, vault, id, state string) error {
-	return nil
+func (p *panicEngineInterface) MergeDuplicates(ctx context.Context, ws [8]byte, cluster storage.DuplicateCluster) (int, error) {
+	return 0, nil
 }
 
 // mockEngineInterface implements EngineInterface for testing
@@ -440,31 +440,9 @@ func (m *mockEngineInterface) ListVaults(ctx context.Context) ([]string, error) 
 	return m.store.ListVaultNames()
 }
 
-func (m *mockEngineInterface) UpdateLifecycleState(ctx context.Context, vault, id, state string) error {
-	ulid, err := storage.ParseULID(id)
-	if err != nil {
-		return err
-	}
-
-	wsPrefix := m.store.ResolveVaultPrefix(vault)
-	eng, err := m.store.GetEngram(ctx, wsPrefix, ulid)
-	if err != nil {
-		return err
-	}
-
-	newState, err := storage.ParseLifecycleState(state)
-	if err != nil {
-		return err
-	}
-
-	meta := &storage.EngramMeta{
-		State:       newState,
-		Confidence:  eng.Confidence,
-		Relevance:   eng.Relevance,
-		Stability:   eng.Stability,
-		AccessCount: eng.AccessCount,
-		UpdatedAt:   time.Now(),
-		LastAccess:  eng.LastAccess,
-	}
-	return m.store.UpdateMetadata(ctx, wsPrefix, ulid, meta)
+func (m *mockEngineInterface) MergeDuplicates(ctx context.Context, ws [8]byte, cluster storage.DuplicateCluster) (int, error) {
+	unlock := m.store.LockDuplicateCluster(cluster)
+	defer unlock()
+	result, err := m.store.MergeDuplicatesLocked(ctx, ws, cluster)
+	return result.Archived, err
 }

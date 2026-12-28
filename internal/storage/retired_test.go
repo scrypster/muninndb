@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -283,6 +284,31 @@ func TestRetiredSet_DigestRewriteRacingForget(t *testing.T) {
 	assertSetMatchesRecords(t, ps, ws, "after forget racing digest rewrites")
 }
 
+func usesSelector(root ast.Node, names ...string) bool {
+	for node := range ast.Preorder(root) {
+		if sel, ok := node.(*ast.SelectorExpr); ok && slices.Contains(names, sel.Sel.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+func recordKeyBuilders(pkg *ast.Package) map[string]bool {
+	builders := map[string]bool{"EngramKey": true, "MetaKey": true}
+	for _, file := range pkg.Files {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil || !usesSelector(fn.Type.Params, "Batch") {
+				continue
+			}
+			if usesSelector(fn.Body, "EngramKey", "MetaKey") {
+				builders[fn.Name.Name] = true
+			}
+		}
+	}
+	return builders
+}
+
 // Every function in this package that writes an engram RECORD (builds a 0x01
 // or 0x02 key) and commits must commit through commitBatch, because that is
 // where the retired set learns about it — on success and on error. A raw
@@ -301,6 +327,7 @@ func TestRetiredSet_EveryRecordCommitGoesThroughCommitBatch(t *testing.T) {
 	}
 	checked := 0
 	for _, pkg := range pkgs {
+		builders := recordKeyBuilders(pkg)
 		for fname, f := range pkg.Files {
 			for _, d := range f.Decls {
 				fn, ok := d.(*ast.FuncDecl)
@@ -308,25 +335,22 @@ func TestRetiredSet_EveryRecordCommitGoesThroughCommitBatch(t *testing.T) {
 					continue
 				}
 				var writesRecord, commits, rawCommit bool
-				ast.Inspect(fn.Body, func(n ast.Node) bool {
-					call, ok := n.(*ast.CallExpr)
+				for node := range ast.Preorder(fn.Body) {
+					call, ok := node.(*ast.CallExpr)
 					if !ok {
-						return true
+						continue
 					}
-					sel, ok := call.Fun.(*ast.SelectorExpr)
-					if !ok {
-						return true
+					var name string
+					switch fun := call.Fun.(type) {
+					case *ast.Ident:
+						name = fun.Name
+					case *ast.SelectorExpr:
+						name = fun.Sel.Name
 					}
-					switch sel.Sel.Name {
-					case "MetaKey", "EngramKey":
-						writesRecord = true
-					case "Commit":
-						commits, rawCommit = true, true
-					case "commitBatch":
-						commits = true
-					}
-					return true
-				})
+					writesRecord = writesRecord || builders[name]
+					commits = commits || name == "commitBatch" || name == "Commit"
+					rawCommit = rawCommit || name == "Commit"
+				}
 				if writesRecord && commits {
 					checked++
 					if rawCommit {

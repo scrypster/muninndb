@@ -165,6 +165,7 @@ func guardedOps(eng *Engine, ap context.Context) map[string]func() error {
 		"UpdateLifecycleState": func() error { return eng.UpdateLifecycleState(ap, v, id, "archived") },
 		"SetTrust":             func() error { return eng.SetTrust(ap, v, id, "verified") },
 		"Consolidate":          func() error { _, e := eng.Consolidate(ap, v, []string{id}, "m"); return e },
+		"MergeDuplicates":      func() error { _, err := eng.MergeDuplicates(ap, [8]byte{}, storage.DuplicateCluster{}); return err },
 		"Decide":               func() error { _, e := eng.Decide(ap, v, "d", "r", nil, nil); return e },
 		"RecordAccess":         func() error { return eng.RecordAccess(ap, v, id) },
 		"SetEntityState":       func() error { return eng.SetEntityState(ap, "v", "E", "merged", "", "") },

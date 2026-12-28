@@ -321,25 +321,39 @@ func TestUpdateEmbedding_ConcurrentForgetStaysForgotten(t *testing.T) {
 	assertLifecycle(t, ps, ws, id, StateSoftDeleted)
 }
 
-// TestAddAccessCount_ConcurrentWithTouchAccessLosesNothing pins
-// AddAccessCount's stripe lock: unlocked, its read-add-write raced
-// TouchAccess and lost increments (reviewer measured 1,584-1,768 of 3,200).
-func TestAddAccessCount_ConcurrentWithTouchAccessLosesNothing(t *testing.T) {
+func TestMergeDuplicates_ConcurrentWithTouchAccessLosesNothing(t *testing.T) {
 	ps := openTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := ps.VaultPrefix("trail-log")
 	id := writeRMWFixture(t, ps, ws, "trail counter at the north gate")
-	before, _ := ps.GetEngramUncached(ctx, ws, id)
+	before, err := ps.GetEngramUncached(ctx, ws, id)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	const workers, per = 8, 200
+	items := make([]EngramBatchItem, workers*per)
+	for i := range items {
+		items[i] = EngramBatchItem{WSPrefix: ws, Engram: &Engram{Concept: before.Concept, Content: before.Content}}
+	}
+	ids, errs := ps.WriteEngramBatch(ctx, items)
+	for _, err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			for i := 0; i < per; i++ {
-				if err := ps.AddAccessCount(ctx, ws, id, 1); err != nil {
-					t.Error(err)
+			for _, duplicate := range ids[w*per : (w+1)*per] {
+				cluster := DuplicateCluster{Survivor: id, Duplicates: []ULID{duplicate}}
+				unlock := ps.LockDuplicateCluster(cluster)
+				result, err := ps.MergeDuplicatesLocked(ctx, ws, cluster)
+				unlock()
+				if err != nil || result.Archived != 1 {
+					t.Errorf("merge archived %d, want 1, err = %v", result.Archived, err)
 					return
 				}
 			}
@@ -355,7 +369,10 @@ func TestAddAccessCount_ConcurrentWithTouchAccessLosesNothing(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	got, _ := ps.GetEngramUncached(ctx, ws, id)
+	got, err := ps.GetEngramUncached(ctx, ws, id)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if want := before.AccessCount + 2*workers*per; got.AccessCount != want {
 		t.Fatalf("AccessCount = %d, want %d: concurrent increments were lost", got.AccessCount, want)
 	}

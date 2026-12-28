@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
@@ -34,31 +33,11 @@ func (m *consolidationMockEngine) ListVaults(ctx context.Context) ([]string, err
 	return names, nil
 }
 
-// UpdateLifecycleState implements consolidation.EngineInterface.
-func (m *consolidationMockEngine) UpdateLifecycleState(ctx context.Context, vault, id, state string) error {
-	ulid, err := storage.ParseULID(id)
-	if err != nil {
-		return err
-	}
-	wsPrefix := m.store.ResolveVaultPrefix(vault)
-	eng, err := m.store.GetEngram(ctx, wsPrefix, ulid)
-	if err != nil {
-		return err
-	}
-	newState, err := storage.ParseLifecycleState(state)
-	if err != nil {
-		return err
-	}
-	meta := &storage.EngramMeta{
-		State:       newState,
-		Confidence:  eng.Confidence,
-		Relevance:   eng.Relevance,
-		Stability:   eng.Stability,
-		AccessCount: eng.AccessCount,
-		UpdatedAt:   time.Now(),
-		LastAccess:  eng.LastAccess,
-	}
-	return m.store.UpdateMetadata(ctx, wsPrefix, ulid, meta)
+func (m *consolidationMockEngine) MergeDuplicates(ctx context.Context, ws [8]byte, cluster storage.DuplicateCluster) (int, error) {
+	unlock := m.store.LockDuplicateCluster(cluster)
+	defer unlock()
+	result, err := m.store.MergeDuplicatesLocked(ctx, ws, cluster)
+	return result.Archived, err
 }
 
 // newConsolidationTestEngine creates a consolidationMockEngine backed by an in-memory pebble DB.

@@ -10,11 +10,6 @@ import (
 // Evolve, AddChild, RememberTree), so none of them can index fewer fields than
 // another. They used to build the job by hand and drifted: Evolve left out the
 // tags its new version inherits, and RememberTree submitted no job at all.
-//
-// A path that changes the indexed fields of a memory that already exists must
-// go through fts.ReindexEngram instead (Engine.UpdateTags does). One path does
-// not yet: the dream dedup pass merges tags into the surviving memory with a
-// storage-level tag update, so those merged tags are not in the index.
 func keywordIndexJob(ws [8]byte, id storage.ULID, eng *storage.Engram) fts.IndexJob {
 	return fts.IndexJob{
 		WS:        ws,

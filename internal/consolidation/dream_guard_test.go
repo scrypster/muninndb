@@ -97,7 +97,7 @@ func TestDream_DedupGuard(t *testing.T) {
 			last := len(ids) - 1
 			switch tc.retire {
 			case storage.StateArchived:
-				if err := w.Engine.UpdateLifecycleState(ctx, tc.vault, ids[last].String(), "archived"); err != nil {
+				if _, err := store.CompareAndSet(ctx, ws, ids[last], storage.CASCondition{}, storage.CASMutation{State: &tc.retire}); err != nil {
 					t.Fatal(err)
 				}
 			case storage.StateSoftDeleted:

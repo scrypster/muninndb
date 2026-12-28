@@ -275,7 +275,7 @@ func (ps *PebbleStore) GetMetadata(ctx context.Context, wsPrefix [8]byte, ids []
 // That is only correct when the caller derived them from a read it made under
 // the engram's stripe lock; a struct read earlier (a recall, a consolidation
 // pass) reverts whatever another writer committed since. Callers that change
-// one field use the field-scoped writers (TouchAccess, AddAccessCount,
+// one field use the field-scoped writers (TouchAccess,
 // CompareAndSet, UpdateRelevance, UpdateConfidence); Engine.Restore reads and
 // writes under LockEngram via UpdateMetadataLocked.
 //
@@ -302,19 +302,6 @@ func (ps *PebbleStore) UpdateMetadataLocked(ctx context.Context, wsPrefix [8]byt
 	})
 }
 
-// AddAccessCount adds delta to an engram's AccessCount and changes nothing
-// else. Dream dedup's frequency absorption uses it: it used to write the
-// representative's whole metadata from a copy read at the start of the
-// pass, so a forget, relevance or confidence change committed during the pass
-// was reverted (and a forgotten representative came back active).
-func (ps *PebbleStore) AddAccessCount(ctx context.Context, wsPrefix [8]byte, id ULID, delta uint32) error {
-	unlock := ps.LockEngram(id)
-	defer unlock()
-	return ps.patchMetaLocked(ctx, wsPrefix, id, func(m *EngramMeta) {
-		m.AccessCount += delta
-	})
-}
-
 // patchMetaLocked is the one read-modify-write of the fixed-size metadata
 // fields. The caller MUST hold the engram's stripe lock. It reads the
 // committed 0x01 record straight from Pebble — never a cache, never a value
@@ -336,15 +323,7 @@ func (ps *PebbleStore) patchMetaLocked(ctx context.Context, wsPrefix [8]byte, id
 	if err != nil {
 		return fmt.Errorf("decode metadata: %w", err)
 	}
-	old := EngramMeta{
-		UpdatedAt:   cur.UpdatedAt,
-		LastAccess:  cur.LastAccess,
-		Confidence:  cur.Confidence,
-		Relevance:   cur.Relevance,
-		Stability:   cur.Stability,
-		AccessCount: cur.AccessCount,
-		State:       LifecycleState(cur.State),
-	}
+	old := patchableMeta(cur)
 	next := old
 	fn(&next)
 
@@ -354,31 +333,11 @@ func (ps *PebbleStore) patchMetaLocked(ctx context.Context, wsPrefix [8]byte, id
 	}
 
 	// Patch all mutable metadata fields in-place and recompute CRC32.
-	if err := erf.PatchAllMeta(rawBytes,
-		next.UpdatedAt, next.LastAccess,
-		next.Confidence, next.Relevance, next.Stability,
-		next.AccessCount, uint8(next.State),
-	); err != nil {
-		return fmt.Errorf("patch metadata: %w", err)
-	}
-
 	batch := ps.db.NewBatch()
 	defer batch.Close()
-
-	if old.State != next.State {
-		batch.Delete(keys.StateIndexKey(wsPrefix, uint8(old.State), [16]byte(id)), nil)
-		indexState(batch, wsPrefix, id, next.State, next.UpdatedAt)
+	if err := queueMetaPatch(batch, wsPrefix, id, rawBytes, old, next); err != nil {
+		return err
 	}
-	// A caller that changes Relevance here gets the same bucket move
-	// UpdateRelevance makes; the old method left the 0x10 entry behind.
-	if oldB, newB := keys.RelevanceBucketKey(wsPrefix, old.Relevance, [16]byte(id)),
-		keys.RelevanceBucketKey(wsPrefix, next.Relevance, [16]byte(id)); string(oldB) != string(newB) {
-		batch.Delete(oldB, nil)
-		batch.Set(newB, []byte{}, nil)
-	}
-
-	batch.Set(keys.EngramKey(wsPrefix, id), rawBytes, nil)
-	batch.Set(keys.MetaKey(wsPrefix, [16]byte(id)), erf.MetaKeySlice(rawBytes), nil)
 
 	testRMWPoint("UpdateMetadata", wsPrefix, id)
 
@@ -398,13 +357,55 @@ func (ps *PebbleStore) patchMetaLocked(ctx context.Context, wsPrefix [8]byte, id
 	}
 
 	// Append provenance entry via persistent worker (best effort — drops if full).
+	ps.recordMetadataUpdate(wsPrefix, id)
+	return nil
+}
+
+func (ps *PebbleStore) recordMetadataUpdate(wsPrefix [8]byte, id ULID) {
 	ps.provWork.Submit(wsPrefix, id, provenance.ProvenanceEntry{
-		Timestamp: time.Now(),
+		Timestamp: ps.now(),
 		Source:    provenance.SourceInferred,
 		AgentID:   "system:metadata-update",
 		Operation: "update-meta",
 		Note:      "",
 	})
+}
+
+func patchableMeta(cur *erf.EngramMeta) EngramMeta {
+	return EngramMeta{
+		UpdatedAt:   cur.UpdatedAt,
+		LastAccess:  cur.LastAccess,
+		Confidence:  cur.Confidence,
+		Relevance:   cur.Relevance,
+		Stability:   cur.Stability,
+		AccessCount: cur.AccessCount,
+		State:       LifecycleState(cur.State),
+	}
+}
+
+func queueMetaPatch(batch *pebble.Batch, wsPrefix [8]byte, id ULID, rawBytes []byte, old, next EngramMeta) error {
+	if err := erf.PatchAllMeta(rawBytes,
+		next.UpdatedAt, next.LastAccess,
+		next.Confidence, next.Relevance, next.Stability,
+		next.AccessCount, uint8(next.State),
+	); err != nil {
+		return fmt.Errorf("patch metadata: %w", err)
+	}
+
+	if old.State != next.State {
+		batch.Delete(keys.StateIndexKey(wsPrefix, uint8(old.State), [16]byte(id)), nil)
+		indexState(batch, wsPrefix, id, next.State, next.UpdatedAt)
+	}
+	// A caller that changes Relevance here gets the same bucket move
+	// UpdateRelevance makes; the old method left the 0x10 entry behind.
+	if oldB, newB := keys.RelevanceBucketKey(wsPrefix, old.Relevance, [16]byte(id)),
+		keys.RelevanceBucketKey(wsPrefix, next.Relevance, [16]byte(id)); string(oldB) != string(newB) {
+		batch.Delete(oldB, nil)
+		batch.Set(newB, []byte{}, nil)
+	}
+
+	batch.Set(keys.EngramKey(wsPrefix, id), rawBytes, nil)
+	batch.Set(keys.MetaKey(wsPrefix, [16]byte(id)), erf.MetaKeySlice(rawBytes), nil)
 
 	return nil
 }
@@ -754,58 +755,16 @@ func (ps *PebbleStore) SoftDeleteLocked(ctx context.Context, ws [8]byte, id ULID
 // new set. A soft-deleted engram is retaggable: the read below does not filter
 // by state, which is deliberate — Restore exists, and refusing to fix a label on
 // a recoverable memory would be a worse contract than allowing it.
-//
-// Tag index entries for REMOVED tags are left behind as orphans. That is not a
-// correctness bug — activation.PassesMetaFilter re-checks tags_all/tags_any/
-// tag_prefix against the engram's real Tags, so a stale seeding entry can never
-// produce a false positive — but it is not free either: the orphans consume the
-// bounded candidate-seeding budget in ListByTagInRange/ListByTagsAllInRange
-// (query.go) and in ScanRawTagRange (raw_tag_range.go), so a heavily-retagged
-// vault can crowd genuine matches out of a tag-filtered recall. The 0x2C
-// raw-tag-range orphans are the sharper edge of the two: every value of a given
-// tag key shares Hash(tagKey), so N retags of ONE engram leave N orphans inside
-// the SAME scanned range, ScanRawTagRange iterates it ascending — oldest value
-// first, exactly where a `due:<=today` scan starts — and breaks on a hard limit
-// with no dedup. The seeding budget is k*3, i.e. 90 with the default
-// CandidatesPerIndex of 30 (activation/engine.go seedTagCandidates call sites),
-// so roughly 90 retags of a SINGLE engram can consume the entire tag-seeding
-// budget for that filter and starve every other engram out of the seed set.
-// Deleting the orphans on removal is deliberately out of scope here (#720).
-// The FTS posting lists are a different story and are NOT self-correcting —
-// Engine.UpdateTags reindexes them (see its doc comment).
-//
-// Takes the per-engram stripe lock (casLocks.For(id) — the SAME striped mutex
-// CompareAndSet/DeleteEngram/SoftDelete/UpdateConfidence/TouchAccess use) across
-// the whole read-mutate-write. Previously this ran unlocked, which reopened the
-// #594 resurrection race ([STO-2]/[STO-3]): because this method re-encodes the
-// FULL record, it writes back every field from its snapshot — State,
-// Confidence, AccessCount, LastAccess — so a snapshot taken before a concurrent
-// SoftDelete committed resurrected the record to active while the 0x0B state
-// index still read soft_deleted (measured: 35/200 engrams resurrected and
-// diverged, and a concurrent TouchAccess reinforcement reverted on 95/200).
-// [STO-2] says "state or lease" and tags are neither, but the code here writes
-// State unconditionally, so the invariant applies. It follows SoftDelete's
-// locking shape.
 func (ps *PebbleStore) UpdateTags(ctx context.Context, wsPrefix [8]byte, id ULID, tags []string) error {
 	unlock := ps.LockEngram(id)
 	defer unlock()
-	return ps.UpdateTagsLocked(ctx, wsPrefix, id, tags)
+	_, err := ps.UpdateTagsLocked(ctx, wsPrefix, id, tags)
+	return err
 }
 
 // LockEngram acquires the per-engram stripe lock — the SAME casLocks mutex
 // CompareAndSet, SoftDelete, UpdateConfidence and UpdateTags take — and returns
 // its unlock function.
-//
-// Exported for one purpose: a caller whose write is only half-durable inside
-// storage needs to serialize its WHOLE sequence against concurrent writers, not
-// just the storage half. engine.UpdateTags is that caller — its
-// read-previous-tags → store.UpdateTags → fts.ReindexEngram triple derives the
-// FTS delta from the pre-write tag set, so two concurrent retags of the same
-// engram interleaved between the read and the reindex strand the loser's
-// postings and double-decrement df_t for the terms both passes think they
-// removed (#720 review, finding 3: 36 of 40 trials with no artificial delay,
-// and a 6.5% full-text score move on an UNINVOLVED third engram, since df_t is
-// corpus-wide).
 //
 // The mutex is NOT reentrant. A caller holding it must use UpdateTagsLocked;
 // calling UpdateTags under it self-deadlocks.
@@ -820,48 +779,50 @@ func (ps *PebbleStore) LockEngram(id ULID) func() {
 	return mu.Unlock
 }
 
-// UpdateTagsLocked is UpdateTags without acquiring the stripe lock. The caller
-// MUST already hold it via LockEngram for this engram id; see UpdateTags for
-// the full contract and the resurrection-race reasoning that applies equally
-// here.
-func (ps *PebbleStore) UpdateTagsLocked(ctx context.Context, wsPrefix [8]byte, id ULID, tags []string) error {
-	ps.cache.Delete(wsPrefix, id)
+type TagChange struct {
+	Engram       *Engram
+	PreviousTags []string
+}
 
+func (ps *PebbleStore) UpdateTagsLocked(ctx context.Context, wsPrefix [8]byte, id ULID, tags []string) (*TagChange, error) {
+	ps.cache.Delete(wsPrefix, id)
 	eng, err := ps.GetEngram(ctx, wsPrefix, id)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	eng = eng.Clone()
-
-	// Snapshot the OLD tag set BEFORE the assignment below overwrites it — the
-	// removal diff further down is derived from it.
-	oldTags := append([]string(nil), eng.Tags...)
-
-	// Copy rather than alias: this slice becomes a field of the record this
-	// method re-caches on success, so keeping the caller's backing array would
-	// hand every reader a window into memory the caller still owns.
+	change := &TagChange{Engram: eng, PreviousTags: eng.Tags}
 	eng.Tags = make([]string, len(tags))
 	copy(eng.Tags, tags)
-	eng.UpdatedAt = time.Now()
+	eng.UpdatedAt = ps.now()
 
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	if err := queueTagUpdate(batch, wsPrefix, change); err != nil {
+		return nil, err
+	}
+	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
+		return nil, fmt.Errorf("commit batch: %w", err)
+	}
+	ps.recacheCommitted(ctx, wsPrefix, id)
+	ps.replicateBatch(batch)
+	return change, nil
+}
+
+func queueTagUpdate(batch *pebble.Batch, wsPrefix [8]byte, change *TagChange) error {
+	eng := change.Engram
+	id := eng.ID
 	erfBytes, err := encodeRecordV1(eng)
 	if err != nil {
 		return fmt.Errorf("encode engram: %w", err)
 	}
 
-	batch := ps.db.NewBatch()
-	defer batch.Close()
-
 	engramKey := keys.EngramKey(wsPrefix, [16]byte(id))
 	batch.Set(engramKey, erfBytes, nil)
 
-	metaKey := keys.MetaKey(wsPrefix, [16]byte(id))
-	metaSlice := erfBytes
-	if len(metaSlice) > erf.MetaKeySize {
-		metaSlice = metaSlice[:erf.MetaKeySize]
-	}
-	batch.Set(metaKey, metaSlice, nil)
+	batch.Set(keys.MetaKey(wsPrefix, id), erf.MetaKeySlice(erfBytes), nil)
+	tags := eng.Tags
 
 	// Retire index entries for tags that are GOING AWAY, then write the ones
 	// that stay. Deletes are queued FIRST so that a hash collision between a
@@ -893,7 +854,7 @@ func (ps *PebbleStore) UpdateTagsLocked(ctx context.Context, wsPrefix [8]byte, i
 			keptRawKeys[string(k)] = struct{}{}
 		}
 	}
-	for _, tag := range oldTags {
+	for _, tag := range change.PreviousTags {
 		k := keys.TagIndexKey(wsPrefix, keys.Hash(tag), [16]byte(id))
 		if _, kept := keptTagKeys[string(k)]; !kept {
 			batch.Delete(k, nil)
@@ -919,14 +880,6 @@ func (ps *PebbleStore) UpdateTagsLocked(ctx context.Context, wsPrefix [8]byte, i
 			return err
 		}
 	}
-
-	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-		return fmt.Errorf("commit batch: %w", err)
-	}
-
-	ps.recacheCommitted(ctx, wsPrefix, id)
-
-	ps.replicateBatch(batch)
 
 	return nil
 }
