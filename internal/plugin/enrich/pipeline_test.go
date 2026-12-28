@@ -165,46 +165,38 @@ func TestPipelineRun_Success(t *testing.T) {
 	}
 }
 
-// TestPipelineRun_ProviderError tests graceful degradation when provider fails.
-func TestPipelineRun_ProviderError(t *testing.T) {
+func TestPipelineRun_ReportsFailedStagesAlongsideSuccessfulOnes(t *testing.T) {
 	mock := NewMockLLMProvider()
-	// Simulate first call failing
-	mock.failCount = 1
-
-	limiter := NewTokenBucketLimiter(100.0, 100.0)
-	pipeline := NewPipeline(mock, limiter)
-
-	eng := &storage.Engram{
-		ID:      storage.NewULID(),
-		Concept: "test-concept",
-		Content: "test content here",
+	mock.entityResponse = `{}`
+	pipeline := NewPipeline(mock, NewTokenBucketLimiter(100, 100))
+	result, err := pipeline.Run(t.Context(), &storage.Engram{Content: "app uses PostgreSQL"}, plugin.AllEnrichmentStages)
+	var parseErr *ParseError
+	if !errors.As(err, &parseErr) || !strings.Contains(err.Error(), "entities:") {
+		t.Fatalf("missing entity extraction error: %v", err)
 	}
-
-	ctx := context.Background()
-	result, err := pipeline.Run(ctx, eng, plugin.AllEnrichmentStages)
-
-	if err != nil {
-		t.Fatalf("pipeline.Run failed: %v", err)
+	if result == nil || result.Entities != nil || result.Relationships != nil || result.MemoryType == "" || result.Summary == "" {
+		t.Fatalf("unexpected partial output: %+v", result)
 	}
-
-	if result == nil {
-		t.Fatalf("expected non-nil result")
+	if mock.callCount != 3 {
+		t.Errorf("provider calls = %d, want entities, classification and summary", mock.callCount)
 	}
+}
 
-	// First call failed, so no entities. But Call 2 should be skipped (no entities).
-	// Calls 3 and 4 should proceed.
-	if len(result.Entities) != 0 {
-		t.Fatalf("expected 0 entities (first call failed), got: %d", len(result.Entities))
+func TestPipelineRun_ThrottleKeepsCompletedStages(t *testing.T) {
+	throttle := &plugin.ProviderError{Provider: "mock", StatusCode: 429, Retryable: true}
+	mock := NewMockLLMProvider()
+	mock.customComplete = func(context.Context, string, string) (string, error) {
+		mock.callCount++
+		if mock.callCount == 1 {
+			return `{"entities":[{"name":"app"}]}`, nil
+		}
+		return "", throttle
 	}
-
-	// Other calls should have succeeded
-	if result.MemoryType == "" {
-		t.Fatalf("expected non-empty memory_type from Call 3")
+	pipeline := NewPipeline(mock, NewTokenBucketLimiter(100, 100))
+	result, err := pipeline.Run(t.Context(), &storage.Engram{}, plugin.AllEnrichmentStages)
+	if !errors.Is(err, throttle) || result == nil || len(result.Entities) != 1 || result.Relationships != nil || mock.callCount != 2 {
+		t.Fatalf("result = %+v, err = %v, calls = %d", result, err, mock.callCount)
 	}
-
-	// The second call (relationships) should be skipped because there are no entities
-	// So we expect 3 successful calls, not 4
-	// mock.callCount should be 3 or 4 depending on how we count the initial failure
 }
 
 // TestPipelineRun_AllFail tests error when all calls fail.

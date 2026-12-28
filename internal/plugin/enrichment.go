@@ -37,6 +37,23 @@ func (stages EnrichmentStages) MissingFrom(eng *Engram) EnrichmentStages {
 	return stages
 }
 
+func (r *EnrichmentResult) CompletedStages() EnrichmentStages {
+	var completed EnrichmentStages
+	if r.Entities != nil {
+		completed |= DigestEntities
+	}
+	if r.Relationships != nil {
+		completed |= DigestRelationships
+	}
+	if r.MemoryType != "" || r.TypeLabel != "" {
+		completed |= DigestClassified
+	}
+	if r.Summary != "" || len(r.KeyPoints) != 0 {
+		completed |= DigestSummarized
+	}
+	return completed
+}
+
 func PendingEnrichmentStages(ctx context.Context, store EnrichmentStore, eng *Engram) (EnrichmentStages, error) {
 	flags, err := store.GetDigestFlags(ctx, eng.ID)
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
@@ -54,8 +71,8 @@ func RetryEnrichment(ctx context.Context, store EnrichmentStore, provider Enrich
 		return ErrNothingToEnrich
 	}
 	result, err := provider.Enrich(ctx, eng, pending)
-	if err != nil {
+	if result == nil && err != nil {
 		return err
 	}
-	return PersistEnrichmentResult(ctx, store, ref, pending, result)
+	return errors.Join(err, PersistEnrichmentResult(ctx, store, ref, pending, result))
 }

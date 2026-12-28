@@ -520,6 +520,39 @@ func TestRetroactiveProcessor_ProcessBatchEnrichNilResult(t *testing.T) {
 	}
 }
 
+func TestRetroactiveProcessor_PartialEnrichment(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stageErr  error
+		writeErr  error
+		wantFlags uint16
+	}{
+		{"malformed output", errors.New("failed classification"), nil, DigestEntities | DigestEnrichFailed},
+		{"throttled", &ProviderError{StatusCode: 429, Retryable: true}, nil, DigestEntities},
+		{"storage failure", errors.New("failed classification"), errors.New("cannot write entity"), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := &Engram{Content: "app uses PostgreSQL"}
+			store := &mockPluginStore{countResult: 1, scanResult: &mockIterator{engrams: []*Engram{eng}}, linkErr: tc.writeErr}
+			enricher := &enrichMockForRetro{
+				mockPlugin: mockPlugin{tier: TierEnrich},
+				enrichFunc: func(context.Context, *Engram) (*EnrichmentResult, error) {
+					return &EnrichmentResult{Entities: []ExtractedEntity{{Name: "app"}}}, tc.stageErr
+				},
+			}
+			rp := NewRetroactiveProcessor(store, enricher, DigestEnrich)
+			rp.processBatch(t.Context())
+			var flags uint16
+			for _, flag := range store.setFlags {
+				flags |= flag
+			}
+			if got := rp.Stats(); got.Processed != 0 || got.Errors != 1 || flags != tc.wantFlags {
+				t.Fatalf("stats = %+v, flags = %#x, want %#x", got, flags, tc.wantFlags)
+			}
+		})
+	}
+}
+
 func TestRetroactiveProcessor_ProcessBatchEntityPersistenceError(t *testing.T) {
 	eng := &Engram{Concept: "retry", Content: "uses postgres"}
 	iter := &mockIterator{engrams: []*Engram{eng}}

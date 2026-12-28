@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -137,49 +136,40 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram, reque
 		return nil, ErrNothingToEnrich
 	}
 	result = &plugin.EnrichmentResult{}
-	var stageErrors []string
-
-	// Call 1: Entity extraction
-	var entities []plugin.ExtractedEntity
-	if stages&(plugin.DigestEntities|plugin.DigestRelationships) != 0 {
-		ents, err := p.extractEntities(ctx, eng)
-		if err != nil {
-			if shouldAbortPipeline(err) {
-				return nil, fmt.Errorf("enrich entities: %w", err)
-			}
-			slog.Warn("enrich: entity extraction failed", "id", eng.ID.String(), "err", err)
-			stageErrors = append(stageErrors, fmt.Sprintf("entities: %v", err))
-			ents = nil
+	var stageErrors []error
+	var abort bool
+	fail := func(stage string, err error) {
+		if _, ok := err.(*ParseError); !ok {
+			err = fmt.Errorf("%s: %w", stage, err)
 		}
-		entities = ents
-		if stages&plugin.DigestEntities != 0 {
+		stageErrors = append(stageErrors, err)
+		abort = shouldAbortPipeline(err)
+		if !abort {
+			slog.Warn("enrich: stage failed", "id", eng.ID.String(), "stage", stage, "err", err)
+		}
+	}
+
+	if stages&(plugin.DigestEntities|plugin.DigestRelationships) != 0 {
+		entities, err := p.extractEntities(ctx, eng)
+		if err != nil {
+			fail("entities", err)
+		} else if stages&plugin.DigestEntities != 0 {
 			result.Entities = entities
 		}
-	}
-
-	// Call 2: Relationship extraction (only if we have entities and stage enabled)
-	if stages&plugin.DigestRelationships != 0 && entities != nil {
-		rels, err := p.extractRelationships(ctx, eng, entities)
-		if err != nil {
-			if shouldAbortPipeline(err) {
-				return nil, fmt.Errorf("enrich relationships: %w", err)
+		if err == nil && stages&plugin.DigestRelationships != 0 {
+			rels, err := p.extractRelationships(ctx, eng, entities)
+			if err != nil {
+				fail("relationships", err)
+			} else {
+				result.Relationships = rels
 			}
-			slog.Warn("enrich: relationship extraction failed", "id", eng.ID.String(), "err", err)
-			stageErrors = append(stageErrors, fmt.Sprintf("relationships: %v", err))
-			rels = nil
 		}
-		result.Relationships = rels
 	}
 
-	// Call 3: Classification
-	if stages&plugin.DigestClassified != 0 {
+	if !abort && stages&plugin.DigestClassified != 0 {
 		memType, typeLabel, category, subcategory, _, err := p.classify(ctx, eng)
 		if err != nil {
-			if shouldAbortPipeline(err) {
-				return nil, fmt.Errorf("enrich classification: %w", err)
-			}
-			slog.Warn("enrich: classification failed", "id", eng.ID.String(), "err", err)
-			stageErrors = append(stageErrors, fmt.Sprintf("classification: %v", err))
+			fail("classification", err)
 		} else {
 			mt, _ := resolveClassification(memType, typeLabel)
 			result.MemoryType = mt.String()
@@ -190,32 +180,20 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram, reque
 		}
 	}
 
-	// Call 4: Summarization
-	if stages&plugin.DigestSummarized != 0 {
+	if !abort && stages&plugin.DigestSummarized != 0 {
 		summary, keyPoints, err := p.summarize(ctx, eng)
 		if err != nil {
-			if shouldAbortPipeline(err) {
-				return nil, fmt.Errorf("enrich summary: %w", err)
-			}
-			slog.Warn("enrich: summarization failed", "id", eng.ID.String(), "err", err)
-			stageErrors = append(stageErrors, fmt.Sprintf("summary: %v", err))
+			fail("summary", err)
 		} else {
 			result.Summary = summary
 			result.KeyPoints = keyPoints
 		}
 	}
 
-	// If ALL stages produced nothing, return error so retry can be attempted
-	if result.Summary == "" && len(result.KeyPoints) == 0 &&
-		result.Entities == nil && result.Relationships == nil && result.MemoryType == "" &&
-		result.TypeLabel == "" && result.Classification == "" {
-		if len(stageErrors) > 0 {
-			return nil, fmt.Errorf("enrich: all pipeline stages failed for engram %s: %s", eng.ID.String(), strings.Join(stageErrors, "; "))
-		}
-		return nil, fmt.Errorf("engram %s: %w", eng.ID.String(), ErrNothingToEnrich)
+	if result.CompletedStages() == 0 {
+		result = nil
 	}
-
-	return result, nil
+	return result, errors.Join(stageErrors...)
 }
 
 func shouldAbortPipeline(err error) bool {

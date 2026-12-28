@@ -806,7 +806,7 @@ func TestReplayEnrichment_FailedCount(t *testing.T) {
 		enrichFn: func(_ context.Context, _ *storage.Engram) (*plugin.EnrichmentResult, error) {
 			callCount++
 			if callCount == 2 {
-				return nil, fmt.Errorf("simulated enrichment failure")
+				return &plugin.EnrichmentResult{Summary: "partial summary"}, fmt.Errorf("classification failed")
 			}
 			return &plugin.EnrichmentResult{
 				Summary:   "mock summary",
@@ -834,6 +834,10 @@ func TestReplayEnrichment_FailedCount(t *testing.T) {
 		t.Errorf("Remaining: got %d, want 0", result.Remaining)
 	}
 	assertResultInvariant(t, result, 3)
+	summaries, err := eng.ReplayEnrichment(ctx, "default", []string{"summary"}, 50, false)
+	if err != nil || summaries.Skipped != 3 || callCount != 3 {
+		t.Errorf("replaying saved summaries: %+v, calls=%d, err=%v", summaries, callCount, err)
+	}
 }
 
 // TestReplayEnrichment_ContextCancellation verifies that when the context is

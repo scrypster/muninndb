@@ -193,6 +193,14 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 		if enrichCancel != nil {
 			enrichCancel()
 		}
+		if result != nil || enrichErr == nil {
+			ref := plugin.EngramRef{WS: ws, ID: eng.ID}
+			if err := plugin.PersistEnrichmentResult(ctx, store, ref, pending, result); err != nil {
+				slog.Warn("replay enrichment: persist failed", "id", eng.ID.String(), "err", errors.Join(err, enrichErr))
+				out.Failed++
+				continue
+			}
+		}
 		if enrichErr != nil {
 			if errors.Is(enrichErr, plugin.ErrNothingToEnrich) {
 				slog.Debug("replay enrichment: nothing to enrich, skipping", "id", eng.ID.String())
@@ -210,12 +218,6 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 			continue
 		}
 		e.ResetReplayFailCount(eng.ID)
-		ref := plugin.EngramRef{WS: ws, ID: eng.ID}
-		if err := plugin.PersistEnrichmentResult(ctx, store, ref, pending, result); err != nil {
-			slog.Warn("replay enrichment: persist failed", "id", eng.ID.String(), "err", err)
-			out.Failed++
-			continue
-		}
 		out.Processed++
 	}
 	return out, nil

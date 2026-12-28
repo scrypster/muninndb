@@ -14,6 +14,7 @@ func PersistEnrichmentResult(ctx context.Context, store EnrichmentStore, ref Eng
 	if result == nil {
 		return fmt.Errorf("enrich returned nil result")
 	}
+	stages &= result.CompletedStages()
 	var digest EnrichmentResult
 	if stages&DigestSummarized != 0 {
 		digest.Summary, digest.KeyPoints = result.Summary, result.KeyPoints
@@ -21,17 +22,17 @@ func PersistEnrichmentResult(ctx context.Context, store EnrichmentStore, ref Eng
 	if stages&DigestClassified != 0 {
 		digest.MemoryType, digest.TypeLabel = result.MemoryType, result.TypeLabel
 	}
-	if digest.Summary != "" || len(digest.KeyPoints) > 0 || digest.MemoryType != "" || digest.TypeLabel != "" {
+	if stages&(DigestSummarized|DigestClassified) != 0 {
 		if err := store.UpdateDigest(ctx, ref, &digest); err != nil {
 			return fmt.Errorf("persist enriched digest: %w", err)
 		}
 	}
 
 	var entitiesErr, relationshipsErr error
-	if stages&DigestEntities != 0 && result.Entities != nil {
+	if stages&DigestEntities != 0 {
 		entitiesErr = persistEntityStage(ctx, store, ref, result.Entities)
 	}
-	if stages&DigestRelationships != 0 && result.Relationships != nil {
+	if stages&DigestRelationships != 0 {
 		relationshipsErr = persistRelationshipStage(ctx, store, ref, result.Relationships)
 	}
 	return errors.Join(entitiesErr, relationshipsErr)

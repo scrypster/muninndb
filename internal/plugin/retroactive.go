@@ -589,6 +589,11 @@ func (rp *RetroactiveProcessor) processEnrichEngram(ctx context.Context, ref Eng
 			return err
 		}
 		result, err := enrich.Enrich(ctx, eng, stages)
+		if result != nil {
+			if writeErr := PersistEnrichmentResult(ctx, rp.store, ref, stages, result); writeErr != nil {
+				return errors.Join(writeErr, err)
+			}
+		}
 		if err != nil {
 			// Transient: circuit open, context cancelled/deadline exceeded.
 			// Do not wrap — the caller must not mark the engram as permanently failed.
@@ -603,8 +608,6 @@ func (rp *RetroactiveProcessor) processEnrichEngram(ctx context.Context, ref Eng
 		if result == nil {
 			return errLLMFailed
 		}
-
-		return PersistEnrichmentResult(ctx, rp.store, ref, stages, result)
 	}
 	return nil
 }
