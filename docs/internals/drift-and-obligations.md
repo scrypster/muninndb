@@ -1,6 +1,6 @@
 # Cross-surface obligations, drift risks, and the CI map
 
-MuninnDB has many surfaces that must stay in sync but mostly *aren't* checked automatically.
+MuninnDB has many surfaces that must stay in sync but mostly _aren't_ checked automatically.
 This is where "you changed X but didn't update Y" bugs live. A reviewer must walk this list
 for any PR that touches a synced surface.
 
@@ -14,7 +14,7 @@ and remain the reviewer's job.
 
 1. **An MCP tool handler** (`internal/mcp/*.go`) → update `allMCPTools` in
    `cmd/muninn/smoke_exhaustive_test.go` and run `go test -tags integration,localassets
-   ./cmd/muninn/...` (the registry-parity smoke test). Also classify the new tool in
+./cmd/muninn/...` (the registry-parity smoke test). Also classify the new tool in
    `isMutatingTool`/`isReadOnlyTool` (`internal/mcp/context.go`) — the coverage test
    enforces this, but flag it early.
 
@@ -62,12 +62,12 @@ and remain the reviewer's job.
    (`web/static/js/app.js`), and any docs table. Presets are **hand-duplicated** across Go
    and the web UI with no parity test — a known drift surface. If you add a preset, also
    add a `reflect.DeepEqual`-style pinning test if it's derived from another (see #599). 🪝
-   Preset *names* are pinned across Go and all four web sites by
+   Preset _names_ are pinned across Go and all four web sites by
    `TestPlasticityPresets_WebConsoleParity`; values are still on you.
 
 5. **The embed model** (`Makefile`) **or ORT version** (`scripts/fetch-ort-lib.sh`, which
    holds each platform's version and pinned sha256) → update **all** of: `ci.yml` cache keys
-   (Linux *and* Windows jobs), `release.yml` matrix cache keys (5 platforms), and the
+   (Linux _and_ Windows jobs), `release.yml` matrix cache keys (5 platforms), and the
    `docker-compose.yml` comment. An ORT bump also needs the new libraries published to the
    mirror (releases of `scrypster/muninndb-deps`) under a **new** tag (never overwrite an
    existing one, older checkouts still fetch from it) and `ORT_MIRROR_BASE` in the script
@@ -121,7 +121,7 @@ and remain the reviewer's job.
     #596 is exactly the absence of this). Background workers that mutate replicated state
     (the pruner) inherit the obligation. Since #826 the callback is built by
     `replication.LocalAppendFunc`, which suppresses the append on a node whose role is
-    *definitively* follower — **know which way a role gate fails.** `IsFollower()` is
+    _definitively_ follower — **know which way a role gate fails.** `IsFollower()` is
     false for `RoleUnknown` on purpose: suppressing leader work on a node that turns out
     to be the leader loses data, while doing it on a follower only wastes resources. A gate
     written the other way (`if !IsLeader() { skip }`) would drop every write accepted during
@@ -163,7 +163,7 @@ and remain the reviewer's job.
     A/B control, `MUNINN_TRIAL_LEGACY_HNSW_SELECT=1`) → CI never passes this tag, so nothing
     checks these files compile. Build them explicitly when you touch the packages they
     reach into: `go build -tags 'localassets cognitiontrial' ./... && go vet -tags
-    'localassets cognitiontrial' ./...`. The cognition-trial acceptance rule
+'localassets cognitiontrial' ./...`. The cognition-trial acceptance rule
     (`internal/engine/cognition_trial_rule_test.go`) is deliberately tagged
     `localassets || cognitiontrial` so its own unit tests DO run in CI — a rule that
     decides whether a subsystem lives must itself be tested.
@@ -184,7 +184,7 @@ and remain the reviewer's job.
 
 - ~~**Windows CI tests the wrong embedding model.**~~ — fixed. `ci.yml`'s Windows job now
   fetches `bge-small-en-v1.5`, matching `release.yml`, and its cache key was corrected from
-  `minilm-v2`. Note this was a *recurrence*: #455 already fixed the same divergence in
+  `minilm-v2`. Note this was a _recurrence_: #455 already fixed the same divergence in
   `release.yml` and left `ci.yml` behind. Both models are 384-dim, so nothing ever failed —
   which is exactly why it survived. When changing the model, grep for the old name across
   `ci.yml`, `release.yml`, `Makefile`, `Dockerfile`, and `docker-compose.yml`; the label
@@ -193,14 +193,13 @@ and remain the reviewer's job.
   fetches `checksums.txt`, hashes the whole downloaded archive, and verifies before
   anything executes it. Fails closed if the file is unreachable or the asset isn't listed.
 - ~~**Presets are hand-duplicated** Go ↔ web UI with no parity test.~~ — partially closed.
-  `TestPlasticityPresets_WebConsoleParity` (`internal/auth/`) now pins preset *names* across
-  the Go table and all four web sites. The preset *values* are still hand-duplicated: the
+  `TestPlasticityPresets_WebConsoleParity` (`internal/auth/`) now pins preset _names_ across
+  the Go table and all four web sites. The preset _values_ are still hand-duplicated: the
   radar-chart numbers in `_plasticityData` are hand-tuned for visual separation and are
   deliberately not asserted (see the test's comment), and the prose in
   `plasticityPresetDescription` cites values that nothing checks.
 - **SDK type drift is warning-only** — no CI gate keeps Python/Node/PHP in sync with
   `types.go`.
-- ~~**`govulncheck@latest` is unpinned** in CI~~ — fixed, pinned to v1.6.0.
 - ~~**Doc drift**: `middleware.go` claims write-mode keys can't authenticate to MCP (false);
   a `toolset.go` comment says "39 tools"~~ — both corrected. The real count is **43**
   (context.go's classification table and `allMCPTools` agree), and MCP does accept
@@ -211,20 +210,20 @@ and remain the reviewer's job.
 The full gate must stay **under ~10 minutes** and cheap. Current baseline ~6–7 min
 wall-clock. Jobs (from `.github/workflows/ci.yml`, real recent timings):
 
-| Job | ~duration | Notes |
-|---|---|---|
-| `go` (build & test) | ~5 min on develop before the split (expect less after) | gofmt gate, embed-asset cache, web build, `go build -tags localassets`, `go vet`, **`go test -race -tags localassets` on every package except `internal/engine` and `internal/index/hnsw`**, coverage (`coverage` artifact, which no longer includes those two) |
-| `go-engine` (shards 0, 1) | ~2 and ~3 min (first CI run) | parallel to `go`. `internal/engine` under `-race -covermode=atomic -timeout 300s`, split in two by `scripts/go-test-shard.sh` (a test's shard is a hash of its own name, so adding a test never moves another). A `--check` step fails the job unless the shards partition the package's test list exactly. Coverage per shard as `coverage-engine-0`/`-1` |
-| `go-hnsw` | not yet measured in CI (~2.5 min of tests in a 4-CPU container) | parallel to `go`. `internal/index/hnsw` under `-race -timeout 300s` **without coverage**, then a separate uninstrumented `-covermode=set` run for the `coverage-hnsw` artifact. `-race` forces atomic coverage, and here the atomic counters sit inside the vector loops: one test took 99s with it and 30s without |
-| `windows` (build & smoke) | 2–3 min | parallel to `go`; now fetches the same bge-small-en-v1.5 the release ships |
-| `shellcheck` | 10–45s | lints scripts + runs `check-build-tags.sh` |
-| `api-spec-validation` | 15–20s | Redocly lint + informational route-count diff |
-| `vuln-check` | 15–60s | `govulncheck`, pinned to v1.6.0 |
-| `cli-integration` | 1.5–2 min | **runs after `go`, `go-engine` and `go-hnsw`** (sequential); this is where the MCP registry-parity smoke test runs |
-| `playwright-e2e` | 1.5–2 min | management-console E2E (thin: ~5 specs) |
-| `python-sdk` | 1–2 min | **serialized after `cli-integration`** "so integration jobs are sequential" — this coupling is not a real data dependency and costs ~1.5 min of avoidable critical path |
-| `node-sdk` | 15–20s | `npm ci` + `tsc` + vitest for `sdk/node`. Before it existed the SDK was first compiled by `publish-sdk.yml` at tag time |
-| `web-unit` | 15–25s | `npm test` for `web/`. Before it existed the vitest suites there ran nowhere |
+| Job                       | ~duration                                                       | Notes                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `go` (build & test)       | ~5 min on develop before the split (expect less after)          | gofmt gate, embed-asset cache, web build, `go build -tags localassets`, `go vet`, **`go test -race -tags localassets` on every package except `internal/engine` and `internal/index/hnsw`**, coverage (`coverage` artifact, which no longer includes those two)                                                                                            |
+| `go-engine` (shards 0, 1) | ~2 and ~3 min (first CI run)                                    | parallel to `go`. `internal/engine` under `-race -covermode=atomic -timeout 300s`, split in two by `scripts/go-test-shard.sh` (a test's shard is a hash of its own name, so adding a test never moves another). A `--check` step fails the job unless the shards partition the package's test list exactly. Coverage per shard as `coverage-engine-0`/`-1` |
+| `go-hnsw`                 | not yet measured in CI (~2.5 min of tests in a 4-CPU container) | parallel to `go`. `internal/index/hnsw` under `-race -timeout 300s` **without coverage**, then a separate uninstrumented `-covermode=set` run for the `coverage-hnsw` artifact. `-race` forces atomic coverage, and here the atomic counters sit inside the vector loops: one test took 99s with it and 30s without                                        |
+| `windows` (build & smoke) | 2–3 min                                                         | parallel to `go`; now fetches the same bge-small-en-v1.5 the release ships                                                                                                                                                                                                                                                                                 |
+| `shellcheck`              | 10–45s                                                          | lints scripts + runs `check-build-tags.sh`                                                                                                                                                                                                                                                                                                                 |
+| `api-spec-validation`     | 15–20s                                                          | Redocly lint + informational route-count diff                                                                                                                                                                                                                                                                                                              |
+| `vuln-check`              | 15–60s                                                          | [Pinned `govulncheck`](../../.github/workflows/ci.yml)                                                                                                                                                                                                                                                                                                     |
+| `cli-integration`         | 1.5–2 min                                                       | **runs after `go`, `go-engine` and `go-hnsw`** (sequential); this is where the MCP registry-parity smoke test runs                                                                                                                                                                                                                                         |
+| `playwright-e2e`          | 1.5–2 min                                                       | management-console E2E (thin: ~5 specs)                                                                                                                                                                                                                                                                                                                    |
+| `python-sdk`              | 1–2 min                                                         | **serialized after `cli-integration`** "so integration jobs are sequential" — this coupling is not a real data dependency and costs ~1.5 min of avoidable critical path                                                                                                                                                                                    |
+| `node-sdk`                | 15–20s                                                          | `npm ci` + `tsc` + vitest for `sdk/node`. Before it existed the SDK was first compiled by `publish-sdk.yml` at tag time                                                                                                                                                                                                                                    |
+| `web-unit`                | 15–25s                                                          | `npm test` for `web/`. Before it existed the vitest suites there ran nowhere                                                                                                                                                                                                                                                                               |
 
 **Per-package `-race` headroom, measured (#815).** The `go` job runs `go test -race
 ./... -timeout 300s`, and the per-package timeout is the real cliff: crossing it produces a
@@ -302,9 +301,8 @@ commit was not starving them. Two causes:
 
 - **The guard watchdog was 20s and a full repair took 15–27s** there under `-race -cover`.
   The waits were already event-driven (a stage hook closes a channel). The watchdog is now
-  a 2-minute hang detector. The guard tests repair a 250-vector old-rule fixture instead of
-  400. They test the commit protocol, not repair quality, and they now assert the vault
-  still needs a *full* repair. Two bulk-insert tests closed their registries too late, so a
+  a 2-minute hang detector. The guard tests repair a 250-vector old-rule fixture instead of 400. They test the commit protocol, not repair quality, and they now assert the vault
+  still needs a _full_ repair. Two bulk-insert tests closed their registries too late, so a
   background repair kept running into later tests; they now close them before the
   database. Each guard test: 15–27s → ~4s.
 - **Atomic coverage under `-race` tripled the package's cost.** Container figures for
@@ -337,8 +335,8 @@ rather than in the default `go test ./...` path.
   matched, and so does a file the toolchain excluded by filename (#814, guarded by
   `scripts/check-filename-build-constraints.sh` in the `shellcheck` job).
 - **Claim discipline** (`claim-discipline.md`): a set named in prose is regenerated by a
-  test from a mechanism; a guard states what it does not catch; *cannot/never* means
-  structurally unrepresentable and says why inline, otherwise *is refused unless* plus the
+  test from a mechanism; a guard states what it does not catch; _cannot/never_ means
+  structurally unrepresentable and says why inline, otherwise _is refused unless_ plus the
   residual; every number carries its denominator, N and machine.
 - **The standing corpora are `make corpora`** — the four `TestMeasure*` harnesses in
   `internal/engine/activation`, normalised into a diffable `.artifacts/corpora.txt`. They

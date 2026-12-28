@@ -450,9 +450,6 @@ jobs:
       - name: Install Playwright browsers
         run: cd web && npx playwright install chromium --with-deps
 
-      - name: Build web assets
-        run: cd web && npm run build
-
       - name: Run Playwright E2E tests
         run: cd web && npm run test:e2e
 

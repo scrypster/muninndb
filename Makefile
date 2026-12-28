@@ -80,7 +80,7 @@ test:
 	@go test ./...
 
 ## proto: regenerate gRPC stubs from proto/muninn/v1/service.proto.
-## Requires protoc, protoc-gen-go (v1.36.11), protoc-gen-go-grpc (v1.6.2) on PATH.
+## Requires protoc (37.1), protoc-gen-go (v1.36.12), protoc-gen-go-grpc (v1.6.2) on PATH.
 proto:
 	@echo "==> Regenerating gRPC stubs from service.proto..."
 	@protoc \
