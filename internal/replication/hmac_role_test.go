@@ -3,7 +3,6 @@ package replication
 import (
 	"crypto/hmac"
 	"crypto/sha256"
-	"net"
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/transport/mbp"
@@ -27,16 +26,13 @@ func TestHandleJoinRequest_V2_RoleInHMAC_Accepted(t *testing.T) {
 	h.Write([]byte{uint8(RoleReplica)})
 	correctHash := h.Sum(nil)
 
-	cortexConn, lobeConn := net.Pipe()
-	t.Cleanup(func() { cortexConn.Close(); lobeConn.Close() })
-	peer := mgr.RegisterConn("lobe-1", "10.0.0.2:8479", cortexConn)
-
 	req := mbp.JoinRequest{
-		NodeID: "lobe-1", Addr: "10.0.0.2:8479",
+		SnapshotSchema: CurrentSchemaVersion,
+		NodeID:         "lobe-1", Addr: "10.0.0.2:8479",
 		SecretHash: correctHash, Role: uint8(RoleReplica),
 		ProtocolVersion: 2,
 	}
-	if resp := handler.HandleJoinRequest(req, peer); !resp.Accepted {
+	if resp := handler.HandleJoinRequest(req); !resp.Accepted {
 		t.Errorf("v2 join with role-in-HMAC should be accepted: %s", resp.RejectReason)
 	}
 }
@@ -56,16 +52,13 @@ func TestHandleJoinRequest_V2_LegacyHMAC_Rejected(t *testing.T) {
 	hLegacy.Write([]byte("lobe-1"))
 	legacyHash := hLegacy.Sum(nil)
 
-	cortexConn, lobeConn := net.Pipe()
-	t.Cleanup(func() { cortexConn.Close(); lobeConn.Close() })
-	peer := mgr.RegisterConn("lobe-1", "10.0.0.2:8479", cortexConn)
-
 	req := mbp.JoinRequest{
-		NodeID: "lobe-1", Addr: "10.0.0.2:8479",
+		SnapshotSchema: CurrentSchemaVersion,
+		NodeID:         "lobe-1", Addr: "10.0.0.2:8479",
 		SecretHash: legacyHash, Role: uint8(RoleReplica),
 		ProtocolVersion: 2,
 	}
-	if resp := handler.HandleJoinRequest(req, peer); resp.Accepted {
+	if resp := handler.HandleJoinRequest(req); resp.Accepted {
 		t.Error("v2 join with old (no-role) HMAC should be rejected")
 	}
 }
@@ -85,16 +78,13 @@ func TestHandleJoinRequest_V1_LegacyHMAC_Accepted(t *testing.T) {
 	h.Write([]byte("lobe-1"))
 	legacyHash := h.Sum(nil)
 
-	cortexConn, lobeConn := net.Pipe()
-	t.Cleanup(func() { cortexConn.Close(); lobeConn.Close() })
-	peer := mgr.RegisterConn("lobe-1", "10.0.0.2:8479", cortexConn)
-
 	req := mbp.JoinRequest{
-		NodeID: "lobe-1", Addr: "10.0.0.2:8479",
+		SnapshotSchema: CurrentSchemaVersion,
+		NodeID:         "lobe-1", Addr: "10.0.0.2:8479",
 		SecretHash: legacyHash, Role: uint8(RoleReplica),
 		ProtocolVersion: 1, // old binary
 	}
-	if resp := handler.HandleJoinRequest(req, peer); !resp.Accepted {
+	if resp := handler.HandleJoinRequest(req); !resp.Accepted {
 		t.Errorf("v1 join with legacy HMAC must still be accepted (rolling upgrade): %s", resp.RejectReason)
 	}
 }

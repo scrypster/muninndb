@@ -80,30 +80,6 @@ func TestListByStateInRange(t *testing.T) {
 	}
 }
 
-// TestCountEngrams writes 3 engrams and verifies CountEngrams returns at least 3.
-func TestCountEngrams(t *testing.T) {
-	store := openTestStore(t)
-	ws := store.VaultPrefix("count-engrams-test")
-	ctx := context.Background()
-
-	for i := 0; i < 3; i++ {
-		if _, err := store.WriteEngram(ctx, ws, &Engram{
-			Concept: "concept",
-			Content: "content",
-		}); err != nil {
-			t.Fatalf("WriteEngram[%d]: %v", i, err)
-		}
-	}
-
-	count, err := store.CountEngrams(ctx)
-	if err != nil {
-		t.Fatalf("CountEngrams: %v", err)
-	}
-	if count < 3 {
-		t.Errorf("CountEngrams: got %d, want >= 3", count)
-	}
-}
-
 // TestEngramIDsByCreatedRange writes engrams at distinct timestamps and verifies
 // that EngramIDsByCreatedRange returns only those within the specified window.
 func TestEngramIDsByCreatedRange(t *testing.T) {

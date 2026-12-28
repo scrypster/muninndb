@@ -12,7 +12,14 @@ import (
 // makeRelKey builds a raw 0x21 relationship key without going through the storage
 // layer, matching the exact byte layout the migration reads from.
 func makeRelKey(ws [8]byte, engramID [16]byte, fromHash [8]byte, toHash [8]byte) []byte {
-	return keys.RelationshipKey(ws, engramID, fromHash, 0x01, toHash)
+	k := make([]byte, 42)
+	k[0] = 0x21
+	copy(k[1:9], ws[:])
+	copy(k[9:25], engramID[:])
+	copy(k[25:33], fromHash[:])
+	k[33] = 0x01
+	copy(k[34:], toHash[:])
+	return k
 }
 
 // hasRelEntityIndexKey returns true iff the 0x26 key for (ws, entityHash, engramID) exists in db.

@@ -298,28 +298,31 @@ func (ps *PebbleStore) reconcileCountsAtOpen() bool {
 	return true
 }
 
-// recountAllVaults sets every vault's 0x15 key to the number of its 0x01
-// records, in one pass over each range, and deletes a key whose vault has no
-// records. Each correction is logged with the vault's name.
-func (ps *PebbleStore) recountAllVaults() error {
-	db := ps.db
-	counts := make(map[[8]byte]int64)
-	iter, err := db.NewIter(&pebble.IterOptions{LowerBound: []byte{prefix.Engram}, UpperBound: []byte{prefix.Engram + 1}})
+func (ps *PebbleStore) scanVaultCounts() (map[[8]byte]int64, error) {
+	iter, err := ps.db.NewIter(&pebble.IterOptions{LowerBound: []byte{prefix.Engram}, UpperBound: []byte{prefix.Meta}})
 	if err != nil {
-		return err
+		return nil, err
 	}
+	defer iter.Close()
+
+	counts := make(map[[8]byte]int64)
 	for valid := iter.First(); valid; valid = iter.Next() {
-		if k := iter.Key(); len(k) >= 25 {
-			var ws [8]byte
-			copy(ws[:], k[1:9])
-			counts[ws]++
+		if key := iter.Key(); len(key) >= 25 {
+			counts[[8]byte(key[1:9])]++
 		}
 	}
 	if err := iter.Error(); err != nil {
-		iter.Close()
+		return nil, err
+	}
+	return counts, nil
+}
+
+func (ps *PebbleStore) recountAllVaults() error {
+	db := ps.db
+	counts, err := ps.scanVaultCounts()
+	if err != nil {
 		return err
 	}
-	iter.Close()
 
 	saved := make(map[[8]byte]int64)
 	citer, err := db.NewIter(&pebble.IterOptions{LowerBound: []byte{prefix.VaultCount}, UpperBound: []byte{prefix.VaultCount + 1}})

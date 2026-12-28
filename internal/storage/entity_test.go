@@ -66,23 +66,44 @@ func TestWriteEntityEngramLink(t *testing.T) {
 }
 
 func TestUpsertRelationshipRecord(t *testing.T) {
-	store := newTestStore(t)
-	ctx := context.Background()
-	ws := store.VaultPrefix("entity-test")
+	for _, mode := range []string{"single", "batch"} {
+		t.Run(mode, func(t *testing.T) {
+			store := newTestStore(t)
+			ctx := t.Context()
+			ws := store.VaultPrefix("relationship-vault")
+			id := NewULID()
+			write := store.UpsertRelationshipRecord
+			var batch StoreBatch
+			if mode == "batch" {
+				batch = store.NewBatch()
+				defer batch.Discard()
+				write = batch.WriteRelationshipRecord
+			}
+			for _, rec := range []RelationshipRecord{
+				{RelType: "uses", Weight: 0.1},
+				{RelType: "Uses", Weight: 0.2},
+				{RelType: "deployed_on", Weight: 0.3},
+				{RelType: "integrates_with", Weight: 0.4},
+				{RelType: "deployed_on", Weight: 0.9},
+			} {
+				rec.FromEntity, rec.ToEntity = "service", "platform"
+				require.NoError(t, write(ctx, ws, id, rec))
+			}
+			if batch != nil {
+				require.NoError(t, batch.Commit())
+			}
 
-	ws = store.VaultPrefix("relationship-vault")
-	engramID := NewULID()
-
-	record := RelationshipRecord{
-		FromEntity: "payment-service",
-		ToEntity:   "PostgreSQL",
-		RelType:    "uses",
-		Weight:     0.9,
-		Source:     "plugin:enrich",
+			got := map[string]float32{}
+			require.NoError(t, store.ScanEngramRelationships(ctx, ws, id, func(rec RelationshipRecord) error {
+				require.NotContains(t, got, rec.RelType)
+				got[rec.RelType] = rec.Weight
+				return nil
+			}))
+			require.Equal(t, map[string]float32{
+				"uses": 0.1, "Uses": 0.2, "deployed_on": 0.9, "integrates_with": 0.4,
+			}, got)
+		})
 	}
-
-	err := store.UpsertRelationshipRecord(ctx, ws, engramID, record)
-	require.NoError(t, err)
 }
 
 func TestUpsertEntityRecord_UpdatePreservesName(t *testing.T) {

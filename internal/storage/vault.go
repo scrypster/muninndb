@@ -142,64 +142,50 @@ func (ps *PebbleStore) commitVaultBatch(batch *pebble.Batch) error {
 	return nil
 }
 
-// BackfillVaultNames scans all 0x01 engram keys, finds vault prefixes that have
-// no 0x0E meta key, and writes a placeholder name for each. Called once on startup
-// so that legacy data (written before vault-name persistence) is discoverable.
-func (ps *PebbleStore) BackfillVaultNames() error {
-	// Collect unique vault prefixes from 0x01 keys.
-	seen := make(map[[8]byte]struct{})
-	iter, err := ps.db.NewIter(&pebble.IterOptions{
-		LowerBound: []byte{prefix.Engram},
-		UpperBound: []byte{prefix.Meta},
-	})
+func (ps *PebbleStore) InitializeVaults(knownNames func() ([]string, error)) (int64, error) {
+	counts, err := ps.scanVaultCounts()
 	if err != nil {
-		return err
+		return 0, err
 	}
-	for valid := iter.First(); valid; valid = iter.Next() {
-		k := iter.Key()
-		if len(k) >= 25 {
-			var ws [8]byte
-			copy(ws[:], k[1:9])
-			seen[ws] = struct{}{}
+	var total int64
+	for _, count := range counts {
+		total += count
+	}
+	if ps.readOnly {
+		return total, nil
+	}
+
+	var names map[[8]byte]string
+	for ws := range counts {
+		name, err := ps.vaultOwner(ws)
+		if err != nil {
+			return total, err
+		}
+		if name == "" {
+			if names == nil {
+				known, err := knownNames()
+				if err != nil {
+					return total, err
+				}
+				names = make(map[[8]byte]string, len(known)+1)
+				names[keys.VaultPrefix("default")] = "default"
+				for _, candidate := range known {
+					names[keys.VaultPrefix(candidate)] = candidate
+				}
+			}
+			name = names[ws]
+			if name == "" {
+				name = fmt.Sprintf("vault-%x", ws)
+				if _, exists := names[keys.VaultPrefix(name)]; exists {
+					return total, ErrVaultNameCollision
+				}
+			}
+		}
+		if err := ps.WriteVaultName(ws, name); err != nil {
+			return total, err
 		}
 	}
-	iter.Close()
-
-	// For each vault prefix, ensure both 0x0E (name) and 0x0F (forward index) are written.
-	for ws := range seen {
-		metaKey := keys.VaultMetaKey(ws)
-		var name string
-
-		// Determine the name (existing or new placeholder).
-		val, closer, getErr := ps.db.Get(metaKey)
-		if getErr == nil {
-			name = string(val)
-			closer.Close()
-		} else {
-			name = fmt.Sprintf("vault-%x", ws[:4]) // 4-byte abbreviation
-		}
-
-		// Check if forward index key exists.
-		idxKey := keys.VaultNameIndexKey(name)
-		_, idxCloser, idxErr := ps.db.Get(idxKey)
-		if idxErr == nil {
-			idxCloser.Close()
-			continue // both keys already exist
-		}
-
-		// Write whichever keys are missing.
-		batch := ps.db.NewBatch()
-		if getErr != nil {
-			batch.Set(metaKey, []byte(name), nil)
-		}
-		batch.Set(idxKey, ws[:], nil)
-		if commitErr := ps.commitBatch(batch, nil); commitErr != nil {
-			batch.Close()
-			return commitErr
-		}
-		batch.Close()
-	}
-	return nil
+	return total, nil
 }
 
 // VaultNameExists returns true if a vault with the given name is registered

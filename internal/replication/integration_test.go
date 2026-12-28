@@ -555,7 +555,7 @@ func TestIntegration_JoinProtocol(t *testing.T) {
 		}
 
 		// Process it through node-A's join handler.
-		resp := nodeA.coord.joinHandler.HandleJoinRequest(req, nil)
+		resp := nodeA.coord.joinHandler.HandleJoinRequest(req)
 
 		payload, err := msgpack.Marshal(resp)
 		if err != nil {
@@ -907,10 +907,6 @@ func TestIntegration_QuorumLossDemotion(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Test 8: Partition Recovery — MSP OnRecover fires and streamer restarts
-// ---------------------------------------------------------------------------
-
 func TestIntegration_PartitionRecovery(t *testing.T) {
 	nodeA := newTestNode(t, "node-A", "primary")
 	nodeB := newTestNode(t, "node-B", "replica")
@@ -971,17 +967,12 @@ func TestIntegration_PartitionRecovery(t *testing.T) {
 		t.Fatal("node-B should not be marked SDOWN after recovery pong")
 	}
 
-	// The OnRecover callback is async and fires as a goroutine.
-	// Wait a moment for it to execute and restart the streamer.
-	time.Sleep(100 * time.Millisecond)
-
 	// Append 3 more entries on A post-recovery.
 	appendEntries(t, nodeA, "post-recovery", 3)
 
-	// Wait for B to apply those new entries (indicating the streamer restarted).
 	waitFor(t, 5*time.Second, func() bool {
 		return nodeB.applier.LastApplied() >= 8 // 5 initial + 3 post-recovery
-	}, "node-B to apply post-recovery entries after streamer restart")
+	}, "node-B to apply post-recovery entries")
 
 	// Verify the post-recovery entries were applied correctly.
 	verifyEntries(t, nodeB, "post-recovery", 3)

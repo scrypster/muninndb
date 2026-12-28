@@ -721,6 +721,13 @@ func EntityNameHash(name string) [8]byte {
 	return h
 }
 
+func PredicateHash(relType string) [8]byte {
+	hashVal := siphash.Hash(sipKey0, sipKey1, []byte(relType))
+	var h [8]byte
+	binary.BigEndian.PutUint64(h[:], hashVal)
+	return h
+}
+
 // EntityKey constructs the VAULT-SCOPED entity record key (0x1F prefix).
 // Key: 0x1F | wsPrefix(8) | nameHash(8) = 17 bytes
 //
@@ -759,17 +766,33 @@ func EntityEngramLinkPrefix(ws [8]byte, engramID [16]byte) []byte {
 	return key
 }
 
+const (
+	LegacyRelationshipKeyLen = 42
+	RelationshipKeyLen       = 49
+)
+
 // RelationshipKey constructs a vault-scoped relationship key (0x21 prefix).
-// Key: 0x21 | ws(8) | engramID(16) | fromNameHash(8) | relTypeByte(1) | toNameHash(8) = 42 bytes
-func RelationshipKey(ws [8]byte, engramID [16]byte, fromHash [8]byte, relTypeByte uint8, toHash [8]byte) []byte {
-	key := make([]byte, 1+8+16+8+1+8)
+// Key: 0x21 | ws(8) | engramID(16) | fromNameHash(8) | PredicateHash(relType)(8) | toNameHash(8) = 49 bytes
+func RelationshipKey(ws [8]byte, engramID [16]byte, fromHash [8]byte, predHash [8]byte, toHash [8]byte) []byte {
+	key := make([]byte, RelationshipKeyLen)
 	key[0] = prefix.Relationship
 	copy(key[1:9], ws[:])
 	copy(key[9:25], engramID[:])
 	copy(key[25:33], fromHash[:])
-	key[33] = relTypeByte
-	copy(key[34:42], toHash[:])
+	copy(key[33:41], predHash[:])
+	copy(key[41:], toHash[:])
 	return key
+}
+
+func IsLegacyRelationshipKey(key []byte) bool {
+	return len(key) == LegacyRelationshipKeyLen && key[0] == prefix.Relationship
+}
+
+func RelationshipEndpoints(key []byte) (from, to [8]byte, ok bool) {
+	if (len(key) != RelationshipKeyLen && len(key) != LegacyRelationshipKeyLen) || key[0] != prefix.Relationship {
+		return from, to, false
+	}
+	return [8]byte(key[25:33]), [8]byte(key[len(key)-8:]), true
 }
 
 // RelationshipPrefix returns the 9-byte scan prefix for all relationship records

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -327,6 +328,37 @@ func (s *Store) DeleteVaultConfig(name string) error {
 	}
 	defer release()
 	return s.del(vaultConfigKey(name))
+}
+
+func (s *Store) KnownVaultNames() ([]string, error) {
+	if s == nil {
+		return nil, nil
+	}
+	names := make([]string, 0)
+	for _, kind := range []byte{prefixVaultCfg, prefixAPIKeyVIdx, prefixCapabilityVIdx} {
+		iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: []byte{kind}, UpperBound: []byte{kind + 1}})
+		if err != nil {
+			return nil, err
+		}
+		for valid := iter.First(); valid; valid = iter.Next() {
+			raw := iter.Key()[1:]
+			if kind != prefixVaultCfg {
+				vault, id, ok := bytes.Cut(raw, []byte{0})
+				if !ok || len(id) != 8 {
+					continue
+				}
+				raw = vault
+			}
+			name := string(raw)
+			if IsValidVaultName(name) && (len(names) == 0 || names[len(names)-1] != name) {
+				names = append(names, name)
+			}
+		}
+		if err := iter.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return names, nil
 }
 
 // ListVaultConfigs returns all explicitly configured vaults.

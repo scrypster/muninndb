@@ -58,3 +58,37 @@ func TestReconcileMembers_IncludesUnmatchedJoined(t *testing.T) {
 		t.Error("unmatched joined member lobe9 missing from reconciled list")
 	}
 }
+
+func TestClusterReportsLocalPositionThroughPromotion(t *testing.T) {
+	coord, _ := newTestCoordinator(t, "replica")
+	asFollower(coord)
+	const seq = uint64(1<<53 + 1)
+	if err := coord.applier.Apply(ReplicationEntry{Seq: seq, Op: OpSet, Key: []byte("marker"), Value: []byte("caught up")}); err != nil {
+		t.Fatal(err)
+	}
+	coord.UpdateReplicaSeq(coord.cfg.NodeID, 17)
+	coord.msp.AddPeer("peer", "127.0.0.1:9002", RoleReplica)
+	coord.UpdateReplicaSeq("peer", 23)
+	check := func(want uint64) {
+		t.Helper()
+		members := coord.ReconciledMembers()
+		for _, self := range []NodeInfo{coord.KnownNodes()[0], members[0]} {
+			if self.NodeID != coord.cfg.NodeID || self.LastSeq != want {
+				t.Errorf("local %s position = %d, want %d", self.NodeID, self.LastSeq, want)
+			}
+		}
+		if len(members) != 2 || members[1].LastSeq != 23 {
+			t.Fatalf("missing peer acknowledgement: %+v", members)
+		}
+	}
+	check(seq)
+	if err := coord.Election().StartElection(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord.repLog.Append(OpSet, []byte("next"), []byte("after promotion")); err != nil {
+		t.Fatal(err)
+	}
+	check(seq + 1)
+	coord.handleDemotion(causeClaim)
+	check(seq)
+}

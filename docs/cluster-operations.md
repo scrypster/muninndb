@@ -70,9 +70,9 @@ of a split brain, and refusing adds no timeout. See invariant SEC-13.
   is `AdoptForSnapshot`, reachable only after a full snapshot has replaced the
   node's entire local state — i.e. after the Cortex was rebuilt or restored.
 - A node that joins a Cortex whose epoch is **behind** its own and that is offered
-  **no** resnapshot **refuses the join** and logs the remedy: stop the node, delete
-  its data directory, and restart it so it takes a fresh snapshot. Accepting would
-  leave it reporting `lag: 0` while applying nothing.
+  **no** resnapshot **refuses the join**. Keep the node out of service, compare
+  the histories and [re-seed from the authoritative copy](#what-a-failover-does-to-replication).
+  The daemon does not send automatic snapshots.
 - **Known gap:** the epoch is *published* as a fencing token
   (`GET /v1/cluster/status` → `fencing_token`) and `ValidateFencingToken` exists,
   but **nothing calls it on the write path today**. Split-brain writes are bounded
@@ -140,7 +140,7 @@ curl -X POST http://127.0.0.1:8475/api/admin/cluster/enable \
 > does not start a coordinator. The storage layer's replication hook is wired
 > when the store is built at boot and only when clustering was already enabled
 > at that moment, so a coordinator started mid-process would report itself
-> clustered, accept replicas, hand them a snapshot — and replicate none of the
+> clustered and accept replicas while replicating none of the
 > node's subsequent writes. Restart the node to activate clustering.
 
 ### Adding Replica Nodes
@@ -174,13 +174,14 @@ seeds:
 cluster_secret: "your-secure-secret"
 ```
 
-4. Start MuninnDB on the new node:
+4. If earlier entries are missing from the primary's log, [seed the replica](#what-a-failover-does-to-replication)
+   from the authoritative store first. Otherwise start MuninnDB on the new node.
 
 ```sh
 muninn start
 ```
 
-5. The node connects to the seed (Cortex), performs the join handshake, receives a snapshot if needed, and then streams WAL.
+5. The node joins the Cortex and streams the retained log.
 
 ### Adding Sentinel Nodes
 
@@ -274,7 +275,7 @@ Use for debugging replication flow. Requires admin session authentication.
 1. Obtain join token: `GET /api/admin/cluster/token`
 2. Register peer: `POST /api/admin/cluster/nodes` with `{"addr": "<host:8474>", "token": "..."}`
 3. Create `cluster.yaml` on the new node with `role: replica`, `seeds: [<cortex_addr>]`, same `cluster_secret`
-4. Start MuninnDB. The node joins and streams from seq 0 (or receives a snapshot if far behind).
+4. Follow the [replica startup instructions](#adding-replica-nodes), including the check for pruned history.
 
 ### Removing a Node
 
@@ -410,9 +411,7 @@ Four things remove it:
   removed before the node takes the role, in the same step, and none is recorded while it
   leads, even from a refusal that was on its way when it was elected.
 - The re-seed above, which replaces the Lobe's `pebble/` directory.
-- A snapshot from the Cortex replaces the Lobe's state. The receiving node wipes its store
-  before the snapshot is written, and that wipe removes the record. No Lobe is sent a snapshot
-  today.
+- A completed snapshot replaces the Lobe's state. The daemon does not send snapshots.
 
 There is no command that clears it. A refused Lobe that followed anyway would skip every write
 the Cortex numbered at or below the Lobe's position, which is the failure the refusal exists to
@@ -513,20 +512,16 @@ endpoint, treats the 503 as a failed request and keeps whatever it showed last. 
 **Other gaps on the failover path.** None of these is changed by the numbering fix or by the
 refusal:
 
-- **After a graceful failover, the other Lobes do not switch by themselves.** The handoff target
-  becomes the Cortex and the old Cortex rejoins it as a Lobe, but any other Lobe keeps reading
-  from its connection to the old Cortex, which no longer sends anything. It receives none of
-  the new Cortex's writes until that connection closes, in practice until the old Cortex is
-  stopped or restarted. Its health reads `ok` with lag 0 in the meantime. When the connection
-  does close, the Lobe joins the new Cortex and is sent what the new Cortex's log still holds.
-  After a graceful failover, restart the demoted node promptly.
+- **A Lobe can miss a change of leader.** An upgraded Lobe rejoins when it receives
+  a claim for a different leader or a newer epoch. A Lobe that misses the claim
+  can stay attached to the demoted node and report `ok` with lag 0 while receiving
+  no writes. Restart the demoted node promptly and verify a write on each Lobe.
 - **`POST /api/admin/cluster/failover` can answer 500 although the handoff took effect.** The
   response says only that an internal error occurred. The old Cortex's log says
   `graceful failover: HANDOFF_ACK timeout (5s)`. Check `GET /v1/cluster/health` on the target
   before retrying.
-- **Writes are not stopped during a graceful failover.** Step 1 of the process below says the
-  Cortex enters DRAINING and rejects new writes. Nothing enforces that today. A write the old
-  Cortex accepts while the role is moving can reach some Lobes and not others.
+- **Writes are not stopped during a graceful failover.** A write the old Cortex accepts while
+  the role is moving can reach some Lobes and miss others. Pause writes externally.
 - **The old Cortex's unshipped writes.** Anything the old Cortex had accepted but not yet
   shipped when it went away stays on its disk and is in nobody else's history. Nothing detects
   that when it rejoins.
@@ -536,8 +531,7 @@ refusal:
   since it took the role, so a keyword search does not find older memories there.
   `POST /api/admin/vaults/{name}/reindex-fts` on the Cortex rebuilds a vault's keyword index
   from the stored memories.
-- **No Lobe is sent a snapshot.** Other sections of this guide say a joining Lobe receives one.
-  In a running server it does not. A Lobe that joins, or reattaches, after the Cortex has
+- **No Lobe is sent a snapshot.** A Lobe that joins or reattaches after the Cortex has
   pruned its log is sent only what the log still holds.
 - **A node can count one voter too many.** If a peer's handshake is served before startup has
   finished registering this node's seeds, a `seed-<addr>` placeholder stays in its voter list
@@ -547,24 +541,25 @@ refusal:
 
 ### Manual / Graceful Failover
 
-**POST /api/admin/cluster/failover** — Planned handoff to a specific Lobe:
+Pause writes and verify that the target replica is caught up. Set `PRIMARY` to the
+current Cortex's REST URL and `ADMIN_COOKIE_JAR` to a curl cookie file containing
+a valid admin session for that host. Replace `replica-1` with the target node ID.
 
 ```sh
-curl -X POST http://127.0.0.1:8475/api/admin/cluster/failover \
-  -H "Content-Type: application/json" \
-  -H "Cookie: <admin-session>" \
-  -d '{"target_node_id": "replica-1"}'
+curl -fsS -b "$ADMIN_COOKIE_JAR" -H "Content-Type: application/json" \
+  -d '{"target_node_id":"replica-1"}' "$PRIMARY/api/admin/cluster/failover"
 ```
 
-**Process**:
-1. Cortex enters **DRAINING** — rejects new writes
-2. Flush cognitive workers (Hebbian, etc.)
-3. Wait for replication convergence (all Lobes acked current seq)
-4. Send **HANDOFF** to target with epoch and cortex_seq
-5. Target: bump epoch, persist role, broadcast CortexClaim, start cognitive workers, send **HANDOFF_ACK**
-6. Old Cortex demotes, becomes Lobe
+The Cortex enters DRAINING, stops its Hebbian flusher if configured and waits for
+the replicas it tracks to acknowledge its current sequence. DRAINING still allows
+writes. The target advances the epoch, announces leadership and acknowledges the
+handoff. The old Cortex becomes a replica. The default timeouts are 30 seconds for
+convergence and 5 seconds for acknowledgement.
 
-Timeout: 5s for HANDOFF_ACK, 30s for convergence.
+Check both nodes' roles even if the request times out or returns HTTP 500. The
+target may already lead. Keep writes paused until there is exactly one leader and
+every replica has rejoined it. `muninn cluster failover` triggers an election and
+does not select a handoff target.
 
 ### Emergency Promotion (Election Trigger)
 
@@ -575,44 +570,116 @@ curl -X POST -H "Authorization: Bearer $MUNINN_CLUSTER_SECRET" \
   http://127.0.0.1:8475/v1/replication/promote
 ```
 
-Use when the Cortex has failed and you need a new leader elected. The Lobe with quorum votes will become Cortex.
+Use when the Cortex has failed. A primary that votes in a higher epoch steps
+down even if the candidate cannot reach a majority. Reads can still succeed and
+health can report `ok` while writes return HTTP 421. Restore voter connectivity
+and check for one leader and a common epoch before resuming traffic.
 
 ---
 
 ## 6. Rolling Upgrades
 
-### Upgrade Order
+### Relationship migration v7
 
-1. **Sentinels** → 2. **Replicas** → 3. **Failover** → 4. **Old Primary (now Replica)**
+**Back up every data directory before upgrading.** Pause client writes and
+drain background writers, including enrichment, entity merges and deletes.
+Keep the old primary's log available until every replica and observer has
+applied the same final sequence. Maintain the write pause through the checks
+below. The server does not enforce it.
 
-### Step-by-Step Procedure
+An upgraded replica can replay a v6 primary's entries. A v6 primary stores only
+one custom predicate per directed pair in an engram, so only its last value can
+survive. A v7 primary rejects a v6 replica because it could miss deletes.
 
-1. **Upgrade Sentinels**
-   - Stop sentinel: `muninn stop`
-   - Replace binary, start: `muninn start`
-   - Verify: `muninn cluster info` shows sentinel as member
+A v6 replica can have data without a vault registration. On startup, the
+upgraded binary keeps existing registrations. For unnamed data, it checks
+the workspace prefix against `default` and names in local vault settings
+and credential indexes. A workspace with no match gets a placeholder.
+Before handoff, verify that each vault name on the intended primary reads
+the same known record as on the old primary. If names differ, keep writes
+paused and re-seed the replica from the verified source.
 
-2. **Upgrade Replicas (one at a time)**
-   - Stop replica: `muninn stop`
-   - Replace binary
-   - Start: `muninn start`
-   - Wait for WAL catch-up: `muninn cluster status` until `replication_lag` is 0 or low
+A standalone store needs a backup and a normal restart. Both the daemon and the
+embedded library write schema version 2 before migration v7 starts. If migration
+stops, correct the failure and restart with the upgraded binary. The old binary
+cannot start normally on that directory. Rollback requires the pre-upgrade
+backup and its matching binary.
 
-3. **Trigger Graceful Failover**
-   - Target the upgraded replica with least lag
-   - `POST /api/admin/cluster/failover` with `target_node_id`
-   - Old primary becomes replica
-   - Promote an **upgraded** node. Whether the sequence numbering continues across a failover
-     is decided by the binary of the node that is promoted. A node running a build from before
-     that fix restarts the numbering, and every Lobe, whatever it runs, then discards its
-     writes until the counter passes the old Cortex's head.
+### Check health and positions
 
-4. **Upgrade Old Primary**
-   - Stop the demoted primary (now replica). Do this promptly: the other replicas start
-     following the new primary only when their connection to the old one closes (see
-     [What a failover does to replication](#what-a-failover-does-to-replication)).
-   - Replace binary, start
-   - Wait for catch-up
+Run both commands against each data node. Set `NODE` to its REST URL and
+`MUNINNDB_DATA` to the local data directory with the cluster configuration.
+Use the same `MUNINN_CLUSTER_SECRET` as the daemon if it comes from the environment.
+
+```sh
+muninn cluster status --json --addr "$NODE"
+muninn cluster info --json --addr "$NODE"
+```
+
+Require `health.status` to be `ok`. A failed apply returns HTTP 503 from
+`/v1/cluster/health` and `cluster status` exits with the reason. In the raw
+`cluster info` JSON, find the `members` row whose `node_id` equals the top-level
+`node_id`. On an upgraded node its `last_seq` is the primary's log head or the
+replica's or observer's applied position. Compare the full integers. Check
+`epoch` and `cortex_id` on every node and `is_leader` on the primary. Zero
+`replication_lag` alone cannot establish convergence.
+
+### Upgrade order
+
+1. **Upgrade sentinels first.** Stop, replace the binary and restart each with
+   its existing configuration. Verify its membership with `muninn cluster info`.
+2. **Upgrade replicas and observers one at a time.** Stop each node, replace
+   its binary and restart it with its own data directory. Check health and
+   positions. The v6 primary can report its own `last_seq` as zero. On that
+   primary find the fresh INFO log for each upgraded node's join, for example
+   `join: lobe admitted lobe=replica-1 lobe_last_applied=42 cortex_head=42 epoch=7`.
+   If behind, wait for catch-up and restart that replica to get a fresh comparison.
+   Require every node's local applied position and `lobe_last_applied` to match
+   the same `cortex_head` in the same epoch. Repeat if the head moves. Stop if
+   you lack the logs or cannot account for earlier entries. Equal numbers cannot
+   prove that a replica received pruned history.
+3. **Hand off to a caught-up upgraded replica** using [graceful failover](#manual--graceful-failover).
+   Verify the target leads at the next epoch and the old primary has stepped down.
+   An older target may restart sequence numbering, causing replicas to skip writes.
+4. **Stop the demoted primary promptly.** The new primary rejects its old binary
+   and other replicas can stay attached to the old connection until it closes.
+   Upgrade and restart the demoted node. Confirm a fresh join on the new primary
+   for every replica and observer, then check their health, leader and epoch.
+5. **Verify replication before resuming traffic.** The former primary's applied
+   position can still be the one it held before taking leadership, even zero.
+   Make one controlled write on the new primary in a vault you can read on
+   every node. For example, use the vault's usual credentials to `POST /api/engrams`
+   with `{"vault":"default","concept":"upgrade-check","content":"verify replication"}`,
+   then use the returned `id` to `GET /api/engrams/<id>?vault=default` on each
+   node. Verify the record and the same leader and epoch everywhere. Read the
+   new primary's head before and after checking every local applied position.
+   Repeat until all match a stable head beyond the pre-handoff position.
+
+### Recover a stopped replica
+
+Keep the replica out of service, including read traffic. A failed apply blocks
+promotion and later entries. For a transient storage error, repair the storage
+and restart the replica so it retries the same entry. Check health, positions
+and a replicated write before returning it to service.
+
+**Restarting cannot acknowledge an ambiguous legacy delete.** If multiple
+predicates match, the delete carries too little information to choose one.
+If the failure is permanent or the required entry was pruned, stop the replica,
+preserve its data, compare histories and [re-seed from a verified authoritative copy](#what-a-failover-does-to-replication).
+Keep the replica's own configuration. Never clear the refusal or advance its
+cursor by hand. The daemon does not supply an automatic snapshot on rejoin.
+
+### Rerun a migration
+
+For a store already marked v7 that contains old relationship keys, back it up,
+stop the server and use the **matching upgraded binary** with the original
+data directory. Run `muninn --daemon --data <dir> --force-migration-rerun`.
+Older binaries can reset the counter even when they cannot open the store
+normally. The command resets the migration counter and exits. The next normal
+start reruns all migrations. For duplicate copies of one assertion, the later
+`updated_at` wins, with ties going to the new key. Timestamps from different
+clocks may disagree with log order. A rerun cannot recover overwritten
+predicates, infer missed deletes or merges, or remove orphaned index entries.
 
 ### One-time migration on first start of a post-#726 binary
 
@@ -625,10 +692,8 @@ receipts) onto `0x2F`. Storage migration **v5** runs automatically on first star
 - **drops the old replication log entries** and compacts the range. On the deployments that
   motivated this, that is where the tens of gigabytes come back.
 
-Operational consequence: a Lobe that was behind the Cortex's retained log when the Cortex
-restarts will **rejoin by snapshot** rather than by incremental catch-up. That is the same
-consequence a prune has, it is automatic, and it is bounded by snapshot transfer time.
-Follow the normal upgrade order below so at most one node is resnapshotting at a time.
+A Lobe behind the retained log when the Cortex restarts requires a
+[manual re-seed](#what-a-failover-does-to-replication).
 
 Migration v5 cannot be undone: **a pre-v5 binary refuses to start against a migrated data
 directory** (the refuse-newer guard). That refusal is deliberate — an older binary would
@@ -645,7 +710,8 @@ backup taken before the upgrade.
 ### Rollback Procedure
 
 - If a node fails to start after upgrade: restore the previous binary and data directory from backup.
-- If failover fails: the old Cortex remains in DRAINING until it receives HANDOFF_ACK or times out. Restart the old Cortex to clear draining; it will rejoin as Lobe.
+- If a handoff fails, keep writes paused and check both roles before acting.
+  A timeout can occur after leadership moves. Follow the [handoff checks](#manual--graceful-failover).
 - If schema incompatibility: do not downgrade the binary; restore from backup taken before the upgrade.
 
 ---
@@ -713,10 +779,9 @@ Manual reconciliation (if needed) is available via internal APIs; the coordinato
 
 ### Rebuilding a Replica from Scratch
 
-1. Stop the replica.
-2. Delete its data directory (or just `pebble/` and `wal/`).
-3. Restart. The JoinHandler will send a **snapshot** if the Lobe's `LastApplied` is far behind or missing.
-4. After snapshot, the NetworkStreamer streams from seq 0.
+[Re-seed the stopped replica](#what-a-failover-does-to-replication) from a
+verified authoritative copy. Preserve the original directories until you have
+checked the restored data and [verified replication](#upgrade-order).
 
 ---
 
@@ -735,7 +800,7 @@ Manual reconciliation (if needed) is available via internal APIs; the coordinato
 ### Replica Falling Behind
 
 - **Network**: Check bandwidth and latency between Cortex and Lobe. Replication is WAL streaming over MBP.
-- **SafePrune**: Cortex prunes WAL every 60s once all Lobes have acked. If a Lobe is very far behind, it may need a snapshot (restart with empty/fresh data dir to trigger).
+- If the Cortex pruned entries a Lobe needed, [re-seed the Lobe](#what-a-failover-does-to-replication).
 - **Apply throughput**: Check Lobe CPU and disk; applying entries must keep up with stream rate.
 
 ### Failover Won't Complete
@@ -769,7 +834,7 @@ When connectivity is restored, reconciliation triggers automatically after ~2s (
 | `failover_convergence_timeout_sec` | int | 30 | How long graceful failover waits for Lobes to catch up |
 | `handoff_ack_timeout_sec` | int | 5 | Timeout for HANDOFF_ACK during graceful failover |
 | `prune_interval_sec` | int | 60 | How often Cortex prunes fully-replicated WAL segments and replication-log entries |
-| `max_log_backlog` | int | 5000 | Hard ceiling on replication-log entries retained behind the head, regardless of replica acks. A Lobe left behind the prune point is dropped and rejoins via snapshot. `0` disables the ceiling (unbounded retention) |
+| `max_log_backlog` | int | 5000 | Hard ceiling on replication-log entries retained behind the head, regardless of replica acks. A Lobe missing pruned entries requires a manual re-seed. `0` disables the ceiling (unbounded retention) |
 | `recon_delay_ms` | int | 2000 | Delay before reconciliation after Lobe reconnects |
 | `tls` | TLSConfig | — | Read but **not applied** in this release. Inter-node traffic is not encrypted. See [Network security](#network-security) |
 

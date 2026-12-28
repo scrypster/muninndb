@@ -2,11 +2,15 @@ package replication
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
-	"log/slog"
 	"sync"
 
 	"github.com/cockroachdb/pebble"
+
+	"github.com/scrypster/muninndb/internal/prefix"
+	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/migrate"
 )
 
 // applierSyncInterval is the number of entries applied between periodic fsyncs.
@@ -29,9 +33,8 @@ type Applier struct {
 	lastSum uint32
 	hasSum  bool
 
-	// halt is the recorded refusal, nil when there is none. While it is set
-	// Apply applies nothing. See HaltRecord.
-	halt *HaltRecord
+	halt            *HaltRecord
+	snapshotPending bool
 	// leading is set while this node holds the leader role (takeLead,
 	// stepDown). No refusal is recorded while it is set. ledEpoch is the
 	// highest epoch this process has led: a refusal from that term or an
@@ -62,6 +65,10 @@ func (a *Applier) SetCommitHooks(onCommitted func(repr []byte), onReset func()) 
 // It loads lastApplied from Pebble so a restarted replica resumes from where it left off.
 func NewApplier(db *pebble.DB) *Applier {
 	a := &Applier{db: db}
+	if _, err := snapshotState(db); err != nil {
+		a.snapshotPending = true
+		return a
+	}
 	val, closer, err := db.Get(lastAppliedKey())
 	if err == nil && len(val) >= 8 {
 		a.lastApplied = binary.BigEndian.Uint64(val)
@@ -87,106 +94,69 @@ func NewApplier(db *pebble.DB) *Applier {
 //
 // The Op field is metadata for filtering/routing; all operations persist to Pebble
 // as key-value writes with identical semantics.
-func (a *Applier) Apply(entry ReplicationEntry) (returnErr error) {
-	defer func() {
-		if r := recover(); r != nil {
-			returnErr = fmt.Errorf("applier panic: %v", r)
-			slog.Error("applier: panic recovered", "panic", r)
-		}
-	}()
-
+func (a *Applier) Apply(entry ReplicationEntry) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-
-	// A refused node applies nothing, whoever sends it an entry. The join path
-	// already keeps a refused node off its leader's stream. This is the same
-	// rule where it cannot be bypassed.
-	if a.halt != nil {
+	if a.snapshotPending {
+		return errIncompleteSnapshot
+	}
+	if a.halt != nil && a.halt.Position != positionFailedApply {
 		return ErrApplierHalted
 	}
-
-	// Idempotent: skip already-applied entries
 	if entry.Seq <= a.lastApplied {
 		return nil
 	}
-
-	// The checksum is taken from the entry as it arrived, BEFORE anything is
-	// applied. Committing a batch repr rewrites the header of the very buffer
-	// entry.Value points at (Pebble stamps its own sequence number into it), so
-	// a checksum taken afterwards would be of bytes the leader never held.
 	sum := entrySum(entry)
-
-	batch := a.db.NewBatch()
-	defer batch.Close()
-
-	switch entry.Op {
-	case OpSet:
-		batch.Set(entry.Key, entry.Value, nil)
-	case OpDelete:
-		batch.Delete(entry.Key, nil)
-	case OpBatch:
-		// entry.Value is a Pebble batch repr (from batch.Repr() on the primary).
-		// Apply the repr atomically, then persist lastApplied in a separate batch.
-		// SetRepr replaces the batch contents entirely; we must commit it as-is
-		// (adding ops after SetRepr causes a batch-count inconsistency in Pebble).
-		// The outer `batch` (created before the switch) is NOT used in this path —
-		// it is simply closed by its deferred Close(). A dedicated `reprBatch` applies
-		// the data, and a separate `markerBatch` writes the lastApplied sequence marker.
-		reprBatch := a.db.NewBatch()
-		defer reprBatch.Close()
-		if err := reprBatch.SetRepr(entry.Value); err != nil {
-			return fmt.Errorf("apply batch repr at seq %d: %w", entry.Seq, err)
+	if a.halt != nil {
+		failed := a.halt.Failed
+		if failed.Seq != entry.Seq || failed.Sum != sum {
+			return failed.err()
 		}
-		// The hook runs whether or not Commit succeeded (fail-safe): a commit
-		// that errors may still have landed, and the hook's consumers
-		// re-derive from what Pebble holds rather than trusting the batch.
-		err := reprBatch.Commit(pebble.NoSync)
-		if a.onCommitted != nil {
-			a.onCommitted(entry.Value)
-		}
-		if err != nil {
-			return err
-		}
-		markerBatch := a.db.NewBatch()
-		defer markerBatch.Close()
-		markerBatch.Set(lastAppliedKey(), appliedMark(entry.Seq, sum), nil)
-		if err := markerBatch.Commit(pebble.NoSync); err != nil {
-			return err
-		}
-		a.lastApplied, a.lastSum, a.hasSum = entry.Seq, sum, true
-		a.appliedSince++
-		if a.appliedSince >= applierSyncInterval {
-			if err := a.db.LogData(nil, pebble.Sync); err != nil {
-				return err
-			}
-			a.appliedSince = 0
-		}
-		return nil
-	case OpCognitive, OpIndex, OpMeta:
-		// All cognitive, index, and metadata operations are applied as key-value writes.
-		// The Op field is metadata for filtering; the persistence semantics are identical.
-		batch.Set(entry.Key, entry.Value, nil)
-	default:
-		batch.Set(entry.Key, entry.Value, nil)
 	}
+	err := a.applyEntry(entry, sum)
+	if err != nil && a.lastApplied < entry.Seq {
+		failed := &FailedEntry{Seq: entry.Seq, Sum: sum, Why: err.Error()}
+		haltErr := a.storeHaltLocked(HaltRecord{Position: positionFailedApply, LastApplied: a.lastApplied, Failed: failed})
+		return errors.Join(err, haltErr)
+	}
+	return err
+}
 
-	// Persist lastApplied atomically with the data write.
-	batch.Set(lastAppliedKey(), appliedMark(entry.Seq, sum), nil)
+func (a *Applier) applyEntry(entry ReplicationEntry, sum uint32) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("applier panic: %v", r)
+		}
+	}()
+	batch, err := a.prepareEntry(entry)
+	if err != nil {
+		return fmt.Errorf("prepare replication sequence %d: %w", entry.Seq, err)
+	}
+	defer batch.Close()
+	if err := batch.Set(lastAppliedKey(), appliedMark(entry.Seq, sum), nil); err != nil {
+		return err
+	}
+	if a.halt != nil {
+		if err := batch.Delete(replHaltKey(), nil); err != nil {
+			return err
+		}
+	}
 
 	// Use NoSync per entry — Pebble's WAL provides crash-safety without an fsync
 	// on every write. Syncing every entry would serialize on disk I/O, making
 	// replication throughput proportional to fsync latency (~1 IOPS per entry).
-	// Fail-safe, as above: the hook runs on a failed commit too.
-	err := batch.Commit(pebble.NoSync)
+	err = batch.Commit(pebble.NoSync)
+	if err == nil {
+		a.lastApplied, a.lastSum, a.hasSum = entry.Seq, sum, true
+		a.halt = nil
+		a.appliedSince++
+	}
 	if a.onCommitted != nil {
 		a.onCommitted(batch.Repr())
 	}
 	if err != nil {
 		return err
 	}
-
-	a.lastApplied, a.lastSum, a.hasSum = entry.Seq, sum, true
-	a.appliedSince++
 
 	// Periodic batch-level sync: issue one fsync every applierSyncInterval entries.
 	// This bounds the crash-recovery window to at most applierSyncInterval entries
@@ -199,6 +169,108 @@ func (a *Applier) Apply(entry ReplicationEntry) (returnErr error) {
 	}
 
 	return nil
+}
+
+func (a *Applier) prepareEntry(entry ReplicationEntry) (*pebble.Batch, error) {
+	if entry.Op == OpBatch {
+		return a.prepareBatch(entry.Value)
+	}
+	kind := pebble.InternalKeyKindSet
+	if entry.Op == OpDelete {
+		kind = pebble.InternalKeyKindDelete
+	}
+	var b *pebble.Batch
+	if keys.IsLegacyRelationshipKey(entry.Key) {
+		b = a.db.NewIndexedBatch()
+	} else {
+		b = a.db.NewBatch()
+	}
+	if err := appendOperation(b, kind, entry.Key, entry.Value); err != nil {
+		b.Close()
+		return nil, err
+	}
+	return b, nil
+}
+
+func (a *Applier) prepareBatch(repr []byte) (*pebble.Batch, error) {
+	var source pebble.Batch
+	if err := source.SetRepr(repr); err != nil {
+		return nil, err
+	}
+	reader := source.Reader()
+	for {
+		kind, key, _, ok, err := reader.Next()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			b := a.db.NewBatch()
+			if err := b.Apply(&source, nil); err != nil {
+				b.Close()
+				return nil, err
+			}
+			return b, nil
+		}
+		legacy, err := legacyRelationshipOperation(kind, key)
+		if err != nil {
+			return nil, err
+		}
+		if legacy {
+			break
+		}
+	}
+	b := a.db.NewIndexedBatch()
+	reader = source.Reader()
+	for {
+		kind, key, value, ok, err := reader.Next()
+		if err != nil {
+			b.Close()
+			return nil, err
+		}
+		if !ok {
+			return b, nil
+		}
+		if err := appendOperation(b, kind, key, value); err != nil {
+			b.Close()
+			return nil, err
+		}
+	}
+}
+
+func legacyRelationshipOperation(kind pebble.InternalKeyKind, key []byte) (bool, error) {
+	if len(key) == 0 || key[0] != prefix.Relationship || kind == pebble.InternalKeyKindLogData || kind == pebble.InternalKeyKindRangeDelete {
+		return false, nil
+	}
+	if _, _, ok := keys.RelationshipEndpoints(key); !ok {
+		return false, fmt.Errorf("unknown relationship key length %d at %x", len(key), key)
+	}
+	return keys.IsLegacyRelationshipKey(key), nil
+}
+
+func appendOperation(b *pebble.Batch, kind pebble.InternalKeyKind, key, value []byte) error {
+	legacy, err := legacyRelationshipOperation(kind, key)
+	if err != nil {
+		return err
+	}
+	if legacy {
+		return migrate.ApplyLegacyRelationship(b, kind, key, value)
+	}
+	switch kind {
+	case pebble.InternalKeyKindSet:
+		return b.Set(key, value, nil)
+	case pebble.InternalKeyKindDelete:
+		return b.Delete(key, nil)
+	case pebble.InternalKeyKindRangeDelete:
+		return b.DeleteRange(key, value, nil)
+	case pebble.InternalKeyKindMerge:
+		return b.Merge(key, value, nil)
+	case pebble.InternalKeyKindSingleDelete:
+		return b.SingleDelete(key, nil)
+	case pebble.InternalKeyKindLogData:
+		return b.LogData(key, nil)
+	default:
+		return fmt.Errorf("unsupported operation %s in legacy relationship batch", kind)
+	}
 }
 
 // LastApplied returns the sequence number of the most recently applied entry.
@@ -243,62 +315,63 @@ func (a *Applier) HoldCursor(fn func(lastApplied uint64)) {
 	fn(a.lastApplied)
 }
 
-// ResetTo rebases the apply cursor onto seq, in memory and in Pebble, and is
-// the ONLY way the cursor moves other than applying an entry.
-//
-// It exists for exactly one caller: the join path, immediately after a full
-// snapshot has replaced this node's local state. The snapshot's SnapshotSeq is
-// the new authoritative baseline, and the cursor must follow it, including
-// DOWNWARDS, when the Cortex has been rebuilt or restored and its head is now
-// behind where this node had got to.
-//
-// Without this, the #631 failure is silent and total: WipeForResnapshot clears
-// the persisted cursor but Applier.lastApplied is in memory, so it survives at
-// its pre-rebuild value; Apply() then skips every entry with Seq <= that value
-// (the idempotence check), and ReplicationLag() returns 0 because it clamps at
-// cortexSeq <= lastApplied. The node reports a healthy lag of 0 and applies
-// nothing, forever.
-//
-// The stored cursor is ALWAYS rewritten, also when the in-memory value already
-// equals seq. A snapshot ships the Cortex's replication metadata, and that
-// includes the Cortex's own last_applied: its own cursor, twelve bytes, with a
-// checksum of an entry this node never applied. Leaving that in place would
-// hand this node the Cortex's cursor at its next restart.
-//
-// A recorded refusal (HaltRecord) goes in the same batch. It was a verdict on
-// the state the snapshot has just replaced.
+type snapshotPosition struct {
+	seq   uint64
+	epoch []byte
+}
+
 func (a *Applier) ResetTo(seq uint64) error {
+	return a.storeSnapshotPosition(&snapshotPosition{seq: seq})
+}
+
+func (a *Applier) storeSnapshotPosition(position *snapshotPosition) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-
-	// The snapshot replaced local state: anything derived from it is stale,
-	// whether or not the cursor moves.
+	if a.leading {
+		return errors.New("snapshot: cannot replace the leader's store")
+	}
+	batch := a.db.NewBatch()
+	defer batch.Close()
+	var seq uint64
+	var marker []byte
+	if position != nil {
+		seq = position.seq
+		if position.epoch != nil {
+			if err := batch.Set(clusterEpochKey(), position.epoch, nil); err != nil {
+				return err
+			}
+		}
+		marker = binary.BigEndian.AppendUint64(nil, seq)
+		if err := batch.Set(lastAppliedKey(), marker, nil); err != nil {
+			return err
+		}
+	} else {
+		if _, err := compatibleSchemaVersion(a.db); err != nil {
+			return err
+		}
+		if err := batch.Set(schemaVersionKey(), binary.BigEndian.AppendUint64(nil, CurrentSchemaVersion), nil); err != nil {
+			return err
+		}
+		if err := batch.Delete(lastAppliedKey(), nil); err != nil {
+			return err
+		}
+	}
+	if err := batch.Set(snapCompleteKey, marker, nil); err != nil {
+		return err
+	}
+	if err := batch.Delete(replHaltKey(), nil); err != nil {
+		return err
+	}
+	if err := batch.Commit(pebble.Sync); err != nil {
+		return fmt.Errorf("applier: persist snapshot position %d: %w", seq, err)
+	}
+	a.snapshotPending = position == nil
+	a.lastApplied, a.lastSum, a.hasSum = seq, 0, false
+	a.appliedSince = 0
+	a.halt = nil
 	if a.onReset != nil {
 		a.onReset()
 	}
-	// No entry was applied at the baseline, so there is no checksum for it:
-	// the cursor is written back as the bare sequence number.
-	buf := make([]byte, 8)
-	binary.BigEndian.PutUint64(buf, seq)
-	batch := a.db.NewBatch()
-	defer batch.Close()
-	if err := batch.Set(lastAppliedKey(), buf, nil); err != nil {
-		return fmt.Errorf("applier: reset cursor %d: %w", seq, err)
-	}
-	if err := batch.Delete(replHaltKey(), nil); err != nil {
-		return fmt.Errorf("applier: reset cursor %d: %w", seq, err)
-	}
-	if err := batch.Commit(pebble.Sync); err != nil {
-		return fmt.Errorf("applier: persist reset cursor %d: %w", seq, err)
-	}
-	if a.lastApplied != seq || a.halt != nil {
-		slog.Info("applier: apply cursor rebased onto snapshot baseline",
-			"previous", a.lastApplied, "baseline", seq, "refusal_lifted", a.halt != nil)
-	}
-	a.lastApplied = seq
-	a.hasSum = false
-	a.halt = nil
-	a.appliedSince = 0
 	return nil
 }
 

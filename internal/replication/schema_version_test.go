@@ -54,3 +54,26 @@ func TestCheckAndSetSchemaVersion_Downgrade_Blocked(t *testing.T) {
 		t.Errorf("error = %q, want it to contain 'newer binary'", err.Error())
 	}
 }
+
+func TestRecoveryChecksSchemaWithoutUpgrading(t *testing.T) {
+	db := openSchemaTestDB(t)
+	for _, tc := range []struct {
+		version uint64
+		allowed bool
+	}{
+		{CurrentSchemaVersion - 1, true},
+		{CurrentSchemaVersion, true},
+		{CurrentSchemaVersion + 1, false},
+	} {
+		if err := writeSchemaVersion(db, tc.version); err != nil {
+			t.Fatal(err)
+		}
+		_, err := CheckSchemaVersion(db)
+		if (err == nil) != tc.allowed {
+			t.Fatalf("check schema %d: %v", tc.version, err)
+		}
+		if stored, err := readSchemaVersion(db); err != nil || stored != tc.version {
+			t.Fatalf("checking version %d left version %d: %v", tc.version, stored, err)
+		}
+	}
+}

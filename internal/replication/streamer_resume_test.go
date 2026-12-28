@@ -9,8 +9,7 @@ import (
 	"github.com/vmihailenco/msgpack/v5"
 )
 
-// appendEntries fills a replication log with n OpSet entries.
-func appendEntries(t *testing.T, log *ReplicationLog, n int) {
+func appendResumeTestEntries(t *testing.T, log *ReplicationLog, n int) {
 	t.Helper()
 	for i := 1; i <= n; i++ {
 		if _, err := log.Append(OpSet, []byte(fmt.Sprintf("k%03d", i)), []byte("v")); err != nil {
@@ -49,7 +48,7 @@ func TestStartStreamerForLobe_ResumesFromAckedPosition(t *testing.T) {
 		acked  = 40
 		expect = total - acked
 	)
-	appendEntries(t, coord.repLog, total)
+	appendResumeTestEntries(t, coord.repLog, total)
 	coord.UpdateReplicaSeq("lobe-behind", acked)
 
 	conn := newPacedConn(1<<20, expect) // absorbs whole frames; never stalls

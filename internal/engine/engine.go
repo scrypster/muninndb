@@ -637,12 +637,11 @@ func NewEngine(cfg EngineConfig) *Engine {
 	if cfg.FTSIndex != nil {
 		e.ftsWorker = fts.NewWorker(cfg.FTSIndex)
 	}
-	// Seed in-memory counter from persistent storage so Stat() is accurate after restart.
-	if count, err := store.CountEngrams(context.Background()); err == nil {
-		e.engramCount.Store(count)
+	count, err := store.InitializeVaults(cfg.AuthStore.KnownVaultNames)
+	if err != nil {
+		slog.Error("engine: initialize vaults", "err", err)
 	}
-	// Backfill vault name meta keys for any vaults written before this feature existed.
-	_ = store.BackfillVaultNames()
+	e.engramCount.Store(count)
 
 	// T1: Wire cognitive callbacks to trigger system.
 	// Initialization order note: HebbianWorker's background goroutine is already running

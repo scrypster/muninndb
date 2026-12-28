@@ -38,7 +38,9 @@ type Election struct {
 
 	// isObserver marks this node as an Observer. Observers never grant votes
 	// and are not counted toward election quorum.
-	isObserver bool
+	isObserver   bool
+	canLead      func() error
+	prepareClaim func(uint64) error
 
 	state         ElectionState
 	currentLeader string // empty if unknown
@@ -156,6 +158,10 @@ func (e *Election) ClearLeader(deadID string) {
 func (e *Election) StepDown() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.stepDownLocked()
+}
+
+func (e *Election) stepDownLocked() {
 	if e.state == ElectionLeader {
 		e.state = ElectionIdle
 	}
@@ -191,6 +197,13 @@ func (e *Election) StartElection(ctx context.Context) error {
 	if e.state == ElectionCandidate || e.state == ElectionLeader {
 		e.mu.Unlock()
 		return errAlreadyCandidate
+	}
+
+	if e.canLead != nil {
+		if err := e.canLead(); err != nil {
+			e.mu.Unlock()
+			return err
+		}
 	}
 
 	// Step 1: Increment epoch atomically.
@@ -253,66 +266,41 @@ func (e *Election) StartElection(ctx context.Context) error {
 // (Advance) to track the latest epoch we've seen.
 func (e *Election) HandleVoteRequest(req mbp.VoteRequest) mbp.VoteResponse {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	// Observers never grant votes.
-	if e.isObserver {
-		return mbp.VoteResponse{
-			VoterID: e.localNodeID,
-			Epoch:   req.Epoch,
-			Granted: false,
+	var onDemoted func()
+	defer func() {
+		e.mu.Unlock()
+		if onDemoted != nil {
+			onDemoted()
 		}
-	}
+	}()
 
+	resp := mbp.VoteResponse{VoterID: e.localNodeID, Epoch: req.Epoch}
 	currentEpoch := e.epochStore.Load()
-
-	// Reject stale requests: candidate's epoch must be >= our current epoch.
-	if req.Epoch < currentEpoch {
-		return mbp.VoteResponse{
-			VoterID: e.localNodeID,
-			Epoch:   req.Epoch,
-			Granted: false,
-		}
+	if e.isObserver || req.Epoch < currentEpoch {
+		return resp
 	}
-
-	// If the request epoch is higher, advance our epoch.
 	if req.Epoch > currentEpoch {
-		_, _ = e.epochStore.Advance(req.Epoch)
-	}
-
-	// Check if we already voted in this epoch.
-	if prev, ok := e.votedFor[req.Epoch]; ok {
-		// Already voted -- grant only if it was for the same candidate (idempotent).
-		granted := prev == req.CandidateID
-		return mbp.VoteResponse{
-			VoterID: e.localNodeID,
-			Epoch:   req.Epoch,
-			Granted: granted,
+		if advanced, err := e.epochStore.Advance(req.Epoch); err != nil || !advanced {
+			return resp
+		}
+		if e.state == ElectionLeader {
+			e.stepDownLocked()
+			onDemoted = e.OnDemoted
 		}
 	}
-
-	// Grant vote and record it.
+	if prev, ok := e.votedFor[req.Epoch]; ok {
+		resp.Granted = prev == req.CandidateID
+		return resp
+	}
 	e.votedFor[req.Epoch] = req.CandidateID
-
-	// If we were a candidate for a different (older) epoch, step down.
 	if e.state == ElectionCandidate && e.candidateEpoch < req.Epoch {
 		e.state = ElectionIdle
 	}
-
-	return mbp.VoteResponse{
-		VoterID: e.localNodeID,
-		Epoch:   req.Epoch,
-		Granted: true,
-	}
+	resp.Granted = true
+	return resp
 }
 
 // HandleVoteResponse processes an incoming VoteResponse.
-//
-// If we collect strict majority votes in our candidate epoch, we become Cortex:
-//  1. CompareAndSet epoch to confirm we still own it (belt-and-suspenders)
-//  2. Broadcast CortexClaim to all peers
-//  3. Set state = ElectionLeader
-//  4. Call OnPromoted(epoch)
 func (e *Election) HandleVoteResponse(resp mbp.VoteResponse) {
 	e.mu.Lock()
 
@@ -373,8 +361,7 @@ func (e *Election) tryPromote(epoch uint64) {
 	// We CAS from epoch to epoch (no-op if we already set it). This catches
 	// the impossible-but-guarded case of a concurrent epoch bump.
 	ok, err := e.epochStore.CompareAndSet(epoch, epoch)
-	if err != nil || !ok {
-		// Another node bumped the epoch -- we lost the race.
+	if err != nil || !ok || (e.canLead != nil && e.canLead() != nil) {
 		e.state = ElectionIdle
 		e.mu.Unlock()
 		return
@@ -399,10 +386,13 @@ func (e *Election) tryPromote(epoch uint64) {
 
 	e.mu.Unlock()
 
-	// Broadcast CortexClaim to all peers.
+	if e.prepareClaim != nil && e.prepareClaim(epoch) != nil {
+		return
+	}
+	if e.State() != ElectionLeader {
+		return
+	}
 	e.broadcastClaim(epoch)
-
-	// Invoke callback without lock held.
 	if onPromoted != nil {
 		onPromoted(epoch)
 	}

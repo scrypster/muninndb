@@ -139,19 +139,7 @@ func (h *JoinHandler) ValidSecret(nodeID string, role uint8, protoVer uint16, se
 }
 
 // HandleJoinRequest processes a JoinRequest from a connecting Lobe.
-// On success it adds the Lobe to the members map and returns an accepted
-// JoinResponse. It deliberately does NOT register the conn in mgr (the
-// coordinator already did so via RegisterConn before calling this) and does
-// NOT fire OnLobeJoined. The caller must invoke FireOnLobeJoined(req.NodeID)
-// only after the JoinResponse — and any post-join snapshot — has been written
-// to the wire. See FireOnLobeJoined for the handshake race this split avoids.
-//
-// Epoch validation: we reject a JoinRequest only when epoch == 0, meaning the
-// cluster has not yet elected a Cortex and cannot safely accept new members.
-// In Phase 1 there is no other epoch-based check on JoinRequest; the joining
-// Lobe's LastApplied field carries its last replication seq (not an epoch), and
-// any stale lobe is brought up to date via NetworkStreamer starting from seq=0.
-func (h *JoinHandler) HandleJoinRequest(req mbp.JoinRequest, conn *PeerConn) mbp.JoinResponse {
+func (h *JoinHandler) HandleJoinRequest(req mbp.JoinRequest) mbp.JoinResponse {
 	currentEpoch := h.epochStore.Load()
 
 	if req.NodeID == "" {
@@ -163,21 +151,11 @@ func (h *JoinHandler) HandleJoinRequest(req mbp.JoinRequest, conn *PeerConn) mbp
 		}
 	}
 
-	// Validate cluster secret if configured. Protocol v2+ covers Role in the HMAC
-	// to prevent role spoofing (#538); v1 senders use nodeID-only for rolling-upgrade compat.
-	if h.clusterSecret != "" {
-		expectedHash := hmac.New(sha256.New, []byte(h.clusterSecret))
-		expectedHash.Write([]byte(req.NodeID))
-		if req.ProtocolVersion >= 2 {
-			expectedHash.Write([]byte{req.Role})
-		}
-		if !hmac.Equal(req.SecretHash, expectedHash.Sum(nil)) {
-			return mbp.JoinResponse{
-				Accepted:     false,
-				RejectReason: "invalid cluster secret",
-				Epoch:        currentEpoch,
-				CortexID:     h.localNodeID,
-			}
+	if !h.ValidSecret(req.NodeID, req.Role, req.ProtocolVersion, req.SecretHash) {
+		return mbp.JoinResponse{
+			RejectReason: "invalid cluster secret",
+			Epoch:        currentEpoch,
+			CortexID:     h.localNodeID,
 		}
 	}
 
@@ -249,10 +227,13 @@ func (h *JoinHandler) HandleJoinRequest(req mbp.JoinRequest, conn *PeerConn) mbp
 		}
 	}
 
-	// A joiner that holds an entry this Cortex does not is not admitted, and
-	// neither is one that was refused before and cannot be confirmed now. The
-	// coordinator asks the same question before it registers the connection
-	// (HandleIncomingJoin); this is the answer for every other caller.
+	if req.SnapshotSchema < CurrentSchemaVersion {
+		return mbp.JoinResponse{
+			RejectReason: fmt.Sprintf("replication requires schema %d, upgrade the replica first", CurrentSchemaVersion),
+			Epoch:        currentEpoch,
+			CortexID:     h.localNodeID,
+		}
+	}
 	refusal, refused, matched := h.refuseIfAhead(req)
 	if refused {
 		return refusal
@@ -268,21 +249,6 @@ func (h *JoinHandler) HandleJoinRequest(req mbp.JoinRequest, conn *PeerConn) mbp
 	h.mu.Lock()
 	h.members[req.NodeID] = info
 	h.mu.Unlock()
-
-	// NOTE: do NOT call h.mgr.AddPeer here. The coordinator already called
-	// mgr.RegisterConn(nodeID, addr, conn) with the live inbound TCP connection
-	// before invoking HandleJoinRequest. Calling AddPeer would close that live
-	// connection and replace it with a disconnected PeerConn{conn: nil},
-	// causing the immediately-following peer.Send(JoinResponse) to return
-	// ErrNotConnected.
-	//
-	// NOTE: OnLobeJoined is NOT fired here. Firing it inline would spawn the
-	// NetworkStreamer goroutine before the caller has sent the JoinResponse
-	// frame on the shared PeerConn — racing the streamer's first ReplEntry
-	// frame against the JoinResponse frame and corrupting the lobe-side
-	// handshake parser (issue: cortex join-race / #409 follow-up). The caller
-	// must invoke FireOnLobeJoined(nodeID) after JoinResponse (+ Snapshot)
-	// have been fully written to the wire.
 
 	resp := mbp.JoinResponse{
 		Accepted:   true,
@@ -590,6 +556,9 @@ func NewJoinClient(localNodeID, localAddr, clusterSecret string, epochStore *Epo
 
 // NewJoinClientWithDB creates a JoinClient that can receive snapshots.
 func NewJoinClientWithDB(localNodeID, localAddr, clusterSecret string, epochStore *EpochStore, applier *Applier, db *pebble.DB, mgr *ConnManager) *JoinClient {
+	if applier == nil && db != nil {
+		applier = NewApplier(db)
+	}
 	c := NewJoinClient(localNodeID, localAddr, clusterSecret, epochStore, applier, mgr)
 	c.db = db
 	return c
@@ -679,33 +648,6 @@ func (c *JoinClient) Join(ctx context.Context, cortexAddr string) (JoinResult, e
 // joinConn performs the join handshake over an already-established net.Conn.
 // Separated from Join() to allow net.Pipe()-based tests without real TCP.
 func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, error) {
-	// Check for incomplete snapshot from a previous failed attempt.
-	// Only flag an error if: DB exists, snapshot is incomplete, AND there is data present.
-	// If DB is brand new (empty), IsSnapshotComplete will return false but that is expected.
-	if c.db != nil {
-		recv := NewSnapshotReceiver(c.db)
-		isComplete := recv.IsSnapshotComplete()
-		if !isComplete {
-			// Check if DB has any data at all. If truly empty, snapshot is expected to be incomplete.
-			iter, err := c.db.NewIter(nil)
-			hasData := false
-			if err == nil {
-				hasData = iter.First()
-				iter.Close()
-			}
-			if hasData {
-				// DB has data but snapshot is incomplete — self-heal by wiping partial state.
-				slog.Warn("join: incomplete snapshot detected — wiping partial state for clean rejoin",
-					"node", c.localNodeID)
-				if err := recv.WipeForResnapshot(); err != nil {
-					return JoinResult{}, fmt.Errorf("join: wipe partial snapshot: %w", err)
-				}
-				slog.Info("join: partial snapshot wiped, proceeding with fresh snapshot request",
-					"node", c.localNodeID)
-			}
-		}
-	}
-
 	var lastApplied uint64
 	var lastAppliedSum []byte
 	var halted bool
@@ -715,7 +657,8 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 		if ok {
 			lastAppliedSum = binary.BigEndian.AppendUint32(nil, sum)
 		}
-		_, halted = c.applier.Halt()
+		rec, stopped := c.applier.Halt()
+		halted = stopped && rec.Position != positionFailedApply
 	}
 
 	// Compute HMAC-SHA256 of nodeID+role (#538: role covered at proto v2+).
@@ -736,6 +679,7 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 		SecretHash:      secretHash,
 		Role:            uint8(c.localRole),
 		ProtocolVersion: mbp.CurrentProtocolVersion,
+		SnapshotSchema:  CurrentSchemaVersion,
 	}
 
 	payload, err := msgpack.Marshal(req)
@@ -779,6 +723,10 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 	var resp mbp.JoinResponse
 	if err := msgpack.Unmarshal(respFrame.Payload, &resp); err != nil {
 		return JoinResult{}, fmt.Errorf("join: unmarshal response: %w", err)
+	}
+
+	if !resp.NeedsSnapshot && errors.Is(c.applier.applyFailure(), errIncompleteSnapshot) {
+		return JoinResult{JoinResponse: resp}, errIncompleteSnapshot
 	}
 
 	// This node holds an entry the Cortex does not: refuse. Either the Cortex
@@ -826,17 +774,17 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 			return JoinResult{JoinResponse: resp}, fmt.Errorf("join: update epoch: %w", err)
 		}
 	case !resp.NeedsSnapshot:
+		const remedy = "keep this node out of service, preserve its data, compare histories and re-seed from the authoritative copy as described in docs/cluster-operations.md"
 		slog.Error("join: REFUSED — Cortex epoch is behind this node's epoch and no resnapshot was offered",
 			"node", c.localNodeID,
 			"local_epoch", localEpoch,
 			"cortex_epoch", resp.Epoch,
 			"cortex", resp.CortexID,
-			"remedy", "the Cortex was rebuilt or restored from backup; stop this node, delete its data directory, and restart it so it takes a fresh snapshot",
+			"remedy", remedy,
 		)
 		return JoinResult{JoinResponse: resp}, fmt.Errorf(
-			"%w: cortex %q is at epoch %d but this node is at epoch %d and no resnapshot was offered; "+
-				"joining would diverge silently — wipe this node's data directory to rejoin",
-			ErrEpochRegression, resp.CortexID, resp.Epoch, localEpoch)
+			"%w: cortex %q is at epoch %d but this node is at epoch %d. Please %s",
+			ErrEpochRegression, resp.CortexID, resp.Epoch, localEpoch, remedy)
 	default:
 		// Case 3 — adoption deferred until the snapshot has landed.
 	}
@@ -870,11 +818,6 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 			"node", c.localNodeID, "cortex", resp.CortexID, "last_applied", lastApplied)
 	}
 
-	// Register Cortex as a known peer in ConnManager.
-	if resp.CortexID != "" && resp.CortexAddr != "" {
-		c.mgr.AddPeer(resp.CortexID, resp.CortexAddr)
-	}
-
 	result := JoinResult{
 		JoinResponse:  resp,
 		StreamFromSeq: lastApplied, // Phase 1 fallback: stream from current lastApplied
@@ -888,17 +831,6 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 		}
 		result.StreamFromSeq = snapshotSeq
 
-		// The snapshot has replaced local state, so the snapshot's seq — not
-		// whatever this node had applied before — is the authoritative baseline.
-		// Rebase the apply cursor onto it. Applier.lastApplied is in memory and
-		// survives WipeForResnapshot; leaving it high makes Apply() skip every
-		// entry the (rebuilt) Cortex ships while ReplicationLag reports 0 (#631).
-		if c.applier != nil {
-			if err := c.applier.ResetTo(snapshotSeq); err != nil {
-				return result, fmt.Errorf("join: rebase apply cursor onto snapshot: %w", err)
-			}
-		}
-
 		// Case 3 from the epoch switch above: the Cortex is at a LOWER epoch and
 		// has now replaced our state, so adopt its epoch. Doing this here rather
 		// than before the transfer means a failed snapshot leaves the epoch alone.
@@ -907,6 +839,11 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 				return result, fmt.Errorf("join: adopt cortex epoch after resnapshot: %w", err)
 			}
 		}
+	}
+
+	// Register Cortex as a known peer in ConnManager.
+	if resp.CortexID != "" && resp.CortexAddr != "" {
+		c.mgr.AddPeer(resp.CortexID, resp.CortexAddr)
 	}
 
 	return result, nil
@@ -993,18 +930,12 @@ func (c *JoinClient) upholdHalt(resp mbp.JoinResponse, lastApplied uint64) error
 	return rec.err()
 }
 
-// receiveSnapshot reads a snapshot stream from conn and applies it to the local DB.
-// Returns the SnapshotSeq from the snapshot header.
-// Falls back gracefully: if no db is configured, returns resp.SnapshotSeq without
-// writing any data (for testing / old-node compatibility).
 func (c *JoinClient) receiveSnapshot(ctx context.Context, conn net.Conn) (uint64, error) {
-	if c.db == nil {
-		return 0, fmt.Errorf("join: snapshot reception requires a DB")
+	if c.db == nil || c.applier == nil || c.applier.db != c.db {
+		return 0, fmt.Errorf("join: snapshot reception requires the applier's DB")
 	}
-
-	peer := &PeerConn{conn: conn}
-	recv := NewSnapshotReceiver(c.db)
-	return recv.Receive(ctx, peer)
+	recv := SnapshotReceiver{applier: c.applier}
+	return recv.Receive(ctx, &PeerConn{conn: conn})
 }
 
 // Leave sends a LeaveMessage to the Cortex before graceful shutdown.

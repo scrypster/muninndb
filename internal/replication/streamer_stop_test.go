@@ -137,6 +137,7 @@ func TestCoordinatorStop_LobeJoiningAfterStopGetsNoStreamer(t *testing.T) {
 	joinPayload := func(nodeID string) []byte {
 		t.Helper()
 		payload, err := msgpack.Marshal(mbp.JoinRequest{
+			SnapshotSchema:  CurrentSchemaVersion,
 			NodeID:          nodeID,
 			Addr:            "127.0.0.1:19998",
 			ProtocolVersion: mbp.CurrentProtocolVersion,

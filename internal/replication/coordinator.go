@@ -46,8 +46,8 @@ const (
 type demotionCause uint8
 
 const (
-	causeClaim      demotionCause = iota // another node legitimately leads (claim/handoff)
-	causeQuorumLoss                      // pre-emptive self-demotion; no other leader exists
+	causeClaim demotionCause = iota // another node legitimately leads (claim/handoff)
+	causeNoLeader
 )
 
 // runMode is a state of the post-leadership supervisor loop (#522 Step 3).
@@ -99,6 +99,7 @@ type ClusterCoordinator struct {
 	election     *Election
 	joinHandler  *JoinHandler
 	joinClient   *JoinClient
+	upstream     atomic.Pointer[JoinResult]
 	tokenManager *JoinTokenManager
 	tls          *ClusterTLS
 
@@ -211,8 +212,7 @@ type ClusterCoordinator struct {
 	// replicaSeqs tracks the last ack'd seq per replica (nodeID -> seq).
 	replicaSeqs sync.Map
 
-	// snapshotSeqs tracks the SnapshotSeq quoted to each Lobe in its
-	// JoinResponse (nodeID -> seq). A Lobe that received a snapshot holds every
+	// snapshotSeqs tracks the SnapshotSeq sent to each Lobe (nodeID -> seq). A Lobe that received a snapshot holds every
 	// entry up to that seq even though its Applier has not acked them, so this
 	// is the floor a restarted stream resumes from (#627). Kept separate from
 	// replicaSeqs on purpose: replicaSeqs is what SafePrune trusts, and only a
@@ -307,17 +307,17 @@ func NewClusterCoordinator(
 	}
 
 	// Wire election callbacks
-	election.OnPromoted = func(epoch uint64) {
-		c.handlePromotion(epoch)
-	}
+	election.canLead = applier.applyFailure
+	election.prepareClaim = c.promoteIfElected
+	election.OnPromoted = c.notifyCurrentPromotion
 	election.OnDemoted = func() {
-		// OnDemoted is fired only by HandleCortexClaim, which has already set
-		// currentLeader to the claimant — a known leader exists.
+		if election.CurrentLeader() == "" {
+			c.handleDemotion(causeNoLeader)
+			return
+		}
 		c.handleDemotion(causeClaim)
 	}
-	election.OnNewLeader = func(leaderID string, epoch uint64) {
-		c.handleNewLeader(leaderID, epoch)
-	}
+	election.OnNewLeader = c.handleNewLeader
 
 	// Wire MSP callbacks: trigger a failover election only when the LEADER goes
 	// ODOWN. A non-leader (lobe) dying while a healthy leader is known must not
@@ -340,46 +340,28 @@ func NewClusterCoordinator(
 		c.checkQuorumHealth()
 	}
 
-	// Wire OnRecover to restart the streamer when a peer recovers from SDOWN
-	// and trigger cognitive reconciliation after initial WAL catch-up.
 	msp.OnRecover = func(nodeID string) {
+		if !c.IsLeader() || c.reconciler == nil || c.reconcileOnHeal.Load() != 1 {
+			return
+		}
+		time.Sleep(c.reconDelay)
 		if !c.IsLeader() {
-			return // only restart streamer if we are Cortex
+			return
 		}
-		slog.Info("cluster: peer recovered from SDOWN, restarting streamer", "node", nodeID)
-		peers := c.msp.AllPeers()
-		for _, p := range peers {
-			if p.NodeID == nodeID {
-				c.startStreamerForLobe(NodeInfo{
-					NodeID: p.NodeID,
-					Addr:   p.Addr,
-					Role:   p.Role,
-				})
-				if c.reconciler != nil && c.reconcileOnHeal.Load() == 1 {
-					go func() {
-						time.Sleep(c.reconDelay)
-						if !c.IsLeader() {
-							return
-						}
-						ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-						defer cancel()
-						slog.Info("cluster: triggering post-reconnect reconciliation", "node", nodeID)
-						result, err := c.TriggerReconciliation(ctx, []string{nodeID})
-						if err != nil {
-							slog.Warn("cluster: post-reconnect reconciliation failed",
-								"node", nodeID, "err", err)
-							return
-						}
-						slog.Info("cluster: post-reconnect reconciliation complete",
-							"node", nodeID,
-							"checked", result.EngramsChecked,
-							"divergent", result.EngramsDivergent,
-							"synced", result.WeightsSynced)
-					}()
-				}
-				return
-			}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		slog.Info("cluster: triggering post-reconnect reconciliation", "node", nodeID)
+		result, err := c.TriggerReconciliation(ctx, []string{nodeID})
+		if err != nil {
+			slog.Warn("cluster: post-reconnect reconciliation failed",
+				"node", nodeID, "err", err)
+			return
 		}
+		slog.Info("cluster: post-reconnect reconciliation complete",
+			"node", nodeID,
+			"checked", result.EngramsChecked,
+			"divergent", result.EngramsDivergent,
+			"synced", result.WeightsSynced)
 	}
 
 	// Wire OnAddrChanged to update ConnManager when a peer moves to a new address
@@ -511,6 +493,10 @@ func (c *ClusterCoordinator) Run(ctx context.Context) error {
 // This prevents a leaderless cluster when the old Cortex already demoted itself
 // based on the HANDOFF_ACK that was sent before the crash.
 func (c *ClusterCoordinator) runAsCortex(ctx context.Context) error {
+	if err := c.applier.applyFailure(); err != nil {
+		slog.Error("cluster: following to recover replication before leading", "err", err)
+		return c.runAsLobe(ctx)
+	}
 	currentEpoch := c.epochStore.Load()
 
 	// Check for a persisted role from a previous handoff promotion attempt.
@@ -531,7 +517,9 @@ func (c *ClusterCoordinator) runAsCortex(ctx context.Context) error {
 		c.election.state = ElectionLeader
 		c.election.currentLeader = c.cfg.NodeID
 		c.election.mu.Unlock()
-		c.handlePromotion(currentEpoch)
+		if err := c.handlePromotion(currentEpoch); err != nil {
+			return err
+		}
 		c.election.broadcastClaim(currentEpoch) // announce so peers learn the leader (#531 PR1)
 		// Clear the crash-recovery breadcrumb now that in-memory promotion is
 		// complete. Without this, every subsequent clean restart re-enters this
@@ -615,7 +603,9 @@ func (c *ClusterCoordinator) bootstrapPromoteIfDesignatedPrimary() {
 
 	slog.Info("cluster: designated primary asserting leadership at bootstrap",
 		"node", c.cfg.NodeID, "epoch", epoch)
-	c.handlePromotion(epoch)
+	if err := c.handlePromotion(epoch); err != nil {
+		return
+	}
 	// Announce leadership so followers learn currentLeader through the normal
 	// channel (bootstrap-assert bypasses tryPromote, which is the only other
 	// broadcaster). Without this, peers never see a claim from a designated
@@ -755,11 +745,12 @@ func (c *ClusterCoordinator) runAsLobe(ctx context.Context) error {
 // Lobe and Observer roles. The Cortex streams replication frames over the SAME
 // connection used for the join handshake (#448 Bug 2), so the role keeps that
 // connection open and reads from it; if the stream drops, it rejoins.
-func (c *ClusterCoordinator) streamReplication(ctx context.Context, role string, seeds []string) error {
+func (c *ClusterCoordinator) streamReplication(ctx context.Context, role string) error {
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		seeds := c.followSeeds()
 		resp, err := c.joinWithRetry(ctx, seeds, role)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -800,6 +791,7 @@ func (c *ClusterCoordinator) streamReplication(ctx context.Context, role string,
 		}
 		if resp.CortexID != "" && resp.Conn != nil {
 			c.mgr.RegisterConn(resp.CortexID, cortexAddr, resp.Conn)
+			c.upstream.Store(&resp)
 			c.reconcileJoinedPeer(resp.CortexID, cortexAddr, RolePrimary)
 			// Adopt the Cortex named by the JoinResponse as our leader, so the
 			// election layer knows currentLeader even if its CortexClaim broadcast
@@ -816,17 +808,19 @@ func (c *ClusterCoordinator) streamReplication(ctx context.Context, role string,
 		}
 
 		streamErr := c.streamFromCortex(ctx, resp.Conn, resp.CortexID)
+		c.upstream.Store(nil)
 
-		// Tear down the connection registration on stream end (RemovePeer closes
-		// the conn); the next loop iteration rejoins and re-registers.
-		if resp.CortexID != "" {
-			c.mgr.RemovePeer(resp.CortexID)
-		}
 		if resp.Conn != nil {
+			c.mgr.EvictIfConn(resp.CortexID, resp.Conn)
 			resp.Conn.Close()
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if err := c.applier.applyFailure(); err != nil {
+			slog.Error("cluster: replication stopped", "role", role, "cause", err, "err", streamErr)
+			c.haltReplication(ctx, resp.CortexID, resp.Epoch, err)
+			continue
 		}
 		slog.Warn("cluster: replication stream ended, rejoining", "role", role, "err", streamErr)
 
@@ -878,24 +872,21 @@ func (c *ClusterCoordinator) haltReplication(ctx context.Context, leaderID strin
 			return
 		case <-poll.C:
 		case <-remind.C:
-			slog.Error("cluster: replication is still stopped: this node holds an entry its leader does not",
+			slog.Error("cluster: replication is still stopped",
 				"node", c.cfg.NodeID, "leader", leaderID, "epoch", epoch, "cause", cause)
 		}
 	}
 }
 
-// ReplicationHalt reports whether this node, as a follower, is not replicating
-// because a leader refused it, and why. A leader is never halted.
-//
-// The answer comes from the record on this node's disk (HaltRecord), so it is
-// the same before the node has contacted anyone after a restart as it was
-// before the restart. What removes the record is listed on HaltRecord.
 func (c *ClusterCoordinator) ReplicationHalt() (reason string, halted bool) {
-	if c.applier == nil || c.IsLeader() {
+	if c.applier == nil {
 		return "", false
 	}
+	if err := c.applier.applyFailure(); err != nil {
+		return err.Error(), true
+	}
 	rec, ok := c.applier.Halt()
-	if !ok {
+	if !ok || c.IsLeader() {
 		return "", false
 	}
 	return rec.err().Error(), true
@@ -928,7 +919,9 @@ func (c *ClusterCoordinator) streamFromCortex(ctx context.Context, conn net.Conn
 			return err
 		}
 		if err := c.HandleIncomingFrame(cortexID, frame.Type, frame.Payload); err != nil {
-			// A single malformed/failed frame must not tear down the stream.
+			if frame.Type == mbp.TypeReplEntry {
+				return fmt.Errorf("cluster: failed to apply replication entry: %w", err)
+			}
 			slog.Warn("cluster: failed to apply streamed frame", "type", frame.Type, "err", err)
 		}
 		// After applying a replication entry, report our progress so the Cortex
@@ -1069,7 +1062,7 @@ func (c *ClusterCoordinator) runAsObserver(ctx context.Context) error {
 	}
 
 	// Observers never lead, so they don't need the supervisor — just stream.
-	return c.streamReplication(ctx, "observer", c.cfg.Seeds)
+	return c.streamReplication(ctx, "observer")
 }
 
 // supervise runs the post-leadership state machine that replaces the terminal
@@ -1126,7 +1119,7 @@ func (c *ClusterCoordinator) leadTerm(ctx context.Context) runMode {
 			if ev.promoted {
 				continue // already leading; ignore a duplicate promote
 			}
-			if ev.cause == causeQuorumLoss {
+			if ev.cause == causeNoLeader {
 				return modeWaitingQuorum
 			}
 			return modeFollowing
@@ -1142,7 +1135,7 @@ func (c *ClusterCoordinator) followTerm(ctx context.Context) runMode {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = c.streamReplication(termCtx, "lobe", c.followSeeds())
+		_ = c.streamReplication(termCtx, "lobe")
 	}()
 	defer func() { termCancel(); <-done }()
 
@@ -1196,6 +1189,7 @@ func (c *ClusterCoordinator) waitQuorumTerm(ctx context.Context) runMode {
 		if !c.electing.Load() && c.aliveVoters() >= c.election.Quorum() && (nextElection.IsZero() || !time.Now().Before(nextElection)) {
 			// Yield if the ODOWN-triggered failover driver is already electing, so
 			// the two drivers don't race the same node into split candidacies (#531 PR1).
+			c.election.ResetCandidate()
 			if err := c.election.StartElection(ctx); err != nil {
 				slog.Warn("cluster: re-election attempt failed", "node", c.cfg.NodeID, "err", err)
 			}
@@ -1271,12 +1265,18 @@ func (c *ClusterCoordinator) KnownNodes() []NodeInfo {
 	peers := c.msp.AllPeers()
 	nodes := make([]NodeInfo, 0, len(peers)+1)
 
-	// Include self
-	nodes = append(nodes, NodeInfo{
-		NodeID: c.cfg.NodeID,
-		Addr:   c.cfg.BindAddr,
-		Role:   c.Role(),
-	})
+	self := NodeInfo{NodeID: c.cfg.NodeID, Addr: c.cfg.BindAddr, Role: c.Role()}
+	switch self.Role {
+	case RolePrimary:
+		if c.repLog != nil {
+			self.LastSeq = c.repLog.CurrentSeq()
+		}
+	case RoleReplica, RoleObserver:
+		if c.applier != nil {
+			self.LastSeq = c.applier.LastApplied()
+		}
+	}
+	nodes = append(nodes, self)
 
 	for _, p := range peers {
 		nodes = append(nodes, NodeInfo{
@@ -1322,14 +1322,14 @@ func (c *ClusterCoordinator) ClusterMembers() []NodeInfo {
 // of the synthetic seed-<addr> MSP placeholders (#516). Used for status
 // reporting; the raw KnownNodes()/MSP view is left untouched for internal logic.
 func (c *ClusterCoordinator) ReconciledMembers() []NodeInfo {
-	base := c.KnownNodes()
-	members := base
+	members := c.KnownNodes()
 	if c.joinHandler != nil {
-		members = reconcileMembers(base, c.joinHandler.Members())
+		peers := reconcileMembers(members[1:], c.joinHandler.Members())
+		members = append(members[:1], peers...)
 	}
 	// Overlay the latest acked seq per replica (#516 part 3) so the reported
 	// last_seq reflects live progress, not the value captured at join time.
-	for i := range members {
+	for i := 1; i < len(members); i++ {
 		if v, ok := c.replicaSeqs.Load(members[i].NodeID); ok {
 			members[i].LastSeq = v.(uint64)
 		}
@@ -1424,7 +1424,7 @@ func (c *ClusterCoordinator) checkQuorumHealth() {
 		// with the quorum-loss cause so the supervisor enters WAITING_QUORUM and
 		// resumes leadership when quorum returns (#522 Step 3).
 		c.election.StepDown()
-		c.handleDemotion(causeQuorumLoss)
+		c.handleDemotion(causeNoLeader)
 	}
 }
 
@@ -1510,43 +1510,22 @@ func (c *ClusterCoordinator) HandleIncomingJoin(conn net.Conn, payload []byte) (
 		return req.NodeID, false, nil
 	}
 
-	// A joiner that holds an entry this Cortex does not, or that was refused
-	// before and cannot be confirmed now, is refused BEFORE its conn is
-	// registered, for the reason the non-leader gate above gives:
-	// registering would evict the joiner's existing peer connection, the one
-	// carrying its heartbeats and votes, in exchange for a join conn that is
-	// about to be closed. A refused replica must stay a live voter. The answer
-	// goes out on the raw conn and the caller closes it.
-	//
-	// Only for a request the ordinary path would have admitted this far: an
-	// unauthenticated one must not learn the log head, and a version mismatch
-	// is the more useful thing to tell a joiner that has both problems. Those
-	// fall through and are rejected below as before.
-	if req.ProtocolVersion >= mbp.MinSupportedProtocolVersion && req.ProtocolVersion <= mbp.CurrentProtocolVersion &&
-		c.joinHandler.ValidSecret(req.NodeID, req.Role, req.ProtocolVersion, req.SecretHash) {
-		if resp, refused, _ := c.joinHandler.refuseIfAhead(req); refused {
-			if respPayload, err := msgpack.Marshal(resp); err == nil {
-				_ = mbp.WriteFrame(conn, &mbp.Frame{
-					Version:       0x01,
-					Type:          mbp.TypeJoinResponse,
-					PayloadLength: uint32(len(respPayload)),
-					Payload:       respPayload,
-				})
-			}
-			return req.NodeID, false, nil
-		}
-	}
-
-	// Register the live inbound conn so peer.Send succeeds immediately.
-	// RegisterConn returns the PeerConn it created under the write lock,
-	// eliminating the TOCTOU gap of a separate GetPeer call.
-	peer := c.mgr.RegisterConn(req.NodeID, req.Addr, conn)
-
-	resp := c.joinHandler.HandleJoinRequest(req, peer)
+	resp := c.joinHandler.HandleJoinRequest(req)
 	respPayload, err := msgpack.Marshal(resp)
 	if err != nil {
 		return req.NodeID, false, fmt.Errorf("marshal JoinResponse: %w", err)
 	}
+	if !resp.Accepted {
+		err := mbp.WriteFrame(conn, &mbp.Frame{
+			Version:       0x01,
+			Type:          mbp.TypeJoinResponse,
+			PayloadLength: uint32(len(respPayload)),
+			Payload:       respPayload,
+		})
+		return req.NodeID, false, err
+	}
+
+	peer := c.mgr.RegisterConn(req.NodeID, req.Addr, conn)
 	if err := peer.Send(mbp.TypeJoinResponse, respPayload); err != nil {
 		return req.NodeID, false, fmt.Errorf("cluster: send JoinResponse to %s: %w", req.NodeID, err)
 	}
@@ -1555,40 +1534,27 @@ func (c *ClusterCoordinator) HandleIncomingJoin(conn net.Conn, payload []byte) (
 	// so heartbeats and votes keyed by its node-id are no longer dropped (#522). Use
 	// the joiner's advertised role (0 = legacy = replica) so a joining Observer is
 	// not registered as a voter (#529).
-	if resp.Accepted {
-		joinerRole := NodeRole(req.Role)
-		if joinerRole == RoleUnknown {
-			joinerRole = RoleReplica
-		}
-		c.reconcileJoinedPeer(req.NodeID, req.Addr, joinerRole)
+	joinerRole := NodeRole(req.Role)
+	if joinerRole == RoleUnknown {
+		joinerRole = RoleReplica
 	}
+	c.reconcileJoinedPeer(req.NodeID, req.Addr, joinerRole)
 
 	if resp.NeedsSnapshot {
-		// Record the seq the snapshot is guaranteed to cover so a later stream
-		// restart resumes there instead of from 0 (#627). Stored before the
-		// transfer starts, matching the JoinResponse the Lobe has already been
-		// given; a snapshot that fails closes the conn and the Lobe rejoins,
-		// which overwrites this with a fresh value.
-		c.snapshotSeqs.Store(req.NodeID, resp.SnapshotSeq)
 		c.IncrementSnapshotCount()
-		go func() {
-			defer c.DecrementSnapshotCount()
-			ctx := context.Background()
-			if _, err := c.joinHandler.StreamSnapshot(ctx, peer); err != nil {
-				slog.Error("cluster: snapshot stream failed; closing connection so lobe can reconnect and retry",
-					"lobe", req.NodeID, "err", err)
-				_ = peer.Close()
-				return
-			}
-			// Snapshot complete — only NOW is it safe to start the streamer.
-			// See JoinHandler.FireOnLobeJoined doc for the race this avoids.
-			c.joinHandler.FireOnLobeJoined(req.NodeID)
-		}()
-	} else {
-		// No snapshot path: JoinResponse already on the wire, safe to start
-		// the streamer immediately.
-		c.joinHandler.FireOnLobeJoined(req.NodeID)
+		defer c.DecrementSnapshotCount()
+		seq, err := c.joinHandler.StreamSnapshot(context.Background(), peer)
+		if err != nil {
+			_ = peer.Close()
+			return req.NodeID, false, fmt.Errorf("cluster: stream snapshot to %s: %w", req.NodeID, err)
+		}
+		if !peer.Is(conn) || !c.IsLeader() {
+			_ = peer.Close()
+			return req.NodeID, false, nil
+		}
+		c.snapshotSeqs.Store(req.NodeID, seq)
 	}
+	c.joinHandler.FireOnLobeJoined(req.NodeID)
 	return req.NodeID, true, nil
 }
 
@@ -1780,7 +1746,15 @@ func (c *ClusterCoordinator) Stop() error {
 }
 
 // handlePromotion is called when this node wins an election.
-func (c *ClusterCoordinator) handlePromotion(epoch uint64) {
+func (c *ClusterCoordinator) handlePromotion(epoch uint64) error {
+	if err := c.promoteIfElected(epoch); err != nil {
+		return err
+	}
+	c.notifyPromotion(epoch)
+	return nil
+}
+
+func (c *ClusterCoordinator) promoteIfElected(epoch uint64) error {
 	// Acquire the election mutex to atomically check state and set role.
 	// This serializes against HandleCortexClaim, which also holds election.mu
 	// when demoting. Without this, a concurrent CortexClaim from another node
@@ -1791,15 +1765,29 @@ func (c *ClusterCoordinator) handlePromotion(epoch uint64) {
 		c.election.mu.Unlock()
 		slog.Warn("cluster: election state changed before promotion completed, aborting",
 			"epoch", epoch, "node", c.cfg.NodeID)
-		return
+		return errors.New("cluster: election state changed before promotion completed")
 	}
-	c.takeLeaderRole(epoch)
+	if err := c.takeLeaderRole(epoch); err != nil {
+		c.election.state = ElectionIdle
+		c.election.currentLeader = ""
+		c.election.mu.Unlock()
+		slog.Error("cluster: cannot promote a node with failed replication", "err", err)
+		return err
+	}
 	c.election.mu.Unlock()
 
 	slog.Info("cluster: promoted to Cortex", "epoch", epoch, "node", c.cfg.NodeID)
+	return nil
+}
 
+func (c *ClusterCoordinator) notifyCurrentPromotion(epoch uint64) {
+	if c.IsLeader() && c.CurrentEpoch() == epoch {
+		c.notifyPromotion(epoch)
+	}
+}
+
+func (c *ClusterCoordinator) notifyPromotion(epoch uint64) {
 	c.pushRoleEvent(roleEvent{promoted: true})
-
 	c.invokeOnBecameCortex(epoch)
 }
 
@@ -1848,7 +1836,7 @@ func (c *ClusterCoordinator) handlePromotion(epoch uint64) {
 // leader.
 //
 // Caller holds election.mu.
-func (c *ClusterCoordinator) takeLeaderRole(epoch uint64) {
+func (c *ClusterCoordinator) takeLeaderRole(epoch uint64) error {
 	flip := func() {
 		c.roleMu.Lock()
 		c.role = RolePrimary
@@ -1857,7 +1845,7 @@ func (c *ClusterCoordinator) takeLeaderRole(epoch uint64) {
 	if c.applier == nil || c.repLog == nil {
 		c.invokeBeforeBecomingCortex(epoch)
 		flip()
-		return
+		return nil
 	}
 	was, removed, err := c.applier.takeLead(epoch, func(applied uint64) {
 		// Under the applier's hold: nothing is applied between this and the
@@ -1867,10 +1855,6 @@ func (c *ClusterCoordinator) takeLeaderRole(epoch uint64) {
 		previous, err := c.repLog.AdvanceTo(applied)
 		switch {
 		case err != nil:
-			// AdvanceTo keeps the target whichever step failed (see its doc), so
-			// the promotion goes ahead: the claim is already broadcast, and a
-			// leader that then declined the role would leave the cluster
-			// following nobody.
 			slog.Error("cluster: could not record the replication sequence position at promotion (numbering continues from it regardless)",
 				"node", c.cfg.NodeID, "epoch", epoch, "applied", applied, "err", err)
 		case applied > previous:
@@ -1879,7 +1863,11 @@ func (c *ClusterCoordinator) takeLeaderRole(epoch uint64) {
 		}
 		flip()
 	})
+	if was.Failed != nil || errors.Is(err, errIncompleteSnapshot) {
+		return err
+	}
 	c.reportHaltAtPromotion(epoch, was, removed, err)
+	return nil
 }
 
 // reportHaltAtPromotion says in the log what the promotion of a node that held
@@ -2029,6 +2017,13 @@ func (c *ClusterCoordinator) handleDemotion(cause demotionCause) {
 // handleNewLeader is called when another node becomes Cortex.
 func (c *ClusterCoordinator) handleNewLeader(leaderID string, epoch uint64) {
 	slog.Info("cluster: new leader detected", "leader", leaderID, "epoch", epoch)
+	stream := c.upstream.Load()
+	if stream == nil || epoch < stream.Epoch {
+		return
+	}
+	if epoch != stream.Epoch || leaderID != stream.CortexID {
+		c.mgr.EvictIfConn(stream.CortexID, stream.Conn)
+	}
 }
 
 // startStreamerForLobe starts a NetworkStreamer for a newly joined Lobe.
@@ -2091,14 +2086,9 @@ func (c *ClusterCoordinator) startStreamerForLobe(info NodeInfo) {
 // Two independent sources of proof, and the higher wins:
 //
 //   - the Lobe's last ReplAck (replicaSeqs) — what it has actually applied;
-//   - the SnapshotSeq quoted in its JoinResponse (snapshotSeqs) — the Cortex
+//   - the SnapshotSeq sent in its snapshot (snapshotSeqs) — the Cortex
 //     guarantees the snapshot contains every entry up to that seq, and the
 //     Lobe's own JoinResult.StreamFromSeq already says catch-up begins there.
-//
-// The snapshot source is not redundant: the snapshot receiver does not update
-// the Lobe's Applier.lastApplied, so a freshly-snapshotted Lobe acks 0 while
-// holding a complete database. Taking the max is what keeps that case from
-// re-streaming everything the snapshot just delivered.
 //
 // Falling back to 0 for an unknown node is the safe direction: replay is
 // idempotent (Applier skips seq <= lastApplied), so an under-estimate costs
@@ -2509,6 +2499,9 @@ func (c *ClusterCoordinator) HandleHandoff(fromNodeID string, payload []byte) er
 		return fmt.Errorf("HandleHandoff: handoff target %q does not match local node %q", msg.TargetID, c.cfg.NodeID)
 	}
 
+	if err := c.applier.applyFailure(); err != nil {
+		return err
+	}
 	newEpoch := msg.Epoch + 1
 
 	// Promote self: update epoch, set role, broadcast claim.
@@ -2539,29 +2532,15 @@ func (c *ClusterCoordinator) HandleHandoff(fromNodeID string, payload []byte) er
 		return fmt.Errorf("HandleHandoff: persist role: %w", err)
 	}
 
-	// Broadcast CortexClaim to all peers.
-	claim := mbp.CortexClaim{
-		CortexID:     c.cfg.NodeID,
-		Epoch:        newEpoch,
-		FencingToken: newEpoch,
-	}
-	claimPayload, err := msgpack.Marshal(claim)
-	if err != nil {
-		slog.Error("HandleHandoff: failed to marshal CortexClaim", "err", err)
-		return fmt.Errorf("HandleHandoff: marshal CortexClaim: %w", err)
-	}
-	c.mgr.Broadcast(mbp.TypeCortexClaim, claimPayload)
-
-	// Set election state to Leader so the race-condition guard in handlePromotion
-	// passes. The handoff path bypasses the election vote path, so we must
-	// transition the election state here before calling handlePromotion.
 	c.election.mu.Lock()
 	c.election.state = ElectionLeader
 	c.election.currentLeader = c.cfg.NodeID
 	c.election.mu.Unlock()
-
-	// Call handlePromotion to set role and fire callbacks (starts cognitive workers).
-	c.handlePromotion(newEpoch)
+	if err := c.promoteIfElected(newEpoch); err != nil {
+		return errors.Join(err, c.epochStore.PersistRole(""))
+	}
+	defer c.notifyCurrentPromotion(newEpoch)
+	c.election.broadcastClaim(newEpoch)
 
 	// Send HANDOFF_ACK back to the old Cortex.
 	ack := mbp.HandoffAck{

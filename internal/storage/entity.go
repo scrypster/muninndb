@@ -13,7 +13,7 @@ package storage
 // │ 0x1F   │ Vault  │ 0x1F | ws(8) | nameHash(8)              │ msgpack(Entity) │
 // │ 0x20   │ Vault  │ 0x20 | ws(8) | engramID(16) | hash(8)  │ entityName(str) │
 // │ 0x21   │ Vault  │ 0x21 | ws(8) | engramID(16) | fromH(8) │                 │
-// │        │        │        | relTypeByte(1) | toH(8)        │ msgpack(Rel)    │
+// │        │        │        | predHash(8) | toH(8)           │ msgpack(Rel)    │
 // │ 0x23   │ Cross  │ 0x23 | nameHash(8) | ws(8) | engramID  │ empty           │
 // │ 0x24   │ Vault  │ 0x24 | ws(8) | hashA(8) | hashB(8)     │ msgpack(CoOcc)  │
 // └─────────────────────────────────────────────────────────────────────────────┘
@@ -38,12 +38,11 @@ package storage
 //   Write: WriteEntityEngramLink — also writes the 0x23 reverse key atomically
 //
 // Prefix 0x21 — Entity Relationship Records (Vault-Scoped)
-//   Key:   0x21 | ws(8) | engramID(16) | fromHash(8) | relTypeByte(1) | toHash(8)
-//          [42 bytes total]
+//   Key:   0x21 | ws(8) | engramID(16) | fromHash(8) | predHash(8) | toHash(8)
+//          [49 bytes total]
 //   Value: msgpack-encoded RelationshipRecord (fromEntity, toEntity, relType, weight, source)
 //   Semantics: Per-engram relationship assertion — each engram that describes a relationship
 //              writes its own 0x21 key. ExportGraph deduplicates by max-weight per triple.
-//   RelType mapping: see relTypeBytes map (0x01=supports, ..., 0x0A=co_occurs_with, 0xFF=unknown)
 //
 // Prefix 0x23 — Entity→Engram Reverse Index (Cross-Vault)
 //   Key:   0x23 | entityNameHash(8) | ws(8) | engramID(16)  [33 bytes total]
@@ -650,107 +649,64 @@ func (ps *PebbleStore) RelinkRelationshipEntity(ctx context.Context, ws [8]byte,
 		return fmt.Errorf("relink relationship entity: idx iter close: %w", err)
 	}
 
-	const (
-		relKeyLen        = 42
-		relFromHashStart = 25
-		relToHashStart   = 34
-		relTypeBytePosn  = 33
-	)
-
 	for _, id := range engramIDs {
-		relIter, err := PrefixIterator(ps.db, keys.RelationshipEngramPrefix(ws, id))
-		if err != nil {
-			return fmt.Errorf("relink relationship entity: rel iter: %w", err)
+		if err := ps.relinkEngramRelationships(ws, id, oldHash, newName); err != nil {
+			return err
 		}
+	}
+	return nil
+}
 
-		type relUpdate struct {
-			oldKey []byte
-			newKey []byte
-			newVal []byte
+func (ps *PebbleStore) relinkEngramRelationships(ws [8]byte, id [16]byte, oldHash [8]byte, newName string) error {
+	iter, err := PrefixIterator(ps.db, keys.RelationshipEngramPrefix(ws, id))
+	if err != nil {
+		return fmt.Errorf("relink relationship entity: rel iter: %w", err)
+	}
+	defer iter.Close()
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	for valid := iter.First(); valid; valid = iter.Next() {
+		from, to, ok := keys.RelationshipEndpoints(iter.Key())
+		if !ok {
+			return fmt.Errorf("relink relationship entity: invalid key %x", iter.Key())
 		}
-		var updates []relUpdate
-
-		for valid := relIter.First(); valid; valid = relIter.Next() {
-			k := relIter.Key()
-			if len(k) != relKeyLen {
-				continue
-			}
-			var rec RelationshipRecord
-			if err := msgpack.Unmarshal(relIter.Value(), &rec); err != nil {
-				continue
-			}
-			fromMatches := rec.FromEntity == oldName
-			toMatches := rec.ToEntity == oldName
-			if !fromMatches && !toMatches {
-				continue
-			}
-
-			oldKey := make([]byte, relKeyLen)
-			copy(oldKey, k)
-
-			if fromMatches {
-				rec.FromEntity = newName
-			}
-			if toMatches {
-				rec.ToEntity = newName
-			}
-			rec.UpdatedAt = time.Now().UnixNano()
-
-			newVal, err := msgpack.Marshal(rec)
-			if err != nil {
-				relIter.Close()
-				return fmt.Errorf("relink relationship entity: marshal: %w", err)
-			}
-
-			// Build the new 0x21 key — only the changed hash slot(s) differ.
-			var fromHash, toHash [8]byte
-			copy(fromHash[:], k[relFromHashStart:relFromHashStart+8])
-			copy(toHash[:], k[relToHashStart:relToHashStart+8])
-			relTypeByte := k[relTypeBytePosn]
-			if fromMatches {
-				fromHash = newHash
-			}
-			if toMatches {
-				toHash = newHash
-			}
-			newRelKey := keys.RelationshipKey(ws, id, fromHash, relTypeByte, toHash)
-			updates = append(updates, relUpdate{oldKey: oldKey, newKey: newRelKey, newVal: newVal})
-		}
-		if err := relIter.Close(); err != nil {
-			return fmt.Errorf("relink relationship entity: rel iter close: %w", err)
-		}
-		if len(updates) == 0 {
+		if from != oldHash && to != oldHash {
 			continue
 		}
-
-		// Apply all updates for this engram atomically.
-		batch := ps.db.NewBatch()
-		for _, u := range updates {
-			if err := batch.Delete(u.oldKey, nil); err != nil {
-				batch.Close()
-				return fmt.Errorf("relink relationship entity: delete old rel: %w", err)
-			}
-			if err := batch.Set(u.newKey, u.newVal, nil); err != nil {
-				batch.Close()
-				return fmt.Errorf("relink relationship entity: set new rel: %w", err)
-			}
-			// Swap 0x26 index entry: remove old-hash pointer, add new-hash pointer.
-			if err := batch.Delete(keys.RelEntityIndexKey(ws, oldHash, id), nil); err != nil {
-				batch.Close()
-				return fmt.Errorf("relink relationship entity: delete old idx: %w", err)
-			}
-			if err := batch.Set(keys.RelEntityIndexKey(ws, newHash, id), nil, nil); err != nil {
-				batch.Close()
-				return fmt.Errorf("relink relationship entity: set new idx: %w", err)
-			}
+		value, err := iter.ValueAndErr()
+		if err != nil {
+			return err
 		}
-		if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-			batch.Close()
-			return fmt.Errorf("relink relationship entity: commit: %w", err)
+		var rec RelationshipRecord
+		if err := msgpack.Unmarshal(value, &rec); err != nil {
+			return fmt.Errorf("relink relationship entity: decode: %w", err)
 		}
-		ps.replicateBatch(batch)
-		batch.Close()
+		if from == oldHash {
+			rec.FromEntity = newName
+		}
+		if to == oldHash {
+			rec.ToEntity = newName
+		}
+		if err := batch.Delete(iter.Key(), nil); err != nil {
+			return err
+		}
+		if err := ps.writeRelationshipRecord(batch, ws, id, rec); err != nil {
+			return err
+		}
 	}
+	if err := iter.Error(); err != nil {
+		return fmt.Errorf("relink relationship entity: scan: %w", err)
+	}
+	if batch.Empty() {
+		return nil
+	}
+	if err := batch.Delete(keys.RelEntityIndexKey(ws, oldHash, id), nil); err != nil {
+		return err
+	}
+	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
+		return fmt.Errorf("relink relationship entity: commit: %w", err)
+	}
+	ps.replicateBatch(batch)
 	return nil
 }
 
@@ -758,20 +714,30 @@ func (ps *PebbleStore) RelinkRelationshipEntity(ctx context.Context, ws [8]byte,
 // the corresponding 0x26 relationship entity index entries for both fromEntity and
 // toEntity. All three writes are committed atomically in a single Pebble batch.
 func (ps *PebbleStore) UpsertRelationshipRecord(ctx context.Context, ws [8]byte, engramID ULID, record RelationshipRecord) error {
-	record.UpdatedAt = time.Now().UnixNano()
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	if err := ps.writeRelationshipRecord(batch, ws, engramID, record); err != nil {
+		return err
+	}
+	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
+		return err
+	}
+	ps.replicateBatch(batch)
+	return nil
+}
+
+func (ps *PebbleStore) writeRelationshipRecord(batch *pebble.Batch, ws [8]byte, engramID [16]byte, record RelationshipRecord) error {
+	record.UpdatedAt = ps.now().UnixNano()
 	val, err := msgpack.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("relationship record marshal: %w", err)
 	}
 	fromHash := keys.EntityNameHash(record.FromEntity)
 	toHash := keys.EntityNameHash(record.ToEntity)
-	relTypeByte := relTypeByteFromString(record.RelType)
-	relKey := keys.RelationshipKey(ws, [16]byte(engramID), fromHash, relTypeByte, toHash)
-	idxFromKey := keys.RelEntityIndexKey(ws, fromHash, [16]byte(engramID))
-	idxToKey := keys.RelEntityIndexKey(ws, toHash, [16]byte(engramID))
+	relKey := keys.RelationshipKey(ws, engramID, fromHash, keys.PredicateHash(record.RelType), toHash)
+	idxFromKey := keys.RelEntityIndexKey(ws, fromHash, engramID)
+	idxToKey := keys.RelEntityIndexKey(ws, toHash, engramID)
 
-	batch := ps.db.NewBatch()
-	defer batch.Close()
 	if err := batch.Set(relKey, val, nil); err != nil {
 		return fmt.Errorf("upsert relationship record: set 0x21: %w", err)
 	}
@@ -781,10 +747,6 @@ func (ps *PebbleStore) UpsertRelationshipRecord(ctx context.Context, ws [8]byte,
 	if err := batch.Set(idxToKey, nil, nil); err != nil {
 		return fmt.Errorf("upsert relationship record: set 0x26 to: %w", err)
 	}
-	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-		return err
-	}
-	ps.replicateBatch(batch)
 	return nil
 }
 
@@ -1042,56 +1004,49 @@ func (ps *PebbleStore) deleteEntityLinks(ws [8]byte, engramID [16]byte, batch *p
 	if err != nil {
 		return nil, fmt.Errorf("delete entity links: fwd iter: %w", err)
 	}
+	defer iter.Close()
 	for valid := iter.First(); valid; valid = iter.Next() {
-		k := iter.Key()
-		entityName := string(iter.Value())
-		// Delete 0x20 forward key.
-		keyCopy := make([]byte, len(k))
-		copy(keyCopy, k)
-		batch.Delete(keyCopy, nil)
-		// Delete 0x23 reverse key.
-		if entityName != "" {
+		value, err := iter.ValueAndErr()
+		if err != nil {
+			return nil, err
+		}
+		if err := batch.Delete(iter.Key(), nil); err != nil {
+			return nil, err
+		}
+		if entityName := string(value); entityName != "" {
 			nameHash := keys.EntityNameHash(entityName)
-			batch.Delete(keys.EntityReverseIndexKey(nameHash, ws, engramID), nil)
+			if err := batch.Delete(keys.EntityReverseIndexKey(nameHash, ws, engramID), nil); err != nil {
+				return nil, err
+			}
 			seen[entityName] = struct{}{}
 		}
 	}
-	if err := iter.Close(); err != nil {
-		return nil, fmt.Errorf("delete entity links: fwd iter close: %w", err)
+	if err := iter.Error(); err != nil {
+		return nil, fmt.Errorf("delete entity links: scan: %w", err)
 	}
 
-	// Scan 0x21 relationship keys sourced from this engram.
 	relIter, err := PrefixIterator(ps.db, keys.RelationshipEngramPrefix(ws, engramID))
 	if err != nil {
-		// Return what we have — 0x20/0x23 are already queued in the batch.
-		entityNames := make([]string, 0, len(seen))
-		for name := range seen {
-			entityNames = append(entityNames, name)
-		}
-		return entityNames, fmt.Errorf("delete entity links: rel iter: %w", err)
+		return nil, fmt.Errorf("delete entity links: rel iter: %w", err)
 	}
-	// 0x21 key layout: 0x21(1) | ws(8) | engramID(16) | fromHash(8) | relTypeByte(1) | toHash(8) = 42 bytes
-	// fromHash starts at byte 25; toHash starts at byte 34.
-	const relFromHashOffset = 25
-	const relToHashOffset = 34
-	const relKeyLen = 42
+	defer relIter.Close()
 	for valid := relIter.First(); valid; valid = relIter.Next() {
 		k := relIter.Key()
-		keyCopy := make([]byte, len(k))
-		copy(keyCopy, k)
-		batch.Delete(keyCopy, nil)
-		// Also delete the two 0x26 relationship entity index entries.
-		// Extract fromHash and toHash directly from the key bytes — no msgpack decode needed.
-		if len(k) == relKeyLen {
-			var fromHash, toHash [8]byte
-			copy(fromHash[:], k[relFromHashOffset:relFromHashOffset+8])
-			copy(toHash[:], k[relToHashOffset:relToHashOffset+8])
-			batch.Delete(keys.RelEntityIndexKey(ws, fromHash, engramID), nil)
-			batch.Delete(keys.RelEntityIndexKey(ws, toHash, engramID), nil)
+		from, to, ok := keys.RelationshipEndpoints(k)
+		if !ok {
+			return nil, fmt.Errorf("delete entity links: invalid relationship key %x", k)
+		}
+		if err := batch.Delete(k, nil); err != nil {
+			return nil, err
+		}
+		for _, hash := range [][8]byte{from, to} {
+			if err := batch.Delete(keys.RelEntityIndexKey(ws, hash, engramID), nil); err != nil {
+				return nil, err
+			}
 		}
 	}
-	if err := relIter.Close(); err != nil {
-		return nil, fmt.Errorf("delete entity links: rel iter close: %w", err)
+	if err := relIter.Error(); err != nil {
+		return nil, fmt.Errorf("delete entity links: scan relationships: %w", err)
 	}
 
 	entityNames := make([]string, 0, len(seen))
@@ -1147,19 +1102,4 @@ func (ps *PebbleStore) ScanVaultEntityNames(ctx context.Context, ws [8]byte, fn 
 		}
 	}
 	return nil
-}
-
-// relTypeBytes maps relationship type strings to 1-byte discriminants for the 0x21 key.
-var relTypeBytes = map[string]uint8{
-	"manages": 0x01, "uses": 0x02, "depends_on": 0x03,
-	"implements": 0x04, "created_by": 0x05, "part_of": 0x06,
-	"causes": 0x07, "contradicts": 0x08, "supports": 0x09,
-	"co_occurs_with": 0x0A, "caches_with": 0x0B,
-}
-
-func relTypeByteFromString(relType string) uint8 {
-	if b, ok := relTypeBytes[relType]; ok {
-		return b
-	}
-	return 0xFF
 }

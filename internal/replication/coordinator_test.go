@@ -547,7 +547,7 @@ func TestClusterCoordinator_RoleCallbacks_UnsynchronizedStateRace(t *testing.T) 
 		}()
 		go func() {
 			defer wg.Done()
-			coord.handleDemotion(causeQuorumLoss)
+			coord.handleDemotion(causeNoLeader)
 		}()
 	}
 	wg.Wait()
@@ -1587,6 +1587,7 @@ func TestClusterCoordinator_HandleIncomingJoin_SnapshotFails_NoCallback(t *testi
 	req := mbp.JoinRequest{
 		NodeID:          "lobe-snapfail",
 		Addr:            "127.0.0.1:9999",
+		SnapshotSchema:  CurrentSchemaVersion,
 		ProtocolVersion: mbp.CurrentProtocolVersion,
 	}
 	payload, err := msgpack.Marshal(req)
@@ -1594,26 +1595,13 @@ func TestClusterCoordinator_HandleIncomingJoin_SnapshotFails_NoCallback(t *testi
 		t.Fatalf("marshal JoinRequest: %v", err)
 	}
 
-	nodeID, _, err := coord.HandleIncomingJoin(cortexConn, payload)
-	if err != nil {
-		t.Fatalf("HandleIncomingJoin: %v", err)
-	}
-	if nodeID != "lobe-snapfail" {
-		t.Fatalf("nodeID = %q, want lobe-snapfail", nodeID)
-	}
-
+	nodeID, adopted, err := coord.HandleIncomingJoin(cortexConn, payload)
 	<-lobeReadDone
-
-	// Wait for the snapshot goroutine to finish. IncrementSnapshotCount runs
-	// synchronously inside HandleIncomingJoin before the goroutine is spawned,
-	// and the goroutine decrements via defer — so SnapshotInProgress() flips
-	// back to false exactly when the (failed) snapshot attempt completes.
-	deadline := time.Now().Add(3 * time.Second)
-	for coord.SnapshotInProgress() {
-		if time.Now().After(deadline) {
-			t.Fatal("snapshot goroutine did not finish within 3s")
-		}
-		time.Sleep(5 * time.Millisecond)
+	if err == nil || adopted || nodeID != "lobe-snapfail" {
+		t.Fatalf("failed snapshot join returned node %q, adopted %t, error %v", nodeID, adopted, err)
+	}
+	if coord.SnapshotInProgress() {
+		t.Fatal("snapshot still in progress after a failed transfer")
 	}
 
 	// StreamSnapshot failed → OnLobeJoined must not have fired.
@@ -1721,5 +1709,69 @@ func TestPrune_ForcedWatermarkEvictsLobesLeftBehind(t *testing.T) {
 	}
 	if _, ok := c.replicaSeqs.Load("lobe-healthy"); !ok {
 		t.Error("lobe ahead of the prune watermark must not be evicted")
+	}
+}
+
+func TestHigherEpochVoteRelinquishesLeadershipBeforeReply(t *testing.T) {
+	c, _ := newTestCoordinator(t, "primary")
+	e := c.Election()
+	e.RegisterVoter(c.cfg.NodeID)
+	if err := e.StartElection(t.Context()); err != nil || !c.IsLeader() {
+		t.Fatalf("initial election: leader=%v err=%v", c.IsLeader(), err)
+	}
+	for _, voter := range []string{"other", "third", "fourth", "fifth"} {
+		e.RegisterVoter(voter)
+	}
+	vote := mbp.VoteRequest{CandidateID: "other", Epoch: 2}
+	if !e.HandleVoteRequest(vote).Granted || !e.HandleVoteRequest(vote).Granted {
+		t.Fatal("higher epoch vote or its retry rejected")
+	}
+	if c.IsLeader() || e.CurrentLeader() != "" || c.FencingToken() != 2 {
+		t.Fatalf("vote installed a leader before quorum: role=%v leader=%q token=%d", c.Role(), e.CurrentLeader(), c.FencingToken())
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if mode := c.leadTerm(ctx); mode != modeWaitingQuorum {
+		t.Fatalf("leaderless after vote, supervisor entered mode %v", mode)
+	}
+	if err := e.StartElection(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.HandleVoteResponse(mbp.VoteResponse{VoterID: "third", Epoch: 3, Granted: true})
+	if c.IsLeader() {
+		t.Fatal("took leadership with two of five votes")
+	}
+	e.HandleVoteResponse(mbp.VoteResponse{VoterID: "fourth", Epoch: 3, Granted: true})
+	if !c.IsLeader() || c.FencingToken() != 3 {
+		t.Fatalf("failed to recover leadership at next quorum: role=%v token=%d", c.Role(), c.FencingToken())
+	}
+}
+
+func TestElectionAnnouncesBeforeClosingTheJoinConnection(t *testing.T) {
+	c, _ := newTestCoordinator(t, "replica")
+	e := c.Election()
+	e.RegisterVoter(c.cfg.NodeID)
+	e.RegisterVoter("primary")
+	if err := e.StartElection(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	joined, primary := net.Pipe()
+	defer primary.Close()
+	c.mgr.RegisterConn("primary", "", joined)
+	c.OnBecameCortex = func(uint64) { joined.Close() }
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.HandleVoteResponse(mbp.VoteResponse{VoterID: "primary", Epoch: 1, Granted: true})
+	}()
+	primary.SetReadDeadline(time.Now().Add(3 * time.Second))
+	frame, err := mbp.ReadFrame(primary)
+	<-done
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frame.Type != mbp.TypeCortexClaim || !c.IsLeader() {
+		t.Fatalf("frame=%d role=%v, want a claim from the new leader", frame.Type, c.Role())
 	}
 }

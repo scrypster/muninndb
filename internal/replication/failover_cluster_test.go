@@ -13,6 +13,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 
 	"github.com/scrypster/muninndb/internal/config"
+	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
 // A real three-node cluster inside one test process.
@@ -60,6 +61,11 @@ type clusterNode struct {
 // roles[i] is the configured role of ids[i]. Nothing is started.
 func newCluster(t *testing.T, ids, roles []string) []*clusterNode {
 	t.Helper()
+	return newClusterWithFS(t, ids, roles, nil)
+}
+
+func newClusterWithFS(t *testing.T, ids, roles []string, filesystems map[string]vfs.FS) []*clusterNode {
+	t.Helper()
 	nodes := make([]*clusterNode, len(ids))
 	for i, id := range ids {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -69,7 +75,11 @@ func newCluster(t *testing.T, ids, roles []string) []*clusterNode {
 		nodes[i] = &clusterNode{t: t, id: id, addr: ln.Addr().String(), ln: ln}
 	}
 	for i, n := range nodes {
-		db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
+		fs := filesystems[n.id]
+		if fs == nil {
+			fs = vfs.NewMem()
+		}
+		db, err := pebble.Open("", &pebble.Options{FS: fs})
 		if err != nil {
 			t.Fatalf("open store for %s: %v", n.id, err)
 		}
@@ -468,3 +478,47 @@ func TestFailover_FollowerBehindNewLeaderReceivesItsWrites(t *testing.T) {
 // asks again (haltRetryInterval). The wait is not a tuning knob, and nothing
 // these tests assert depends on its length, only on its being there.
 const testHaltRetry = 100 * time.Millisecond
+
+func TestGracefulFailover_AcknowledgesBeforeStoppingFollowerStream(t *testing.T) {
+	nodes := newCluster(t, []string{"leader", "target"}, []string{"primary", "replica"})
+	leader, target := nodes[0], nodes[1]
+	release := make(chan struct{})
+	defer close(release)
+	target.coord.OnBecameCortex = func(uint64) { <-release }
+	target.start()
+	leader.start()
+	waitUntil(t, leader.coord.IsLeader, func() string { return "no leader" })
+	leader.write("handoff", "replicated")
+	waitUntil(t, func() bool { return target.has("handoff") }, func() string { return "no replication" })
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	if err := leader.coord.GracefulFailover(ctx, target.id); err != nil {
+		t.Fatal(err)
+	}
+	if leader.coord.IsLeader() || !target.coord.IsLeader() {
+		t.Fatal("handoff acknowledged without transferring leadership")
+	}
+}
+
+func TestReelectedPrimaryResumesReplicationToConnectedReplica(t *testing.T) {
+	nodes := newCluster(t, []string{"leader", "replica"}, []string{"primary", "replica"})
+	leader, replica := nodes[0], nodes[1]
+	replica.start()
+	leader.start()
+	waitUntil(t, leader.coord.IsLeader, func() string { return "no leader" })
+	leader.write("before-vote", "first")
+	waitUntil(t, func() bool { return replica.has("before-vote") }, func() string { return "no replication" })
+
+	epoch := leader.coord.CurrentEpoch() + 1
+	vote := leader.coord.Election().HandleVoteRequest(mbp.VoteRequest{CandidateID: replica.id, Epoch: epoch})
+	if !vote.Granted {
+		t.Fatal("candidate lost its vote before dropping out")
+	}
+	waitUntil(t, func() bool {
+		return leader.coord.IsLeader() && leader.coord.CurrentEpoch() > epoch
+	}, func() string { return "no new election after the unclaimed vote" })
+	leader.write("after-reelection", "second")
+	waitUntil(t, func() bool { return replica.has("after-reelection") }, func() string {
+		return fmt.Sprintf("replica still at %d after re-election", replica.applier.LastApplied())
+	})
+}

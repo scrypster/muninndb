@@ -1,56 +1,32 @@
 package storage
 
 import (
-	"context"
+	"fmt"
 	"os"
-	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
-// TestBackfillVaultNames verifies that BackfillVaultNames creates placeholder
-// 0x0E vault-name entries for vault prefixes that have engrams but no existing
-// vault-name record (i.e. data written before vault-name persistence).
-func TestBackfillVaultNames(t *testing.T) {
+func TestInitializeVaults(t *testing.T) {
 	store := openTestStore(t)
-	ctx := context.Background()
-
-	// Write an engram directly via WriteEngram, but deliberately skip
-	// WriteVaultName so no 0x0E meta key exists for the vault prefix.
 	ws := store.VaultPrefix("legacy-vault")
-	if _, err := store.WriteEngram(ctx, ws, &Engram{
-		Concept: "backfill-concept",
-		Content: "backfill-content",
-	}); err != nil {
-		t.Fatalf("WriteEngram: %v", err)
+	for i := range 3 {
+		_, err := store.WriteEngram(t.Context(), ws, &Engram{Concept: "legacy", Content: fmt.Sprint(i)})
+		require.NoError(t, err)
 	}
-
-	// Confirm no vault name is registered yet.
-	namesBefore, err := store.ListVaultNames()
-	if err != nil {
-		t.Fatalf("ListVaultNames (before backfill): %v", err)
-	}
-	for _, n := range namesBefore {
-		if strings.HasPrefix(n, "vault-") {
-			// Placeholder may already exist from a previous test sharing the DB;
-			// that's fine — we just need to confirm BackfillVaultNames doesn't
-			// break anything.
-			break
-		}
-	}
-
-	// Run BackfillVaultNames — it should create a placeholder entry for the ws.
-	if err := store.BackfillVaultNames(); err != nil {
-		t.Fatalf("BackfillVaultNames: %v", err)
-	}
-
-	// Now ListVaultNames must contain at least one name for our vault prefix.
-	namesAfter, err := store.ListVaultNames()
-	if err != nil {
-		t.Fatalf("ListVaultNames (after backfill): %v", err)
-	}
-	if len(namesAfter) == 0 {
-		t.Error("ListVaultNames after BackfillVaultNames returned empty — expected at least one name")
+	for range 2 {
+		total, err := store.InitializeVaults(func() ([]string, error) { return nil, nil })
+		require.NoError(t, err)
+		require.Equal(t, int64(3), total)
+		names, err := store.ListVaultNames()
+		require.NoError(t, err)
+		require.Len(t, names, 1)
+		got, registered, err := store.ResolveVault(names[0])
+		require.NoError(t, err)
+		require.True(t, registered)
+		require.Equal(t, ws, got)
 	}
 }
 

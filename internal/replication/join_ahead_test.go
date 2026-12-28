@@ -70,9 +70,10 @@ func TestJoinHandler_RefusesOnlyALobeAheadOfItsLogHead(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newAheadTestHandler(t, 2, tc.head)
 			resp := h.HandleJoinRequest(mbp.JoinRequest{
-				NodeID: "node-lobe", Addr: "127.0.0.1:1", LastApplied: tc.lastApplied,
+				SnapshotSchema: CurrentSchemaVersion,
+				NodeID:         "node-lobe", Addr: "127.0.0.1:1", LastApplied: tc.lastApplied,
 				ProtocolVersion: mbp.CurrentProtocolVersion,
-			}, nil)
+			})
 
 			if resp.Accepted == tc.refused {
 				t.Fatalf("Accepted = %v for a lobe at %d against head %d (reason %q)",
@@ -126,8 +127,9 @@ func TestJoinHandler_AheadLobeIsAdmittedWhenASnapshotWillReplaceItsState(t *test
 	h := NewJoinHandlerWithDB("node-cortex", "", es, NewReplicationLog(db), db, NewConnManager("node-cortex"))
 
 	resp := h.HandleJoinRequest(mbp.JoinRequest{
-		NodeID: "node-lobe", LastApplied: 36557, ProtocolVersion: mbp.CurrentProtocolVersion,
-	}, nil)
+		NodeID: "node-lobe", LastApplied: 36557, SnapshotSchema: CurrentSchemaVersion,
+		ProtocolVersion: mbp.CurrentProtocolVersion,
+	})
 	if !resp.Accepted || !resp.NeedsSnapshot {
 		t.Fatalf("Accepted=%v NeedsSnapshot=%v reason=%q, want an accepted join with a snapshot",
 			resp.Accepted, resp.NeedsSnapshot, resp.RejectReason)
@@ -202,7 +204,8 @@ func TestHandleIncomingJoin_AheadLobeIsRefusedBeforeItsConnectionIsTouched(t *te
 	}
 
 	resp, adopted, _ := serveJoin(t, coord, mbp.JoinRequest{
-		NodeID: "node-ahead", Addr: "127.0.0.1:2", LastApplied: 15,
+		SnapshotSchema: CurrentSchemaVersion,
+		NodeID:         "node-ahead", Addr: "127.0.0.1:2", LastApplied: 15,
 		ProtocolVersion: mbp.CurrentProtocolVersion,
 	})
 
@@ -238,7 +241,8 @@ func TestHandleIncomingJoin_LobeAtTheHeadIsAdmitted(t *testing.T) {
 	coord := newLeaderForJoinTest(t, 10)
 
 	resp, adopted, lobeEnd := serveJoin(t, coord, mbp.JoinRequest{
-		NodeID: "node-level", Addr: "127.0.0.1:3", LastApplied: 10,
+		SnapshotSchema: CurrentSchemaVersion,
+		NodeID:         "node-level", Addr: "127.0.0.1:3", LastApplied: 10,
 		ProtocolVersion: mbp.CurrentProtocolVersion,
 	})
 	// The admitted lobe's stream starts at once; drain it so the streamer is
@@ -271,7 +275,8 @@ func TestHandleIncomingJoin_AheadRefusalDoesNotAnswerAnUnauthenticatedJoiner(t *
 	coord.joinHandler.clusterSecret = "invented-test-cluster-secret"
 
 	resp, _, _ := serveJoin(t, coord, mbp.JoinRequest{
-		NodeID: "node-stranger", Addr: "127.0.0.1:4", LastApplied: 15,
+		SnapshotSchema: CurrentSchemaVersion,
+		NodeID:         "node-stranger", Addr: "127.0.0.1:4", LastApplied: 15,
 		SecretHash:      []byte("not the hmac"),
 		ProtocolVersion: mbp.CurrentProtocolVersion,
 	})

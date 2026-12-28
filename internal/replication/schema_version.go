@@ -10,37 +10,44 @@ import (
 // CurrentSchemaVersion is the schema version written by this binary.
 // Increment whenever a backward-incompatible change is made to Pebble key
 // encoding, replication log format, snapshot format, or cognitive state.
-//
-// Version history:
-//
-//	1 = initial versioned release (HA beta)
-const CurrentSchemaVersion uint64 = 1
+const CurrentSchemaVersion uint64 = 2
 
 // CheckAndSetSchemaVersion reads the stored schema version from Pebble.
 //   - Fresh DB (no key): writes CurrentSchemaVersion, returns nil.
 //   - stored == current: returns nil (no-op).
 //   - stored > current: returns error (downgrade blocked).
-//   - stored < current: updates stored version (migration hook for future use).
+//   - stored < current: updates stored version.
 func CheckAndSetSchemaVersion(db *pebble.DB) error {
-	stored, err := readSchemaVersion(db)
+	stored, err := CheckSchemaVersion(db)
 	if err != nil {
-		return fmt.Errorf("schema version: read: %w", err)
+		return err
 	}
-	if stored == 0 {
+	if stored < CurrentSchemaVersion {
 		return writeSchemaVersion(db, CurrentSchemaVersion)
 	}
+	return nil
+}
+
+func CheckSchemaVersion(db *pebble.DB) (uint64, error) {
+	if _, err := snapshotState(db); err != nil {
+		return 0, err
+	}
+	return compatibleSchemaVersion(db)
+}
+
+func compatibleSchemaVersion(db *pebble.DB) (uint64, error) {
+	stored, err := readSchemaVersion(db)
+	if err != nil {
+		return 0, fmt.Errorf("schema version: read: %w", err)
+	}
 	if stored > CurrentSchemaVersion {
-		return fmt.Errorf(
+		return 0, fmt.Errorf(
 			"schema version: database was written by a newer binary (stored=%d, current=%d); "+
 				"refusing to start to prevent data corruption — upgrade the binary",
 			stored, CurrentSchemaVersion,
 		)
 	}
-	if stored < CurrentSchemaVersion {
-		// Future: run migrations here in version order.
-		return writeSchemaVersion(db, CurrentSchemaVersion)
-	}
-	return nil
+	return stored, nil
 }
 
 func readSchemaVersion(db *pebble.DB) (uint64, error) {

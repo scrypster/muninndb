@@ -51,7 +51,7 @@ func TestKeyPrefixesAreUnique(t *testing.T) {
 		{"OrdinalKey", OrdinalKey(ws, id, id)},
 		{"EntityKey", EntityKey([8]byte{}, [8]byte{})},
 		{"EntityEngramLinkKey", EntityEngramLinkKey([8]byte{}, [16]byte{}, [8]byte{})},
-		{"RelationshipKey", RelationshipKey([8]byte{}, [16]byte{}, [8]byte{}, 0x01, [8]byte{})},
+		{"RelationshipKey", RelationshipKey([8]byte{}, [16]byte{}, [8]byte{}, PredicateHash("uses"), [8]byte{})},
 		{"EntityReverseIndexKey", EntityReverseIndexKey([8]byte{}, [8]byte{}, [16]byte{})},
 		{"LastAccessIndexKey", LastAccessIndexKey([8]byte{}, 0, [16]byte{})},
 		{"DreamStateKey", DreamStateKey([8]byte{1, 2, 3, 4, 5, 6, 7, 8})},
@@ -283,9 +283,12 @@ func TestEntityKeyLayout(t *testing.T) {
 	require.Equal(t, byte(0x20), lk[0], "EntityEngramLinkKey must start with 0x20")
 	require.Len(t, lk, 33, "EntityEngramLinkKey must be 33 bytes")
 
-	rk := RelationshipKey(ws, engramID, nameHash, 0x01, [8]byte{0xDD})
+	rk := RelationshipKey(ws, engramID, nameHash, [8]byte{0xEE}, [8]byte{0xDD})
 	require.Equal(t, byte(0x21), rk[0], "RelationshipKey must start with 0x21")
-	require.Len(t, rk, 42, "RelationshipKey must be 42 bytes")
+	require.Len(t, rk, 49)
+	require.Equal(t, nameHash, [8]byte(rk[25:33]))
+	require.Equal(t, [8]byte{0xEE}, [8]byte(rk[33:41]))
+	require.Equal(t, [8]byte{0xDD}, [8]byte(rk[41:]))
 }
 
 func TestArchiveAssocKey_Layout(t *testing.T) {
@@ -409,7 +412,7 @@ func TestKeyConstructors_UseRegistryBytes(t *testing.T) {
 		{"Entity", EntityKey(u8, u8)[0], prefix.Entity},
 		{"EntityEngramLink", EntityEngramLinkKey(ws, id16, u8)[0], prefix.EntityEngramLink},
 		{"EntityEngramLinkPrefix", EntityEngramLinkPrefix(ws, id16)[0], prefix.EntityEngramLink},
-		{"Relationship", RelationshipKey(ws, id16, u8, 0, u8)[0], prefix.Relationship},
+		{"Relationship", RelationshipKey(ws, id16, u8, u8, u8)[0], prefix.Relationship},
 		{"RelationshipPrefix", RelationshipPrefix(ws)[0], prefix.Relationship},
 		{"RelationshipEngramPrefix", RelationshipEngramPrefix(ws, id16)[0], prefix.Relationship},
 		{"CoOccurrence", CoOccurrenceKey(ws, u8, u8)[0], prefix.CoOccurrence},

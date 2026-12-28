@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/stretchr/testify/require"
+
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
@@ -91,22 +93,20 @@ func TestApplier_CommitHookRunsWhenCommitFails(t *testing.T) {
 	}
 	defer ro.Close()
 
-	a := NewApplier(ro)
-	var calls int
-	a.SetCommitHooks(func([]byte) { calls++ }, func() {})
-
 	src := ro.NewBatch()
-	src.Set([]byte("k"), []byte("v"), nil)
-	repr := append([]byte(nil), src.Repr()...)
-	src.Close()
-
-	if err := a.Apply(ReplicationEntry{Seq: 1, Op: OpSet, Key: []byte("k"), Value: []byte("v")}); err == nil {
-		t.Fatal("precondition: commit on a read-only DB should fail")
-	}
-	if err := a.Apply(ReplicationEntry{Seq: 2, Op: OpBatch, Value: repr}); err == nil {
-		t.Fatal("precondition: repr commit on a read-only DB should fail")
-	}
-	if calls != 2 {
-		t.Fatalf("commit hook ran %d times across two failed commits, want 2 (fail-open invalidation)", calls)
+	defer src.Close()
+	require.NoError(t, src.Set([]byte("k"), []byte("v"), nil))
+	for _, entry := range []ReplicationEntry{
+		{Seq: 1, Op: OpSet, Key: []byte("k"), Value: []byte("v")},
+		{Seq: 1, Op: OpBatch, Value: src.Repr()},
+	} {
+		a := NewApplier(ro)
+		var calls int
+		a.SetCommitHooks(func([]byte) { calls++ }, nil)
+		require.ErrorIs(t, a.Apply(entry), pebble.ErrReadOnly)
+		require.Error(t, a.Apply(ReplicationEntry{Seq: 2, Op: OpSet, Key: []byte("later")}))
+		require.Equal(t, 1, calls)
+		require.ErrorIs(t, a.Apply(entry), pebble.ErrReadOnly)
+		require.Equal(t, 2, calls)
 	}
 }

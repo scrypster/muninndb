@@ -1,7 +1,6 @@
 package replication
 
 import (
-	"net"
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/transport/mbp"
@@ -48,12 +47,9 @@ func TestHandleJoinRequest_NonLeaderRedirects(t *testing.T) {
 	// This node is NOT the leader; it knows the real leader's address.
 	handler.LeaderInfo = func() (bool, string, string) { return false, "cortex-1", "10.0.0.1:8479" }
 
-	req := mbp.JoinRequest{NodeID: "lobe-1", Addr: "10.0.0.2:8479", ProtocolVersion: mbp.CurrentProtocolVersion}
-	cortexConn, lobeConn := net.Pipe()
-	t.Cleanup(func() { cortexConn.Close(); lobeConn.Close() })
-	peer := mgr.RegisterConn(req.NodeID, req.Addr, cortexConn)
+	req := mbp.JoinRequest{SnapshotSchema: CurrentSchemaVersion, NodeID: "lobe-1", Addr: "10.0.0.2:8479", ProtocolVersion: mbp.CurrentProtocolVersion}
 
-	resp := handler.HandleJoinRequest(req, peer)
+	resp := handler.HandleJoinRequest(req)
 
 	if resp.Accepted {
 		t.Fatal("a non-leader must NOT accept a join")
@@ -73,12 +69,9 @@ func TestHandleJoinRequest_LeaderAccepts(t *testing.T) {
 	handler := NewJoinHandler("cortex-1", "", es, newTestRepLog(t), mgr)
 	handler.LeaderInfo = func() (bool, string, string) { return true, "cortex-1", "10.0.0.1:8479" }
 
-	req := mbp.JoinRequest{NodeID: "lobe-1", Addr: "10.0.0.2:8479", ProtocolVersion: mbp.CurrentProtocolVersion}
-	cortexConn, lobeConn := net.Pipe()
-	t.Cleanup(func() { cortexConn.Close(); lobeConn.Close() })
-	peer := mgr.RegisterConn(req.NodeID, req.Addr, cortexConn)
+	req := mbp.JoinRequest{SnapshotSchema: CurrentSchemaVersion, NodeID: "lobe-1", Addr: "10.0.0.2:8479", ProtocolVersion: mbp.CurrentProtocolVersion}
 
-	if resp := handler.HandleJoinRequest(req, peer); !resp.Accepted {
+	if resp := handler.HandleJoinRequest(req); !resp.Accepted {
 		t.Errorf("the leader must accept the join, got rejected: %s", resp.RejectReason)
 	}
 }

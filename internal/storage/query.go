@@ -368,27 +368,6 @@ func (ps *PebbleStore) LiveEngramsCreatedSinceNewestFirst(ctx context.Context, w
 	return page, total, nil
 }
 
-// CountEngrams returns the total number of engrams across all vaults by scanning
-// the 0x01 key prefix. Called once at startup to seed the in-memory counter.
-func (ps *PebbleStore) CountEngrams(ctx context.Context) (int64, error) {
-	iter, err := ps.db.NewIter(&pebble.IterOptions{
-		LowerBound: []byte{prefix.Engram},
-		UpperBound: []byte{prefix.Meta},
-	})
-	if err != nil {
-		return 0, err
-	}
-	defer iter.Close()
-
-	var count int64
-	for valid := iter.First(); valid; valid = iter.Next() {
-		if len(iter.Key()) >= 25 { // 1 prefix + 8 ws + 16 ulid
-			count++
-		}
-	}
-	return count, nil
-}
-
 // CountEngramsByDay counts engrams per calendar day between since and until
 // (inclusive) for a single vault. Days are bucketed in the timezone of the
 // since argument's Location (pass UTC-located times for UTC-day buckets), and
