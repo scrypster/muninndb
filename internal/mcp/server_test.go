@@ -13,7 +13,6 @@ import (
 
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
-	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
@@ -124,12 +123,6 @@ func (f *fakeEngine) WhereLeftOff(_ context.Context, _ string, _ int, _ []string
 }
 func (f *fakeEngine) FindByEntity(_ context.Context, _, _ string, _ int) (*engine.FindByEntityResult, error) {
 	return &engine.FindByEntityResult{}, nil
-}
-func (f *fakeEngine) CheckIdempotency(_ context.Context, _ string) (*storage.IdempotencyReceipt, error) {
-	return nil, nil
-}
-func (f *fakeEngine) WriteIdempotency(_ context.Context, _, _ string) error {
-	return nil
 }
 func (f *fakeEngine) SetEntityState(_ context.Context, _, _, _, _, _ string) error {
 	return nil

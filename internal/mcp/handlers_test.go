@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -166,24 +164,19 @@ func (e *noPluginsEngine) RetryEnrich(_ context.Context, _ string, id string) (*
 	}, nil
 }
 
-// idempotentEngine is a fake engine that records Write calls and supports
-// configurable CheckIdempotency responses for testing the op_id path.
 type idempotentEngine struct {
 	fakeEngine
-	receipt    *storage.IdempotencyReceipt // non-nil → return this on CheckIdempotency
+	hitID      string
+	lastOpID   string
 	writeCalls int
 }
 
-func (e *idempotentEngine) CheckIdempotency(_ context.Context, _ string) (*storage.IdempotencyReceipt, error) {
-	return e.receipt, nil
-}
-
-func (e *idempotentEngine) WriteIdempotency(_ context.Context, _, _ string) error {
-	return nil
-}
-
-func (e *idempotentEngine) Write(_ context.Context, _ *mbp.WriteRequest) (*mbp.WriteResponse, error) {
+func (e *idempotentEngine) Write(_ context.Context, req *mbp.WriteRequest) (*mbp.WriteResponse, error) {
 	e.writeCalls++
+	e.lastOpID = req.IdempotentID
+	if e.hitID != "" && req.IdempotentID != "" {
+		return &mbp.WriteResponse{ID: e.hitID, Hint: "idempotent"}, nil
+	}
 	return &mbp.WriteResponse{ID: "fresh-id"}, nil
 }
 
@@ -1577,13 +1570,8 @@ func TestHandleWhereLeftOff_ExcludeTypeLabelsPassed(t *testing.T) {
 
 // ── op_id idempotency ─────────────────────────────────────────────────────────
 
-// TestHandleRemember_IdempotentHit verifies that when CheckIdempotency finds a
-// receipt for the given op_id, the cached engram ID is returned immediately
-// with "idempotent":true and the engine's Write method is NOT called.
 func TestHandleRemember_IdempotentHit(t *testing.T) {
-	eng := &idempotentEngine{
-		receipt: &storage.IdempotencyReceipt{EngramID: "cached-id-abc", CreatedAt: 1000000},
-	}
+	eng := &idempotentEngine{hitID: "cached-id-abc"}
 	srv := newTestServerWith(eng)
 
 	body := `{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"muninn_remember","arguments":{"vault":"default","content":"hello world","op_id":"my-unique-op"}}}`
@@ -1606,15 +1594,16 @@ func TestHandleRemember_IdempotentHit(t *testing.T) {
 		t.Errorf("expected idempotent=true, got %v", content["idempotent"])
 	}
 
-	if eng.writeCalls != 0 {
-		t.Errorf("expected Write to not be called on idempotent hit, got %d calls", eng.writeCalls)
+	if eng.writeCalls != 1 {
+		t.Errorf("expected Write to be called once, got %d calls", eng.writeCalls)
+	}
+	if eng.lastOpID != "my-unique-op" {
+		t.Errorf("expected IdempotentID='my-unique-op', got %q", eng.lastOpID)
 	}
 }
 
-// TestHandleRemember_IdempotentMiss verifies that when no receipt exists for
-// the op_id, the Write proceeds normally and returns a fresh engram ID.
 func TestHandleRemember_IdempotentMiss(t *testing.T) {
-	eng := &idempotentEngine{receipt: nil} // no existing receipt
+	eng := &idempotentEngine{}
 	srv := newTestServerWith(eng)
 
 	body := `{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"muninn_remember","arguments":{"vault":"default","content":"new content","op_id":"new-unique-op"}}}`
@@ -1639,12 +1628,13 @@ func TestHandleRemember_IdempotentMiss(t *testing.T) {
 	if eng.writeCalls != 1 {
 		t.Errorf("expected Write to be called once, got %d", eng.writeCalls)
 	}
+	if eng.lastOpID != "new-unique-op" {
+		t.Errorf("expected IdempotentID='new-unique-op', got %q", eng.lastOpID)
+	}
 }
 
-// TestHandleRemember_NoOpID verifies that muninn_remember without op_id
-// behaves exactly as before — no idempotency check is performed.
 func TestHandleRemember_NoOpID(t *testing.T) {
-	eng := &idempotentEngine{receipt: nil}
+	eng := &idempotentEngine{}
 	srv := newTestServerWith(eng)
 
 	body := `{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"muninn_remember","arguments":{"vault":"default","content":"plain memory"}}}`
@@ -1658,214 +1648,8 @@ func TestHandleRemember_NoOpID(t *testing.T) {
 	if eng.writeCalls != 1 {
 		t.Errorf("expected Write to be called once, got %d", eng.writeCalls)
 	}
-}
-
-// slowIdempotentEngine is like idempotentEngine but introduces a brief delay in
-// Write so that a concurrent goroutine has time to reach the CheckIdempotency
-// gate while the first goroutine is inside Write. Without the per-op_id mutex
-// in handleRemember, both goroutines would see a nil receipt and each call
-// Write — producing two engrams for a single op_id.
-type slowIdempotentEngine struct {
-	fakeEngine
-	mu         sync.Mutex
-	writeCalls int32 // accessed atomically
-
-	// storedReceipt is written after the first Write completes; subsequent
-	// CheckIdempotency calls inside the lock will see it.
-	storedOpID    string
-	storedReceipt *storage.IdempotencyReceipt
-}
-
-func (e *slowIdempotentEngine) CheckIdempotency(_ context.Context, opID string) (*storage.IdempotencyReceipt, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.storedOpID == opID && e.storedReceipt != nil {
-		return e.storedReceipt, nil
-	}
-	return nil, nil
-}
-
-func (e *slowIdempotentEngine) WriteIdempotency(_ context.Context, opID, engramID string) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.storedOpID = opID
-	e.storedReceipt = &storage.IdempotencyReceipt{EngramID: engramID}
-	return nil
-}
-
-func (e *slowIdempotentEngine) Write(_ context.Context, _ *mbp.WriteRequest) (*mbp.WriteResponse, error) {
-	atomic.AddInt32(&e.writeCalls, 1)
-	// Small sleep so a concurrent goroutine can race toward CheckIdempotency.
-	time.Sleep(5 * time.Millisecond)
-	return &mbp.WriteResponse{ID: "idempotent-engram"}, nil
-}
-
-// Delegate everything else to fakeEngine.
-func (e *slowIdempotentEngine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*mbp.WriteResponse, []error) {
-	f := &fakeEngine{}
-	return f.WriteBatch(ctx, reqs)
-}
-func (e *slowIdempotentEngine) Activate(ctx context.Context, req *mbp.ActivateRequest) (*mbp.ActivateResponse, error) {
-	return (&fakeEngine{}).Activate(ctx, req)
-}
-func (e *slowIdempotentEngine) Read(ctx context.Context, req *mbp.ReadRequest) (*mbp.ReadResponse, error) {
-	return (&fakeEngine{}).Read(ctx, req)
-}
-func (e *slowIdempotentEngine) Forget(ctx context.Context, req *mbp.ForgetRequest) (*mbp.ForgetResponse, error) {
-	return (&fakeEngine{}).Forget(ctx, req)
-}
-func (e *slowIdempotentEngine) Link(ctx context.Context, req *mbp.LinkRequest) (*mbp.LinkResponse, error) {
-	return (&fakeEngine{}).Link(ctx, req)
-}
-func (e *slowIdempotentEngine) Stat(ctx context.Context, req *mbp.StatRequest) (*mbp.StatResponse, error) {
-	return (&fakeEngine{}).Stat(ctx, req)
-}
-func (e *slowIdempotentEngine) GetContradictions(ctx context.Context, vault string) ([]ContradictionPair, error) {
-	return (&fakeEngine{}).GetContradictions(ctx, vault)
-}
-func (e *slowIdempotentEngine) Evolve(ctx context.Context, vault, oldID, newContent, reason string, embedding []float32, concept string, entities []mbp.InlineEntity, importance *float32, effectiveAt time.Time) (*WriteResult, error) {
-	return (&fakeEngine{}).Evolve(ctx, vault, oldID, newContent, reason, embedding, concept, entities, importance, effectiveAt)
-}
-func (e *slowIdempotentEngine) Consolidate(ctx context.Context, vault string, ids []string, merged string) (*ConsolidateResult, error) {
-	return (&fakeEngine{}).Consolidate(ctx, vault, ids, merged)
-}
-func (e *slowIdempotentEngine) Session(ctx context.Context, vault string, req SessionRequest) (*SessionSummary, error) {
-	return (&fakeEngine{}).Session(ctx, vault, req)
-}
-func (e *slowIdempotentEngine) Decide(ctx context.Context, vault, decision, rationale string, alternatives, evidenceIDs []string) (*WriteResult, error) {
-	return (&fakeEngine{}).Decide(ctx, vault, decision, rationale, alternatives, evidenceIDs)
-}
-func (e *slowIdempotentEngine) Restore(ctx context.Context, vault string, id string) (*RestoreResult, error) {
-	return (&fakeEngine{}).Restore(ctx, vault, id)
-}
-func (e *slowIdempotentEngine) Traverse(ctx context.Context, vault string, req *TraverseRequest) (*TraverseResult, error) {
-	return (&fakeEngine{}).Traverse(ctx, vault, req)
-}
-func (e *slowIdempotentEngine) Explain(ctx context.Context, vault string, req *ExplainRequest) (*ExplainResult, error) {
-	return (&fakeEngine{}).Explain(ctx, vault, req)
-}
-func (e *slowIdempotentEngine) UpdateState(ctx context.Context, vault string, id string, state string, reason string) error {
-	return (&fakeEngine{}).UpdateState(ctx, vault, id, state, reason)
-}
-func (e *slowIdempotentEngine) ListDeleted(ctx context.Context, vault string, limit int) ([]DeletedEngram, error) {
-	return (&fakeEngine{}).ListDeleted(ctx, vault, limit)
-}
-func (e *slowIdempotentEngine) RetryEnrich(ctx context.Context, vault string, id string) (*RetryEnrichResult, error) {
-	return (&fakeEngine{}).RetryEnrich(ctx, vault, id)
-}
-func (e *slowIdempotentEngine) GetVaultPlasticity(ctx context.Context, vault string) (*auth.ResolvedPlasticity, error) {
-	return (&fakeEngine{}).GetVaultPlasticity(ctx, vault)
-}
-func (e *slowIdempotentEngine) RememberTree(ctx context.Context, req *RememberTreeRequest) (*RememberTreeResult, error) {
-	return (&fakeEngine{}).RememberTree(ctx, req)
-}
-func (e *slowIdempotentEngine) RecallTree(ctx context.Context, vault, rootID string, maxDepth, limit int, includeCompleted bool) (*RecallTreeResult, error) {
-	return (&fakeEngine{}).RecallTree(ctx, vault, rootID, maxDepth, limit, includeCompleted)
-}
-func (e *slowIdempotentEngine) AddChild(ctx context.Context, vault, parentID string, child *AddChildRequest) (*AddChildResult, error) {
-	return (&fakeEngine{}).AddChild(ctx, vault, parentID, child)
-}
-func (e *slowIdempotentEngine) CountChildren(ctx context.Context, vault, engramID string) (int, error) {
-	return (&fakeEngine{}).CountChildren(ctx, vault, engramID)
-}
-func (e *slowIdempotentEngine) GetEnrichmentMode(ctx context.Context) string {
-	return (&fakeEngine{}).GetEnrichmentMode(ctx)
-}
-func (e *slowIdempotentEngine) WhereLeftOff(ctx context.Context, vault string, limit int, excludeTypeLabels []string) ([]WhereLeftOffEntry, error) {
-	return (&fakeEngine{}).WhereLeftOff(ctx, vault, limit, excludeTypeLabels)
-}
-func (e *slowIdempotentEngine) FindByEntity(ctx context.Context, vault, entityName string, limit int) (*engine.FindByEntityResult, error) {
-	return (&fakeEngine{}).FindByEntity(ctx, vault, entityName, limit)
-}
-func (e *slowIdempotentEngine) SetEntityState(ctx context.Context, vault, entityName, state, mergedInto, entityType string) error {
-	return (&fakeEngine{}).SetEntityState(ctx, vault, entityName, state, mergedInto, entityType)
-}
-func (e *slowIdempotentEngine) SetEntityStateBatch(ctx context.Context, vault string, ops []engine.EntityStateOp) []error {
-	return (&fakeEngine{}).SetEntityStateBatch(ctx, vault, ops)
-}
-func (e *slowIdempotentEngine) GetEntityClusters(ctx context.Context, vault string, minCount, topN int) ([]EntityClusterResult, error) {
-	return (&fakeEngine{}).GetEntityClusters(ctx, vault, minCount, topN)
-}
-func (e *slowIdempotentEngine) ExportGraph(ctx context.Context, vault string, includeEngrams bool) (*engine.ExportGraph, error) {
-	return (&fakeEngine{}).ExportGraph(ctx, vault, includeEngrams)
-}
-func (e *slowIdempotentEngine) GetEntityTimeline(ctx context.Context, vault string, entityName string, limit int) (*engine.EntityTimeline, error) {
-	return (&fakeEngine{}).GetEntityTimeline(ctx, vault, entityName, limit)
-}
-func (e *slowIdempotentEngine) FindSimilarEntities(ctx context.Context, vault string, threshold float64, topN int) ([]engine.SimilarEntityPair, error) {
-	return (&fakeEngine{}).FindSimilarEntities(ctx, vault, threshold, topN)
-}
-func (e *slowIdempotentEngine) MergeEntity(ctx context.Context, vault string, entityA string, entityB string, dryRun bool) (*engine.MergeEntityResult, error) {
-	return (&fakeEngine{}).MergeEntity(ctx, vault, entityA, entityB, dryRun)
-}
-func (e *slowIdempotentEngine) ReplayEnrichment(ctx context.Context, vault string, stages []string, limit int, dryRun bool) (*engine.ReplayEnrichmentResult, error) {
-	return (&fakeEngine{}).ReplayEnrichment(ctx, vault, stages, limit, dryRun)
-}
-func (e *slowIdempotentEngine) GetProvenance(ctx context.Context, vault, id string) ([]ProvenanceEntry, error) {
-	return (&fakeEngine{}).GetProvenance(ctx, vault, id)
-}
-func (e *slowIdempotentEngine) RecordFeedback(ctx context.Context, vault, engramID string, useful bool) error {
-	return (&fakeEngine{}).RecordFeedback(ctx, vault, engramID, useful)
-}
-func (e *slowIdempotentEngine) GetEntityAggregate(ctx context.Context, vault, entityName string, limit int) (*EntityAggregate, error) {
-	return (&fakeEngine{}).GetEntityAggregate(ctx, vault, entityName, limit)
-}
-func (e *slowIdempotentEngine) ListEntities(ctx context.Context, vault string, limit int, state string) ([]EntitySummary, error) {
-	return (&fakeEngine{}).ListEntities(ctx, vault, limit, state)
-}
-func (e *slowIdempotentEngine) GetVaultEmbedDim(ctx context.Context, vault string) int {
-	return (&fakeEngine{}).GetVaultEmbedDim(ctx, vault)
-}
-func (e *slowIdempotentEngine) SetTrust(ctx context.Context, vault, id, trust string) error {
-	return (&fakeEngine{}).SetTrust(ctx, vault, id, trust)
-}
-
-// TestHandleRemember_ConcurrentSameOpID verifies that two concurrent
-// muninn_remember calls carrying the same op_id do not produce duplicate
-// engrams. The per-op_id mutex in handleRemember ensures only one Write
-// executes; the second goroutine must observe the cached receipt and return
-// the same engram ID with idempotent=true.
-func TestHandleRemember_ConcurrentSameOpID(t *testing.T) {
-	eng := &slowIdempotentEngine{}
-	srv := newTestServerWith(eng)
-
-	body := `{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"muninn_remember","arguments":{"vault":"default","content":"concurrent test","op_id":"race-op-123"}}}`
-
-	type result struct {
-		id         string
-		idempotent bool
-	}
-	results := make([]result, 2)
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	for i := 0; i < 2; i++ {
-		i := i
-		go func() {
-			defer wg.Done()
-			w := postRPC(t, srv, body)
-			resp := decodeResp(t, w.Body.String())
-			if resp.Error != nil {
-				t.Errorf("goroutine %d got unexpected error: %v", i, resp.Error)
-				return
-			}
-			content := extractInnerJSON(t, resp)
-			id, _ := content["id"].(string)
-			idempotent, _ := content["idempotent"].(bool)
-			results[i] = result{id: id, idempotent: idempotent}
-		}()
-	}
-	wg.Wait()
-
-	// Both responses must reference the same engram ID.
-	if results[0].id != results[1].id {
-		t.Errorf("concurrent op_id produced different engram IDs: %q vs %q — TOCTOU race not fixed", results[0].id, results[1].id)
-	}
-
-	// Write must have been called exactly once; the second goroutine must have
-	// hit the receipt cache inside the lock.
-	if calls := atomic.LoadInt32(&eng.writeCalls); calls != 1 {
-		t.Errorf("expected exactly 1 Write call, got %d — duplicate engrams were created", calls)
+	if eng.lastOpID != "" {
+		t.Errorf("expected empty IdempotentID, got %q", eng.lastOpID)
 	}
 }
 

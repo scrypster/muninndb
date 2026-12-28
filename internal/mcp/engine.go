@@ -6,7 +6,6 @@ import (
 
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
-	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
@@ -97,12 +96,6 @@ type EngineInterface interface {
 	// entity names are fuzzy-resolved by token overlap and the result reports
 	// which entity actually served the lookup. Results are limited to limit entries.
 	FindByEntity(ctx context.Context, vault, entityName string, limit int) (*engine.FindByEntityResult, error)
-
-	// CheckIdempotency looks up an op_id receipt. Returns nil, nil if not found.
-	CheckIdempotency(ctx context.Context, opID string) (*storage.IdempotencyReceipt, error)
-
-	// WriteIdempotency stores an idempotency receipt (op_id → engramID).
-	WriteIdempotency(ctx context.Context, opID, engramID string) error
 
 	// SetEntityState sets the lifecycle state of a named entity IN vault, and
 	// optionally corrects its type. entityType may be empty (preserves existing

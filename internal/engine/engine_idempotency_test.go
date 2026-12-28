@@ -2,8 +2,14 @@ package engine
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 
+	"github.com/cockroachdb/pebble/vfs"
+	"github.com/stretchr/testify/require"
+
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
@@ -147,4 +153,107 @@ func TestWrite_IdempotentID_DifferentKeys(t *testing.T) {
 	if r1.ID == r2.ID {
 		t.Errorf("expected distinct IDs for different idempotency keys; both returned %q", r1.ID)
 	}
+}
+
+func TestWriteBatchAndSingleShareOneDecision(t *testing.T) {
+	const vault = "journal"
+	for _, byOperation := range []bool{false, true} {
+		t.Run(fmt.Sprintf("operation=%t", byOperation), func(t *testing.T) {
+			eng, cleanup := testEnv(t)
+			defer cleanup()
+			ctx := t.Context()
+			const n = 200
+			results := make([]*mbp.WriteResponse, n)
+			errs := make([]error, n)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := range n {
+				wg.Go(func() {
+					req := writeReq(vault, "log", "fox at the gate")
+					if byOperation {
+						req.IdempotentID = "entry"
+						req.Content = fmt.Sprintf("version %d", i)
+					}
+					<-start
+					if i%2 == 0 {
+						results[i], errs[i] = eng.Write(ctx, req)
+					} else {
+						batch, failures := eng.WriteBatch(ctx, []*mbp.WriteRequest{req})
+						results[i], errs[i] = batch[0], failures[0]
+					}
+				})
+			}
+			close(start)
+			wg.Wait()
+			created := 0
+			for i, result := range results {
+				require.NoError(t, errs[i])
+				require.NotNil(t, result)
+				require.Equal(t, results[0].ID, result.ID)
+				if result.Hint == "" {
+					created++
+				} else if byOperation {
+					require.Equal(t, "idempotent", result.Hint)
+				} else {
+					require.Equal(t, "duplicate_content", result.Hint)
+				}
+			}
+			require.Equal(t, 1, created)
+			stat, err := eng.Stat(ctx, &mbp.StatRequest{Vault: vault})
+			require.NoError(t, err)
+			require.EqualValues(t, 1, stat.EngramCount)
+		})
+	}
+}
+
+func TestDuplicateContentRecordsEverySuccessfulOperation(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	entry := func(op, text string) *mbp.WriteRequest {
+		r := writeReq("journal", "entry", text)
+		r.IdempotentID = op
+		return r
+	}
+	first, err := eng.Write(ctx, entry("", "meadow"))
+	require.NoError(t, err)
+	single, err := eng.Write(ctx, entry("single", "meadow"))
+	require.NoError(t, err)
+	require.Equal(t, first.ID, single.ID)
+	rows, errs := eng.WriteBatch(ctx, []*mbp.WriteRequest{
+		entry("stored", "meadow"), entry("", "brook"), entry("sibling", "brook"),
+		entry("sibling", "ridge"),
+	})
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	require.Equal(t, first.ID, rows[0].ID)
+	require.Equal(t, rows[1].ID, rows[2].ID)
+	require.Equal(t, rows[1].ID, rows[3].ID)
+	for op, want := range map[string]string{"single": first.ID, "stored": first.ID, "sibling": rows[1].ID} {
+		result, err := eng.Write(ctx, entry(op, "different "+op))
+		require.NoError(t, err)
+		require.Equal(t, want, result.ID)
+		require.Equal(t, "idempotent", result.Hint)
+	}
+}
+
+func TestUnreadableReceiptFailsOnlyItsOperation(t *testing.T) {
+	node := ffOpen(t, "journal", vfs.NewMem())
+	defer node.close(t)
+	ctx := t.Context()
+	req := writeReq("journal", "entry", "elk")
+	req.IdempotentID = "damaged"
+	key := keys.IdempotencyKey(req.IdempotentID)
+	require.NoError(t, node.db.Set(key, []byte("{"), nil))
+	_, err := node.eng.Write(ctx, req)
+	require.Error(t, err)
+	rows, errs := node.eng.WriteBatch(ctx, []*mbp.WriteRequest{req, writeReq("journal", "entry", "fox"), req})
+	require.Error(t, errs[0])
+	require.NoError(t, errs[1])
+	require.Error(t, errs[2])
+	require.NotEmpty(t, rows[1].ID)
+	stat, err := node.eng.Stat(ctx, &mbp.StatRequest{Vault: req.Vault})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, stat.EngramCount)
 }

@@ -22,7 +22,7 @@ import (
 // writer and per field, by TestInlineSupersedes_AppendModeIsRefusedOnEveryWriter
 // and TestInlineSupersedes_AppendBatchUpsertItemIsRefused.
 var appendAdditive = map[string]bool{
-	"Write": true, "WriteBatch": true, "WriteIdempotency": true,
+	"Write": true, "WriteBatch": true,
 	"RememberTree": true, "AddChild": true, "RegisterVaultName": true,
 	// Intend only CREATES: a new TypeGoal engram (via Write) plus new 0x2D
 	// armed-intention keys. It never modifies or deletes existing state.
@@ -74,7 +74,7 @@ var appendInfra = map[string]bool{
 // appendReadOnly: read/query methods, safe for append.
 var appendReadOnly = map[string]bool{
 	"Activate": true, "ActivateWithStructuredFilter": true, "ActivityCounts": true,
-	"CheckIdempotency": true, "CountChildren": true, "CountEmbedded": true, "EmbedStats": true,
+	"CountChildren": true, "CountEmbedded": true, "EmbedStats": true,
 	"Explain": true, "ExportGraph": true, "ExportVault": true, "FindByEntity": true,
 	"FindSimilarEntities": true, "GetAnnotations": true, "GetAssociations": true,
 	"GetAssociationsBatch": true, "GetContradictions": true, "GetContradictionReport": true,

@@ -494,14 +494,6 @@ func (a *mcpEngineAdapter) FindByEntity(ctx context.Context, vault, entityName s
 	return a.eng.FindByEntity(ctx, vault, entityName, limit)
 }
 
-func (a *mcpEngineAdapter) CheckIdempotency(ctx context.Context, opID string) (*storage.IdempotencyReceipt, error) {
-	return a.eng.CheckIdempotency(ctx, opID)
-}
-
-func (a *mcpEngineAdapter) WriteIdempotency(ctx context.Context, opID, engramID string) error {
-	return a.eng.WriteIdempotency(ctx, opID, engramID)
-}
-
 func (a *mcpEngineAdapter) SetEntityState(ctx context.Context, vault, entityName, state, mergedInto, entityType string) error {
 	return a.eng.SetEntityState(ctx, vault, entityName, state, mergedInto, entityType)
 }

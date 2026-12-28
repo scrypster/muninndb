@@ -148,11 +148,14 @@ func TestWorkflowPendingWrite(t *testing.T) {
 			req := writeReq(name, "pending", "protected memory")
 			req.IdempotentID = "request"
 			req.UpsertMode = batch
-			lock := eng.getIdempotencyLock(req.IdempotentID)
+			var release func()
 			if batch {
-				lock = eng.upsertKeyLock(ps.ResolveVaultPrefix(name), sha256.Sum256([]byte(req.IdempotentID)))
+				lock := eng.upsertKeyLock(ps.ResolveVaultPrefix(name), sha256.Sum256([]byte(req.IdempotentID)))
+				lock.Lock()
+				release = lock.Unlock
+			} else {
+				release = eng.operationLocks.Lock(req.IdempotentID)
 			}
-			lock.Lock()
 			done := make(chan error, 1)
 			go func() {
 				if batch {
@@ -174,7 +177,7 @@ func TestWorkflowPendingWrite(t *testing.T) {
 				case err := <-other:
 					assert.NoError(t, err)
 				case <-time.After(5 * time.Second):
-					lock.Unlock()
+					release()
 					<-done
 					<-other
 					t.Fatal("independent write stalled")
@@ -186,7 +189,7 @@ func TestWorkflowPendingWrite(t *testing.T) {
 				_, _, err := eng.CreateWorkflowVault(ctx, name, "another", after, after.Add(time.Hour))
 				assert.ErrorIs(t, err, auth.ErrWorkflowVaultExists, "another caller took the name mid-write")
 			}
-			lock.Unlock()
+			release()
 			require.NoError(t, <-done)
 			_, err = as.ValidateCapability(token)
 			assert.NoError(t, err)

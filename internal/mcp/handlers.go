@@ -143,30 +143,6 @@ func normalizeTagsReporting(raw []any) (tags []string, dropped []string) {
 func (s *MCPServer) handleRemember(ctx context.Context, w http.ResponseWriter, id json.RawMessage, vault string, args map[string]any) {
 	opID, _ := args["op_id"].(string)
 	upsertMode, _ := args["upsert_mode"].(bool)
-	// Upsert uses the durable 0x2F forward index (keyed by op_id) and merges on
-	// change — it must NOT go through the receipt-based dedup below (which would
-	// return the original engram on retry instead of merging). The engine's
-	// upsertKeyLock serializes concurrent upserts on the same key.
-	if opID != "" && !upsertMode {
-		// Acquire a per-op_id mutex to prevent TOCTOU races: without this lock,
-		// two concurrent requests with the same op_id could both pass the nil
-		// receipt check and each call Write, producing duplicate engrams.
-		// defer mu.Unlock() holds the lock until the handler returns, covering
-		// the entire check→write→store-receipt window.
-		mu := s.getIdempotencyLock(opID)
-		mu.Lock()
-		defer mu.Unlock()
-
-		// Re-check inside lock (now safe from concurrent duplicates).
-		if receipt, err := s.engine.CheckIdempotency(ctx, opID); err == nil && receipt != nil {
-			out, _ := json.Marshal(map[string]any{
-				"id":         receipt.EngramID,
-				"idempotent": true,
-			})
-			sendResult(w, id, textContent(string(out)))
-			return
-		}
-	}
 
 	content, ok := args["content"].(string)
 	if !ok || strings.TrimSpace(content) == "" {
@@ -230,10 +206,8 @@ func (s *MCPServer) handleRemember(ctx context.Context, w http.ResponseWriter, i
 		req.Embedding = emb
 	}
 
-	if upsertMode {
-		req.UpsertMode = true
-		req.IdempotentID = opID // the durable upsert key (0x2F forward index)
-	}
+	req.IdempotentID = opID
+	req.UpsertMode = upsertMode
 	// Descriptive writer facts for the write-time twin shadow log (COG-36);
 	// nothing is allocated when the check is off.
 	if s.writeTwinOn() {
@@ -244,12 +218,13 @@ func (s *MCPServer) handleRemember(ctx context.Context, w http.ResponseWriter, i
 		sendError(w, id, -32000, "tool error: "+err.Error())
 		return
 	}
-	// Upsert is tracked by the durable forward index, not a receipt — don't
-	// write one (a receipt would make a later non-upsert retry return stale).
-	if opID != "" && !upsertMode {
-		if err := s.engine.WriteIdempotency(ctx, opID, resp.ID); err != nil {
-			slog.Warn("mcp: failed to record idempotency receipt", "op_id", opID, "engram_id", resp.ID, "err", err)
-		}
+	if !upsertMode && resp.Hint == "idempotent" {
+		out, _ := json.Marshal(map[string]any{
+			"id":         resp.ID,
+			"idempotent": true,
+		})
+		sendResult(w, id, textContent(string(out)))
+		return
 	}
 	result := WriteResult{ID: resp.ID, Concept: req.Concept}
 	// #770: a caller that omits `vault` gets the default vault, and the

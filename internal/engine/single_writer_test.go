@@ -115,7 +115,6 @@ func additiveWriteOps(eng *Engine, ctx context.Context) map[string]func() error 
 			_, errs := eng.WriteBatch(ctx, []*mbp.WriteRequest{{Vault: v, Content: "c"}})
 			return errs[0]
 		},
-		"WriteIdempotency": func() error { return eng.WriteIdempotency(ctx, "op-1", id) },
 		"RememberTree": func() error {
 			_, e := eng.RememberTree(ctx, &RememberTreeRequest{Vault: v, Root: TreeNodeInput{Content: "root"}})
 			return e

@@ -49,17 +49,13 @@ type twinFake struct {
 
 func (f *twinFake) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteResponse, error) {
 	f.sawCaller = engine.HasWriteTwinCaller(ctx)
+	if !req.UpsertMode && req.IdempotentID == twinOpSeen {
+		return &mbp.WriteResponse{ID: twinHeadA, Hint: "idempotent"}, nil
+	}
 	return &mbp.WriteResponse{ID: twinNewID, Hint: f.hint}, nil
 }
 
 func (f *twinFake) WriteTwinEnabled() bool { return !f.off }
-
-func (f *twinFake) CheckIdempotency(_ context.Context, opID string) (*storage.IdempotencyReceipt, error) {
-	if opID == twinOpSeen {
-		return &storage.IdempotencyReceipt{EngramID: twinHeadA}, nil
-	}
-	return nil, nil
-}
 
 func (f *twinFake) WriteTwinInline(ctx context.Context, vault, newID string, _ func(*engine.WriteTwinResult) int) *engine.WriteTwinResult {
 	f.calls.Add(1)

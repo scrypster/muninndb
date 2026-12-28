@@ -65,30 +65,21 @@ func TestHandleRemember_UpsertMode_RequiresOpID(t *testing.T) {
 	}
 }
 
-// TestHandleRemember_UpsertMode_SkipsReceiptWrite: a successful upsert must NOT
-// write an idempotency receipt — the durable forward index tracks the pin, and a
-// receipt would make a later non-upsert retry return stale. Verified via a fake
-// whose WriteIdempotency fails the test if called.
-type receiptTrackingEngine struct {
-	upsertCaptureEngine
-	receiptWrites int
-}
-
-func (e *receiptTrackingEngine) WriteIdempotency(_ context.Context, _, _ string) error {
-	e.receiptWrites++
-	return nil
-}
-
 func TestHandleRemember_UpsertMode_SkipsReceiptWrite(t *testing.T) {
-	eng := &receiptTrackingEngine{}
-	srv := newTestServerWith(eng)
+	eng, adapter, done := newRealEngineAdapter(t)
+	defer done()
+	srv := newTestServerWith(adapter)
 
 	body := `{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"muninn_remember","arguments":{"vault":"default","content":"v1","op_id":"doc-1","upsert_mode":true}}}`
 	w := postRPC(t, srv, body)
 	if decodeResp(t, w.Body.String()).Error != nil {
 		t.Fatalf("unexpected error")
 	}
-	if eng.receiptWrites != 0 {
-		t.Errorf("upsert must not write an idempotency receipt (the durable index tracks it); got %d receipt writes", eng.receiptWrites)
+	receipt, err := eng.Store().CheckIdempotency(t.Context(), "doc-1")
+	if err != nil {
+		t.Fatalf("CheckIdempotency: %v", err)
+	}
+	if receipt != nil {
+		t.Errorf("upsert must not write an idempotency receipt; got %+v", receipt)
 	}
 }

@@ -26,6 +26,25 @@ type preparedWrite struct {
 	skipEnrichment bool
 }
 
+type contentKey struct {
+	ws   [8]byte
+	hash [32]byte
+}
+
+func (e *Engine) replayOperation(ctx context.Context, id string) (*mbp.WriteResponse, error) {
+	receipt, err := e.store.CheckIdempotency(ctx, id)
+	if err != nil || receipt == nil {
+		return nil, err
+	}
+	return &mbp.WriteResponse{ID: receipt.EngramID, Hint: "idempotent"}, nil
+}
+
+func (e *Engine) recordOperation(ctx context.Context, opID, engramID string) {
+	if err := e.store.WriteIdempotency(ctx, opID, engramID); err != nil {
+		slog.Warn("engine: failed to store idempotency receipt", "op_id", opID, "id", engramID, "err", err)
+	}
+}
+
 func dedupMode(upsert bool) storage.DedupMode {
 	if upsert {
 		return storage.DedupIndependent

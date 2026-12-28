@@ -30,6 +30,7 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/keylock"
 	"github.com/scrypster/muninndb/internal/metrics"
 	"github.com/scrypster/muninndb/internal/metrics/latency"
 	"github.com/scrypster/muninndb/internal/plugin"
@@ -356,30 +357,18 @@ type Engine struct {
 	// is needed.
 	childMu sync.Map
 
-	contentHashLocks [contentHashStripes]sync.Mutex
-
-	// upsertKeyLocks serialises the GetUpsertKey → dispatch → write sequence per
-	// (vault, upsert-key) stripe, preventing two concurrent upserts on the same
-	// idempotent_id from both observing a miss and creating two engrams. Mirrors
-	// contentHashLocks; the storage layer trusts the caller holds this lock.
+	contentLocks   keylock.Set[contentKey]
+	operationLocks keylock.Set[string]
 	upsertKeyLocks [upsertKeyStripes]sync.Mutex
 
 	// evolveLocks serialise evolve's read-target → fork-guard → commit
 	// sequence per (vault, target id), so two simultaneous evolves of one
 	// memory cannot both see it as current and both write a successor.
-	// Lock order: upsertKeyLock (upsert path) → idempotency lock →
-	// contentHashLock → evolveLock; nothing takes them in the other order.
 	// A write that declares inline supersedes of several memories holds
 	// several stripes at once, always taken in ascending stripe order
 	// (lockSupersedeTargets); evolve and Link hold exactly one and wait for no
 	// other evolve stripe while they do.
 	evolveLocks [upsertKeyStripes]sync.Mutex
-
-	// idempotencyLocks provides per-op_id mutexes to prevent TOCTOU races in the
-	// idempotency check → write → store-receipt window. Mirrors the pattern used by
-	// MCPServer.idempotencyLocks but lives on the engine so gRPC and REST callers
-	// get the same protection.
-	idempotencyLocks sync.Map
 
 	// dedupReinforceTimes tracks, per engram ID, the last time the content-hash
 	// dedup channel (#682) reinforced it via TouchAccess — keyed separately
@@ -390,23 +379,11 @@ type Engine struct {
 	// wrongly skip reinforcement. This map remembers only dedup-channel
 	// touches, so the 1/day cap (dedupReinforceCap) applies to repeated
 	// dedup hits, not to the first one. In-memory/process-local — a soft
-	// anti-runaway cap, not a security invariant — same pattern as
-	// idempotencyLocks above; bounded by the number of distinct engrams that
-	// have ever received a duplicate-content write.
+	// anti-runaway cap, not a security invariant.
 	dedupReinforceTimes sync.Map
 }
 
-const contentHashStripes = 256
-
-// upsertKeyStripes is the stripe count for upsertKeyLocks (mirrors contentHashStripes).
 const upsertKeyStripes = 256
-
-// getIdempotencyLock returns (or lazily creates) a per-op_id mutex. Prevents TOCTOU
-// races in the check → write → store-receipt window for concurrent calls sharing an op_id.
-func (e *Engine) getIdempotencyLock(opID string) *sync.Mutex {
-	v, _ := e.idempotencyLocks.LoadOrStore(opID, &sync.Mutex{})
-	return v.(*sync.Mutex)
-}
 
 // shouldDedupReinforce reports whether id is due for a content-hash dedup
 // reinforcement (#682). This is a SOFT rate cap, not a strict mutex: the
@@ -432,17 +409,6 @@ func (e *Engine) shouldDedupReinforce(id storage.ULID) bool {
 	return true
 }
 
-// contentHashLock returns the stripe mutex for the given (vault prefix, content hash) pair.
-// Uses FNV-32a to spread locks across contentHashStripes stripes.
-func (e *Engine) contentHashLock(wsPrefix [8]byte, hash [32]byte) *sync.Mutex {
-	h := fnv.New32a()
-	h.Write(wsPrefix[:])
-	h.Write(hash[:])
-	return &e.contentHashLocks[h.Sum32()%contentHashStripes]
-}
-
-// upsertKeyLock returns the stripe mutex for the given (vault prefix, upsert-key
-// hash) pair. Mirrors contentHashLock — FNV-32a over wsPrefix + sha256(key).
 func (e *Engine) upsertKeyLock(wsPrefix [8]byte, keyHash [32]byte) *sync.Mutex {
 	h := fnv.New32a()
 	h.Write(wsPrefix[:])
@@ -1130,7 +1096,7 @@ func (e *Engine) generateEmbeddingBrief(ctx context.Context, items []mbp.Activat
 }
 
 // Store returns the underlying PebbleStore.
-// Prefer the typed engine methods (GetEngram, UpdateTags, CheckIdempotency, WriteIdempotency)
+// Prefer the typed engine methods (GetEngram, UpdateTags)
 // over direct Store() access. Store() is retained for HNSW plugin wiring that
 // requires the raw store adapter.
 func (e *Engine) Store() *storage.PebbleStore {
@@ -1237,19 +1203,6 @@ func (e *Engine) MergeDuplicates(ctx context.Context, vault string, ws [8]byte, 
 		return result.Archived, fmt.Errorf("reindex merged tags: %w", err)
 	}
 	return result.Archived, nil
-}
-
-// CheckIdempotency looks up an op_id receipt. Returns nil, nil if not found.
-func (e *Engine) CheckIdempotency(ctx context.Context, opID string) (*storage.IdempotencyReceipt, error) {
-	return e.store.CheckIdempotency(ctx, opID)
-}
-
-// WriteIdempotency stores an idempotency receipt (op_id → engramID).
-func (e *Engine) WriteIdempotency(ctx context.Context, opID, engramID string) error {
-	if err := e.refuseNonLeaderWrite(); err != nil {
-		return err
-	}
-	return e.store.WriteIdempotency(ctx, opID, engramID)
 }
 
 // CountEmbedded returns the count of engrams that have had embeddings generated
@@ -1442,30 +1395,28 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		return e.writeUpsert(ctx, wsPrefix, req)
 	}
 
-	// ── Idempotency check: op_id dedup (must run before content-hash dedup) ──
-	// If the caller set idempotent_id, return the existing engram ID immediately.
-	// This runs first so that a re-submission with changed content still returns
-	// the original — correct idempotency semantics regardless of content drift.
-	if req.IdempotentID != "" {
-		mu := e.getIdempotencyLock(req.IdempotentID)
-		mu.Lock()
-		defer mu.Unlock()
-		if receipt, err := e.store.CheckIdempotency(ctx, req.IdempotentID); err == nil && receipt != nil {
-			return &mbp.WriteResponse{ID: receipt.EngramID, Hint: "idempotent"}, nil
+	opID := req.IdempotentID
+	releaseOp := func() {}
+	if opID != "" {
+		releaseOp = sync.OnceFunc(e.operationLocks.Lock(opID))
+		defer releaseOp()
+		if response, err := e.replayOperation(ctx, opID); err != nil || response != nil {
+			return response, err
 		}
 	}
-
-	contentHash := storage.ContentHash(req.Content)
-	mu := e.contentHashLock(wsPrefix, contentHash)
-	mu.Lock()
-	unlock := sync.OnceFunc(mu.Unlock)
+	key := contentKey{wsPrefix, storage.ContentHash(req.Content)}
+	unlock := sync.OnceFunc(e.contentLocks.Lock(key))
 	defer unlock()
-	existing, err := e.store.FindDuplicate(ctx, wsPrefix, contentHash, req.Content, time.Now())
+	existing, err := e.store.FindDuplicate(ctx, key.ws, key.hash, req.Content, time.Now())
 	if err != nil {
 		return nil, err
 	}
 	if existing != nil {
 		unlock()
+		if opID != "" {
+			e.recordOperation(ctx, opID, existing.ID.String())
+		}
+		releaseOp()
 		return e.reinforceDuplicate(ctx, wsPrefix, existing), nil
 	}
 
@@ -1499,13 +1450,10 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 
 	unlock()
 
-	// Store idempotency receipt so future calls with the same op_id short-circuit.
-	if req.IdempotentID != "" {
-		if err := e.store.WriteIdempotency(ctx, req.IdempotentID, id.String()); err != nil {
-			slog.Warn("engine: failed to store idempotency receipt", "op_id", req.IdempotentID, "id", id.String(), "err", err)
-		}
+	if opID != "" {
+		e.recordOperation(ctx, opID, id.String())
 	}
-
+	releaseOp()
 	e.finishWrite(ctx, &p)
 	return e.writeResponse(wsPrefix, vaultName, eng, writeStart, ""), nil
 }
@@ -1619,190 +1567,6 @@ func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.Wri
 	}
 	metrics.EngineWritesTotal.Inc()
 	return e.writeResponse(wsPrefix, vaultName, successor, start, "upsert-evolved"), nil
-}
-
-// MaxBatchSize is the maximum number of items allowed in a single WriteBatch call.
-const MaxBatchSize = 50
-
-// ErrBatchTooLarge is returned when a WriteBatch call exceeds MaxBatchSize items.
-var ErrBatchTooLarge = fmt.Errorf("batch size exceeds maximum of %d", MaxBatchSize)
-
-// WriteBatch writes multiple engrams in a single Pebble batch commit, then
-// fans out all post-commit async work per item. This amortises the fsync cost
-// across N engrams instead of paying it per-engram.
-func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*mbp.WriteResponse, []error) {
-	// Label pipeline: create/evolve provenance records the writer's hashed
-	// session and credential, so a later label can tell self-labelling.
-	ctx = e.withWriterIdentity(ctx)
-	n := len(reqs)
-	// Cluster single-writer gate (#596): refuse the whole batch, per item, so a
-	// caller reading errs[i] sees the same reason for every element.
-	if err := e.refuseNonLeaderWrite(); err != nil {
-		errs := make([]error, n)
-		for i := range errs {
-			errs[i] = err
-		}
-		return make([]*mbp.WriteResponse, n), errs
-	}
-	if n > MaxBatchSize {
-		errs := make([]error, n)
-		for i := range errs {
-			errs[i] = ErrBatchTooLarge
-		}
-		return make([]*mbp.WriteResponse, n), errs
-	}
-
-	responses := make([]*mbp.WriteResponse, n)
-	errs := make([]error, n)
-
-	type batchWrite struct {
-		index int
-		preparedWrite
-	}
-	items := make([]storage.EngramBatchItem, 0, n)
-	prepared := make([]batchWrite, 0, n)
-
-	seenOpIDs := make(map[string]int)      // op_id → original index of first occurrence
-	pendingDuplicates := make(map[int]int) // duplicate item index → first-occurrence index
-	// Exact-content duplicates WITHIN this batch (the store-level hash check
-	// below cannot see items that are not committed yet). Keyed by vault and
-	// content hash; only items carrying no validity window take part, because
-	// two same-content facts with different windows are two facts.
-	type batchContentKey struct {
-		ws   [8]byte
-		hash [32]byte
-	}
-	firstByContent := make(map[batchContentKey]int)
-	contentDuplicates := make(map[int]int) // duplicate item index → first-occurrence index
-	// Items that declare an inline supersedes (COG-38): written one at a time
-	// through Engine.Write after the bulk commit. See the routing below.
-	var routedSupersedes []int
-
-	workspaces := make(map[string][8]byte)
-	for i, req := range reqs {
-		wsPrefix, ok := workspaces[req.Vault]
-		if !ok {
-			ws, release, err := e.vaults.BeginWrite(req.Vault)
-			if err != nil {
-				errs[i] = err
-				continue
-			}
-			defer release()
-			wsPrefix = ws
-			workspaces[req.Vault] = ws
-		}
-		e.activity.Record(wsPrefix)
-
-		if req.UpsertMode {
-			responses[i], errs[i] = e.writeUpsert(ctx, wsPrefix, req)
-			continue
-		}
-
-		declaresSupersedes := declaresInlineSupersedes(req)
-		if declaresSupersedes {
-			if err := e.refuseInlineSupersedesForAppend(ctx); err != nil {
-				errs[i] = err
-				continue
-			}
-		}
-
-		// ── Idempotency check (must precede content-hash dedup) ──────
-		if req.IdempotentID != "" {
-			// Check store for a receipt from a prior request.
-			if receipt, err := e.store.CheckIdempotency(ctx, req.IdempotentID); err == nil && receipt != nil {
-				responses[i] = &mbp.WriteResponse{ID: receipt.EngramID, Hint: "idempotent"}
-				continue
-			}
-			if firstIdx, seen := seenOpIDs[req.IdempotentID]; seen {
-				pendingDuplicates[i] = firstIdx
-				continue
-			}
-			seenOpIDs[req.IdempotentID] = i
-		}
-
-		if declaresSupersedes {
-			routedSupersedes = append(routedSupersedes, i)
-			continue
-		}
-
-		contentHash := storage.ContentHash(req.Content)
-		existing, err := e.store.FindDuplicate(ctx, wsPrefix, contentHash, req.Content, time.Now())
-		if err != nil {
-			errs[i] = err
-			continue
-		}
-		if existing != nil {
-			responses[i] = e.reinforceDuplicate(ctx, wsPrefix, existing)
-			continue
-		}
-		if req.ValidFrom == nil && req.ValidUntil == nil {
-			k := batchContentKey{ws: wsPrefix, hash: contentHash}
-			if first, seen := firstByContent[k]; seen {
-				contentDuplicates[i] = first
-				continue
-			}
-			firstByContent[k] = i
-		}
-
-		p, err := e.prepareWrite(ctx, wsPrefix, req, time.Now())
-		if err != nil {
-			errs[i] = err
-			continue
-		}
-		items = append(items, storage.EngramBatchItem{WSPrefix: p.ws, Engram: p.eng})
-		prepared = append(prepared, batchWrite{index: i, preparedWrite: p})
-	}
-
-	ids, commitErrors := e.commitWriteBatch(ctx, items)
-	twinBatch := e.nextTwinBatchID()
-	for j := range prepared {
-		p := &prepared[j]
-		i := p.index
-		if commitErrors[j] != nil {
-			errs[i] = engramWriteError(commitErrors[j])
-			continue
-		}
-		id := ids[j]
-		e.noteTwinWrite(ctx, p.ws, p.vault, id, twinBatch)
-		responses[i] = &mbp.WriteResponse{ID: id.String(), CreatedAt: p.eng.CreatedAt.UnixNano()}
-		if opID := reqs[i].IdempotentID; opID != "" {
-			if err := e.store.WriteIdempotency(ctx, opID, id.String()); err != nil {
-				slog.Warn("engine: failed to store idempotency receipt", "op_id", opID, "id", id.String(), "err", err)
-			}
-		}
-	}
-	for _, i := range routedSupersedes {
-		responses[i], errs[i] = e.Write(ctx, reqs[i])
-	}
-
-	// Intra-batch exact-content duplicates resolve to the first occurrence's
-	// new engram, reported the same way as a duplicate of a stored memory.
-	for dupIdx, firstIdx := range contentDuplicates {
-		switch {
-		case errs[firstIdx] == nil && responses[firstIdx] != nil:
-			responses[dupIdx] = &mbp.WriteResponse{ID: responses[firstIdx].ID, CreatedAt: responses[firstIdx].CreatedAt, Hint: "duplicate_content"}
-		default:
-			responses[dupIdx] = nil
-			errs[dupIdx] = fmt.Errorf("identical content to batch item %d, which was not stored: %v", firstIdx, errs[firstIdx])
-		}
-	}
-
-	// Resolve intra-batch duplicates: fill in the committed ID from the first occurrence.
-	for dupIdx, firstIdx := range pendingDuplicates {
-		if responses[firstIdx] != nil {
-			responses[dupIdx] = &mbp.WriteResponse{ID: responses[firstIdx].ID, Hint: "idempotent"}
-		} else {
-			// First occurrence failed to write; propagate its error.
-			errs[dupIdx] = errs[firstIdx]
-		}
-	}
-
-	for j := range prepared {
-		if commitErrors[j] == nil {
-			e.finishWrite(ctx, &prepared[j].preparedWrite)
-		}
-	}
-	return responses, errs
 }
 
 // Read implements mbp.EngineAPI.Read.
