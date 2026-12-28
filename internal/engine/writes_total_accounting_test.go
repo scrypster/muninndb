@@ -33,8 +33,6 @@ func TestEngineWritesTotal_PlainWriteCountedOnce(t *testing.T) {
 	}
 }
 
-// upsertCreate delegates the write to e.Write, which counts on its own. Before
-// the fix this path incremented in both places.
 func TestEngineWritesTotal_UpsertCreateCountedOnce(t *testing.T) {
 	eng, cleanup := testEnv(t)
 	defer cleanup()

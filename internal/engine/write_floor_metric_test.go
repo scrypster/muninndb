@@ -99,9 +99,6 @@ func TestObserveWriteFloor_BackgroundOnlyNotObserved(t *testing.T) {
 	}
 }
 
-// Regression guard for the placement decision: upsertCreate delegates to Write,
-// which observes on its own. Observing at BOTH sites would count one create
-// twice. This asserts exactly one observation for one upsert-create.
 func TestObserveWriteFloor_UpsertCreateNotDoubleCounted(t *testing.T) {
 	eng, cleanup := testEnv(t)
 	defer cleanup()

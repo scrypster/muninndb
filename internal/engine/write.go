@@ -64,7 +64,7 @@ func (e *Engine) prepareWrite(ctx context.Context, ws [8]byte, req *mbp.WriteReq
 		p.entities = req.Entities
 		p.relationships = req.EntityRelationships
 		links = req.Relationships
-	} else if !skipContentDedup(ctx) {
+	} else if !req.UpsertMode {
 		for _, link := range req.Relationships {
 			if link.Relation == storage.RelSupersedes.Name() {
 				return preparedWrite{}, fmt.Errorf("%w: write refused, nothing was stored: vault %q has inline_enrichment=background_only and would ignore the supersedes relationship to %s. Use a supersedes link or evolve the old memory", ErrInvalidRequest, vault, link.TargetID)

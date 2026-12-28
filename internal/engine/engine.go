@@ -453,31 +453,6 @@ func (e *Engine) upsertKeyLock(wsPrefix [8]byte, keyHash [32]byte) *sync.Mutex {
 	return &e.upsertKeyLocks[h.Sum32()%upsertKeyStripes]
 }
 
-// ctxKeySkipContentDedup marks a Write as identity-addressed rather than
-// content-addressed. Only Engine.upsertCreate sets it (#556).
-//
-// Upsert identity is the caller's key, NOT the content. Two distinct upsert
-// keys whose documents happen to carry byte-identical text are TWO documents,
-// and collapsing them onto one engram makes them share fate: when one key's
-// document later changes, the shared engram is superseded and soft-deleted out
-// from under the other key, which loses its content from default recall until
-// its own next sync and then comes back under a NEW ULID — destroying the
-// stable identity the feature exists to provide. It also stamps a FALSE
-// lineage claim, that document A was superseded by document B's revision.
-// Duplicate text across chunks (boilerplate, licence blocks, repeated
-// headings) is ordinary in the re-ingest corpora upsert targets, so this is a
-// routine case, not a corner one.
-type ctxKeySkipContentDedup struct{}
-
-func withSkipContentDedup(ctx context.Context) context.Context {
-	return context.WithValue(ctx, ctxKeySkipContentDedup{}, true)
-}
-
-func skipContentDedup(ctx context.Context) bool {
-	v, _ := ctx.Value(ctxKeySkipContentDedup{}).(bool)
-	return v
-}
-
 // SetOnWrite registers a callback invoked after every successful Write.
 // Intended for wiring background processors that need to react to new data.
 // Safe to call concurrently with Write.
@@ -1423,13 +1398,6 @@ func confidenceFromRequest(c float32) float32 {
 // the caller's fields are discarded by design and a background stage owns the
 // summary, so every write would count as missing one even when the caller sent
 // it.
-//
-// Called only from the sites where an engram genuinely becomes durable without
-// delegating: Write and the direct branch of WriteBatch. Deliberately NOT called
-// from the writeUpsert identical-content branch (a no-op: nothing is stored) nor
-// from upsertCreate (which delegates to Write and would double-count). The
-// upsert-evolve branch is not covered because the successor engram is not in
-// scope there, only its id.
 func observeWriteFloor(vaultName, inlineMode string, eng *storage.Engram) {
 	if eng == nil || inlineMode == "background_only" {
 		return
@@ -1507,7 +1475,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		}
 	}
 	defer unlockContentHash()
-	if existingID, err := e.store.GetContentHash(ctx, wsPrefix, contentHash); err == nil && existingID != (storage.ULID{}) && !skipContentDedup(ctx) {
+	if existingID, err := e.store.GetContentHash(ctx, wsPrefix, contentHash); err == nil && existingID != (storage.ULID{}) {
 		// A mapping exists — verify the engram is still live (not soft-deleted)
 		// AND still current on the valid-time axis. Re-remembering content
 		// identical to an EXPIRED engram must NOT reinforce the expired record:
@@ -1548,7 +1516,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		return nil, err
 	}
 	eng, vaultName := p.eng, p.vault
-	if declaresSupersedes && !skipContentDedup(ctx) {
+	if declaresSupersedes {
 		edges := eng.Associations
 		ordinary, declared, splitErr := splitInlineSupersedes(edges)
 		if splitErr != nil {
@@ -1571,27 +1539,8 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 	// (vault name, writer). No-op when the check is off.
 	e.noteTwinWrite(ctx, wsPrefix, vaultName, id, 0)
 
-	// Store content hash → engram ID mapping for future dedup lookups — unless
-	// this is an identity-addressed upsert create (skipContentDedup), whose
-	// identity is the caller's key, never the content. Populating the index
-	// for it made the dedup bypass one-directional (#556 fix-round finding
-	// 2): the LOOKUP above was suppressed for upsert creates, but leaving
-	// this PutContentHash unconditional still re-pointed the shared
-	// content-hash entry at the upsert-owned engram, so a later ORDINARY,
-	// non-upsert Write of the same text would alias onto it via the default
-	// dedup path — and then get soft-deleted out from under the plain
-	// caller the next time the upsert key's document changed, with the
-	// caller never told. Same fate-sharing harm the ctxKeySkipContentDedup
-	// doc comment describes, just in the other direction. Consequence: an
-	// upsert-created engram is now invisible to content dedup entirely (a
-	// plain Write of byte-identical text mints its own engram rather than
-	// reinforcing the upsert one) — correct, since an upsert engram's
-	// identity is its key, not its bytes, so it was never a legitimate dedup
-	// target for anything outside its own key's chain.
-	if !skipContentDedup(ctx) {
-		if err := e.store.PutContentHash(ctx, wsPrefix, contentHash, id); err != nil {
-			slog.Warn("engine: failed to store content hash", "id", id.String(), "err", err)
-		}
+	if err := e.store.PutContentHash(ctx, wsPrefix, contentHash, id); err != nil {
+		slog.Warn("engine: failed to store content hash", "id", id.String(), "err", err)
 	}
 	unlockContentHash() // release stripe lock — PutContentHash is done
 
@@ -1603,46 +1552,18 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 	}
 
 	e.finishWrite(ctx, &p)
-	d := time.Since(writeStart)
-	if e.latencyTracker != nil {
-		e.latencyTracker.Record(wsPrefix, "write", d)
-	}
-	metrics.WriteDuration.WithLabelValues(vaultName).Observe(d.Seconds())
-
-	return &mbp.WriteResponse{
-		ID:        id.String(),
-		CreatedAt: eng.CreatedAt.UnixNano(),
-	}, nil
+	return e.writeResponse(wsPrefix, vaultName, eng, writeStart, ""), nil
 }
 
-// writeUpsert implements the upsert_mode write path (#556, Rev 2 redesign).
-// The durable 0x30 forward index (keyed by sha256(idempotent_id)) maps to the
-// CURRENT HEAD of the key's chain — never a fixed engram. The orchestrator
-// holds the per-(vault, keyHash) stripe mutex across lookup → dispatch → write
-// so concurrent upserts on the same key serialize, and the index is updated
-// atomically on every path:
-//
-//   - MISS or stale pointer (absent / soft-deleted / hard-deleted head) → the
-//     default Write path creates a fresh engram; PutUpsertKey then pins the new
-//     ULID under the key.
-//   - HIT + identical content → no-op (returns the existing head id).
-//   - HIT + changed content → EvolveAt creates the successor, supersedes the
-//     head, and re-points the 0x30 entry IN THE SAME atomic batch as the
-//     successor write (the re-point is queued via StoreBatch.RepointUpsertKey
-//     inside evolveAtInternal — scrypster's #1 trap: never a separate commit).
-//
-// This replaces the v1 in-place merge path. The review's insight: a path that
-// mutates an existing engram in place has to hand-re-derive every invariant the
-// create path establishes, and each pass finds a different one it forgot.
-// Delegating to Write (creates) and EvolveAt (content changes) means upsert
-// inherits both paths' invariant coverage for free.
-//
-// v1 scope retained: the delegated paths run the search-critical side effects
-// (HNSW insert for caller embeddings, FTS submit, vault-name, triggers +
-// counters on create). Upsert targets content-addressed re-ingest (e.g. a
-// document-sync bridge), which does not carry caller-enrichment / analytics hooks —
-// EvolveAt carries the predecessor's entity links forward but does not run
-// contradiction/novelty/auto-associations. Hook parity is a follow-up if needed.
+func (e *Engine) writeResponse(ws [8]byte, vault string, eng *storage.Engram, start time.Time, hint string) *mbp.WriteResponse {
+	d := time.Since(start)
+	if e.latencyTracker != nil {
+		e.latencyTracker.Record(ws, "write", d)
+	}
+	metrics.WriteDuration.WithLabelValues(vault).Observe(d.Seconds())
+	return &mbp.WriteResponse{ID: eng.ID.String(), CreatedAt: eng.CreatedAt.UnixNano(), Hint: hint}
+}
+
 func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.WriteRequest) (*mbp.WriteResponse, error) {
 	start := time.Now()
 
@@ -1662,21 +1583,6 @@ func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.Wri
 		}
 	}
 
-	// Resolve the caller's trust and confidence ONCE, before the branch is
-	// chosen, so an invalid or unauthorised trust label is refused on every
-	// branch. Resolved only on the content-change branch, an identical-content
-	// re-sync accepted trust="nonsense" — and trust=verified from a context
-	// that may not assert it — with no error. The values themselves are applied
-	// only where something is written: create (through Write) and content
-	// change (through evolveAtInternal); the identical-content branch is a
-	// no-op and ignores them.
-	//
-	// Before #872 both were honored on the CREATE branch and silently discarded
-	// on the content-change branch, so a sync job stamping trust=verified on
-	// every run produced a verified record on first sync and an inferred one on
-	// every re-sync, with no error and no warning — principle #1. A re-sync's
-	// confidence is live for the first time here, so it is range-checked like
-	// any stored confidence (confidenceFromRequest).
 	var trustPtr *storage.TrustLevel
 	if req.Trust != "" {
 		lvl, tErr := resolveTrust(ctx, req.Trust)
@@ -1695,87 +1601,44 @@ func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.Wri
 	mu.Lock()
 	defer mu.Unlock()
 
-	vaultName := req.Vault
-	if vaultName == "" {
-		vaultName = "default"
-	}
-
-	// ── Dispatch on the durable 0x30 pointer ──────────────────────────────
-	// upsertKeyLock serializes concurrent upserts on the same key; the default
-	// Write path takes contentHashLock internally for creates, EvolveAt takes
-	// its own locks for evolves — writeUpsert no longer holds contentHashLock
-	// itself (the v1 merge wrote the content-hash in-batch, the Rev 2 paths
-	// delegate). No path takes upsertKeyLock + contentHashLock in the other
-	// order, so the one-way lock order is preserved.
 	existingID, err := e.store.GetUpsertKey(ctx, wsPrefix, keyHash)
 	if err != nil {
 		return nil, fmt.Errorf("upsert lookup: %w", err)
 	}
 
-	// Load the head once (if the pointer is present). Absent/non-Active head →
-	// treat as a stale pointer and recreate (RedTeam #556 Change-2: merging
-	// into a tombstone silently loses data). GetEngram returns (nil, ErrNotFound)
-	// for a hard-deleted/absent engram — the error is the signal, not nil-nil.
 	var head *storage.Engram
 	if existingID != (storage.ULID{}) {
-		head, _ = e.store.GetEngram(ctx, wsPrefix, existingID)
-	}
-	// A head that is Active but valid-time-expired (COG-19 not_true_since
-	// invalidation stamps ValidUntil without soft-deleting — State stays
-	// Active) is invisible to default recall exactly like a soft-deleted
-	// head, so it must be treated as a stale pointer, not a live target for
-	// the identical-content no-op below. Otherwise an agent that calls
-	// muninn_forget(not_true_since=...) — the documented way to retire a
-	// fact without deleting it — finds the SAME upsert key permanently stuck
-	// returning "upsert-identical" on every re-sync of unchanged content,
-	// recoverable only by the caller editing the text. Mirrors the sibling
-	// content-hash-dedup predicate at the default Write path (this file,
-	// ~line 1401): State != SoftDeleted && !IsExpired(now). Create, not
-	// evolve-from-the-expired-head: an EvolveAt here would supersede an
-	// engram that valid-time semantics already say is not the fact's current
-	// state, manufacturing a supersession edge from a fact that was declared
-	// no-longer-true, and would inherit ValidFrom/entity links across an
-	// invalidation the caller explicitly asserted — a plain create is the
-	// same shape as the ordinary stale-pointer branches just above it.
-	if head == nil || head.State != storage.StateActive || head.IsExpired(time.Now()) {
-		return e.upsertCreate(ctx, wsPrefix, vaultName, req, keyHash, start)
-	}
-
-	// HIT + Active → compare content hash to decide no-op vs evolve.
-	if storage.ContentHash(head.Content) == storage.ContentHash(req.Content) {
-		// Identical content: no-op. Cheap fast path — no write, no evolve, no
-		// index churn. Return the existing head id with the identical hint so
-		// callers can tell nothing changed.
-		//
-		// No EngineWritesTotal increment: no engram is written on this path, and
-		// the counter is documented as "Total number of engrams written". The
-		// latency observations below stay — a call was served, and this is the
-		// only place that fast path is measured.
-		d := time.Since(start)
-		if e.latencyTracker != nil {
-			e.latencyTracker.Record(wsPrefix, "write", d)
+		head, err = e.store.GetEngram(ctx, wsPrefix, existingID)
+		if err != nil && !errors.Is(err, storage.ErrNotFound) {
+			return nil, fmt.Errorf("read upsert head: %w", err)
 		}
-		metrics.WriteDuration.WithLabelValues(vaultName).Observe(d.Seconds())
-		return &mbp.WriteResponse{
-			ID:        existingID.String(),
-			CreatedAt: head.CreatedAt.UnixNano(),
-			Hint:      "upsert-identical",
-		}, nil
+	}
+	if head == nil || head.State != storage.StateActive || head.IsExpired(time.Now()) {
+		p, err := e.prepareWrite(ctx, wsPrefix, req, start)
+		if err != nil {
+			return nil, err
+		}
+		batch := e.store.NewBatch()
+		defer batch.Discard()
+		if err := batch.WriteEngram(ctx, wsPrefix, p.eng); err != nil {
+			return nil, engramWriteError(err)
+		}
+		batch.RepointUpsertKey(wsPrefix, keyHash, p.eng.ID)
+		if err := e.commitAndIndex(wsPrefix, batch.Commit, p.eng); err != nil {
+			return nil, engramWriteError(err)
+		}
+		e.noteTwinWrite(ctx, wsPrefix, p.vault, p.eng.ID, 0)
+		e.finishWrite(ctx, &p)
+		return e.writeResponse(wsPrefix, p.vault, p.eng, start, "upsert-created"), nil
+	}
+	vaultName := req.Vault
+	if vaultName == "" {
+		vaultName = "default"
+	}
+	if head.Content == req.Content {
+		return e.writeResponse(wsPrefix, vaultName, head, start, "upsert-identical"), nil
 	}
 
-	// Changed content: EvolveAt creates the successor, supersedes the head, and
-	// re-points the 0x30 pointer in one atomic batch (the re-point is queued
-	// via StoreBatch.RepointUpsertKey inside evolveAtInternal). EvolveAt
-	// inherits Concept/Tags/MemoryType/TypeLabel from the predecessor when
-	// concept == ""; pass the caller's concept only if set, embedding when
-	// supplied, importance when asserted. EffectiveAt defaults to now inside
-	// EvolveAt.
-	//
-	// Trust and confidence were resolved at the top of this function. nil (not
-	// supplied) falls through to evolveAtInternal's defaults, which differ by
-	// field: trust is inherited from the head — through the same gate an
-	// asserted verified clears — and confidence is NOT inherited (the successor
-	// is written at 1.0).
 	concept := req.Concept // "" → EvolveAt inherits the predecessor's concept
 	successor, evErr := e.evolveAtInternal(
 		ctx,
@@ -1800,69 +1663,7 @@ func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.Wri
 		fn()
 	}
 	metrics.EngineWritesTotal.Inc()
-	d := time.Since(start)
-	if e.latencyTracker != nil {
-		e.latencyTracker.Record(wsPrefix, "write", d)
-	}
-	metrics.WriteDuration.WithLabelValues(vaultName).Observe(d.Seconds())
-
-	return &mbp.WriteResponse{
-		ID:        successor.ID.String(),
-		CreatedAt: successor.CreatedAt.UnixNano(),
-		Hint:      "upsert-evolved",
-	}, nil
-}
-
-// upsertCreate is the writeUpsert helper for the miss / stale-pointer branch:
-// delegate to the default Write path (which runs content-hash dedup, ResolveTrust,
-// importanceFromRequest, hooks, and counters), then pin the freshly created
-// ULID under the upsert key via PutUpsertKey. Returns the Write response with
-// Hint="upsert-created".
-//
-// The caller MUST hold the upsertKeyLock(wsPrefix, keyHash) stripe. The default
-// Write path is entered with UpsertMode=false (we're already inside the upsert
-// orchestrator; re-entering it would loop) and IdempotentID="" (upsert tracks
-// via the durable 0x30 index, not the legacy receipt — a receipt would point
-// the second caller back at the first's engram and bypass the head/evolve
-// dispatch).
-func (e *Engine) upsertCreate(ctx context.Context, wsPrefix [8]byte, vaultName string, req *mbp.WriteRequest, keyHash [32]byte, start time.Time) (*mbp.WriteResponse, error) {
-	createReq := *req
-	createReq.UpsertMode = false
-	createReq.IdempotentID = ""
-	// Identity-addressed create: bypass content-hash dedup so two distinct
-	// upsert keys with byte-identical text stay two engrams (see
-	// ctxKeySkipContentDedup).
-	resp, err := e.Write(withSkipContentDedup(ctx), &createReq)
-	if err != nil {
-		return nil, fmt.Errorf("upsert create: %w", err)
-	}
-	parsedID, pErr := storage.ParseULID(resp.ID)
-	if pErr != nil {
-		return nil, fmt.Errorf("upsert create: parse id: %w", pErr)
-	}
-	// Pin the freshly created engram under the upsert key. Non-batched — the
-	// engram has already committed under the default Write path's own batch,
-	// which this call cannot join (Write owns and commits its own batch
-	// internally). A crash in the sub-millisecond window between that commit
-	// and this PutUpsertKey call self-heals the POINTER ONLY: the next
-	// upsert on this key finds no 0x30 entry, treats it as a miss, and
-	// creates again. It does NOT heal the orphan — the first engram this
-	// call created is left Active with content-hash dedup bypassed
-	// (ctxKeySkipContentDedup) and nothing pointing at it, so nothing will
-	// ever supersede or reap it. That is structural while create delegates
-	// to Write, which owns its own batch — fixing it would mean folding the
-	// pointer write into the SAME batch as the engram write, which the
-	// current delegation-to-Write design doesn't do.
-	if err := e.store.PutUpsertKey(ctx, wsPrefix, keyHash, parsedID); err != nil {
-		return nil, fmt.Errorf("upsert create: pin key: %w", err)
-	}
-	resp.Hint = "upsert-created"
-
-	// No write instrumentation here: this function delegates the actual write to
-	// e.Write() above, which already incremented EngineWritesTotal, recorded the
-	// latency sample and observed WriteDuration for this same write. Repeating
-	// them here double-counted every upsert-create.
-	return resp, nil
+	return e.writeResponse(wsPrefix, vaultName, successor, start, "upsert-evolved"), nil
 }
 
 // MaxBatchSize is the maximum number of items allowed in a single WriteBatch call.
@@ -1996,7 +1797,7 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 			// Engram was soft-deleted or not found — remove stale hash mapping and proceed.
 			_ = e.store.DeleteContentHash(ctx, wsPrefix, contentHash)
 		}
-		if req.ValidFrom == nil && req.ValidUntil == nil && !skipContentDedup(ctx) {
+		if req.ValidFrom == nil && req.ValidUntil == nil {
 			k := batchContentKey{ws: wsPrefix, hash: contentHash}
 			if first, seen := firstByContent[k]; seen {
 				contentDuplicates[i] = first
@@ -4337,14 +4138,15 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		}
 	}
 
-	// ── Content-hash bookkeeping: delete old mapping, add new mapping ──
-	oldHash := storage.ContentHash(oldEng.Content)
-	if err := e.store.DeleteContentHash(ctx, wsPrefix, oldHash); err != nil {
-		slog.Warn("engine: evolve: failed to delete old content hash", "id", oldID, "err", err)
-	}
-	newHash := storage.ContentHash(newContent)
-	if err := e.store.PutContentHash(ctx, wsPrefix, newHash, newULID); err != nil {
-		slog.Warn("engine: evolve: failed to store new content hash", "id", newULID.String(), "err", err)
+	if upsertKeyHash == nil {
+		oldHash := storage.ContentHash(oldEng.Content)
+		if err := e.store.DeleteContentHash(ctx, wsPrefix, oldHash); err != nil {
+			slog.Warn("engine: evolve: failed to delete old content hash", "id", oldID, "err", err)
+		}
+		newHash := storage.ContentHash(newContent)
+		if err := e.store.PutContentHash(ctx, wsPrefix, newHash, newULID); err != nil {
+			slog.Warn("engine: evolve: failed to store new content hash", "id", newULID.String(), "err", err)
+		}
 	}
 
 	// Persist vault name (idempotent).

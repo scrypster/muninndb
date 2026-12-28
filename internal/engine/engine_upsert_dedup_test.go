@@ -11,24 +11,6 @@ import (
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
-// TestWrite_UpsertMode_DistinctKeysSameContentStayDistinct pins the rule that
-// upsert identity is the KEY, never the content (#556).
-//
-// The create branch delegates to the default Write path, which runs content-hash
-// dedup. Left ungated, two distinct upsert keys whose documents carry
-// byte-identical text collapse onto ONE engram and both pins alias it. They then
-// share fate: the first key whose document changes evolves the shared engram and
-// soft-deletes it out from under the other key. The other key's content vanishes
-// from default recall until its own next sync, then returns under a NEW ULID —
-// destroying the stable identity the feature exists to provide — and the
-// predecessor carries a FALSE RelSupersedes claim that document A was superseded
-// by document B's revision.
-//
-// Duplicate text across chunks (boilerplate, licence blocks, repeated headings)
-// is ordinary in re-ingest corpora, so this is routine, not a corner case.
-//
-// RED: drop the `!skipContentDedup(ctx)` guard on the dedup lookup in Write and
-// this fails at the first assertion with the two keys collapsed onto one ULID.
 func TestWrite_UpsertMode_DistinctKeysSameContentStayDistinct(t *testing.T) {
 	eng, store, cleanup := testEnvWithStore(t)
 	defer cleanup()
@@ -112,25 +94,6 @@ func TestWrite_UpsertMode_EvolveClosesValidUntil(t *testing.T) {
 	}
 }
 
-// TestWrite_UpsertMode_PlainWriteNotAliasedToUpsertEngram pins the OTHER
-// direction of the identity-vs-content rule (#556 fix-round finding 2).
-// ctxKeySkipContentDedup already stops an upsert create from consulting the
-// content-hash index (so two distinct upsert KEYS with the same text stay
-// distinct engrams — TestWrite_UpsertMode_DistinctKeysSameContentStayDistinct).
-// But the delegated default Write path still POPULATED that index
-// unconditionally, so the content-hash entry ended up re-pointed at the
-// upsert-owned engram anyway. A later, wholly ORDINARY plain Write (no
-// upsert_mode) of byte-identical text then hit the default dedup path and
-// aliased itself onto the upsert engram — sharing its fate: the next time the
-// upsert key's document changed, the plain write's memory was soft-deleted
-// out from under its caller, who was never told anything happened. An upsert
-// engram's identity is its key, never its bytes, so it must not be a dedup
-// target for anything outside its own key's chain — in EITHER direction.
-//
-// RED: comment out the `if !skipContentDedup(ctx)` guard around the
-// PutContentHash call in Write (this file's production code, engine.go
-// ~line 1562) and this fails: the plain write returns the upsert engram's
-// own ULID instead of minting its own.
 func TestWrite_UpsertMode_PlainWriteNotAliasedToUpsertEngram(t *testing.T) {
 	eng, _, cleanup := testEnvWithStore(t)
 	defer cleanup()
