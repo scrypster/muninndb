@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -89,7 +88,6 @@ type Worker struct {
 	preparing sync.WaitGroup
 	stop      sync.Once
 	stopped   bool
-	dropped   atomic.Int64
 }
 
 func NewWorker(idx *Index) *Worker {
@@ -134,17 +132,8 @@ func (j *IndexJob) Finish(committed bool) bool {
 		w.writes.finish(j.key)
 		return false
 	}
-	select {
-	case w.input <- j:
-		return true
-	default:
-		w.writes.finish(j.key)
-		n := w.dropped.Add(1)
-		if n&(n-1) == 0 {
-			slog.Warn("fts: worker queue full, index jobs dropped", "total_dropped", n)
-		}
-		return false
-	}
+	w.input <- j
+	return true
 }
 
 func (p *indexWrites) finish(key documentKey) {
@@ -233,10 +222,6 @@ func (w *Worker) Stop() {
 		close(w.input)
 		w.wg.Wait()
 	})
-}
-
-func (w *Worker) Dropped() int64 {
-	return w.dropped.Load()
 }
 
 func (w *Worker) FlushVault(ctx context.Context, ws [8]byte) error {

@@ -255,3 +255,43 @@ func TestWorkerCountsTermsOncePerDocumentAndVault(t *testing.T) {
 		requireAllFound(t, idx, tt.ws, tt.other, 0, "after worker flush")
 	}
 }
+
+type gatedIndex struct {
+	release chan struct{}
+	indexed atomic.Int64
+}
+
+func (g *gatedIndex) indexDocuments(jobs []*IndexJob) error {
+	<-g.release
+	g.indexed.Add(int64(len(jobs)))
+	return nil
+}
+
+func TestWorkerDrainsCommittedWritesAfterQueueFills(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		index := &gatedIndex{release: make(chan struct{})}
+		w := newWorkerWithIndex(index, new(indexWrites))
+		total := cap(w.input) + 2*workerBatchSize + 1
+		submitted := make(chan struct{})
+		go func() {
+			defer close(submitted)
+			for i := range total {
+				id := [16]byte{byte(i >> 8), byte(i)}
+				if !w.Prepare([8]byte{1}, id, Document{Concept: "ledger"}).Finish(true) {
+					t.Errorf("lost committed document %d", i)
+					return
+				}
+			}
+		}()
+		synctest.Wait()
+		if len(w.input) != cap(w.input) {
+			t.Errorf("queue did not fill")
+		}
+		close(index.release)
+		<-submitted
+		w.Stop()
+		if got := index.indexed.Load(); got != int64(total) {
+			t.Fatalf("indexed %d of %d committed documents", got, total)
+		}
+	})
+}

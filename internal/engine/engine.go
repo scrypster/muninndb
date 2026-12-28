@@ -632,9 +632,6 @@ func NewEngine(cfg EngineConfig) *Engine {
 	// Start async novelty worker to decouple O(N) Jaccard scan from write hot path.
 	// engine:spawn-ok — tracked by noveltyDone channel, drained in Stop()
 	go e.runNoveltyWorker()
-	// Start async FTS worker to decouple indexing from the write hot path.
-	// The engram is already durable in Pebble before this worker runs —
-	// it only controls keyword search visibility (eventual, ~100ms lag).
 	if cfg.FTSIndex != nil {
 		e.ftsWorker = fts.NewWorker(cfg.FTSIndex)
 	}
