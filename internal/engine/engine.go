@@ -4973,6 +4973,9 @@ func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Ti
 	mu := e.getVaultMutex(vaultName)
 	mu.Lock()
 	defer mu.Unlock()
+	if e.jobManager != nil && e.jobManager.HasActiveJobUsing(vaultName, nil) {
+		return 0, ErrVaultJobActive
+	}
 
 	resolved := e.ResolveVaultPlasticity(vaultName)
 

@@ -6,9 +6,11 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/types"
 )
 
 func (e *Engine) createVaultJob(ctx context.Context, operation, source, target string) (*vaultjob.Job, error) {
@@ -31,6 +33,11 @@ func (e *Engine) createVaultJob(ctx context.Context, operation, source, target s
 		if !e.store.VaultNameExists(target) {
 			return nil, fmt.Errorf("target vault %q: %w", target, ErrVaultNotFound)
 		}
+		unlock, err := e.lockVaultForJob(target)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
 		return e.jobManager.Create(operation, source, target)
 	}
 	release := e.vaults.TryReserve(target)
@@ -65,196 +72,60 @@ func (e *Engine) createVaultJob(ctx context.Context, operation, source, target s
 // Returns the job immediately (202 pattern). The clone runs in a background goroutine.
 // Returns an error if sourceVault does not exist or newName already exists.
 func (e *Engine) StartClone(ctx context.Context, sourceVault, newName string) (*vaultjob.Job, error) {
-	if err := e.refuseWrite(ctx); err != nil {
-		return nil, err
-	}
-	if !e.beginVaultOp() {
-		return nil, fmt.Errorf("engine is shutting down")
-	}
-	defer e.endVaultOp()
-
-	job, err := e.createVaultJob(ctx, "clone", sourceVault, newName)
-	if err != nil {
-		return nil, fmt.Errorf("start clone: %w", err)
-	}
-	wsTarget := e.store.VaultPrefix(newName)
-	// ResolveVaultPrefix to handle renamed source vaults (ws ≠ siphash(currentName)).
-	wsSource := e.store.ResolveVaultPrefix(sourceVault)
-
-	// Count engrams in source to set CopyTotal/IndexTotal for progress tracking.
-	sourceCount := e.store.GetVaultCount(ctx, wsSource)
-	job.SetTotals(sourceCount, sourceCount)
-
-	if !e.spawnJob(func() { e.runClone(job, wsSource, wsTarget, newName) }) {
-		e.jobManager.Fail(job, fmt.Errorf("engine is shutting down"))
-		// Do NOT call DeleteVaultNameOnly here: the engine is shutting down and
-		// Pebble may already be closed, which would panic. The orphaned vault name
-		// entry is harmless — it does not survive a restart because vault names are
-		// re-scanned from storage on Open, and an incomplete clone target with no
-		// engrams will simply appear as an empty vault.
-		return job, nil // job is already failed; return it so the caller can report the job_id
-	}
-	return job, nil
+	return e.startVaultCopy(ctx, "clone", sourceVault, newName, false)
 }
 
-func (e *Engine) runClone(job *vaultjob.Job, wsSource, wsTarget [8]byte, newName string) {
-	// I1: Use engine lifecycle context so the goroutine exits when Stop() is called.
-	ctx := e.stopCtx
-
-	// Panic recovery: if goroutine panics, ensure running counter is decremented.
-	defer func() {
-		if r := recover(); r != nil {
-			// Swallow closed-DB panics — can occur if the 30s Stop() timeout
-			// expires and Pebble is closed before this goroutine exits.
-			if storage.IsClosedPanic(r) {
-				e.jobManager.Fail(job, fmt.Errorf("engine closed during job"))
-				return
-			}
-			e.jobManager.Fail(job, fmt.Errorf("vault job panicked: %v", r))
-			slog.Error("clone job panicked", "job_id", job.ID, "source_vault", wsSource, "target_vault", newName, "panic", r)
-		}
-	}()
-
-	// Phase 1: Copy data via storage layer.
-	// I8: SetClearing(wsTarget) removed — reindexVault writes are idempotent
-	// last-write-wins KV ops; duplicate FTS posting list entries are harmless.
-	copied, err := e.store.CloneVaultData(ctx, wsSource, wsTarget, func(n int64) {
-		job.CopyCurrent.Store(n)
-	})
-	if err != nil {
-		e.jobManager.Fail(job, fmt.Errorf("copy phase: %w", err))
-		return
-	}
-	job.CopyCurrent.Store(copied)
-
-	// Phase 2: Re-index FTS and HNSW for target vault.
-	job.SetPhase(vaultjob.PhaseIndexing)
-	if err := e.reindexVault(ctx, wsTarget, job); err != nil {
-		e.jobManager.Fail(job, fmt.Errorf("index phase: %w", err))
-		return
-	}
-
-	// Update global engram count.
-	e.engramCount.Add(copied)
-
-	e.jobManager.Complete(job)
-}
-
-// reindexVault scans all engrams in a vault and rebuilds FTS, HNSW, and the
-// 0x22 LastAccess index. job may be nil (no progress tracking).
-//
-// The 0x22 rebuild closes #811: prefix.LastAccess is not in clone.go's
-// vaultScopedSwapPrefixes, so neither CloneVaultData nor MergeVaultData
-// carries it, and where_left_off was permanently blind in a cloned or merged
-// vault for every engram that predates the operation. This is the correct
-// place to rebuild it — reindexVault already scans every engram in the
-// target vault to rebuild FTS/HNSW, and by the time it runs each engram's
-// LastAccess is the REWRITTEN value (clone resets AccessCount but carries
-// LastAccess forward as of #810/#835; merge preserves it as-is), never the
-// pre-#810 1754 sentinel that would otherwise sort first in the index. Safe
-// to run unconditionally, including on a target vault's pre-existing engrams
-// (merge scans those too): WriteLastAccessEntry with prevMillis=0 only Sets
-// the current key, and an engram whose 0x22 entry already matches its current
-// LastAccess re-Sets the identical key — a no-op, not a duplicate.
-func (e *Engine) reindexVault(ctx context.Context, ws [8]byte, job *vaultjob.Job) error {
-	var indexed int64
-
-	err := e.store.ScanEngrams(ctx, ws, func(eng *storage.Engram) error {
-		// Submit FTS re-index job to the async worker.
-		// The worker checks clearingVaults internally — since we set clearing=true
-		// before copying and clear it after indexing, we bypass the clearing guard
-		// by calling the underlying fts.Index directly here.
-		if e.fts != nil {
-			if err := e.fts.IndexEngram(ws, [16]byte(eng.ID), eng.Concept, eng.CreatedBy, eng.Content, eng.Tags); err != nil {
-				slog.Warn("reindex: FTS index failed for engram", "id", eng.ID, "err", err)
-			}
-		}
-
-		// HNSW re-index (only if engram has an embedding).
-		if e.hnswRegistry != nil && len(eng.Embedding) > 0 {
-			if err := e.hnswRegistry.Insert(ctx, ws, [16]byte(eng.ID), eng.Embedding); err != nil {
-				slog.Warn("reindex: HNSW insert failed for engram", "id", eng.ID, "err", err)
-			}
-		}
-
-		// 0x22 LastAccess index rebuild (#811).
-		if !eng.LastAccess.IsZero() {
-			if err := e.store.WriteLastAccessEntry(ctx, ws, eng.ID, 0, eng.LastAccess.UnixMilli()); err != nil {
-				slog.Warn("reindex: LastAccess index rebuild failed for engram", "id", eng.ID, "err", err)
-			}
-		}
-
-		indexed++
-		if job != nil {
-			job.IndexCurrent.Store(indexed)
-		}
-		return nil
-	})
-	return err
-}
-
-// StartMerge starts an async job to merge sourceVault into targetVault.
-// If deleteSource is true, the source vault is deleted after the merge completes.
-// Returns an error if source and target are the same, or if either vault does not exist.
 func (e *Engine) StartMerge(ctx context.Context, sourceVault, targetVault string, deleteSource bool) (*vaultjob.Job, error) {
+	return e.startVaultCopy(ctx, "merge", sourceVault, targetVault, deleteSource)
+}
+
+func (e *Engine) startVaultCopy(ctx context.Context, operation, source, target string, deleteSource bool) (*vaultjob.Job, error) {
 	if err := e.refuseWrite(ctx); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if !e.beginVaultOp() {
 		return nil, fmt.Errorf("engine is shutting down")
 	}
 	defer e.endVaultOp()
-
-	if sourceVault == targetVault {
+	if operation == "merge" && source == target {
 		return nil, fmt.Errorf("source and target vault must be different")
 	}
-
-	job, err := e.createVaultJob(ctx, "merge", sourceVault, targetVault)
+	job, err := e.createVaultJob(ctx, operation, source, target)
 	if err != nil {
-		return nil, fmt.Errorf("start merge: %w", err)
+		return nil, fmt.Errorf("start %s: %w", operation, err)
 	}
-
-	// Both source and target are existing vaults — use ResolveVaultPrefix so
-	// renamed vaults (ws ≠ siphash(currentName)) merge correctly.
-	wsSource := e.store.ResolveVaultPrefix(sourceVault)
-	wsTarget := e.store.ResolveVaultPrefix(targetVault)
-
+	wsSource := e.store.ResolveVaultPrefix(source)
+	wsTarget := e.store.ResolveVaultPrefix(target)
 	sourceCount := e.store.GetVaultCount(ctx, wsSource)
-	job.SetTotals(sourceCount, sourceCount)
-
-	if !e.spawnJob(func() { e.runMerge(job, wsSource, wsTarget, deleteSource) }) {
+	job.SetTotals(sourceCount, sourceCount+e.store.GetVaultCount(ctx, wsTarget))
+	if !e.spawnJob(func() { e.runVaultCopy(e.stopCtx, job, wsSource, wsTarget, deleteSource) }) {
 		e.jobManager.Fail(job, fmt.Errorf("engine is shutting down"))
-		return job, nil // job is already failed; return it so the caller can report the job_id
 	}
 	return job, nil
 }
 
-func (e *Engine) runMerge(job *vaultjob.Job, wsSource, wsTarget [8]byte, deleteSource bool) {
-	// I1: Use engine lifecycle context so the goroutine exits when Stop() is called.
-	ctx := e.stopCtx
-
-	// Panic recovery: if goroutine panics, ensure running counter is decremented.
+func (e *Engine) runVaultCopy(ctx context.Context, job *vaultjob.Job, source, target [8]byte, deleteSource bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			// Swallow closed-DB panics — can occur if the 30s Stop() timeout
-			// expires and Pebble is closed before this goroutine exits.
 			if storage.IsClosedPanic(r) {
 				e.jobManager.Fail(job, fmt.Errorf("engine closed during job"))
 				return
 			}
 			e.jobManager.Fail(job, fmt.Errorf("vault job panicked: %v", r))
-			slog.Error("merge job panicked", "job_id", job.ID, "source_vault", job.Source, "target_vault", job.Target, "panic", r)
+			slog.Error("vault copy panicked", "job_id", job.ID, "source_vault", job.Source, "target_vault", job.Target, "panic", r)
 		}
 	}()
-
-	if err := e.mergeVaults(ctx, job, wsSource, wsTarget, deleteSource); err != nil {
+	if err := e.copyVault(ctx, job, source, target, deleteSource); err != nil {
 		e.jobManager.Fail(job, err)
 		return
 	}
 	e.jobManager.Complete(job)
 }
 
-func (e *Engine) mergeVaults(ctx context.Context, job *vaultjob.Job, wsSource, wsTarget [8]byte, deleteSource bool) error {
+func (e *Engine) copyVault(ctx context.Context, job *vaultjob.Job, source, target [8]byte, deleteSource bool) error {
 	if deleteSource {
 		release, err := e.reserveVaultDeletion(ctx, job.Source, job)
 		if err != nil {
@@ -262,49 +133,95 @@ func (e *Engine) mergeVaults(ctx context.Context, job *vaultjob.Job, wsSource, w
 		}
 		defer release()
 	}
-
-	merged, err := e.store.MergeVaultData(ctx, wsSource, wsTarget, func(n int64) {
-		job.CopyCurrent.Store(n)
-	})
-	if err != nil {
-		return fmt.Errorf("merge phase: %w", err)
+	if err := e.refuseNonLeaderWrite(); err != nil {
+		return err
 	}
-	job.CopyCurrent.Store(merged)
-
-	job.SetPhase(vaultjob.PhaseIndexing)
-	if err := e.reindexVault(ctx, wsTarget, job); err != nil {
+	copyData := e.store.CloneVaultData
+	if job.Operation == "merge" {
+		copyData = e.store.MergeVaultData
+		if e.hnswRegistry != nil {
+			width, err := e.store.VaultEmbedDimOnDisk(source)
+			if err != nil {
+				return err
+			}
+			if width > 0 {
+				if err := types.CheckDim(e.hnswRegistry.VaultEmbedDim(target), width); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	copied, err := copyData(ctx, source, target, job.CopyCurrent.Store)
+	e.engramCount.Add(copied)
+	if err != nil {
+		return fmt.Errorf("%s phase: %w", job.Operation, err)
+	}
+	if err := e.reindexVault(ctx, target, job, copied); err != nil {
 		return fmt.Errorf("index phase: %w", err)
 	}
-	e.engramCount.Add(merged)
-
 	if deleteSource {
-		deleteCtx := ctx
-		if ctx.Err() != nil {
-			var cancel context.CancelFunc
-			deleteCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if err := e.clearVault(deleteCtx, job.Source, true); err != nil {
-			slog.Warn("post-merge source vault deletion failed; source vault still exists",
-				"vault", job.Source, "err", err)
+		if err := e.refuseNonLeaderWrite(); err != nil {
+			return err
+		}
+		if err := e.clearVault(ctx, job.Source, true); err != nil {
 			return fmt.Errorf("post-merge source cleanup: %w", err)
 		}
 	}
 	return nil
 }
 
+func (e *Engine) reindexVault(ctx context.Context, ws [8]byte, job *vaultjob.Job, copied int64) error {
+	job.CopyCurrent.Store(copied)
+	job.SetTotals(copied, e.store.GetVaultCount(ctx, ws))
+	job.SetPhase(vaultjob.PhaseIndexing)
+	defer e.invalidateKeywordCoverage(ws)
+	ctx, snapshot := e.store.NewSnapshotContext(ctx)
+	defer snapshot.Close()
+	if e.ftsWorker != nil {
+		if err := e.ftsWorker.Flush(10 * time.Second); err != nil {
+			return err
+		}
+	}
+	var indexed int64
+	err := e.store.ScanEngrams(ctx, ws, func(eng *storage.Engram) error {
+		if e.fts != nil && (eng.State != storage.StateSoftDeleted || activation.CarriesSupersessionSignature(eng)) {
+			doc := fts.Document{Concept: eng.Concept, CreatedBy: eng.CreatedBy, Content: eng.Content, Tags: eng.Tags}
+			found, err := e.fts.HasPostings(ws, eng.ID, doc)
+			if err != nil {
+				return fmt.Errorf("check postings for %s: %w", eng.ID, err)
+			}
+			if !found {
+				if err := e.fts.IndexEngram(ws, eng.ID, eng.Concept, eng.CreatedBy, eng.Content, eng.Tags); err != nil {
+					return fmt.Errorf("index text for %s: %w", eng.ID, err)
+				}
+			}
+		}
+		if e.hnswRegistry != nil && len(eng.Embedding) > 0 {
+			if err := e.hnswRegistry.InsertMissing(ctx, ws, eng.ID, eng.Embedding); err != nil {
+				return fmt.Errorf("index vector for %s: %w", eng.ID, err)
+			}
+		}
+
+		if job.Operation == "import" && !eng.LastAccess.IsZero() {
+			if err := e.store.WriteLastAccessEntry(ctx, ws, eng.ID, 0, eng.LastAccess.UnixMilli()); err != nil {
+				return fmt.Errorf("index last access for %s: %w", eng.ID, err)
+			}
+		}
+
+		indexed++
+		job.IndexCurrent.Store(indexed)
+		return nil
+	})
+	if err == nil {
+		job.SetTotals(copied, indexed)
+	}
+	return err
+}
+
 // GetVaultJob returns the job with the given ID, or (nil, false) if not found.
 func (e *Engine) GetVaultJob(jobID string) (*vaultjob.Job, bool) {
 	return e.jobManager.Get(jobID)
 }
-
-// ftsIndexEngram is a helper that calls fts.Index.IndexEngram directly,
-// bypassing the async worker. Used during re-index to avoid the clearing guard.
-func ftsIndexEngram(idx interface {
-	IndexEngram(ws [8]byte, id [16]byte, concept, createdBy, content string, tags []string) error
-}, ws [8]byte, eng *storage.Engram) {
-	_ = idx.IndexEngram(ws, [16]byte(eng.ID), eng.Concept, eng.CreatedBy, eng.Content, eng.Tags)
-}
-
-// ensure fts import is used (IndexJob is referenced only via worker.Submit in engine.go)
-var _ = fts.IndexJob{}

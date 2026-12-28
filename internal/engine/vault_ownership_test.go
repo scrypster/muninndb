@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -307,6 +308,13 @@ func TestDeletingMergeIncludesPendingSourceWrite(t *testing.T) {
 		job, err = eng.StartMerge(ctx, source, target, true)
 		require.NoError(t, err)
 		require.Never(t, func() bool { return job.GetStatus() != vaultjob.StatusRunning }, 50*time.Millisecond, time.Millisecond)
+		require.ErrorIs(t, eng.ClearVault(ctx, target), ErrVaultJobActive)
+		_, err = eng.StartReembedVault(ctx, target, "different")
+		require.ErrorIs(t, err, ErrVaultJobActive)
+		_, err = eng.ReindexFTSVault(ctx, target)
+		require.ErrorIs(t, err, ErrVaultJobActive)
+		_, err = eng.StartMerge(ctx, source, target, false)
+		require.ErrorIs(t, err, ErrVaultJobActive)
 		_, err = eng.Write(ctx, writeReq(source, "last entry", "cargo at pier nine"))
 		require.NoError(t, err)
 	}()
@@ -319,4 +327,31 @@ func TestDeletingMergeIncludesPendingSourceWrite(t *testing.T) {
 	require.Len(t, records.Engrams, 1)
 	require.Equal(t, "cargo at pier nine", records.Engrams[0].Content)
 	require.NoError(t, eng.RegisterVaultName(source))
+}
+
+func TestDeletingMergeLosesLeadershipWhileWaiting(t *testing.T) {
+	e, as, _, cleanup := testEnvWithAuth(t)
+	defer cleanup()
+	ctx := t.Context()
+	_, err := e.Write(ctx, writeReq("source", "bridge", "timber"))
+	require.NoError(t, err)
+	require.NoError(t, e.RegisterVaultName("target"))
+	e.WaitWriteTimeIdle()
+	var demoted atomic.Bool
+	e.SetWriteGate(func() error {
+		if demoted.Load() {
+			return ErrNotLeader
+		}
+		return nil
+	})
+	release, err := as.BeginVaultUse("source")
+	require.NoError(t, err)
+	job, err := e.StartMerge(ctx, "source", "target", true)
+	demoted.Store(true)
+	release()
+	require.NoError(t, err)
+	job = waitForJob(t, e, job.ID, 5*time.Second)
+	require.Equal(t, vaultjob.StatusError, job.GetStatus())
+	require.EqualValues(t, 1, e.store.GetVaultCount(ctx, e.store.VaultPrefix("source")))
+	require.Zero(t, e.store.GetVaultCount(ctx, e.store.VaultPrefix("target")))
 }

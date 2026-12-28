@@ -41,6 +41,9 @@ func (e *Engine) ReindexFTSVault(ctx context.Context, vaultName string) (int64, 
 	mu := e.getVaultMutex(vaultName)
 	mu.Lock()
 	defer mu.Unlock()
+	if e.jobManager != nil && e.jobManager.HasActiveJobUsing(vaultName, nil) {
+		return 0, ErrVaultJobActive
+	}
 
 	// Prevent the FTS worker from submitting new jobs during the re-index window.
 	if e.ftsWorker != nil {

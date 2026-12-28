@@ -2,14 +2,18 @@ package engine
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/stretchr/testify/require"
 )
 
 // ---------------------------------------------------------------------------
@@ -549,4 +553,80 @@ func TestEngineGetVaultJob_ReturnsJob(t *testing.T) {
 	}
 
 	cleanup()
+}
+
+func TestVaultCopyIndexesEachRecordOnce(t *testing.T) {
+	env := openRCEnv(t, vfs.NewMem())
+	defer env.stop()
+	ctx := t.Context()
+	e := env.eng
+	for _, name := range []string{"atlas", "map"} {
+		_, err := e.Write(ctx, &mbp.WriteRequest{Vault: name, Concept: "woodland", Content: "path on " + name, Embedding: []float32{1, 0, 0}})
+		require.NoError(t, err)
+	}
+	for _, op := range []string{"merge", "clone", "retry"} {
+		name := "map"
+		var job *vaultjob.Job
+		var err error
+		want, copied := 2, 1
+		if op == "clone" {
+			name = "backup"
+			want = 1
+			job, err = e.StartClone(ctx, "atlas", name)
+		} else {
+			if op == "retry" {
+				copied = 0
+			}
+			job, err = e.StartMerge(ctx, "atlas", name, false)
+		}
+		require.NoError(t, err)
+		job = waitForJob(t, e, job.ID, 5*time.Second)
+		require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
+		e.WaitWriteTimeIdle()
+		status := job.Snapshot()
+		require.EqualValues(t, copied, status.CopyTotal)
+		require.EqualValues(t, copied, status.CopyCurrent)
+		require.EqualValues(t, want, status.IndexTotal)
+		require.EqualValues(t, want, status.IndexCurrent)
+		ws := env.store.VaultPrefix(name)
+		stats, err := storage.Get(env.db, keys.FTSStatsKey(ws))
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, len(stats), 8)
+		require.EqualValues(t, want, binary.BigEndian.Uint64(stats), op)
+		require.Equal(t, want, env.reg.VaultVectors(ws))
+	}
+}
+
+func TestDeletingMergePreservesIncompatibleVaults(t *testing.T) {
+	for _, mismatch := range []string{"model", "width"} {
+		t.Run(mismatch, func(t *testing.T) {
+			env := openRCEnv(t, vfs.NewMem())
+			defer env.stop()
+			ctx := t.Context()
+			for _, name := range []string{"orchard", "grove"} {
+				width, model := 384, "first"
+				if name == "grove" {
+					if mismatch == "width" {
+						width = 768
+					} else {
+						model = "second"
+					}
+				}
+				vec := make([]float32, width)
+				vec[0] = 1
+				_, err := env.eng.Write(ctx, &mbp.WriteRequest{Vault: name, Concept: "fruit", Content: name, Embedding: vec})
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetEmbedModel(env.store.VaultPrefix(name), model))
+			}
+			env.eng.WaitWriteTimeIdle()
+			job, err := env.eng.StartMerge(ctx, "orchard", "grove", true)
+			require.NoError(t, err)
+			job = waitForJob(t, env.eng, job.ID, 5*time.Second)
+			require.Equal(t, vaultjob.StatusError, job.GetStatus())
+			for _, name := range []string{"orchard", "grove"} {
+				require.True(t, env.eng.VaultNameExists(name))
+				require.EqualValues(t, 1, env.store.GetVaultCount(ctx, env.store.VaultPrefix(name)))
+			}
+		})
+	}
 }

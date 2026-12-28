@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/storage"
 )
@@ -31,19 +30,19 @@ func (e *Engine) StartReembedVault(ctx context.Context, vaultName, modelName str
 	if !e.store.VaultNameExists(vaultName) {
 		return nil, fmt.Errorf("vault %q: %w", vaultName, ErrVaultNotFound)
 	}
-	mu := e.getVaultMutex(vaultName)
-	if !mu.TryLock() {
-		return nil, fmt.Errorf("vault %q: %w", vaultName, auth.ErrVaultBusy)
+	unlock, err := e.lockVaultForJob(vaultName)
+	if err != nil {
+		return nil, err
 	}
 
 	job, err := e.jobManager.Create("reembed", vaultName, vaultName)
 	if err != nil {
-		mu.Unlock()
+		unlock()
 		return nil, fmt.Errorf("reembed: create job: %w", err)
 	}
 	job.SetTotals(e.store.GetVaultCount(ctx, ws), 0)
-	if !e.spawnJob(func() { e.runReembed(job, ws, mu.Unlock) }) {
-		mu.Unlock()
+	if !e.spawnJob(func() { e.runReembed(job, ws, unlock) }) {
+		unlock()
 		e.jobManager.Fail(job, fmt.Errorf("engine is shutting down"))
 	}
 	return job, nil

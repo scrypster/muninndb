@@ -355,14 +355,6 @@ func TestNoBareGoSpawnsWithoutMarker(t *testing.T) {
 	}
 }
 
-// TestRunJobRecoversPebbleClosed verifies that the recover() block in runClone
-// catches a pebble.ErrClosed panic (from a closed DB) and fails the job cleanly
-// rather than crashing the process.
-//
-// Strategy: stop the engine first (draining the FTS worker and all other goroutines
-// so no external goroutine is using the DB), then close the DB directly, then invoke
-// runClone directly (in-package access). The recover() in runClone must catch the
-// pebble.ErrClosed panic and mark the job as failed.
 func TestRunJobRecoversPebbleClosed(t *testing.T) {
 	ctx := context.Background()
 
@@ -398,14 +390,13 @@ func TestRunJobRecoversPebbleClosed(t *testing.T) {
 	wsSource := eng.store.VaultPrefix("src-closed")
 	wsTarget := eng.store.VaultPrefix("dst-closed")
 
-	// runClone will attempt to read from the closed DB and panic with pebble.ErrClosed.
-	// The recover() block inside runClone must catch this and call jobManager.Fail.
-	// Because we are calling it synchronously here (no goroutine), any unhandled
-	// panic would propagate and fail the test — confirming the recover() works.
-	eng.runClone(job, wsSource, wsTarget, "dst-closed")
+	eng.runVaultCopy(ctx, job, wsSource, wsTarget, false)
 
 	// The job must be in an error state — not still running, not succeeded.
 	if got := job.GetStatus(); got != vaultjob.StatusError {
 		t.Errorf("expected job status %q after pebble.ErrClosed, got %q", vaultjob.StatusError, got)
+	}
+	if job.GetErr() != "engine closed during job" {
+		t.Errorf("closed store reported %q", job.GetErr())
 	}
 }

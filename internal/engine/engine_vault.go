@@ -101,6 +101,18 @@ func (e *Engine) refuseAppend(ctx context.Context) error {
 	return nil
 }
 
+func (e *Engine) lockVaultForJob(name string) (func(), error) {
+	mu := e.getVaultMutex(name)
+	if !mu.TryLock() {
+		return nil, fmt.Errorf("vault %q: %w", name, auth.ErrVaultBusy)
+	}
+	if e.jobManager.HasActiveJobUsing(name, nil) {
+		mu.Unlock()
+		return nil, fmt.Errorf("vault %q: %w", name, ErrVaultJobActive)
+	}
+	return mu.Unlock, nil
+}
+
 // ClearVault removes all memories from a vault. The vault name remains registered.
 // It evicts all in-memory state (HNSW, novelty fingerprints, coherence
 // counters, activity tracking) and adjusts the global engramCount.
@@ -128,6 +140,9 @@ func (e *Engine) clearVault(ctx context.Context, vaultName string, remove bool) 
 	mu := e.getVaultMutex(vaultName)
 	mu.Lock()
 	defer mu.Unlock()
+	if !remove && e.jobManager != nil && e.jobManager.HasActiveJobUsing(vaultName, nil) {
+		return ErrVaultJobActive
+	}
 
 	ws, registered, err := e.store.ResolveVault(vaultName)
 	if err != nil {

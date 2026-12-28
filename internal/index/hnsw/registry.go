@@ -499,6 +499,21 @@ func (r *Registry) maybeLogMemoryPressure(totalBytes int64) (skipInsert bool) {
 	return false
 }
 
+func (r *Registry) InsertMissing(ctx context.Context, ws [8]byte, id [16]byte, vec []float32) error {
+	idx := r.getOrCreate(ws)
+	if err := idx.LoadError(); err != nil {
+		return err
+	}
+	idx.mu.RLock()
+	node := idx.nodes[id]
+	present := node != nil && len(node.vec) > 0
+	idx.mu.RUnlock()
+	if present {
+		return nil
+	}
+	return r.Insert(ctx, ws, id, vec)
+}
+
 // Insert adds a vector to the appropriate per-vault Index.
 // If the hard memory limit (SetMaxBytes) is set and already met, the vector is
 // stored in Pebble but skipped in the in-memory graph: the write succeeds and
