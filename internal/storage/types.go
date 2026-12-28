@@ -9,6 +9,14 @@ import (
 
 type ULID = types.ULID
 
+type DedupMode uint8
+
+const (
+	DedupUnspecified DedupMode = 0
+	DedupByContent   DedupMode = 1
+	DedupIndependent DedupMode = 2
+)
+
 func NewULID() ULID {
 	return types.NewULID()
 }
@@ -36,6 +44,7 @@ type Engram struct {
 	Stability      float32 // decay resistance (days)
 	AccessCount    uint32
 	State          LifecycleState
+	DedupMode      DedupMode `json:"-" msgpack:"-"`
 	EmbedDim       EmbedDimension
 	Concept        string // required, max 512 bytes
 	CreatedBy      string // max 64 bytes

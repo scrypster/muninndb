@@ -13,7 +13,8 @@ type Engram struct {
 	Relevance      float32
 	Stability      float32
 	AccessCount    uint32
-	State          uint8  // LifecycleState
+	State          uint8 // LifecycleState
+	DedupMode      uint8
 	EmbedDim       uint8  // EmbedDimension
 	Concept        string // max 512 bytes
 	CreatedBy      string // max 64 bytes

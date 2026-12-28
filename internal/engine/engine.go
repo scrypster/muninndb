@@ -356,9 +356,6 @@ type Engine struct {
 	// is needed.
 	childMu sync.Map
 
-	// contentHashLocks serialises the GetContentHash → WriteEngram → PutContentHash
-	// sequence per (vault, content-hash) stripe, preventing TOCTOU duplicates under
-	// concurrent REST writes. Uses contentHashStripes FNV-32a stripes for constant memory overhead.
 	contentHashLocks [contentHashStripes]sync.Mutex
 
 	// upsertKeyLocks serialises the GetUpsertKey → dispatch → write sequence per
@@ -1458,57 +1455,18 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		}
 	}
 
-	// ── Content-hash dedup: O(1) exact-duplicate check ──────────────
-	// Locked per (vault, content-hash) stripe to prevent TOCTOU duplicates under
-	// concurrent REST writes: two goroutines with identical content must not both
-	// pass GetContentHash before either calls PutContentHash.
-	// unlockContentHash is idempotent — safe to call from any return path and
-	// from defer, eliminating the risk of a lock leak on future code changes.
 	contentHash := storage.ContentHash(req.Content)
-	contentHashMu := e.contentHashLock(wsPrefix, contentHash)
-	contentHashMu.Lock()
-	var contentHashUnlocked bool
-	unlockContentHash := func() {
-		if !contentHashUnlocked {
-			contentHashUnlocked = true
-			contentHashMu.Unlock()
-		}
+	mu := e.contentHashLock(wsPrefix, contentHash)
+	mu.Lock()
+	unlock := sync.OnceFunc(mu.Unlock)
+	defer unlock()
+	existing, err := e.store.FindDuplicate(ctx, wsPrefix, contentHash, req.Content, time.Now())
+	if err != nil {
+		return nil, err
 	}
-	defer unlockContentHash()
-	if existingID, err := e.store.GetContentHash(ctx, wsPrefix, contentHash); err == nil && existingID != (storage.ULID{}) {
-		// A mapping exists — verify the engram is still live (not soft-deleted)
-		// AND still current on the valid-time axis. Re-remembering content
-		// identical to an EXPIRED engram must NOT reinforce the expired record:
-		// two same-content facts with disjoint validity windows are two facts,
-		// so we fall through to write a new engram (PutContentHash below then
-		// repoints the hash at the new, current one).
-		if existingEng, err := e.store.GetEngram(ctx, wsPrefix, existingID); err == nil &&
-			existingEng.State != storage.StateSoftDeleted && !existingEng.IsExpired(time.Now()) {
-			// Reinforce: increment access count and update LastAccess to signal
-			// that this content is being re-experienced. Release the stripe
-			// lock before TouchAccess — the dedup decision is already made and
-			// the per-engram reinforcement below has its own lock (#682).
-			//
-			// 1/day cap (dedup channel ONLY — explicit read-by-id is uncapped,
-			// see engine.Read): re-submitting identical content in a tight loop
-			// must not runaway-inflate AccessCount the way N distinct reads-by-id
-			// legitimately do. shouldDedupReinforce (not LastAccess age) is the
-			// gate — see its doc comment for why LastAccess alone can't tell "the
-			// first duplicate right after the original write" apart from "already
-			// reinforced recently".
-			unlockContentHash()
-			if e.shouldDedupReinforce(existingID) {
-				_ = e.store.TouchAccess(ctx, wsPrefix, existingID)
-			}
-			return &mbp.WriteResponse{
-				ID:        existingID.String(),
-				CreatedAt: existingEng.CreatedAt.UnixNano(),
-				Hint:      "duplicate_content",
-			}, nil
-		}
-		// Engram was soft-deleted, expired, or not found — remove the stale hash
-		// mapping and proceed to write a fresh engram.
-		_ = e.store.DeleteContentHash(ctx, wsPrefix, contentHash)
+	if existing != nil {
+		unlock()
+		return e.reinforceDuplicate(ctx, wsPrefix, existing), nil
 	}
 
 	p, err := e.prepareWrite(ctx, wsPrefix, req, writeStart)
@@ -1539,10 +1497,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 	// (vault name, writer). No-op when the check is off.
 	e.noteTwinWrite(ctx, wsPrefix, vaultName, id, 0)
 
-	if err := e.store.PutContentHash(ctx, wsPrefix, contentHash, id); err != nil {
-		slog.Warn("engine: failed to store content hash", "id", id.String(), "err", err)
-	}
-	unlockContentHash() // release stripe lock — PutContentHash is done
+	unlock()
 
 	// Store idempotency receipt so future calls with the same op_id short-circuit.
 	if req.IdempotentID != "" {
@@ -1702,7 +1657,6 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 
 	type batchWrite struct {
 		index int
-		hash  [32]byte
 		preparedWrite
 	}
 	items := make([]storage.EngramBatchItem, 0, n)
@@ -1771,31 +1725,15 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 			continue
 		}
 
-		// ── Content-hash dedup: same O(1) check as single Write ──────
-		// Intra-batch duplicates are caught just below via firstByContent.
 		contentHash := storage.ContentHash(req.Content)
-		if existingID, err := e.store.GetContentHash(ctx, wsPrefix, contentHash); err == nil && existingID != (storage.ULID{}) {
-			// Same live-AND-current check as the single-Write path: an EXPIRED
-			// engram (closed ValidUntil <= now) must not be reinforced — write a
-			// new engram with its own validity window instead.
-			if existingEng, err := e.store.GetEngram(ctx, wsPrefix, existingID); err == nil &&
-				existingEng.State != storage.StateSoftDeleted && !existingEng.IsExpired(time.Now()) {
-				// Reinforce via TouchAccess (#682) — same locked primitive and
-				// same 1/day dedup-channel cap as the single-Write path above;
-				// this unlocked GetEngram→UpdateMetadata pair was the identical
-				// STO-2 race, just in the batch path.
-				if e.shouldDedupReinforce(existingID) {
-					_ = e.store.TouchAccess(ctx, wsPrefix, existingID)
-				}
-				responses[i] = &mbp.WriteResponse{
-					ID:        existingID.String(),
-					CreatedAt: existingEng.CreatedAt.UnixNano(),
-					Hint:      "duplicate_content",
-				}
-				continue
-			}
-			// Engram was soft-deleted or not found — remove stale hash mapping and proceed.
-			_ = e.store.DeleteContentHash(ctx, wsPrefix, contentHash)
+		existing, err := e.store.FindDuplicate(ctx, wsPrefix, contentHash, req.Content, time.Now())
+		if err != nil {
+			errs[i] = err
+			continue
+		}
+		if existing != nil {
+			responses[i] = e.reinforceDuplicate(ctx, wsPrefix, existing)
+			continue
 		}
 		if req.ValidFrom == nil && req.ValidUntil == nil {
 			k := batchContentKey{ws: wsPrefix, hash: contentHash}
@@ -1812,7 +1750,7 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 			continue
 		}
 		items = append(items, storage.EngramBatchItem{WSPrefix: p.ws, Engram: p.eng})
-		prepared = append(prepared, batchWrite{index: i, hash: contentHash, preparedWrite: p})
+		prepared = append(prepared, batchWrite{index: i, preparedWrite: p})
 	}
 
 	ids, commitErrors := e.commitWriteBatch(ctx, items)
@@ -1827,9 +1765,6 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 		id := ids[j]
 		e.noteTwinWrite(ctx, p.ws, p.vault, id, twinBatch)
 		responses[i] = &mbp.WriteResponse{ID: id.String(), CreatedAt: p.eng.CreatedAt.UnixNano()}
-		if err := e.store.PutContentHash(ctx, p.ws, p.hash, id); err != nil {
-			slog.Warn("engine: failed to store content hash", "id", id.String(), "err", err)
-		}
 		if opID := reqs[i].IdempotentID; opID != "" {
 			if err := e.store.WriteIdempotency(ctx, opID, id.String()); err != nil {
 				slog.Warn("engine: failed to store idempotency receipt", "op_id", opID, "id", id.String(), "err", err)
@@ -3196,7 +3131,7 @@ func (e *Engine) Forget(ctx context.Context, req *mbp.ForgetRequest) (*mbp.Forge
 	}
 
 	if req.Hard {
-		eng, err := e.hardDelete(ctx, wsPrefix, id)
+		_, err := e.hardDelete(ctx, wsPrefix, id)
 		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) {
 				return nil, ErrEngramNotFound
@@ -3204,14 +3139,6 @@ func (e *Engine) Forget(ctx context.Context, req *mbp.ForgetRequest) (*mbp.Forge
 			return nil, fmt.Errorf("hard delete: %w", err)
 		}
 
-		// Remove content-hash → engram ID mapping so the hash slot is freed
-		// and the same content can be stored again.
-		if eng != nil {
-			contentHash := storage.ContentHash(eng.Content)
-			if err := e.store.DeleteContentHash(ctx, wsPrefix, contentHash); err != nil {
-				slog.Warn("engine: failed to delete content hash after hard delete", "id", req.ID, "err", err)
-			}
-		}
 	} else if err := e.softForget(ctx, wsPrefix, id); err != nil {
 		return nil, err
 	}
@@ -3509,9 +3436,6 @@ func (e *Engine) EmbedHealth() EmbedHealth {
 // and drops the keyword (FTS) postings; Restore sets the state back and
 // re-adds the postings from the memory's CURRENT text and tags, without
 // moving the corpus statistics (fts.DeleteEngram never decremented them).
-// Forget leaves the vector (HNSW), tag and entity indexes, associations and
-// the content-hash mapping in place, so there is nothing to undo there; the
-// hash mapping is re-put because a hard-deleted duplicate may have freed it.
 func (e *Engine) Restore(ctx context.Context, vault, id string) (*storage.Engram, error) {
 	if err := e.refuseWrite(ctx); err != nil {
 		return nil, err
@@ -3529,46 +3453,13 @@ func (e *Engine) Restore(ctx context.Context, vault, id string) (*storage.Engram
 	unlock := e.store.LockEngram(ulid)
 	defer unlock()
 
-	// A private decode of the committed record (never the L1 cache's shared
-	// struct, #858/STO-20), so the response-shaping writes below are safe.
-	// WithoutCancel: the GetEngram this replaced ignored ctx; so does this.
-	eng, err := e.store.GetEngramUncached(context.WithoutCancel(ctx), ws, ulid)
+	eng, err := e.store.RestoreLocked(context.WithoutCancel(ctx), ws, ulid)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, ErrEngramNotFound
 		}
 		return nil, fmt.Errorf("restore: %w", err)
 	}
-	if eng.State != storage.StateSoftDeleted && eng.State != storage.StateArchived {
-		return nil, fmt.Errorf("restore: engram %s is not soft-deleted or archived (state=%d)", id, eng.State)
-	}
-	meta := &storage.EngramMeta{
-		State:       storage.StateActive,
-		Confidence:  eng.Confidence,
-		Relevance:   eng.Relevance,
-		Stability:   eng.Stability,
-		AccessCount: eng.AccessCount,
-		UpdatedAt:   time.Now(),
-		LastAccess:  eng.LastAccess,
-	}
-	if err := e.store.UpdateMetadataLocked(ctx, ws, ulid, meta); err != nil {
-		return nil, fmt.Errorf("restore update: %w", err)
-	}
-
-	// Restore re-opens the validity window: without this, a restored engram
-	// whose predecessor-stamp (evolve/supersedes) is in the past would be
-	// invisible to default recall — restore would be a recall no-op.
-	if !eng.ValidUntil.IsZero() {
-		if _, err := e.store.StampValidUntilLocked(ctx, ws, ulid, time.Time{}, false); err != nil {
-			slog.Warn("engine: restore: failed to clear ValidUntil stamp", "id", id, "err", err)
-		} else {
-			eng.ValidUntil = time.Time{}
-		}
-	}
-
-	// Re-add content-hash mapping so future writes detect this engram as a duplicate.
-	contentHash := storage.ContentHash(eng.Content)
-	_ = e.store.PutContentHash(ctx, ws, contentHash, ulid)
 
 	// Re-add the keyword postings Forget dropped. ReindexEngram with the same
 	// document on both sides writes every posting and trigram for it and
@@ -3585,7 +3476,6 @@ func (e *Engine) Restore(ctx context.Context, vault, id string) (*storage.Engram
 		}
 	}
 
-	eng.State = storage.StateActive
 	return eng, nil
 }
 
@@ -3928,6 +3818,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		newConfidence = *confOverride
 	}
 	newEng := &storage.Engram{
+		DedupMode:  dedupMode(upsertKeyHash != nil),
 		ID:         newULID,
 		Concept:    concept,
 		Content:    newContent,
@@ -4135,17 +4026,6 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 	if stageFlags != 0 {
 		if err := e.store.SetDigestFlag(ctx, newULID, stageFlags); err != nil {
 			slog.Warn("engine: evolve: failed to set carried stage flags", "id", newULID.String(), "flags", stageFlags, "err", err)
-		}
-	}
-
-	if upsertKeyHash == nil {
-		oldHash := storage.ContentHash(oldEng.Content)
-		if err := e.store.DeleteContentHash(ctx, wsPrefix, oldHash); err != nil {
-			slog.Warn("engine: evolve: failed to delete old content hash", "id", oldID, "err", err)
-		}
-		newHash := storage.ContentHash(newContent)
-		if err := e.store.PutContentHash(ctx, wsPrefix, newHash, newULID); err != nil {
-			slog.Warn("engine: evolve: failed to store new content hash", "id", newULID.String(), "err", err)
 		}
 	}
 

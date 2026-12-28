@@ -49,9 +49,14 @@ func encodeNewEngram(eng *Engram) ([]byte, error) {
 	return data, nil
 }
 
-func queueEngram(batch *pebble.Batch, ws [8]byte, eng *Engram, data []byte) (hasContradiction bool) {
+func queueEngram(batch *pebble.Batch, ws [8]byte, eng *Engram, data []byte, contentKeys *[]string) (hasContradiction bool) {
 	id := eng.ID
 	batch.Set(keys.EngramKey(ws, id), data, nil)
+	if eng.DedupMode == DedupByContent {
+		key := keys.ContentHashKey(ws, ContentHash(eng.Content))
+		*contentKeys = append(*contentKeys, string(key))
+		batch.Set(key, id[:], nil)
+	}
 	batch.Set(keys.MetaKey(ws, id), erf.MetaKeySlice(data), nil)
 	if len(eng.Embedding) > 0 {
 		batch.Set(keys.EmbeddingKey(ws, id), erf.EncodeQuantizedEmbedding(eng.Embedding), nil)

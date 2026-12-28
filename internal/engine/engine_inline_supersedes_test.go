@@ -1073,14 +1073,11 @@ func TestInlineSupersedes_LegacyBareEdgeIsNotRetiredRetroactively(t *testing.T) 
 	old := h.write(glazeConcept, glazeOld)
 	// The pre-COG-38 shape, written the way the old write path wrote it: the
 	// engram with its supersedes edge inline, and no stamp on the target.
-	legacy := &storage.Engram{Concept: glazeConcept, Content: glazeNew, Associations: []storage.Association{{
+	legacy := &storage.Engram{DedupMode: storage.DedupByContent, Concept: glazeConcept, Content: glazeNew, Associations: []storage.Association{{
 		TargetID: h.mustParse(old), RelType: storage.RelSupersedes, Weight: inlineSupersedesWeight, Confidence: 1, CreatedAt: time.Now(),
 	}}}
 	legacyID, err := h.eng.store.WriteEngram(h.ctx, h.ws, legacy)
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := h.eng.store.PutContentHash(h.ctx, h.ws, storage.ContentHash(glazeNew), legacyID); err != nil {
 		t.Fatal(err)
 	}
 	if eng := h.engram(old); !eng.ValidUntil.IsZero() {

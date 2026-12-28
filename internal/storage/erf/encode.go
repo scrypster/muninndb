@@ -141,11 +141,12 @@ func encodeMetadata(data []byte, eng *Engram) {
 	data[OffsetMemoryType] = eng.MemoryType
 	binary.BigEndian.PutUint16(data[OffsetClassification:OffsetClassification+2], eng.Classification)
 	data[OffsetTrust] = eng.Trust
+	data[OffsetDedupMode] = eng.DedupMode
 	encodeValidityAndImportance(data, eng)
 }
 
 // encodeValidityAndImportance writes the valid-time fields and Importance into
-// the formerly-reserved metadata area (bytes 72-91; 92-99 stay reserved).
+// the formerly-reserved metadata area (bytes 72-91).
 // Zero values encode as raw zeros — byte-identical to legacy records — so a
 // record with no validity set keeps the legacy decode semantics
 // (ValidFrom = CreatedAt, ValidUntil open). See decodeValidity.

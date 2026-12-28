@@ -21,6 +21,7 @@ type pebbleStoreBatch struct {
 	// pendingItems collects metadata needed for post-commit side effects
 	// (vault counters, WAL entries, provenance). They are processed after Commit.
 	pendingItems []batchPendingItem
+	contentKeys  []string
 	assocEdges   []batchAssocEdge
 	// contradictsQueued records the vaults with a RelContradicts edge staged in
 	// this batch. The generation is bumped in Commit, AFTER the data is
@@ -136,7 +137,7 @@ func (b *pebbleStoreBatch) WriteEngramOpDetails(ctx context.Context, wsPrefix [8
 	for _, assoc := range eng.Associations {
 		b.assocEdges = append(b.assocEdges, batchAssocEdge{ws: wsPrefix, src: eng.ID, dst: assoc.TargetID, weight: assoc.Weight, relType: assoc.RelType})
 	}
-	if queueEngram(b.batch, wsPrefix, eng, data) {
+	if queueEngram(b.batch, wsPrefix, eng, data, &b.contentKeys) {
 		b.contradictsQueued = append(b.contradictsQueued, wsPrefix)
 	}
 
@@ -524,8 +525,10 @@ func (b *pebbleStoreBatch) Commit() error {
 	if locked {
 		commitOpt = pebble.NoSync
 	}
+	unlockContent := b.ps.contentLocks.Lock(b.contentKeys...)
 	err = b.ps.commitBatch(b.batch, commitOpt)
 	if err != nil {
+		unlockContent()
 		unlockAssocGuard()
 		unlockMutations()
 		return fmt.Errorf("batch commit: %w", err)
@@ -543,6 +546,7 @@ func (b *pebbleStoreBatch) Commit() error {
 		testCommittedPoint("BatchCommit", m.ws, m.id)
 	}
 	b.ps.replicateBatch(b.batch)
+	unlockContent()
 	unlockAssocGuard()
 	unlockMutations()
 	var syncErr error
@@ -564,17 +568,7 @@ func (b *pebbleStoreBatch) Commit() error {
 			if !st.applied {
 				continue
 			}
-			note := "cleared"
-			if !st.until.IsZero() {
-				note = st.until.UTC().Format(time.RFC3339Nano)
-			}
-			b.ps.provWork.Submit(st.ws, st.id, provenance.ProvenanceEntry{
-				Timestamp: time.Now(),
-				Source:    provenance.SourceHuman,
-				AgentID:   "system:valid-until",
-				Operation: "stamp-valid-until",
-				Note:      note,
-			})
+			b.ps.recordValidityStamp(st.ws, st.id, st.until)
 		}
 	}
 

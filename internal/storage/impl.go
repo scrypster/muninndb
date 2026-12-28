@@ -13,6 +13,7 @@ import (
 	"github.com/cockroachdb/pebble"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/hashicorp/golang-lru/v2/expirable"
+	"github.com/scrypster/muninndb/internal/keylock"
 	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/provenance"
 	"github.com/scrypster/muninndb/internal/scoring"
@@ -111,15 +112,13 @@ type PebbleStore struct {
 	coOccurrenceLocks stripedMutex // prevents TOCTOU in IncrementEntityCoOccurrence
 	// casLocks serialises the read-compare-write of CompareAndSet per engram,
 	// closing the lifecycle-state TOCTOU and backing the ownership lease.
-	casLocks stripedMutex
+	casLocks     stripedMutex
+	contentLocks keylock.Set[string]
 	// assocGuardLocks makes the STO-15 RelType-collision check and the write
 	// that follows it one step, per (vault, src, dst) pair. Without it two
 	// writers of different RelTypes on the same key both pass the check and
 	// the later commit silently replaces the earlier edge. Lock order: INNER
-	// to casLocks (a batch commit holds its engram stripes first). While it
-	// is held only leaf locks are taken — Pebble, the replication log, the
-	// fill guard, the retired set and the caches — none of which re-enters an
-	// association write.
+	// to casLocks (a batch commit holds its engram stripes first).
 	assocGuardLocks stripedMutex
 	// archiveBloom is an in-memory Bloom filter over src engram IDs that have
 	// archived associations in the 0x25 namespace. Gates the 0x25 prefix scan
@@ -509,6 +508,7 @@ func (ps *PebbleStore) commitEngrams(items []EngramBatchItem, ids []ULID, errs [
 	siblings := make(map[address]sibling)
 	dimensions := make(embeddingWrites)
 	var pairs stripeSet
+	var contentKeys []string
 	var multipleEdges bool
 	for _, item := range items {
 		eng := item.Engram
@@ -579,7 +579,7 @@ func (ps *PebbleStore) commitEngrams(items []EngramBatchItem, ids []ULID, errs [
 			state.accepted = true
 			siblings[key] = state
 		}
-		if queueEngram(batch, ws, eng, data) {
+		if queueEngram(batch, ws, eng, data, &contentKeys) {
 			contradictsQueued[ws] = struct{}{}
 		}
 		ids[i] = eng.ID
@@ -621,6 +621,8 @@ func (ps *PebbleStore) commitEngrams(items []EngramBatchItem, ids []ULID, errs [
 	if h := ps.writeBeforeCommitForTest; h != nil && len(items) == 1 {
 		h()
 	}
+	unlock := ps.contentLocks.Lock(contentKeys...)
+	defer unlock()
 	if commitErr := ps.commitBatch(batch, syncOption); commitErr != nil {
 		for i := range errs {
 			if errs[i] == nil {

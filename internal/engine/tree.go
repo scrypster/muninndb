@@ -143,10 +143,11 @@ func (e *Engine) RememberTree(ctx context.Context, req *RememberTreeRequest) (*R
 	engrams := make([]*storage.Engram, len(items))
 	for i, item := range items {
 		eng := &storage.Engram{
-			Concept: item.input.Concept,
-			Content: item.input.Content,
-			Tags:    slices.Clone(item.input.Tags),
-			Trust:   storage.TrustInferred, // all new MCP writes default to inferred
+			DedupMode: storage.DedupIndependent,
+			Concept:   item.input.Concept,
+			Content:   item.input.Content,
+			Tags:      slices.Clone(item.input.Tags),
+			Trust:     storage.TrustInferred, // all new MCP writes default to inferred
 		}
 		if item.input.Type != "" {
 			if mt, ok := storage.ParseMemoryType(item.input.Type); ok {
@@ -279,6 +280,7 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 
 	// Build the child engram struct directly (same pattern as RememberTree).
 	child := &storage.Engram{
+		DedupMode: storage.DedupIndependent,
 		Concept:   input.Concept,
 		Content:   input.Content,
 		Tags:      slices.Clone(input.Tags),

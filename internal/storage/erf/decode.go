@@ -184,6 +184,7 @@ func Decode(data []byte) (*Engram, error) {
 	eng.MemoryType = data[OffsetMemoryType]
 	eng.Classification = binary.BigEndian.Uint16(data[OffsetClassification : OffsetClassification+2])
 	eng.Trust = data[OffsetTrust]
+	eng.DedupMode = data[OffsetDedupMode]
 	eng.ValidFrom, eng.ValidUntil = decodeValidity(data, eng.CreatedAt)
 	eng.Importance = math.Float32frombits(binary.BigEndian.Uint32(data[OffsetImportance : OffsetImportance+4]))
 

@@ -232,10 +232,7 @@ func linkEndpointStateErr(state storage.LifecycleState) error {
 // without its edge. The stamp is Link's: it closes an OPEN validity window at
 // the moment of the write and never moves a window that is already closed —
 // so a target whose valid_until was already set, including one set in the
-// future, keeps it (and, in the future case, stays current until then). The
-// caller's post-commit bookkeeping (content-hash index, idempotency receipt,
-// entity links, FTS) is outside the batch exactly as it is for every other
-// write.
+// future, keeps it (and, in the future case, stays current until then).
 func (e *Engine) commitNewEngramSuperseding(ctx context.Context, ws [8]byte, eng *storage.Engram, declared []storage.Association) error {
 	unlock := e.lockSupersedeTargets(ws, declared)
 	defer unlock()

@@ -54,6 +54,16 @@ func PatchAllMeta(raw []byte, updatedAt, lastAccess time.Time, confidence, relev
 	return nil
 }
 
+func PatchRestore(raw []byte, updatedAt time.Time, state, dedupMode uint8) error {
+	if len(raw) < VariableDataStart+TrailerSize {
+		return errors.New("erf: record too short for restore")
+	}
+	binary.BigEndian.PutUint64(raw[OffsetUpdatedAt:], uint64(updatedAt.UnixNano()))
+	raw[OffsetState] = state
+	raw[OffsetDedupMode] = dedupMode
+	return PatchValidUntil(raw, time.Time{})
+}
+
 // GetValidUntil reads the ValidUntil field from a raw ERF record without a
 // full decode. Returns the zero time (open / "current") when the raw field is
 // zero — the legacy default — or when the record is too short.

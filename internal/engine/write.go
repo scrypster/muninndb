@@ -26,12 +26,20 @@ type preparedWrite struct {
 	skipEnrichment bool
 }
 
+func dedupMode(upsert bool) storage.DedupMode {
+	if upsert {
+		return storage.DedupIndependent
+	}
+	return storage.DedupByContent
+}
+
 func (e *Engine) prepareWrite(ctx context.Context, ws [8]byte, req *mbp.WriteRequest, now time.Time) (preparedWrite, error) {
 	trust, err := resolveTrust(ctx, req.Trust)
 	if err != nil {
 		return preparedWrite{}, err
 	}
 	eng := &storage.Engram{
+		DedupMode:  dedupMode(req.UpsertMode),
 		Concept:    req.Concept,
 		Content:    req.Content,
 		Tags:       slices.Clone(req.Tags),
@@ -110,6 +118,13 @@ func parseWriteAssociations(associations []mbp.Association, links []mbp.InlineRe
 		})
 	}
 	return edges, nil
+}
+
+func (e *Engine) reinforceDuplicate(ctx context.Context, ws [8]byte, eng *storage.Engram) *mbp.WriteResponse {
+	if e.shouldDedupReinforce(eng.ID) {
+		_ = e.store.TouchAccess(ctx, ws, eng.ID)
+	}
+	return &mbp.WriteResponse{ID: eng.ID.String(), CreatedAt: eng.CreatedAt.UnixNano(), Hint: "duplicate_content"}
 }
 
 func (e *Engine) persistInline(ctx context.Context, p *preparedWrite) {

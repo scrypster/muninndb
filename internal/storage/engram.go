@@ -276,8 +276,7 @@ func (ps *PebbleStore) GetMetadata(ctx context.Context, wsPrefix [8]byte, ids []
 // the engram's stripe lock; a struct read earlier (a recall, a consolidation
 // pass) reverts whatever another writer committed since. Callers that change
 // one field use the field-scoped writers (TouchAccess,
-// CompareAndSet, UpdateRelevance, UpdateConfidence); Engine.Restore reads and
-// writes under LockEngram via UpdateMetadataLocked.
+// CompareAndSet, UpdateRelevance, UpdateConfidence).
 //
 // Takes the stripe lock across the read of the committed record and the
 // commit, so the index moves key on the values the record held at commit
@@ -521,12 +520,6 @@ func (ps *PebbleStore) UpdateTrust(ctx context.Context, wsPrefix [8]byte, id ULI
 func (ps *PebbleStore) StampValidUntil(ctx context.Context, wsPrefix [8]byte, id ULID, until time.Time, onlyIfOpen bool) (bool, error) {
 	unlock := ps.LockEngram(id)
 	defer unlock()
-	return ps.StampValidUntilLocked(ctx, wsPrefix, id, until, onlyIfOpen)
-}
-
-// StampValidUntilLocked is StampValidUntil for a caller that already holds
-// the engram's stripe lock via LockEngram.
-func (ps *PebbleStore) StampValidUntilLocked(ctx context.Context, wsPrefix [8]byte, id ULID, until time.Time, onlyIfOpen bool) (bool, error) {
 	rawBytes, err := ps.readEngramBytes(wsPrefix, id)
 	if err != nil {
 		return false, err
@@ -554,19 +547,22 @@ func (ps *PebbleStore) StampValidUntilLocked(ctx context.Context, wsPrefix [8]by
 	}
 	ps.replicateBatch(batch)
 
+	ps.recordValidityStamp(wsPrefix, id, until)
+	return true, nil
+}
+
+func (ps *PebbleStore) recordValidityStamp(ws [8]byte, id ULID, until time.Time) {
 	note := "cleared"
 	if !until.IsZero() {
 		note = until.UTC().Format(time.RFC3339Nano)
 	}
-	ps.provWork.Submit(wsPrefix, id, provenance.ProvenanceEntry{
-		Timestamp: time.Now(),
+	ps.provWork.Submit(ws, id, provenance.ProvenanceEntry{
+		Timestamp: ps.now(),
 		Source:    provenance.SourceHuman,
 		AgentID:   "system:valid-until",
 		Operation: "stamp-valid-until",
 		Note:      note,
 	})
-
-	return true, nil
 }
 
 // DeleteEngram performs a hard delete: removes the engram, all association keys,
@@ -630,6 +626,16 @@ func (ps *PebbleStore) deleteEngramLocked(ctx context.Context, ws [8]byte, id UL
 			if err := ps.deleteEngramEdges(batch, ws, id, lower); err != nil {
 				return nil, nil, fmt.Errorf("scan 0x%02x: %w", lower[0], err)
 			}
+		}
+		key := keys.ContentHashKey(ws, ContentHash(eng.Content))
+		unlock := ps.contentLocks.Lock(string(key))
+		defer unlock()
+		owner, err := ps.contentOwner(key)
+		if err != nil {
+			return nil, nil, err
+		}
+		if owner == id {
+			batch.Delete(key, nil)
 		}
 	}
 
@@ -747,6 +753,61 @@ func (ps *PebbleStore) SoftDeleteLocked(ctx context.Context, ws [8]byte, id ULID
 	}
 	ps.replicateBatch(batch)
 	ps.recacheCommitted(ctx, ws, id)
+	return eng, nil
+}
+
+func (ps *PebbleStore) RestoreLocked(ctx context.Context, ws [8]byte, id ULID) (*Engram, error) {
+	raw, err := ps.readEngramBytes(ws, id)
+	if err != nil {
+		return nil, err
+	}
+	record, err := erf.Decode(raw)
+	if err != nil {
+		return nil, fmt.Errorf("decode engram: %w", err)
+	}
+	eng := fromERFEngram(record)
+	if eng.State != StateSoftDeleted && eng.State != StateArchived {
+		return nil, fmt.Errorf("engram %s is not soft-deleted or archived (state=%d)", id, eng.State)
+	}
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	oldState := eng.State
+	eng.State = StateActive
+	eng.UpdatedAt = ps.now()
+	clearStamp := !eng.ValidUntil.IsZero()
+	eng.ValidUntil = time.Time{}
+	if eng.DedupMode == DedupUnspecified {
+		pinned, err := ps.isUpsertHead(ws, id)
+		if err != nil {
+			return nil, fmt.Errorf("check upsert index: %w", err)
+		}
+		eng.DedupMode = DedupByContent
+		if pinned {
+			eng.DedupMode = DedupIndependent
+		}
+	}
+	if err := erf.PatchRestore(raw, eng.UpdatedAt, uint8(eng.State), uint8(eng.DedupMode)); err != nil {
+		return nil, err
+	}
+	batch.Set(keys.EngramKey(ws, id), raw, nil)
+	batch.Set(keys.MetaKey(ws, id), erf.MetaKeySlice(raw), nil)
+	batch.Delete(keys.StateIndexKey(ws, uint8(oldState), id), nil)
+	indexState(batch, ws, id, eng.State, eng.UpdatedAt)
+	key := keys.ContentHashKey(ws, ContentHash(eng.Content))
+	unlock := ps.contentLocks.Lock(string(key))
+	defer unlock()
+	if err := ps.restoreContent(ctx, batch, ws, key, eng); err != nil {
+		return nil, err
+	}
+	testRMWPoint("Restore", ws, id)
+	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
+		return nil, fmt.Errorf("commit restore: %w", err)
+	}
+	ps.replicateBatch(batch)
+	ps.recordMetadataUpdate(ws, id)
+	if clearStamp {
+		ps.recordValidityStamp(ws, id, eng.ValidUntil)
+	}
 	return eng, nil
 }
 
@@ -1230,6 +1291,7 @@ func erfRecord(eng *Engram) erf.Engram {
 		TypeLabel:      eng.TypeLabel,
 		Classification: eng.Classification,
 		Trust:          uint8(eng.Trust),
+		DedupMode:      uint8(eng.DedupMode),
 		ValidFrom:      eng.ValidFrom,
 		ValidUntil:     eng.ValidUntil,
 		Importance:     eng.Importance,
@@ -1273,6 +1335,7 @@ func fromERFEngram(e *erf.Engram) *Engram {
 		TypeLabel:      e.TypeLabel,
 		Classification: e.Classification,
 		Trust:          TrustLevel(e.Trust),
+		DedupMode:      DedupMode(e.DedupMode),
 		ValidFrom:      e.ValidFrom,
 		ValidUntil:     e.ValidUntil,
 		Importance:     e.Importance,
