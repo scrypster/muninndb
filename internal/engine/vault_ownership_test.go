@@ -290,3 +290,33 @@ func TestExportProtectsWorkflowUntilLastWrite(t *testing.T) {
 	eng.pruneVaults(ctx, []string{name}, expiry.Add(time.Second))
 	require.False(t, eng.VaultNameExists(name))
 }
+
+func TestDeletingMergeIncludesPendingSourceWrite(t *testing.T) {
+	eng, as, _, cleanup := testEnvWithAuth(t)
+	defer cleanup()
+	ctx := t.Context()
+	const source, target = "manifest", "archive"
+	require.NoError(t, eng.RegisterVaultName(source))
+	require.NoError(t, eng.RegisterVaultName(target))
+
+	var job *vaultjob.Job
+	func() {
+		release, err := as.BeginVaultUse(source)
+		require.NoError(t, err)
+		defer release()
+		job, err = eng.StartMerge(ctx, source, target, true)
+		require.NoError(t, err)
+		require.Never(t, func() bool { return job.GetStatus() != vaultjob.StatusRunning }, 50*time.Millisecond, time.Millisecond)
+		_, err = eng.Write(ctx, writeReq(source, "last entry", "cargo at pier nine"))
+		require.NoError(t, err)
+	}()
+
+	done := waitForJob(t, eng, job.ID, 5*time.Second)
+	require.Equal(t, vaultjob.StatusDone, done.GetStatus(), done.GetErr())
+	require.False(t, eng.VaultNameExists(source))
+	records, err := eng.ListEngrams(ctx, ListEngramsParams{Vault: target})
+	require.NoError(t, err)
+	require.Len(t, records.Engrams, 1)
+	require.Equal(t, "cargo at pier nine", records.Engrams[0].Content)
+	require.NoError(t, eng.RegisterVaultName(source))
+}

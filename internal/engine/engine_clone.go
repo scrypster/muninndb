@@ -224,14 +224,14 @@ func (e *Engine) StartMerge(ctx context.Context, sourceVault, targetVault string
 	job.CopyTotal = sourceCount
 	job.IndexTotal = sourceCount
 
-	if !e.spawnJob(func() { e.runMerge(job, wsSource, wsTarget, sourceVault, targetVault, deleteSource) }) {
+	if !e.spawnJob(func() { e.runMerge(job, wsSource, wsTarget, deleteSource) }) {
 		e.jobManager.Fail(job, fmt.Errorf("engine is shutting down"))
 		return job, nil // job is already failed; return it so the caller can report the job_id
 	}
 	return job, nil
 }
 
-func (e *Engine) runMerge(job *vaultjob.Job, wsSource, wsTarget [8]byte, sourceVault, targetVault string, deleteSource bool) {
+func (e *Engine) runMerge(job *vaultjob.Job, wsSource, wsTarget [8]byte, deleteSource bool) {
 	// I1: Use engine lifecycle context so the goroutine exits when Stop() is called.
 	ctx := e.stopCtx
 
@@ -245,37 +245,40 @@ func (e *Engine) runMerge(job *vaultjob.Job, wsSource, wsTarget [8]byte, sourceV
 				return
 			}
 			e.jobManager.Fail(job, fmt.Errorf("vault job panicked: %v", r))
-			slog.Error("merge job panicked", "job_id", job.ID, "source_vault", sourceVault, "target_vault", targetVault, "panic", r)
+			slog.Error("merge job panicked", "job_id", job.ID, "source_vault", job.Source, "target_vault", job.Target, "panic", r)
 		}
 	}()
 
-	// Phase 1: Merge data via storage layer.
-	// I8: SetClearing(wsTarget) removed — reindexVault writes are idempotent
-	// last-write-wins KV ops; duplicate FTS posting list entries are harmless.
+	if err := e.mergeVaults(ctx, job, wsSource, wsTarget, deleteSource); err != nil {
+		e.jobManager.Fail(job, err)
+		return
+	}
+	e.jobManager.Complete(job)
+}
+
+func (e *Engine) mergeVaults(ctx context.Context, job *vaultjob.Job, wsSource, wsTarget [8]byte, deleteSource bool) error {
+	if deleteSource {
+		release, err := e.reserveVaultDeletion(ctx, job.Source, job)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
+
 	merged, err := e.store.MergeVaultData(ctx, wsSource, wsTarget, func(n int64) {
 		job.CopyCurrent.Store(n)
 	})
 	if err != nil {
-		e.jobManager.Fail(job, fmt.Errorf("merge phase: %w", err))
-		return
+		return fmt.Errorf("merge phase: %w", err)
 	}
 	job.CopyCurrent.Store(merged)
 
-	// Phase 2: Re-index FTS and HNSW for target vault.
 	job.SetPhase(vaultjob.PhaseIndexing)
 	if err := e.reindexVault(ctx, wsTarget, job); err != nil {
-		e.jobManager.Fail(job, fmt.Errorf("index phase: %w", err))
-		return
+		return fmt.Errorf("index phase: %w", err)
 	}
-
-	// Update global engram count with newly merged engrams.
-	// Known limitation: if concurrent writes arrived at the source vault during
-	// the merge window, DeleteVault (below) will subtract a higher vault count than
-	// we add here, transiently depressing engramCount. ClearVault's floor guard
-	// prevents going negative. The imprecision resolves on the next write or Stat call.
 	e.engramCount.Add(merged)
 
-	// Optionally delete the source vault after merge.
 	if deleteSource {
 		deleteCtx := ctx
 		if ctx.Err() != nil {
@@ -283,15 +286,13 @@ func (e *Engine) runMerge(job *vaultjob.Job, wsSource, wsTarget [8]byte, sourceV
 			deleteCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 		}
-		if err := e.deleteVault(deleteCtx, sourceVault, job); err != nil {
-			e.jobManager.Fail(job, fmt.Errorf("post-merge source cleanup: %w", err))
+		if err := e.clearVault(deleteCtx, job.Source, true); err != nil {
 			slog.Warn("post-merge source vault deletion failed; source vault still exists",
-				"vault", sourceVault, "err", err)
-			return
+				"vault", job.Source, "err", err)
+			return fmt.Errorf("post-merge source cleanup: %w", err)
 		}
 	}
-
-	e.jobManager.Complete(job)
+	return nil
 }
 
 // GetVaultJob returns the job with the given ID, or (nil, false) if not found.

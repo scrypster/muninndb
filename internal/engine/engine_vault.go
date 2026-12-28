@@ -166,6 +166,9 @@ func (e *Engine) clearVault(ctx context.Context, vaultName string, remove bool) 
 	}
 
 	e.evictVault(vaultName, ws)
+	if remove {
+		e.vaultMu.Delete(vaultName)
+	}
 	return nil
 }
 
@@ -258,24 +261,38 @@ func (e *Engine) DeleteVault(ctx context.Context, vaultName string) error {
 	opCtx, stop := e.vaultOpContext(ctx)
 	defer stop()
 
-	return e.deleteVault(opCtx, vaultName, nil)
-}
-
-func (e *Engine) deleteVault(ctx context.Context, vaultName string, merging *vaultjob.Job) error {
-	release := e.vaults.TryReserve(vaultName)
-	if release == nil {
-		return auth.ErrVaultBusy
+	release, err := e.reserveVaultDeletion(opCtx, vaultName, nil)
+	if err != nil {
+		return err
 	}
 	defer release()
+	return e.clearVault(opCtx, vaultName, true)
+}
 
-	if e.jobManager != nil && e.jobManager.HasActiveJobUsing(vaultName, merging) {
-		return fmt.Errorf("delete vault %q: %w", vaultName, ErrVaultJobActive)
+func (e *Engine) reserveVaultDeletion(ctx context.Context, name string, merging *vaultjob.Job) (func(), error) {
+	release := e.vaults.TryReserve(name)
+	if release == nil && merging != nil {
+		wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		retry := time.NewTicker(10 * time.Millisecond)
+		defer retry.Stop()
+		for release == nil {
+			select {
+			case <-wait.Done():
+				return nil, fmt.Errorf("reserve merge source %q: %w: %w", name, auth.ErrVaultBusy, wait.Err())
+			case <-retry.C:
+				release = e.vaults.TryReserve(name)
+			}
+		}
 	}
-	if err := e.clearVault(ctx, vaultName, true); err != nil {
-		return fmt.Errorf("delete vault: %w", err)
+	if release == nil {
+		return nil, auth.ErrVaultBusy
 	}
-	e.vaultMu.Delete(vaultName)
-	return nil
+	if e.jobManager != nil && e.jobManager.HasActiveJobUsing(name, merging) {
+		release()
+		return nil, fmt.Errorf("delete vault %q: %w", name, ErrVaultJobActive)
+	}
+	return release, nil
 }
 
 func (e *Engine) beginRegisteredVault(name string) ([8]byte, func(), error) {
