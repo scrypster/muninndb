@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"time"
 
 	"github.com/scrypster/muninndb/internal/storage"
 )
@@ -250,37 +249,4 @@ func findDuplicateClusters(ctx context.Context, candidates []*storage.Engram, th
 		}
 	}
 	return clusters, nil
-}
-
-// scanAllEngramIDs scans all engram IDs in a vault using pagination
-func scanAllEngramIDs(ctx context.Context, store *storage.PebbleStore, wsPrefix [8]byte) ([]storage.ULID, error) {
-	var allIDs []storage.ULID
-	var offset int
-	const pageSize = 500
-
-	// Use EngramsByCreatedSince with epoch start time to get all engrams
-	for {
-		engrams, err := store.EngramsByCreatedSince(ctx, wsPrefix, time.Unix(0, 0), offset, pageSize)
-		if err != nil {
-			return nil, err
-		}
-
-		if len(engrams) == 0 {
-			break // no more engrams
-		}
-
-		for _, eng := range engrams {
-			if eng != nil {
-				allIDs = append(allIDs, eng.ID)
-			}
-		}
-
-		if len(engrams) < pageSize {
-			break // last page
-		}
-
-		offset += pageSize
-	}
-
-	return allIDs, nil
 }

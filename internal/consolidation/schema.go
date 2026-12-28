@@ -3,7 +3,7 @@ package consolidation
 import (
 	"context"
 	"log/slog"
-	"math"
+	"slices"
 
 	"github.com/scrypster/muninndb/internal/storage"
 )
@@ -18,53 +18,40 @@ func (w *Worker) runPhase3SchemaPromotion(ctx context.Context, store *storage.Pe
 	const minRelevance = 0.8
 	const boostFactor = 1.1
 
-	allIDs, err := scanAllEngramIDs(ctx, store, wsPrefix)
+	const batchSize = 500
+	candidates, err := selectRelevanceCandidates(ctx, store, wsPrefix, func(row storage.EngramFields) bool {
+		return row.Relevance >= minRelevance
+	})
 	if err != nil {
 		return err
 	}
 
-	if len(allIDs) == 0 {
-		return nil
-	}
-
-	// Fetch all engrams to check their relevance and association count
-	allEngrams, err := store.GetEngrams(ctx, wsPrefix, allIDs)
-	if err != nil {
-		return err
-	}
-
-	var promoted int
-	for i, eng := range allEngrams {
-		if eng == nil || eng.Relevance < minRelevance {
-			continue
+	for batch := range slices.Chunk(candidates, batchSize) {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-
-		// Count forward associations (out-degree)
-		assocs, err := store.GetAssociations(ctx, wsPrefix, []storage.ULID{allIDs[i]}, 1000)
+		ids := make([]storage.ULID, len(batch))
+		for i, eng := range batch {
+			ids[i] = eng.id
+		}
+		assocs, err := store.GetAssociations(ctx, wsPrefix, ids, minOutDegree)
 		if err != nil {
-			continue
+			return err
 		}
-
-		outDegree := len(assocs[allIDs[i]])
-		if outDegree < minOutDegree {
-			continue
-		}
-
-		// Promote: boost relevance
-		newRelevance := math.Min(float64(eng.Relevance)*boostFactor, 1.0)
-
-		if !w.DryRun {
-			if err := store.UpdateRelevance(ctx, wsPrefix, eng.ID, float32(newRelevance), eng.Stability); err != nil {
-				slog.Warn("consolidation phase 3: failed to promote engram", "id", eng.ID, "error", err)
+		for _, eng := range batch {
+			if len(assocs[eng.id]) < minOutDegree {
 				continue
 			}
+			if !w.DryRun {
+				newRelevance := float32(min(float64(eng.relevance)*boostFactor, 1))
+				if err := store.UpdateRelevance(ctx, wsPrefix, eng.id, newRelevance, eng.stability); err != nil {
+					slog.Warn("consolidation phase 3: failed to promote engram", "id", eng.id, "error", err)
+					continue
+				}
+			}
+			report.PromotedNodes++
 		}
-
-		promoted++
 	}
-
-	report.PromotedNodes = promoted
-	slog.Debug("consolidation phase 3 (schema promotion) completed", "promoted", promoted)
-
+	slog.Debug("consolidation phase 3 (schema promotion) completed", "promoted", report.PromotedNodes)
 	return nil
 }

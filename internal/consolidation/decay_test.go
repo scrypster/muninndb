@@ -19,6 +19,8 @@ func testStore(t *testing.T) (*storage.PebbleStore, func()) {
 	return store, func() { store.Close() }
 }
 
+var decayTestTime = time.Unix(1700000000, 0)
+
 func TestDecayAcceleration_AllCriteriaMet(t *testing.T) {
 	store, cleanup := testStore(t)
 	defer cleanup()
@@ -26,7 +28,7 @@ func TestDecayAcceleration_AllCriteriaMet(t *testing.T) {
 	ctx := context.Background()
 	wsPrefix := store.ResolveVaultPrefix("decay_test")
 
-	oldTime := time.Now().Add(-40 * 24 * time.Hour)
+	oldTime := decayTestTime.Add(-40 * 24 * time.Hour)
 	eng := &storage.Engram{
 		Concept:     "old_low_access",
 		Content:     "some content",
@@ -45,7 +47,7 @@ func TestDecayAcceleration_AllCriteriaMet(t *testing.T) {
 
 	w := &Worker{MaxTransitive: 100}
 	report := &ConsolidationReport{}
-	if err := w.runPhase4DecayAcceleration(ctx, store, wsPrefix, report); err != nil {
+	if err := w.runPhase4DecayAcceleration(ctx, store, wsPrefix, report, decayTestTime); err != nil {
 		t.Fatal(err)
 	}
 
@@ -70,7 +72,7 @@ func TestDecayAcceleration_SkipsHighAccess(t *testing.T) {
 	ctx := context.Background()
 	wsPrefix := store.ResolveVaultPrefix("decay_test2")
 
-	oldTime := time.Now().Add(-40 * 24 * time.Hour)
+	oldTime := decayTestTime.Add(-40 * 24 * time.Hour)
 	eng := &storage.Engram{
 		Concept:     "high_access",
 		Content:     "content",
@@ -87,7 +89,7 @@ func TestDecayAcceleration_SkipsHighAccess(t *testing.T) {
 
 	w := &Worker{MaxTransitive: 100}
 	report := &ConsolidationReport{}
-	if err := w.runPhase4DecayAcceleration(ctx, store, wsPrefix, report); err != nil {
+	if err := w.runPhase4DecayAcceleration(ctx, store, wsPrefix, report, decayTestTime); err != nil {
 		t.Fatal(err)
 	}
 
@@ -110,8 +112,8 @@ func TestDecayAcceleration_SkipsNewEngrams(t *testing.T) {
 		Relevance:   0.2,
 		Stability:   30.0,
 		AccessCount: 0,
-		CreatedAt:   time.Now(),
-		LastAccess:  time.Now(),
+		CreatedAt:   decayTestTime,
+		LastAccess:  decayTestTime,
 	}
 	if _, err := store.WriteEngram(ctx, wsPrefix, eng); err != nil {
 		t.Fatal(err)
@@ -119,7 +121,7 @@ func TestDecayAcceleration_SkipsNewEngrams(t *testing.T) {
 
 	w := &Worker{MaxTransitive: 100}
 	report := &ConsolidationReport{}
-	if err := w.runPhase4DecayAcceleration(ctx, store, wsPrefix, report); err != nil {
+	if err := w.runPhase4DecayAcceleration(ctx, store, wsPrefix, report, decayTestTime); err != nil {
 		t.Fatal(err)
 	}
 
@@ -135,7 +137,7 @@ func TestDecayAcceleration_SkipsHighRelevance(t *testing.T) {
 	ctx := context.Background()
 	wsPrefix := store.ResolveVaultPrefix("decay_test4")
 
-	oldTime := time.Now().Add(-40 * 24 * time.Hour)
+	oldTime := decayTestTime.Add(-40 * 24 * time.Hour)
 	eng := &storage.Engram{
 		Concept:     "high_relevance",
 		Content:     "content",
@@ -152,7 +154,7 @@ func TestDecayAcceleration_SkipsHighRelevance(t *testing.T) {
 
 	w := &Worker{MaxTransitive: 100}
 	report := &ConsolidationReport{}
-	if err := w.runPhase4DecayAcceleration(ctx, store, wsPrefix, report); err != nil {
+	if err := w.runPhase4DecayAcceleration(ctx, store, wsPrefix, report, decayTestTime); err != nil {
 		t.Fatal(err)
 	}
 
@@ -168,7 +170,7 @@ func TestDecayAcceleration_DryRunNoMutation(t *testing.T) {
 	ctx := context.Background()
 	wsPrefix := store.ResolveVaultPrefix("decay_dry")
 
-	oldTime := time.Now().Add(-40 * 24 * time.Hour)
+	oldTime := decayTestTime.Add(-40 * 24 * time.Hour)
 	eng := &storage.Engram{
 		Concept:     "dry_run_target",
 		Content:     "content",
@@ -186,7 +188,7 @@ func TestDecayAcceleration_DryRunNoMutation(t *testing.T) {
 
 	w := &Worker{DryRun: true, MaxTransitive: 100}
 	report := &ConsolidationReport{}
-	if err := w.runPhase4DecayAcceleration(ctx, store, wsPrefix, report); err != nil {
+	if err := w.runPhase4DecayAcceleration(ctx, store, wsPrefix, report, decayTestTime); err != nil {
 		t.Fatal(err)
 	}
 
@@ -212,7 +214,7 @@ func TestDecayAcceleration_EmptyVault(t *testing.T) {
 
 	w := &Worker{MaxTransitive: 100}
 	report := &ConsolidationReport{}
-	if err := w.runPhase4DecayAcceleration(ctx, store, wsPrefix, report); err != nil {
+	if err := w.runPhase4DecayAcceleration(ctx, store, wsPrefix, report, decayTestTime); err != nil {
 		t.Fatal(err)
 	}
 

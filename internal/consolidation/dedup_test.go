@@ -285,22 +285,6 @@ func TestDedup_DryRun_NoMutation(t *testing.T) {
 	}
 }
 
-// TestDedup_RespectsMaxDedupCap is #728's deterministic repro. Cluster
-// processing order is scanAllEngramIDs' Pebble key order, i.e. ULID order —
-// so the test controls order directly through each engram's CreatedAt
-// (WriteEngram mints the ULID from a non-zero CreatedAt via
-// NewULIDWithTime), never through wall-clock sleeps or write-call ordering,
-// which is what made the original version of this test order-dependent
-// (ULIDs minted in the same millisecond sort by random entropy bytes): the
-// y-cluster (smaller, 2 members) is timestamped to sort BEFORE the x-cluster
-// (larger, 3 members) on every run, deterministically.
-//
-// This exercises exactly the case #728 reported: the smaller cluster is
-// visited first and only partially exhausts the cap, and the ORIGINAL code
-// still merged the larger cluster in full once it was entered (checking the
-// cap only at cluster boundaries), landing on MergedEngrams=3 against a cap
-// of 2. The fix trims a cluster's absorbable set to the remaining budget
-// before archiving anything from it, so this must land on EXACTLY 2.
 func TestDedup_RespectsMaxDedupCap(t *testing.T) {
 	store, db, cleanup := testStoreWithDB(t)
 	defer cleanup()

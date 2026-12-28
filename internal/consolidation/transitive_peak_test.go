@@ -19,7 +19,6 @@ func TestTransitiveInference_PeakWeightFallback(t *testing.T) {
 	ctx := context.Background()
 	wsPrefix := store.ResolveVaultPrefix("transitive_peak")
 
-	// Write 3 engrams — scanAllEngramIDs requires them to exist in storage.
 	a := &storage.Engram{Concept: "a", Content: "content a", Confidence: 1.0, Relevance: 0.8, Stability: 30}
 	b := &storage.Engram{Concept: "b", Content: "content b", Confidence: 1.0, Relevance: 0.8, Stability: 30}
 	c := &storage.Engram{Concept: "c", Content: "content c", Confidence: 1.0, Relevance: 0.8, Stability: 30}

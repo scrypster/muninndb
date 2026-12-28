@@ -13,12 +13,15 @@ import (
 )
 
 type EngramFields struct {
-	ID         ULID
-	CreatedAt  time.Time
-	LastAccess time.Time
-	State      LifecycleState
-	Confidence float32
-	tags       [][]byte
+	ID          ULID
+	CreatedAt   time.Time
+	LastAccess  time.Time
+	State       LifecycleState
+	Confidence  float32
+	Relevance   float32
+	Stability   float32
+	AccessCount uint32
+	tags        [][]byte
 }
 
 func (f EngramFields) HasTag(tag string) bool {
@@ -113,12 +116,15 @@ func (s *EngramScan) ForEach(visit func(EngramFields)) error {
 			return nil
 		}
 		visit(EngramFields{
-			ID:         id,
-			CreatedAt:  meta.CreatedAt,
-			LastAccess: meta.LastAccess,
-			State:      LifecycleState(meta.State),
-			Confidence: meta.Confidence,
-			tags:       tags,
+			ID:          id,
+			CreatedAt:   meta.CreatedAt,
+			LastAccess:  meta.LastAccess,
+			State:       LifecycleState(meta.State),
+			Confidence:  meta.Confidence,
+			Relevance:   meta.Relevance,
+			Stability:   meta.Stability,
+			AccessCount: meta.AccessCount,
+			tags:        tags,
 		})
 		return nil
 	})

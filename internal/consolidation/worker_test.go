@@ -12,63 +12,37 @@ import (
 
 // TestConsolidation_DryRun verifies that DryRun mode produces no mutations.
 func TestConsolidation_DryRun(t *testing.T) {
-	ctx := context.Background()
-
-	tmpDir := t.TempDir()
-	db, err := pebble.Open(tmpDir, &pebble.Options{})
-	if err != nil {
-		t.Fatalf("failed to open pebble: %v", err)
+	const vault = "dry-run"
+	store, cleanup := testStore(t)
+	defer cleanup()
+	ctx := t.Context()
+	ws := store.ResolveVaultPrefix(vault)
+	var ids []storage.ULID
+	for _, relevance := range []float32{.8, .7} {
+		id, err := store.WriteEngram(ctx, ws, &storage.Engram{
+			Concept: "note", Content: "a note", Confidence: .9, Relevance: relevance, Stability: 30,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
 	}
 
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
-	defer store.Close()
-	vault := "test_vault"
-	wsPrefix := store.ResolveVaultPrefix(vault)
-
-	eng1 := &storage.Engram{
-		Concept:    "concept_1",
-		Content:    "content 1",
-		Confidence: 0.9,
-		Relevance:  0.8,
-		Stability:  30.0,
+	if _, err := store.GetEngram(ctx, ws, ids[0]); err != nil {
+		t.Fatal(err)
 	}
-	_, err = store.WriteEngram(ctx, wsPrefix, eng1)
-	if err != nil {
-		t.Fatalf("failed to write engram 1: %v", err)
-	}
-
-	eng2 := &storage.Engram{
-		Concept:    "concept_2",
-		Content:    "content 2",
-		Confidence: 0.7,
-		Relevance:  0.7,
-		Stability:  30.0,
-	}
-	_, err = store.WriteEngram(ctx, wsPrefix, eng2)
-	if err != nil {
-		t.Fatalf("failed to write engram 2: %v", err)
-	}
-
-	mockEngine := &mockEngineInterface{store: store}
-
-	worker := &Worker{
-		Engine:        mockEngine,
-		Schedule:      6 * time.Hour,
-		MaxDedup:      100,
-		MaxTransitive: 1000,
-		DryRun:        true,
-	}
-
+	before := []int64{store.EngramLastAccessNs(ws, ids[0]), store.EngramLastAccessNs(ws, ids[1])}
+	worker := NewWorker(&mockEngineInterface{store: store})
+	worker.DryRun = true
 	report, err := worker.RunOnce(ctx, vault)
-	if err != nil {
-		t.Fatalf("consolidation failed: %v", err)
+	if err != nil || !report.DryRun || len(report.Errors) > 0 {
+		t.Fatalf("dry run: %+v, err=%v", report, err)
 	}
-
-	if !report.DryRun {
-		t.Errorf("expected DryRun=true, got false")
+	for i, id := range ids {
+		if got := store.EngramLastAccessNs(ws, id); got != before[i] {
+			t.Errorf("record %d recall timestamp changed from %d to %d", i, before[i], got)
+		}
 	}
-
-	t.Logf("consolidation report: %+v", report)
 }
 
 // TestConsolidation_DecayAcceleration_Disabled verifies that phase 4 Ebbinghaus

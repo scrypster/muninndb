@@ -44,7 +44,10 @@ func (w *Worker) runPhase5TransitiveInference(ctx context.Context, store *storag
 	const minWeight = 0.7
 	const confidenceDiscount = 0.8
 
-	allIDs, err := scanAllEngramIDs(ctx, store, wsPrefix)
+	var allIDs []storage.ULID
+	err := scanEngramFields(ctx, store, wsPrefix, func(row storage.EngramFields) {
+		allIDs = append(allIDs, row.ID)
+	})
 	if err != nil {
 		return err
 	}
