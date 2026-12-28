@@ -161,11 +161,13 @@ func TestSTO12_EveryAssociationCreatorRefusesDeadEndpoints(t *testing.T) {
 			},
 		},
 		{
-			// association.go: the SINGULAR weight update. Same shape as the
-			// batch form measured in #803 — read ABSENCE returns (zero, nil)
-			// and falls straight through into the Set, so this creates an edge
-			// out of nothing. Live callers: consolidation phase 5 and the
-			// Hebbian store adapter.
+			name: "PebbleStore.InferAssociation",
+			write: func(t *testing.T, ps *PebbleStore, ws [8]byte, src, dst ULID) error {
+				_, err := ps.InferAssociation(ctx, ws, src, dst, 0.8, false)
+				return err
+			},
+		},
+		{
 			name: "PebbleStore.UpdateAssocWeight",
 			write: func(t *testing.T, ps *PebbleStore, ws [8]byte, src, dst ULID) error {
 				return ps.UpdateAssocWeight(ctx, ws, src, dst, 0.8, 1)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -911,5 +912,38 @@ func TestAssocWeightBatchContinuesFromLastAcceptedChange(t *testing.T) {
 	got := edges[src]
 	if len(got) != 2 || got[0].RelType != RelSupersedes || got[0].Weight != .8 || got[1].RelType != RelSupports || got[1].Weight != .5 || got[1].PeakWeight != .7 || got[1].CoActivationCount != 7 {
 		t.Fatalf("want original supersedes link and one moved supports link with seven activations: %+v", got)
+	}
+}
+
+func TestInferAssociationOnlyOneWriterCreatesPair(t *testing.T) {
+	store := newTestStore(t)
+	ws := store.VaultPrefix("inference")
+	src, dst := NewULID(), NewULID()
+	seedEndpoints(t, store, ws, src, dst)
+	ctx := t.Context()
+	var proposals [32]bool
+	var writers sync.WaitGroup
+	start := make(chan struct{})
+	for i := range proposals {
+		writers.Go(func() {
+			<-start
+			var err error
+			proposals[i], err = store.InferAssociation(ctx, ws, src, dst, float32(i+1)/float32(len(proposals)), false)
+			if err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	close(start)
+	writers.Wait()
+
+	accepted := 0
+	for _, added := range proposals {
+		if added {
+			accepted++
+		}
+	}
+	if edges := countLiveEdges(t, store, ws, src, dst); accepted != 1 || edges != 1 {
+		t.Fatalf("accepted %d proposals and stored %d edges, want one of each", accepted, edges)
 	}
 }

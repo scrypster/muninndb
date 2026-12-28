@@ -268,6 +268,24 @@ var absenceVsFailureCases = []absenceVsFailureCase{
 		afterCorrupt: assertSingleLiveEdge,
 	},
 	{
+		method:      "InferAssociation",
+		faultPrefix: prefix.AssocWeightIndex,
+		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {
+			seedEdge(t, s, ws, src, dst, 0.7)
+			return keys.AssocWeightIndexKey(ws, src, dst)
+		},
+		absent: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			_, err := s.InferAssociation(context.Background(), ws, src, dst, 0.3, false)
+			return err
+		},
+		call: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			_, err := s.InferAssociation(context.Background(), ws, src, dst, 0.3, false)
+			return err
+		},
+		corrupt:      truncateWeightIndex,
+		afterCorrupt: assertSingleLiveEdge,
+	},
+	{
 		method:      "UpdateAssocWeightBatch",
 		faultPrefix: prefix.AssocFwd,
 		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {

@@ -828,13 +828,50 @@ func (ps *PebbleStore) UpdateAssocWeight(ctx context.Context, wsPrefix [8]byte, 
 		return fmt.Errorf("update assoc weight: %w", err)
 	}
 
+	return ps.commitWeightChange(batch, wsPrefix, a, b)
+}
+
+func (ps *PebbleStore) InferAssociation(ctx context.Context, ws [8]byte, src, dst ULID, weight float32, dryRun bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	mu := ps.assocGuardLocks.For(assocPairLockKey(ws, src, dst))
+	mu.Lock()
+	defer mu.Unlock()
+
+	_, exists, err := ps.lookupAssocWeight(ws, src, dst)
+	if err != nil || exists {
+		return false, err
+	}
+	if err := ps.checkEndpointsLive(ws, src, dst); err != nil {
+		return false, err
+	}
+	edge := Association{TargetID: dst, Weight: weight, Confidence: 1}
+	if err := checkRelTypeCollision(ps.db, ws, src, weight, dst, edge.RelType); err != nil {
+		return false, err
+	}
+	if dryRun {
+		return true, nil
+	}
+
+	edge.LastActivated = int32(ps.now().Unix())
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	queueAssociation(batch, ws, src, dst, &edge)
+	if err := ps.commitWeightChange(batch, ws, src, dst); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (ps *PebbleStore) commitWeightChange(batch *pebble.Batch, ws [8]byte, src, dst ULID) error {
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
 		return fmt.Errorf("commit batch: %w", err)
 	}
 	ps.replicateBatch(batch)
 
-	ps.assocCache.Remove(assocCacheKey(wsPrefix, a))
-	ps.revAssocCache.Remove(assocCacheKey(wsPrefix, b))
+	ps.assocCache.Remove(assocCacheKey(ws, src))
+	ps.revAssocCache.Remove(assocCacheKey(ws, dst))
 	return nil
 }
 

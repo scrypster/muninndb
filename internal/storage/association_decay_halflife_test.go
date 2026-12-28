@@ -109,17 +109,6 @@ func TestDecayAssoc_NeverRaisesWeight(t *testing.T) {
 	}
 }
 
-// TestDecayAssoc_SubFloorStaleEdge_NotRaisedToFloor pins the refute finding
-// that the floor-clamp branch could RAISE a weight.
-//
-// An edge whose stored weight sits BELOW its dynamic floor (peak*0.05) is
-// reachable in production: the dream engine writes inferred weights through
-// UpdateAssocWeight (internal/consolidation/transitive.go), which preserves
-// the monotone peak — so peak 0.9 with weight 0.02 is a legal stored state.
-// With a stale anchor the ceiling drops under the floor, the drop-guard
-// passes (drop = 0.02 - ~0 > epsilon), newW lands under minWeight, and the
-// floor branch assigned e.newW = 0.045 — decay RAISING 0.02 to 0.045. Decay
-// must clamp downward or do nothing; it must never write an increase.
 func TestDecayAssoc_SubFloorStaleEdge_NotRaisedToFloor(t *testing.T) {
 	ctx := context.Background()
 	store := newTestStore(t)
