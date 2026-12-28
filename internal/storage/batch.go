@@ -12,7 +12,6 @@ import (
 	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/wal"
-	"github.com/vmihailenco/msgpack/v5"
 )
 
 // stateUpdate records a (workspace, id) pair whose state was changed via
@@ -580,24 +579,7 @@ func (b *pebbleStoreBatch) WriteRelationshipRecord(ctx context.Context, ws [8]by
 	if b.committed {
 		return fmt.Errorf("batch already committed")
 	}
-	record.UpdatedAt = time.Now().UnixNano()
-	val, err := msgpack.Marshal(record)
-	if err != nil {
-		return fmt.Errorf("batch relationship record marshal: %w", err)
-	}
-	fromHash := keys.EntityNameHash(record.FromEntity)
-	toHash := keys.EntityNameHash(record.ToEntity)
-	relTypeByte := relTypeByteFromString(record.RelType)
-	if err := b.batch.Set(keys.RelationshipKey(ws, [16]byte(engramID), fromHash, relTypeByte, toHash), val, nil); err != nil {
-		return fmt.Errorf("batch relationship record: set 0x21: %w", err)
-	}
-	if err := b.batch.Set(keys.RelEntityIndexKey(ws, fromHash, [16]byte(engramID)), nil, nil); err != nil {
-		return fmt.Errorf("batch relationship record: set 0x26 from: %w", err)
-	}
-	if err := b.batch.Set(keys.RelEntityIndexKey(ws, toHash, [16]byte(engramID)), nil, nil); err != nil {
-		return fmt.Errorf("batch relationship record: set 0x26 to: %w", err)
-	}
-	return nil
+	return b.ps.writeRelationshipRecord(b.batch, ws, engramID, record)
 }
 
 // RepointUpsertKey queues a 0x2E upsert-key forward-index re-point into the

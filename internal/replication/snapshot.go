@@ -12,6 +12,7 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/vmihailenco/msgpack/v5"
 
+	"github.com/scrypster/muninndb/internal/storage/migrate"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
@@ -88,10 +89,11 @@ func (s *SnapshotSender) Send(ctx context.Context, conn *PeerConn) (uint64, erro
 
 	// Send header.
 	header := mbp.SnapHeader{
-		SnapshotSeq: snapshotSeq,
-		NodeID:      "", // filled by caller if needed
-		TotalKeys:   totalKeys,
-		Timestamp:   time.Now().UnixNano(),
+		SchemaVersion: CurrentSchemaVersion,
+		SnapshotSeq:   snapshotSeq,
+		NodeID:        "", // filled by caller if needed
+		TotalKeys:     totalKeys,
+		Timestamp:     time.Now().UnixNano(),
 	}
 	headerPayload, err := msgpack.Marshal(&header)
 	if err != nil {
@@ -169,7 +171,7 @@ func (s *SnapshotSender) countKeys(snap *pebble.Snapshot) (uint64, error) {
 		}
 		count++
 	}
-	return count, nil
+	return count, iter.Error()
 }
 
 // waitForAck reads a TypeSnapAck from the connection, respecting ctx cancellation.
@@ -251,10 +253,12 @@ func (s *SnapshotSender) streamChunks(ctx context.Context, conn *PeerConn, snap 
 		// Copy key and value since iterator reuses buffers.
 		key := make([]byte, len(iter.Key()))
 		copy(key, iter.Key())
-		val := make([]byte, len(iter.Value()))
-		copy(val, iter.Value())
+		val, err := iter.ValueAndErr()
+		if err != nil {
+			return err
+		}
 
-		pairs = append(pairs, mbp.KVPair{Key: key, Value: val})
+		pairs = append(pairs, mbp.KVPair{Key: key, Value: bytes.Clone(val)})
 		chunkSize += len(key) + len(val)
 
 		if chunkSize >= defaultChunkSize {
@@ -267,6 +271,10 @@ func (s *SnapshotSender) streamChunks(ctx context.Context, conn *PeerConn, snap 
 			pairs = nil
 			chunkSize = 0
 		}
+	}
+
+	if err := iter.Error(); err != nil {
+		return err
 	}
 
 	// Send final chunk (may have remaining pairs or be empty).
@@ -321,10 +329,10 @@ func (r *SnapshotReceiver) WipeForResnapshot() error {
 	batch := r.db.NewBatch()
 	batchSize := 0
 
-	epochKey := clusterEpochKey()
+	epochKey, schemaKey := clusterEpochKey(), schemaVersionKey()
 	for valid := iter.First(); valid; valid = iter.Next() {
 		k := iter.Key()
-		// Preserve ONLY the exact cluster_epoch key — it is fencing state, not
+		// Preserve the exact epoch and schema keys — they are fencing state, not
 		// snapshot data, and wiping it would make a re-snapshotting node (e.g. a
 		// deferring ex-primary) restart at epoch 0 (#531 PR3). KEEP the exact-key
 		// match. The historical reason was that 0x19 was overloaded with
@@ -332,7 +340,7 @@ func (r *SnapshotReceiver) WipeForResnapshot() error {
 		// prefix), but the exact match is still what we want: a prefix skip over
 		// the whole replication namespace would strand the OLD log entries and
 		// the old lastApplied watermark across a re-snapshot.
-		if bytes.Equal(k, epochKey) {
+		if bytes.Equal(k, epochKey) || bytes.Equal(k, schemaKey) {
 			continue
 		}
 		key := make([]byte, len(k))
@@ -352,6 +360,10 @@ func (r *SnapshotReceiver) WipeForResnapshot() error {
 			batchSize = 0
 		}
 	}
+	if err := iter.Error(); err != nil {
+		batch.Close()
+		return fmt.Errorf("snapshot wipe: scan: %w", err)
+	}
 	if err := batch.Commit(pebble.Sync); err != nil {
 		batch.Close()
 		return fmt.Errorf("snapshot wipe: commit final: %w", err)
@@ -363,10 +375,6 @@ func (r *SnapshotReceiver) WipeForResnapshot() error {
 // Receive reads a snapshot stream from conn and writes all KV pairs to local Pebble.
 // Returns the SnapshotSeq from the SnapHeader (Lobe catches up from snapshotSeq+1).
 func (r *SnapshotReceiver) Receive(ctx context.Context, conn *PeerConn) (uint64, error) {
-	// Defensive pre-wipe: ensure no stale keys from any previous partial snapshot.
-	if err := r.WipeForResnapshot(); err != nil {
-		return 0, fmt.Errorf("snapshot recv: pre-wipe: %w", err)
-	}
 	// Read header.
 	headerType, headerPayload, err := conn.Receive()
 	if err != nil {
@@ -379,6 +387,16 @@ func (r *SnapshotReceiver) Receive(ctx context.Context, conn *PeerConn) (uint64,
 	var header mbp.SnapHeader
 	if err := msgpack.Unmarshal(headerPayload, &header); err != nil {
 		return 0, fmt.Errorf("snapshot recv: unmarshal header: %w", err)
+	}
+
+	if header.SchemaVersion > CurrentSchemaVersion {
+		return 0, fmt.Errorf("snapshot schema %d is newer than supported schema %d", header.SchemaVersion, CurrentSchemaVersion)
+	}
+	if err := CheckAndSetSchemaVersion(r.db); err != nil {
+		return 0, err
+	}
+	if err := r.WipeForResnapshot(); err != nil {
+		return 0, fmt.Errorf("snapshot recv: pre-wipe: %w", err)
 	}
 
 	// Send ack.
@@ -412,7 +430,7 @@ func (r *SnapshotReceiver) Receive(ctx context.Context, conn *PeerConn) (uint64,
 			return 0, fmt.Errorf("snapshot recv: unmarshal chunk: %w", err)
 		}
 
-		if err := r.applyChunk(chunk.Pairs, header.SnapshotSeq, chunk.LastChunk); err != nil {
+		if err := r.applyChunk(chunk.Pairs); err != nil {
 			return 0, fmt.Errorf("snapshot recv: apply chunk %d: %w", chunk.ChunkNum, err)
 		}
 
@@ -420,56 +438,62 @@ func (r *SnapshotReceiver) Receive(ctx context.Context, conn *PeerConn) (uint64,
 		// Do not read an extra frame here — the sender sends TypeSnapComplete exactly once.
 	}
 
+	if err := r.finishSnapshot(header.SnapshotSeq); err != nil {
+		return 0, fmt.Errorf("snapshot recv: finish: %w", err)
+	}
 	return header.SnapshotSeq, nil
 }
 
-// applyChunk writes KV pairs to Pebble in batches, splitting at maxBatchSize.
-// When final is true, the last batch is committed with pebble.Sync and the
-// snap_complete sentinel key is written in the same batch, so a crash before
-// fsync leaves the sentinel absent — signalling an incomplete snapshot on restart.
-func (r *SnapshotReceiver) applyChunk(pairs []mbp.KVPair, snapshotSeq uint64, final bool) error {
+func (r *SnapshotReceiver) applyChunk(pairs []mbp.KVPair) error {
 	batch := r.db.NewBatch()
+	defer batch.Close()
 	batchSize := 0
-
+	schemaKey, cursorKey := schemaVersionKey(), lastAppliedKey()
 	for _, kv := range pairs {
+		if bytes.Equal(kv.Key, snapCompleteKey) || bytes.Equal(kv.Key, schemaKey) ||
+			bytes.Equal(kv.Key, cursorKey) {
+			continue
+		}
 		if err := batch.Set(kv.Key, kv.Value, nil); err != nil {
-			batch.Close()
 			return err
 		}
 		batchSize += len(kv.Key) + len(kv.Value)
-
 		if batchSize >= maxBatchSize {
 			if err := batch.Commit(pebble.NoSync); err != nil {
-				batch.Close()
 				return err
 			}
-			batch.Close()
-			batch = r.db.NewBatch()
+			batch.Reset()
 			batchSize = 0
 		}
 	}
-
-	if final {
-		// Write sentinel in the same batch so crash-before-fsync leaves it absent.
-		seqBuf := make([]byte, 8)
-		binary.BigEndian.PutUint64(seqBuf, snapshotSeq)
-		if err := batch.Set(snapCompleteKey, seqBuf, nil); err != nil {
-			batch.Close()
-			return err
-		}
-		if err := batch.Commit(pebble.Sync); err != nil {
-			batch.Close()
-			return err
-		}
-		batch.Close()
-	} else {
-		if err := batch.Commit(pebble.NoSync); err != nil {
-			batch.Close()
-			return err
-		}
-		batch.Close()
+	if batch.Empty() {
+		return nil
 	}
-	return nil
+	return batch.Commit(pebble.NoSync)
+}
+
+func (r *SnapshotReceiver) finishSnapshot(seq uint64) error {
+	runner := migrate.NewRunner(r.db)
+	migrate.RegisterMigrations(runner)
+	applied, err := runner.Run()
+	if err != nil {
+		return err
+	}
+	if applied == 0 {
+		if err := migrate.RekeyRelationshipPredicateHash(r.db); err != nil {
+			return err
+		}
+	}
+	batch := r.db.NewBatch()
+	defer batch.Close()
+	baseline := binary.BigEndian.AppendUint64(nil, seq)
+	if err := batch.Set(lastAppliedKey(), baseline, nil); err != nil {
+		return err
+	}
+	if err := batch.Set(snapCompleteKey, baseline, nil); err != nil {
+		return err
+	}
+	return batch.Commit(pebble.Sync)
 }
 
 // IsSnapshotComplete returns true when the snapshot sentinel key is present in

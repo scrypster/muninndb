@@ -581,6 +581,39 @@ Use when the Cortex has failed and you need a new leader elected. The Lobe with 
 
 ## 6. Rolling Upgrades
 
+### Relationship migration v7
+
+**Back up the data directories and pause writes before the first upgrade.** Stop client
+writes and drain background writers, including enrichment, entity merges and deletes.
+Keep writes paused through the handoff and until every data node runs the new binary
+and has caught up. The server does not enforce this pause.
+
+Follow the replica-first order below. Before failover, verify that **every** replica
+has applied the old primary's entire log through the same final sequence. Preserve
+the log until then. An upgraded replica can replay older entries. The old primary
+still stores only one custom predicate per directed pair in an engram, so replay
+can preserve only the last value written to that slot. An old replica following
+a new primary can miss deletes because the key changed.
+
+If several predicates could match an old operation, replication stops at that
+entry. Keep the replica out of service. If its history is ambiguous or it missed
+log entries, compare the stores and [re-seed from the authoritative copy](#what-a-failover-does-to-replication).
+The daemon does not supply an automatic snapshot on rejoin.
+
+A standalone store needs a backup and a normal restart. Both the daemon and the
+embedded library write schema version 2 before migration v7 starts. Even an
+interrupted migration blocks the previous binary. Correct the failure and restart
+with the upgraded binary to resume. To roll back, restore the pre-upgrade backup
+with its matching binary.
+
+For a store already marked v7 that contains old relationship keys, back it up,
+stop the server and run `muninn --daemon --data <dir> --force-migration-rerun` with
+the original data directory. The command resets the migration counter and exits.
+The next normal start reruns all migrations. For duplicate copies of one assertion,
+the later `updated_at` wins, with ties going to the new key. Timestamps from
+different clocks may disagree with log order. A rerun cannot recover overwritten
+predicates, infer missed deletes or merges, or remove orphaned index entries.
+
 ### Upgrade Order
 
 1. **Sentinels** → 2. **Replicas** → 3. **Failover** → 4. **Old Primary (now Replica)**
@@ -596,10 +629,10 @@ Use when the Cortex has failed and you need a new leader elected. The Lobe with 
    - Stop replica: `muninn stop`
    - Replace binary
    - Start: `muninn start`
-   - Wait for WAL catch-up: `muninn cluster status` until `replication_lag` is 0 or low
+   - Wait for WAL catch-up. For v7, confirm the final applied sequence on every replica.
 
 3. **Trigger Graceful Failover**
-   - Target the upgraded replica with least lag
+   - Target a fully caught-up upgraded replica
    - `POST /api/admin/cluster/failover` with `target_node_id`
    - Old primary becomes replica
    - Promote an **upgraded** node. Whether the sequence numbering continues across a failover
@@ -625,10 +658,8 @@ receipts) onto `0x2F`. Storage migration **v5** runs automatically on first star
 - **drops the old replication log entries** and compacts the range. On the deployments that
   motivated this, that is where the tens of gigabytes come back.
 
-Operational consequence: a Lobe that was behind the Cortex's retained log when the Cortex
-restarts will **rejoin by snapshot** rather than by incremental catch-up. That is the same
-consequence a prune has, it is automatic, and it is bounded by snapshot transfer time.
-Follow the normal upgrade order below so at most one node is resnapshotting at a time.
+A Lobe behind the retained log when the Cortex restarts requires a
+[manual re-seed](#what-a-failover-does-to-replication).
 
 Migration v5 cannot be undone: **a pre-v5 binary refuses to start against a migrated data
 directory** (the refuse-newer guard). That refusal is deliberate — an older binary would

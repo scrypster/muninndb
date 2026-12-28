@@ -90,6 +90,7 @@ type JoinRequest struct {
 	Role            uint8    `msgpack:"role,omitempty"`  // joiner's NodeRole; 0 = legacy = replica (#529)
 	Probe           bool     `msgpack:"probe,omitempty"` // side-effect-free leader-discovery probe (#531 PR3)
 	ProtocolVersion uint16   `msgpack:"proto_ver,omitempty"`
+	SnapshotSchema  uint64   `msgpack:"snapshot_schema,omitempty"`
 	// LastAppliedSum is the checksum of the entry the joiner applied at
 	// LastApplied (four bytes, big-endian), or empty when it has none: nothing
 	// applied yet, or its cursor was not written by a build that keeps one.
@@ -172,10 +173,11 @@ type LeaveMessage struct {
 
 // SnapHeader is the first frame in a snapshot transfer.
 type SnapHeader struct {
-	SnapshotSeq uint64 `msgpack:"snapshot_seq"`
-	NodeID      string `msgpack:"node_id"`
-	TotalKeys   uint64 `msgpack:"total_keys"`
-	Timestamp   int64  `msgpack:"timestamp"`
+	SchemaVersion uint64 `msgpack:"schema_version,omitempty"`
+	SnapshotSeq   uint64 `msgpack:"snapshot_seq"`
+	NodeID        string `msgpack:"node_id"`
+	TotalKeys     uint64 `msgpack:"total_keys"`
+	Timestamp     int64  `msgpack:"timestamp"`
 }
 
 // SnapChunk is a chunk of key-value pairs in a snapshot transfer.

@@ -18,12 +18,6 @@ import (
 //
 // The fromHash and toHash are extracted directly from the 0x21 key bytes — no msgpack
 // decode is needed. The migration is idempotent: Set on an already-present key is a no-op.
-//
-// 0x21 key layout (42 bytes):
-//
-//	0x21(1) | ws(8) | engramID(16) | fromHash(8) | relTypeByte(1) | toHash(8)
-//
-// Extracted offsets: ws=[1:9], engramID=[9:25], fromHash=[25:33], toHash=[34:42]
 func BackfillRelEntityIndex(db *pebble.DB) error {
 	iter, err := db.NewIter(&pebble.IterOptions{
 		LowerBound: []byte{0x21},
@@ -35,7 +29,6 @@ func BackfillRelEntityIndex(db *pebble.DB) error {
 	defer iter.Close()
 
 	const batchSize = 500
-	const relKeyLen = 42
 
 	batch := db.NewBatch()
 	batchCount := 0
@@ -45,21 +38,13 @@ func BackfillRelEntityIndex(db *pebble.DB) error {
 
 	for valid := iter.First(); valid; valid = iter.Next() {
 		k := iter.Key()
-		if len(k) != relKeyLen {
+		fromHash, toHash, ok := keys.RelationshipEndpoints(k)
+		if !ok {
 			skipped++
 			continue
 		}
-
-		var ws [8]byte
-		var engramID [16]byte
-		var fromHash [8]byte
-		var toHash [8]byte
-
-		copy(ws[:], k[1:9])
-		copy(engramID[:], k[9:25])
-		copy(fromHash[:], k[25:33])
-		copy(toHash[:], k[34:42])
-
+		ws := [8]byte(k[1:9])
+		engramID := [16]byte(k[9:25])
 		fromIdxKey := keys.RelEntityIndexKey(ws, fromHash, engramID)
 		toIdxKey := keys.RelEntityIndexKey(ws, toHash, engramID)
 

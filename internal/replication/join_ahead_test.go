@@ -126,7 +126,8 @@ func TestJoinHandler_AheadLobeIsAdmittedWhenASnapshotWillReplaceItsState(t *test
 	h := NewJoinHandlerWithDB("node-cortex", "", es, NewReplicationLog(db), db, NewConnManager("node-cortex"))
 
 	resp := h.HandleJoinRequest(mbp.JoinRequest{
-		NodeID: "node-lobe", LastApplied: 36557, ProtocolVersion: mbp.CurrentProtocolVersion,
+		NodeID: "node-lobe", LastApplied: 36557, SnapshotSchema: CurrentSchemaVersion,
+		ProtocolVersion: mbp.CurrentProtocolVersion,
 	}, nil)
 	if !resp.Accepted || !resp.NeedsSnapshot {
 		t.Fatalf("Accepted=%v NeedsSnapshot=%v reason=%q, want an accepted join with a snapshot",

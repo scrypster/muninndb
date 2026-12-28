@@ -253,7 +253,7 @@ func (h *JoinHandler) HandleJoinRequest(req mbp.JoinRequest, conn *PeerConn) mbp
 	// neither is one that was refused before and cannot be confirmed now. The
 	// coordinator asks the same question before it registers the connection
 	// (HandleIncomingJoin); this is the answer for every other caller.
-	refusal, refused, matched := h.refuseIfAhead(req)
+	refusal, refused, matched := h.checkJoinState(req)
 	if refused {
 		return refusal
 	}
@@ -320,6 +320,13 @@ func (h *JoinHandler) HandleJoinRequest(req mbp.JoinRequest, conn *PeerConn) mbp
 	}
 
 	return resp
+}
+
+func (h *JoinHandler) checkJoinState(req mbp.JoinRequest) (mbp.JoinResponse, bool, bool) {
+	if h.db != nil && req.SnapshotSchema < CurrentSchemaVersion {
+		return mbp.JoinResponse{RejectReason: fmt.Sprintf("snapshot requires schema %d, upgrade the replica first", CurrentSchemaVersion)}, true, false
+	}
+	return h.refuseIfAhead(req)
 }
 
 // refuseIfAhead decides whether a joiner must be turned away, and returns the
@@ -679,33 +686,6 @@ func (c *JoinClient) Join(ctx context.Context, cortexAddr string) (JoinResult, e
 // joinConn performs the join handshake over an already-established net.Conn.
 // Separated from Join() to allow net.Pipe()-based tests without real TCP.
 func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, error) {
-	// Check for incomplete snapshot from a previous failed attempt.
-	// Only flag an error if: DB exists, snapshot is incomplete, AND there is data present.
-	// If DB is brand new (empty), IsSnapshotComplete will return false but that is expected.
-	if c.db != nil {
-		recv := NewSnapshotReceiver(c.db)
-		isComplete := recv.IsSnapshotComplete()
-		if !isComplete {
-			// Check if DB has any data at all. If truly empty, snapshot is expected to be incomplete.
-			iter, err := c.db.NewIter(nil)
-			hasData := false
-			if err == nil {
-				hasData = iter.First()
-				iter.Close()
-			}
-			if hasData {
-				// DB has data but snapshot is incomplete — self-heal by wiping partial state.
-				slog.Warn("join: incomplete snapshot detected — wiping partial state for clean rejoin",
-					"node", c.localNodeID)
-				if err := recv.WipeForResnapshot(); err != nil {
-					return JoinResult{}, fmt.Errorf("join: wipe partial snapshot: %w", err)
-				}
-				slog.Info("join: partial snapshot wiped, proceeding with fresh snapshot request",
-					"node", c.localNodeID)
-			}
-		}
-	}
-
 	var lastApplied uint64
 	var lastAppliedSum []byte
 	var halted bool
@@ -736,6 +716,10 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 		SecretHash:      secretHash,
 		Role:            uint8(c.localRole),
 		ProtocolVersion: mbp.CurrentProtocolVersion,
+	}
+
+	if c.db != nil {
+		req.SnapshotSchema = CurrentSchemaVersion
 	}
 
 	payload, err := msgpack.Marshal(req)
@@ -870,11 +854,6 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 			"node", c.localNodeID, "cortex", resp.CortexID, "last_applied", lastApplied)
 	}
 
-	// Register Cortex as a known peer in ConnManager.
-	if resp.CortexID != "" && resp.CortexAddr != "" {
-		c.mgr.AddPeer(resp.CortexID, resp.CortexAddr)
-	}
-
 	result := JoinResult{
 		JoinResponse:  resp,
 		StreamFromSeq: lastApplied, // Phase 1 fallback: stream from current lastApplied
@@ -907,6 +886,11 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 				return result, fmt.Errorf("join: adopt cortex epoch after resnapshot: %w", err)
 			}
 		}
+	}
+
+	// Register Cortex as a known peer in ConnManager.
+	if resp.CortexID != "" && resp.CortexAddr != "" {
+		c.mgr.AddPeer(resp.CortexID, resp.CortexAddr)
 	}
 
 	return result, nil

@@ -1,0 +1,244 @@
+package replication
+
+import (
+	"bytes"
+	"encoding/binary"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/cockroachdb/pebble"
+	"github.com/stretchr/testify/require"
+	"github.com/vmihailenco/msgpack/v5"
+
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/migrate"
+	"github.com/scrypster/muninndb/internal/transport/mbp"
+)
+
+func relationshipFixture(t *testing.T, predicate string, code byte) (legacy, current, value []byte) {
+	t.Helper()
+	ws, id := [8]byte{1}, [16]byte{2}
+	rec := storage.RelationshipRecord{FromEntity: "service", ToEntity: "platform", RelType: predicate, Weight: 0.5}
+	from, to := keys.EntityNameHash(rec.FromEntity), keys.EntityNameHash(rec.ToEntity)
+	legacy = keys.RelationshipEngramPrefix(ws, id)
+	legacy = append(legacy, from[:]...)
+	legacy = append(legacy, code)
+	legacy = append(legacy, to[:]...)
+	current = keys.RelationshipKey(ws, id, from, keys.PredicateHash(predicate), to)
+	value, err := msgpack.Marshal(rec)
+	require.NoError(t, err)
+	return legacy, current, value
+}
+
+func requireRelationshipValue(t *testing.T, db *pebble.DB, key, expected []byte) {
+	t.Helper()
+	value, closer, err := db.Get(key)
+	if expected == nil {
+		if closer != nil {
+			closer.Close()
+		}
+		require.ErrorIs(t, err, pebble.ErrNotFound)
+		return
+	}
+	require.NoError(t, err)
+	defer closer.Close()
+	require.Equal(t, expected, value)
+}
+
+func TestApplier_LegacyRelationshipLog(t *testing.T) {
+	db := newTestDB(t)
+	runner := migrate.NewRunner(db)
+	migrate.RegisterMigrations(runner)
+	_, err := runner.Run()
+	require.NoError(t, err)
+	old, a, first := relationshipFixture(t, "deployed_on", 0xff)
+	_, b, second := relationshipFixture(t, "integrates_with", 0xff)
+	mapped, c, third := relationshipFixture(t, "uses", 2)
+	log := NewReplicationLog(newTestDB(t))
+	_, err = log.Append(OpSet, old, first)
+	require.NoError(t, err)
+	updates := db.NewBatch()
+	defer updates.Close()
+	require.NoError(t, updates.Set(old, second, nil))
+	require.NoError(t, updates.Delete(old, nil))
+	require.NoError(t, updates.Set(mapped, third, nil))
+	require.NoError(t, updates.Set(old, first, nil))
+	require.NoError(t, updates.Set(old, second, nil))
+	require.NoError(t, updates.Set([]byte("sibling"), []byte("present"), nil))
+	_, err = log.Append(OpBatch, nil, updates.Repr())
+	require.NoError(t, err)
+	_, err = log.Append(OpDelete, old, nil)
+	require.NoError(t, err)
+	entries, err := log.ReadSince(0, 3)
+	require.NoError(t, err)
+	require.Len(t, entries, 3)
+
+	applier := NewApplier(db)
+	require.NoError(t, applier.Apply(entries[0]))
+	requireRelationshipValue(t, db, old, nil)
+	requireRelationshipValue(t, db, a, first)
+	sum := entrySum(entries[1])
+	require.NoError(t, applier.Apply(entries[1]))
+	seq, actual, ok := NewApplier(db).LastAppliedMark()
+	require.True(t, ok)
+	require.Equal(t, entries[1].Seq, seq)
+	require.Equal(t, sum, actual)
+	requireRelationshipValue(t, db, a, nil)
+	requireRelationshipValue(t, db, b, second)
+	requireRelationshipValue(t, db, c, third)
+	requireRelationshipValue(t, db, []byte("sibling"), []byte("present"))
+	require.NoError(t, applier.Apply(entries[2]))
+	require.NoError(t, NewApplier(db).Apply(entries[1]))
+	requireRelationshipValue(t, db, old, nil)
+	requireRelationshipValue(t, db, mapped, nil)
+	requireRelationshipValue(t, db, b, nil)
+	requireRelationshipValue(t, db, c, third)
+}
+
+func TestApplier_AmbiguousLegacyDeleteStopsStream(t *testing.T) {
+	coord, db := newTestCoordinator(t, "replica")
+	old, a, first := relationshipFixture(t, "deployed_on", 0xff)
+	_, b, second := relationshipFixture(t, "integrates_with", 0xff)
+	require.NoError(t, db.Set(a, first, nil))
+	require.NoError(t, db.Set(b, second, nil))
+	batch := db.NewBatch()
+	defer batch.Close()
+	require.NoError(t, batch.Set([]byte("sibling"), []byte("invalid"), nil))
+	require.NoError(t, batch.Delete(old, nil))
+	payload, err := msgpack.Marshal(mbp.ReplEntry{Seq: 1, Op: uint8(OpBatch), Value: bytes.Clone(batch.Repr())})
+	require.NoError(t, err)
+	sender, receiver := net.Pipe()
+	defer sender.Close()
+	defer receiver.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	require.NoError(t, sender.SetDeadline(deadline))
+	require.NoError(t, receiver.SetDeadline(deadline))
+	done := make(chan error, 1)
+	go func() { done <- coord.streamFromCortex(t.Context(), receiver, "primary") }()
+	require.NoError(t, mbp.WriteFrame(sender, &mbp.Frame{Version: 1, Type: mbp.TypeReplEntry, Payload: payload, PayloadLength: uint32(len(payload))}))
+	sender.Close()
+	require.ErrorContains(t, <-done, "ambiguous")
+	require.Error(t, coord.applier.Apply(ReplicationEntry{Seq: 2, Op: OpSet, Key: []byte("next"), Value: []byte("later")}))
+	require.Zero(t, NewApplier(db).LastApplied())
+	requireRelationshipValue(t, db, a, first)
+	requireRelationshipValue(t, db, b, second)
+	requireRelationshipValue(t, db, []byte("sibling"), nil)
+	requireRelationshipValue(t, db, []byte("next"), nil)
+	require.NoError(t, db.Delete(b, nil))
+	require.NoError(t, coord.applier.Apply(ReplicationEntry{Seq: 1, Op: OpBatch, Value: bytes.Clone(batch.Repr())}))
+	requireRelationshipValue(t, db, a, nil)
+	require.Equal(t, uint64(1), coord.applier.LastApplied())
+}
+
+func TestSnapshot_LegacyRelationships(t *testing.T) {
+	leader, follower := newTestDB(t), newTestDB(t)
+	legacy, current, value := relationshipFixture(t, "deployed_on", 0xff)
+	require.NoError(t, leader.Set(legacy, value, nil))
+	require.NoError(t, leader.Set([]byte("\xffmig_ver"), binary.BigEndian.AppendUint64(nil, 6), nil))
+	require.NoError(t, leader.Set(snapCompleteKey, []byte("previous snapshot"), nil))
+	require.NoError(t, leader.Set(lastAppliedKey(), binary.BigEndian.AppendUint64(nil, 1024), nil))
+	sender, receiver := snapPipeConn(t)
+	done := make(chan error, 1)
+	go func() {
+		_, err := NewSnapshotSender(leader, NewReplicationLog(leader)).Send(t.Context(), sender)
+		done <- err
+	}()
+	sink := NewSnapshotReceiver(follower)
+	_, err := sink.Receive(t.Context(), receiver)
+	require.NoError(t, err)
+	require.NoError(t, <-done)
+	require.True(t, sink.IsSnapshotComplete())
+	require.Zero(t, NewApplier(follower).LastApplied())
+	requireRelationshipValue(t, follower, legacy, nil)
+	requireRelationshipValue(t, follower, current, value)
+	runner := migrate.NewRunner(follower)
+	migrate.RegisterMigrations(runner)
+	applied, err := runner.Run()
+	require.NoError(t, err)
+	require.Zero(t, applied)
+}
+
+func TestSnapshot_RefusesIncompatibleJoinBeforeRegistration(t *testing.T) {
+	leader := newLeaderForJoinTest(t, 0)
+	leader.joinHandler.db = leader.repLog.db
+	resp, adopted, conn := serveJoin(t, leader, mbp.JoinRequest{NodeID: "legacy", ProtocolVersion: mbp.CurrentProtocolVersion})
+	conn.Close()
+	require.Eventually(t, func() bool { return !leader.SnapshotInProgress() }, 3*time.Second, time.Millisecond)
+	require.False(t, resp.Accepted)
+	require.False(t, adopted)
+	_, found := leader.mgr.GetPeer("legacy")
+	require.False(t, found)
+	require.Empty(t, leader.joinHandler.Members())
+}
+
+func TestSnapshot_RejectsNewerSchemaBeforeWipe(t *testing.T) {
+	db := newTestDB(t)
+	require.NoError(t, db.Set([]byte("local"), []byte("keep"), nil))
+	client := NewJoinClientWithDB("node", "", "", newTestEpochStore(t), NewApplier(db), db, NewConnManager("node"))
+	src, dst := net.Pipe()
+	defer src.Close()
+	defer dst.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	require.NoError(t, src.SetDeadline(deadline))
+	require.NoError(t, dst.SetDeadline(deadline))
+	done := make(chan error, 1)
+	go func() {
+		defer src.Close()
+		_, err := mbp.ReadFrame(src)
+		peer := &PeerConn{conn: src}
+		if err == nil {
+			payload, _ := msgpack.Marshal(mbp.JoinResponse{Accepted: true, NeedsSnapshot: true, Epoch: 2, CortexID: "newer", CortexAddr: "127.0.0.1:9004"})
+			err = peer.Send(mbp.TypeJoinResponse, payload)
+		}
+		if err == nil {
+			payload, _ := msgpack.Marshal(map[string]uint64{"schema_version": CurrentSchemaVersion + 1})
+			err = peer.Send(mbp.TypeSnapHeader, payload)
+		}
+		done <- err
+	}()
+	_, err := client.joinConn(t.Context(), dst)
+	require.NoError(t, <-done)
+	require.Error(t, err)
+	requireRelationshipValue(t, db, []byte("local"), []byte("keep"))
+	_, found := client.mgr.GetPeer("newer")
+	require.False(t, found)
+}
+
+func TestRelationshipUpgrade_UnknownLayout(t *testing.T) {
+	db := newTestDB(t)
+	legacy, _, value := relationshipFixture(t, "uses", 2)
+	key := append(legacy, 1)
+	applier := NewApplier(db)
+	require.Error(t, applier.Apply(ReplicationEntry{Seq: 1, Op: OpSet, Key: key, Value: value}))
+	batch := db.NewBatch()
+	defer batch.Close()
+	require.NoError(t, batch.Delete(key, nil))
+	require.Error(t, applier.Apply(ReplicationEntry{Seq: 1, Op: OpBatch, Value: batch.Repr()}))
+	require.Zero(t, NewApplier(db).LastApplied())
+	receiver := NewSnapshotReceiver(db)
+	requireRelationshipValue(t, db, key, nil)
+	require.NoError(t, receiver.applyChunk([]mbp.KVPair{{Key: key, Value: value}}))
+	require.Error(t, receiver.finishSnapshot(1))
+	require.False(t, receiver.IsSnapshotComplete())
+}
+
+func TestSnapshot_IncompleteMigrationDoesNotPublish(t *testing.T) {
+	db := newTestDB(t)
+	legacy, _, _ := relationshipFixture(t, "uses", 2)
+	require.NoError(t, CheckAndSetSchemaVersion(db))
+	receiver := NewSnapshotReceiver(db)
+	require.NoError(t, receiver.WipeForResnapshot())
+	require.NoError(t, receiver.applyChunk([]mbp.KVPair{
+		{Key: snapCompleteKey, Value: []byte("leader")},
+		{Key: schemaVersionKey(), Value: binary.BigEndian.AppendUint64(nil, 1)},
+		{Key: legacy, Value: []byte{0xc1}},
+	}))
+	require.False(t, receiver.IsSnapshotComplete())
+	version, err := readSchemaVersion(db)
+	require.NoError(t, err)
+	require.Equal(t, CurrentSchemaVersion, version)
+	require.Error(t, receiver.finishSnapshot(1))
+	require.False(t, receiver.IsSnapshotComplete())
+}

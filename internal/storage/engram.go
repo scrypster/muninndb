@@ -614,7 +614,7 @@ func (ps *PebbleStore) DeleteEngram(ctx context.Context, wsPrefix [8]byte, id UL
 	//
 	// The lock only needs to span the read and the batch commit: once the batch
 	// is committed the metadata/lease are gone, so a later CAS reads not-found.
-	// Post-commit cleanup (replication, cache, entity counts) is unlocked to
+	// Post-commit cleanup (cache, entity counts) is unlocked to
 	// keep the stripe free during the O(n) entity work.
 	mu := ps.casLocks.For(id[:])
 	mu.Lock()
@@ -623,24 +623,7 @@ func (ps *PebbleStore) DeleteEngram(ctx context.Context, wsPrefix [8]byte, id UL
 	// safe here: every 0x01 writer holds this stripe (STO-24), so nothing can
 	// commit between this read and the delete, and STO-22 guarantees a cached
 	// entry is not older than the last commit.
-	eng, err := ps.GetEngram(ctx, wsPrefix, id)
-	if err != nil {
-		// Not found or unreadable — attempt key-only delete as fallback.
-		batch := ps.db.NewBatch()
-		defer batch.Close()
-		batch.Delete(keys.EngramKey(wsPrefix, [16]byte(id)), nil)
-		batch.Delete(keys.MetaKey(wsPrefix, [16]byte(id)), nil)
-		batch.Delete(keys.LeaseKey(wsPrefix, [16]byte(id)), nil)
-		if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-			mu.Unlock()
-			return err
-		}
-		ps.replicateBatch(batch) // under the stripe: commit order == log order
-		mu.Unlock()
-		ps.cache.Delete(wsPrefix, id)
-		return nil
-	}
-
+	eng, readErr := ps.GetEngram(ctx, wsPrefix, id)
 	batch := ps.db.NewBatch()
 	defer batch.Close()
 
@@ -648,6 +631,23 @@ func (ps *PebbleStore) DeleteEngram(ctx context.Context, wsPrefix [8]byte, id UL
 	batch.Delete(keys.EngramKey(wsPrefix, [16]byte(id)), nil)
 	batch.Delete(keys.MetaKey(wsPrefix, [16]byte(id)), nil)
 	batch.Delete(keys.LeaseKey(wsPrefix, [16]byte(id)), nil)
+
+	entityNames, err := ps.deleteEntityLinks(wsPrefix, id, batch)
+	if err != nil {
+		mu.Unlock()
+		return fmt.Errorf("delete engram: %w", err)
+	}
+	if readErr != nil {
+		if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
+			mu.Unlock()
+			return err
+		}
+		ps.replicateBatch(batch) // under the stripe: commit order == log order
+		mu.Unlock()
+		ps.cache.Delete(wsPrefix, id)
+		ps.decrementEntityCounts(ctx, wsPrefix, id, entityNames)
+		return nil
+	}
 
 	// Secondary indexes
 	batch.Delete(keys.StateIndexKey(wsPrefix, uint8(eng.State), [16]byte(id)), nil)
@@ -882,13 +882,6 @@ func (ps *PebbleStore) DeleteEngram(ctx context.Context, wsPrefix [8]byte, id UL
 		parentIter.Close()
 	}
 
-	// Entity graph cleanup: remove 0x20 forward links, 0x23 reverse links,
-	// and 0x21 relationship records sourced from this engram.
-	entityNames, err := ps.deleteEntityLinks(wsPrefix, [16]byte(id), batch)
-	if err != nil {
-		slog.Warn("storage: entity link cleanup failed on delete, links may be orphaned", "engram", id.String(), "err", err)
-	}
-
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
 		mu.Unlock()
 		return fmt.Errorf("delete engram: %w", err)
@@ -904,6 +897,21 @@ func (ps *PebbleStore) DeleteEngram(ctx context.Context, wsPrefix [8]byte, id UL
 		ps.revAssocCache.Remove(assocCacheKey(wsPrefix, dst))
 	}
 
+	ps.decrementEntityCounts(ctx, wsPrefix, id, entityNames)
+
+	// The in-memory count drops now, so a caller never reads a stale count
+	// after DeleteEngram returns. The key is the sweep's to save: this path
+	// used to write it directly, and a write overlapping the delete could then
+	// leave the delete's older count as the saved one.
+	if h := ps.deleteBeforeCountForTest; h != nil {
+		h()
+	}
+	hold.add(wsPrefix, -1)
+
+	return nil
+}
+
+func (ps *PebbleStore) decrementEntityCounts(ctx context.Context, wsPrefix [8]byte, id ULID, entityNames []string) {
 	// Decrement MentionCount on each entity that was linked to this engram.
 	// Done post-commit: if the process crashes here, counts will be slightly
 	// high (stale) but no links remain, so the worst case is an entity
@@ -935,17 +943,6 @@ func (ps *PebbleStore) DeleteEngram(ctx context.Context, wsPrefix [8]byte, id UL
 			}
 		}
 	}
-
-	// The in-memory count drops now, so a caller never reads a stale count
-	// after DeleteEngram returns. The key is the sweep's to save: this path
-	// used to write it directly, and a write overlapping the delete could then
-	// leave the delete's older count as the saved one.
-	if h := ps.deleteBeforeCountForTest; h != nil {
-		h()
-	}
-	hold.add(wsPrefix, -1)
-
-	return nil
 }
 
 // SoftDelete sets state to StateSoftDeleted and updates the record.

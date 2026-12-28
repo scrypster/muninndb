@@ -7,6 +7,10 @@ import (
 	"sync"
 
 	"github.com/cockroachdb/pebble"
+
+	"github.com/scrypster/muninndb/internal/prefix"
+	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/migrate"
 )
 
 // applierSyncInterval is the number of entries applied between periodic fsyncs.
@@ -19,6 +23,7 @@ const applierSyncInterval = 100
 type Applier struct {
 	db           *pebble.DB
 	lastApplied  uint64
+	retrySeq     uint64
 	appliedSince uint64 // entries since last explicit sync
 	mu           sync.Mutex
 
@@ -110,74 +115,28 @@ func (a *Applier) Apply(entry ReplicationEntry) (returnErr error) {
 		return nil
 	}
 
-	// The checksum is taken from the entry as it arrived, BEFORE anything is
-	// applied. Committing a batch repr rewrites the header of the very buffer
-	// entry.Value points at (Pebble stamps its own sequence number into it), so
-	// a checksum taken afterwards would be of bytes the leader never held.
-	sum := entrySum(entry)
-
-	batch := a.db.NewBatch()
-	defer batch.Close()
-
-	switch entry.Op {
-	case OpSet:
-		batch.Set(entry.Key, entry.Value, nil)
-	case OpDelete:
-		batch.Delete(entry.Key, nil)
-	case OpBatch:
-		// entry.Value is a Pebble batch repr (from batch.Repr() on the primary).
-		// Apply the repr atomically, then persist lastApplied in a separate batch.
-		// SetRepr replaces the batch contents entirely; we must commit it as-is
-		// (adding ops after SetRepr causes a batch-count inconsistency in Pebble).
-		// The outer `batch` (created before the switch) is NOT used in this path —
-		// it is simply closed by its deferred Close(). A dedicated `reprBatch` applies
-		// the data, and a separate `markerBatch` writes the lastApplied sequence marker.
-		reprBatch := a.db.NewBatch()
-		defer reprBatch.Close()
-		if err := reprBatch.SetRepr(entry.Value); err != nil {
-			return fmt.Errorf("apply batch repr at seq %d: %w", entry.Seq, err)
-		}
-		// The hook runs whether or not Commit succeeded (fail-safe): a commit
-		// that errors may still have landed, and the hook's consumers
-		// re-derive from what Pebble holds rather than trusting the batch.
-		err := reprBatch.Commit(pebble.NoSync)
-		if a.onCommitted != nil {
-			a.onCommitted(entry.Value)
-		}
-		if err != nil {
-			return err
-		}
-		markerBatch := a.db.NewBatch()
-		defer markerBatch.Close()
-		markerBatch.Set(lastAppliedKey(), appliedMark(entry.Seq, sum), nil)
-		if err := markerBatch.Commit(pebble.NoSync); err != nil {
-			return err
-		}
-		a.lastApplied, a.lastSum, a.hasSum = entry.Seq, sum, true
-		a.appliedSince++
-		if a.appliedSince >= applierSyncInterval {
-			if err := a.db.LogData(nil, pebble.Sync); err != nil {
-				return err
-			}
-			a.appliedSince = 0
-		}
-		return nil
-	case OpCognitive, OpIndex, OpMeta:
-		// All cognitive, index, and metadata operations are applied as key-value writes.
-		// The Op field is metadata for filtering; the persistence semantics are identical.
-		batch.Set(entry.Key, entry.Value, nil)
-	default:
-		batch.Set(entry.Key, entry.Value, nil)
+	if a.retrySeq != 0 && entry.Seq != a.retrySeq {
+		return fmt.Errorf("replication: retry sequence %d before %d", a.retrySeq, entry.Seq)
 	}
-
-	// Persist lastApplied atomically with the data write.
-	batch.Set(lastAppliedKey(), appliedMark(entry.Seq, sum), nil)
+	sum := entrySum(entry)
+	batch, err := a.prepareEntry(entry)
+	if err != nil {
+		a.retrySeq = entry.Seq
+		return fmt.Errorf("prepare replication sequence %d: %w", entry.Seq, err)
+	}
+	defer batch.Close()
+	if batch.Indexed() {
+		a.retrySeq = entry.Seq
+	}
+	if err := batch.Set(lastAppliedKey(), appliedMark(entry.Seq, sum), nil); err != nil {
+		return err
+	}
 
 	// Use NoSync per entry — Pebble's WAL provides crash-safety without an fsync
 	// on every write. Syncing every entry would serialize on disk I/O, making
 	// replication throughput proportional to fsync latency (~1 IOPS per entry).
-	// Fail-safe, as above: the hook runs on a failed commit too.
-	err := batch.Commit(pebble.NoSync)
+	// The hook runs on a failed commit too.
+	err = batch.Commit(pebble.NoSync)
 	if a.onCommitted != nil {
 		a.onCommitted(batch.Repr())
 	}
@@ -185,6 +144,7 @@ func (a *Applier) Apply(entry ReplicationEntry) (returnErr error) {
 		return err
 	}
 
+	a.retrySeq = 0
 	a.lastApplied, a.lastSum, a.hasSum = entry.Seq, sum, true
 	a.appliedSince++
 
@@ -199,6 +159,108 @@ func (a *Applier) Apply(entry ReplicationEntry) (returnErr error) {
 	}
 
 	return nil
+}
+
+func (a *Applier) prepareEntry(entry ReplicationEntry) (*pebble.Batch, error) {
+	if entry.Op == OpBatch {
+		return a.prepareBatch(entry.Value)
+	}
+	kind := pebble.InternalKeyKindSet
+	if entry.Op == OpDelete {
+		kind = pebble.InternalKeyKindDelete
+	}
+	var b *pebble.Batch
+	if keys.IsLegacyRelationshipKey(entry.Key) {
+		b = a.db.NewIndexedBatch()
+	} else {
+		b = a.db.NewBatch()
+	}
+	if err := appendOperation(b, kind, entry.Key, entry.Value); err != nil {
+		b.Close()
+		return nil, err
+	}
+	return b, nil
+}
+
+func (a *Applier) prepareBatch(repr []byte) (*pebble.Batch, error) {
+	var source pebble.Batch
+	if err := source.SetRepr(repr); err != nil {
+		return nil, err
+	}
+	reader := source.Reader()
+	for {
+		kind, key, _, ok, err := reader.Next()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			b := a.db.NewBatch()
+			if err := b.Apply(&source, nil); err != nil {
+				b.Close()
+				return nil, err
+			}
+			return b, nil
+		}
+		legacy, err := legacyRelationshipOperation(kind, key)
+		if err != nil {
+			return nil, err
+		}
+		if legacy {
+			break
+		}
+	}
+	b := a.db.NewIndexedBatch()
+	reader = source.Reader()
+	for {
+		kind, key, value, ok, err := reader.Next()
+		if err != nil {
+			b.Close()
+			return nil, err
+		}
+		if !ok {
+			return b, nil
+		}
+		if err := appendOperation(b, kind, key, value); err != nil {
+			b.Close()
+			return nil, err
+		}
+	}
+}
+
+func legacyRelationshipOperation(kind pebble.InternalKeyKind, key []byte) (bool, error) {
+	if len(key) == 0 || key[0] != prefix.Relationship || kind == pebble.InternalKeyKindLogData || kind == pebble.InternalKeyKindRangeDelete {
+		return false, nil
+	}
+	if _, _, ok := keys.RelationshipEndpoints(key); !ok {
+		return false, fmt.Errorf("unknown relationship key length %d at %x", len(key), key)
+	}
+	return keys.IsLegacyRelationshipKey(key), nil
+}
+
+func appendOperation(b *pebble.Batch, kind pebble.InternalKeyKind, key, value []byte) error {
+	legacy, err := legacyRelationshipOperation(kind, key)
+	if err != nil {
+		return err
+	}
+	if legacy {
+		return migrate.ApplyLegacyRelationship(b, kind, key, value)
+	}
+	switch kind {
+	case pebble.InternalKeyKindSet:
+		return b.Set(key, value, nil)
+	case pebble.InternalKeyKindDelete:
+		return b.Delete(key, nil)
+	case pebble.InternalKeyKindRangeDelete:
+		return b.DeleteRange(key, value, nil)
+	case pebble.InternalKeyKindMerge:
+		return b.Merge(key, value, nil)
+	case pebble.InternalKeyKindSingleDelete:
+		return b.SingleDelete(key, nil)
+	case pebble.InternalKeyKindLogData:
+		return b.LogData(key, nil)
+	default:
+		return fmt.Errorf("unsupported operation %s in legacy relationship batch", kind)
+	}
 }
 
 // LastApplied returns the sequence number of the most recently applied entry.
@@ -296,6 +358,7 @@ func (a *Applier) ResetTo(seq uint64) error {
 			"previous", a.lastApplied, "baseline", seq, "refusal_lifted", a.halt != nil)
 	}
 	a.lastApplied = seq
+	a.retrySeq = 0
 	a.hasSum = false
 	a.halt = nil
 	a.appliedSince = 0

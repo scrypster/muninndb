@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/scrypster/muninndb/internal/prefix"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -296,51 +298,50 @@ func TestScanEntityRelationships_NoopOnMissing(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestDeleteEngram_CleansRelEntityIndex(t *testing.T) {
+	for _, mode := range []string{"normal", "missing record"} {
+		t.Run(mode, func(t *testing.T) {
+			store := newTestStore(t)
+			ctx := t.Context()
+			ws := store.VaultPrefix("rel-index-cleanup")
+			eng := makeTestEngram("relationship cleanup test")
+			_, err := store.WriteEngram(ctx, ws, eng)
+			require.NoError(t, err)
+			require.NoError(t, store.UpsertRelationshipRecord(ctx, ws, eng.ID, RelationshipRecord{
+				FromEntity: "service", ToEntity: "platform", RelType: "deployed_on",
+			}))
+			if mode == "missing record" {
+				require.NoError(t, store.db.Delete(keys.EngramKey(ws, eng.ID), nil))
+			}
+
+			index := append([]byte{prefix.RelEntityIndex}, ws[:]...)
+			require.Equal(t, 2, countRowsUnder(t, store, index))
+			require.NoError(t, store.DeleteEngram(ctx, ws, eng.ID))
+			assert.Zero(t, countRowsUnder(t, store, keys.RelationshipEngramPrefix(ws, eng.ID)))
+			assert.Zero(t, countRowsUnder(t, store, index))
+		})
+	}
+}
+
+func TestRelinkRelationshipEntity_PreservesDistinctPredicates(t *testing.T) {
 	store := newTestStore(t)
-	ctx := context.Background()
-	ws := store.VaultPrefix("entity-test")
-	ws = store.VaultPrefix("rel-index-cleanup")
-
-	eng := makeTestEngram("relationship cleanup test")
-	_, err := store.WriteEngram(ctx, ws, eng)
-	require.NoError(t, err)
-
-	require.NoError(t, store.UpsertRelationshipRecord(ctx, ws, eng.ID, RelationshipRecord{
-		FromEntity: "payment-service",
-		ToEntity:   "PostgreSQL",
-		RelType:    "uses",
-		Weight:     0.9,
-		Source:     "test",
+	ctx := t.Context()
+	ws := store.VaultPrefix("merge")
+	id := NewULID()
+	for _, rec := range []RelationshipRecord{
+		{FromEntity: "service", ToEntity: "host", RelType: "deployed_on"},
+		{FromEntity: "service", ToEntity: "platform", RelType: "integrates_with"},
+	} {
+		require.NoError(t, store.UpsertRelationshipRecord(ctx, ws, id, rec))
+	}
+	require.NoError(t, store.RelinkRelationshipEntity(ctx, ws, "host", "platform"))
+	var predicates []string
+	require.NoError(t, store.ScanEntityRelationships(ctx, ws, "platform", func(rec RelationshipRecord) error {
+		require.Equal(t, "platform", rec.ToEntity)
+		predicates = append(predicates, rec.RelType)
+		return nil
 	}))
-
-	// Verify 0x26 index is populated before delete.
-	var before []RelationshipRecord
-	require.NoError(t, store.ScanEntityRelationships(ctx, ws, "PostgreSQL",
-		func(r RelationshipRecord) error {
-			before = append(before, r)
-			return nil
-		}))
-	require.Len(t, before, 1, "0x26 index must be populated before delete")
-
-	require.NoError(t, store.DeleteEngram(ctx, ws, eng.ID))
-
-	// After hard delete: 0x26 entries must be gone.
-	var after []RelationshipRecord
-	require.NoError(t, store.ScanEntityRelationships(ctx, ws, "PostgreSQL",
-		func(r RelationshipRecord) error {
-			after = append(after, r)
-			return nil
-		}))
-	assert.Empty(t, after, "0x26 relationship entity index must be cleaned up after DeleteEngram")
-
-	// Also verify from-entity side.
-	var fromAfter []RelationshipRecord
-	require.NoError(t, store.ScanEntityRelationships(ctx, ws, "payment-service",
-		func(r RelationshipRecord) error {
-			fromAfter = append(fromAfter, r)
-			return nil
-		}))
-	assert.Empty(t, fromAfter, "0x26 from-entity index must also be cleaned up after DeleteEngram")
+	require.ElementsMatch(t, []string{"deployed_on", "integrates_with"}, predicates)
+	require.Zero(t, countRowsUnder(t, store, keys.RelEntityIndexPrefix(ws, keys.EntityNameHash("host"))))
 }
 
 // ---------------------------------------------------------------------------
@@ -505,4 +506,21 @@ func TestRelinkEntityEngramLink_IdempotentOnRepeat(t *testing.T) {
 		return nil
 	}))
 	require.Len(t, afterB, 1, "entity B must have exactly one reverse link after repeated relink")
+}
+
+func TestDeleteEngram_InvalidRelationshipAbortsCleanup(t *testing.T) {
+	store := newTestStore(t)
+	ws := store.VaultPrefix("cleanup")
+	eng := makeTestEngram("invalid relationship")
+	_, err := store.WriteEngram(t.Context(), ws, eng)
+	require.NoError(t, err)
+	rec := RelationshipRecord{FromEntity: "service", ToEntity: "platform", RelType: "uses"}
+	require.NoError(t, store.UpsertRelationshipRecord(t.Context(), ws, eng.ID, rec))
+	rows := keys.RelationshipEngramPrefix(ws, eng.ID)
+	require.NoError(t, store.db.Set(append(rows, 1), nil, nil))
+	require.Error(t, store.DeleteEngram(t.Context(), ws, eng.ID))
+	_, err = store.GetEngramUncached(t.Context(), ws, eng.ID)
+	require.NoError(t, err)
+	require.Equal(t, 2, countRowsUnder(t, store, rows))
+	require.Equal(t, 2, countRowsUnder(t, store, append([]byte{prefix.RelEntityIndex}, ws[:]...)))
 }

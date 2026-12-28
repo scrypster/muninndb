@@ -1587,6 +1587,7 @@ func TestClusterCoordinator_HandleIncomingJoin_SnapshotFails_NoCallback(t *testi
 	req := mbp.JoinRequest{
 		NodeID:          "lobe-snapfail",
 		Addr:            "127.0.0.1:9999",
+		SnapshotSchema:  CurrentSchemaVersion,
 		ProtocolVersion: mbp.CurrentProtocolVersion,
 	}
 	payload, err := msgpack.Marshal(req)

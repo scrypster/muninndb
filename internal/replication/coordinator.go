@@ -928,7 +928,9 @@ func (c *ClusterCoordinator) streamFromCortex(ctx context.Context, conn net.Conn
 			return err
 		}
 		if err := c.HandleIncomingFrame(cortexID, frame.Type, frame.Payload); err != nil {
-			// A single malformed/failed frame must not tear down the stream.
+			if frame.Type == mbp.TypeReplEntry {
+				return fmt.Errorf("cluster: failed to apply replication entry: %w", err)
+			}
 			slog.Warn("cluster: failed to apply streamed frame", "type", frame.Type, "err", err)
 		}
 		// After applying a replication entry, report our progress so the Cortex
@@ -1524,7 +1526,7 @@ func (c *ClusterCoordinator) HandleIncomingJoin(conn net.Conn, payload []byte) (
 	// fall through and are rejected below as before.
 	if req.ProtocolVersion >= mbp.MinSupportedProtocolVersion && req.ProtocolVersion <= mbp.CurrentProtocolVersion &&
 		c.joinHandler.ValidSecret(req.NodeID, req.Role, req.ProtocolVersion, req.SecretHash) {
-		if resp, refused, _ := c.joinHandler.refuseIfAhead(req); refused {
+		if resp, refused, _ := c.joinHandler.checkJoinState(req); refused {
 			if respPayload, err := msgpack.Marshal(resp); err == nil {
 				_ = mbp.WriteFrame(conn, &mbp.Frame{
 					Version:       0x01,

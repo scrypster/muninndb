@@ -484,6 +484,7 @@ func TestDivergence_CannotCompareMeansAdmit(t *testing.T) {
 		h := NewJoinHandlerWithDB("node-cortex", "", es, log, db, NewConnManager("node-cortex"))
 		resp := h.HandleJoinRequest(mbp.JoinRequest{
 			NodeID: "node-lobe", LastApplied: 3, LastAppliedSum: otherSum(3, "someone-else"),
+			SnapshotSchema:  CurrentSchemaVersion,
 			ProtocolVersion: mbp.CurrentProtocolVersion,
 		}, nil)
 		if !resp.Accepted || !resp.NeedsSnapshot || resp.Diverged {
