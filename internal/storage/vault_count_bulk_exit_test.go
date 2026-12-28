@@ -71,7 +71,7 @@ func TestVaultCountModel_CancelledCloneResetsTheCount(t *testing.T) {
 	dir := vmDir(t)
 	ps := vmOpen(t, dir)
 	src, dst := vcWS("vm-csrc"), vcWS("vm-cdst")
-	vmBulkFill(t, ps, src, cloneBatchSize+7)
+	vmBulkFill(t, ps, src, bulkBatchSize+7)
 	vmSaved(t, ps, dst, 2)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -104,7 +104,7 @@ func (c *cancelAfter) Read(p []byte) (int, error) {
 func TestVaultCountModel_CancelledImportResetsTheCount(t *testing.T) {
 	src := openTestStore(t)
 	wsSrc := src.VaultPrefix("vm-isrc")
-	vmBulkFill(t, src, wsSrc, 2*exportBatchSize)
+	vmBulkFill(t, src, wsSrc, 2*bulkBatchSize)
 	var archive bytes.Buffer
 	if _, err := src.ExportVaultData(context.Background(), wsSrc, "vm-isrc", ExportOpts{}, &archive); err != nil {
 		t.Fatal(err)
@@ -119,6 +119,24 @@ func TestVaultCountModel_CancelledImportResetsTheCount(t *testing.T) {
 	r := &cancelAfter{r: bytes.NewReader(archive.Bytes()), n: archive.Len() * 3 / 4, cancel: cancel}
 	if _, err := ps.ImportVaultData(ctx, ws, "vm-idst", ImportOpts{SkipCompatCheck: true}, r); !errors.Is(err, context.Canceled) {
 		t.Fatalf("fixture: import returned %v, want it cancelled part way", err)
+	}
+	if stored := vmStored(t, ps, ws); stored != 2 {
+		t.Fatalf("cancelled archive read left %d records, want only the original two", stored)
+	}
+
+	ps.DrainProvenance()
+	ctx, cancelApply := context.WithCancel(context.Background())
+	defer cancelApply()
+	commitResultForTest.Store(ps, func(err error) error {
+		cancelApply()
+		return err
+	})
+	defer commitResultForTest.Delete(ps)
+	if _, err := ps.ImportVaultData(ctx, ws, "vm-idst", ImportOpts{}, bytes.NewReader(archive.Bytes())); !errors.Is(err, context.Canceled) {
+		t.Fatalf("import returned %v after first commit, want cancellation", err)
+	}
+	if stored := vmStored(t, ps, ws); stored >= 2*bulkBatchSize+2 {
+		t.Fatalf("import continued after cancellation and stored all %d records", stored)
 	}
 	vmCountMatches(t, dir, ps, ws, 3)
 }

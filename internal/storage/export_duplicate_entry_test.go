@@ -81,7 +81,7 @@ func TestImportVaultData_RejectsDuplicateEntries(t *testing.T) {
 		t.Fatalf("ExportVaultData: %v", err)
 	}
 
-	for _, name := range []string{"checksum.txt", "data.kvs"} {
+	for _, name := range []string{"manifest.json", "checksum.txt", "data.kvs"} {
 		t.Run(name, func(t *testing.T) {
 			archive := rewriteArchive(t, buf.Bytes(), map[string]bool{name: true})
 			dst := openTestStore(t)

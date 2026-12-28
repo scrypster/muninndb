@@ -173,3 +173,62 @@ func TestVaultCopySurvivesLogFailureAndSourceRemoval(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, seq)
 }
+
+func TestImportedVaultMetadataOnReplica(t *testing.T) {
+	ctx := t.Context()
+	leader, _, replica, _ := vaultPeers(t)
+	src := leader.VaultPrefix("annual")
+	created := time.Date(2020, 1, 3, 4, 5, 6, 0, time.UTC)
+	until := created.AddDate(1, 0, 0)
+	id, err := leader.WriteEngram(ctx, src, &storage.Engram{
+		Concept: "survey", Content: "marsh", Embedding: []float32{1, 0, 0},
+		AccessCount: 37, CreatedAt: created, UpdatedAt: created, LastAccess: created, ValidUntil: until,
+	})
+	require.NoError(t, err)
+	other, err := leader.WriteEngram(ctx, src, &storage.Engram{Concept: "survey", Content: "delta"})
+	require.NoError(t, err)
+	require.NoError(t, leader.SetEmbedModel(src, "coast-v1"))
+	require.NoError(t, leader.WriteOrdinal(ctx, src, id, other, 27))
+	for _, name := range []string{"preserve", "reset-on-import", "reset-on-export"} {
+		t.Run(name, func(t *testing.T) {
+			dst := leader.VaultPrefix(name)
+			var archive bytes.Buffer
+			_, err := leader.ExportVaultData(ctx, src, "annual", storage.ExportOpts{ResetMetadata: name == "reset-on-export"}, &archive)
+			require.NoError(t, err)
+			_, err = leader.ImportVaultData(ctx, dst, name, storage.ImportOpts{
+				ExpectedModel: "coast-v1", ExpectedDimension: 3, ResetMetadata: name == "reset-on-import",
+			}, &archive)
+			require.NoError(t, err)
+			first, err := leader.GetEngram(ctx, dst, id)
+			require.NoError(t, err)
+			got, err := replica.GetEngram(ctx, dst, id)
+			require.NoError(t, err)
+			require.Equal(t, first, got)
+			if name == "preserve" {
+				require.EqualValues(t, 37, got.AccessCount)
+				require.True(t, created.Equal(got.CreatedAt))
+			} else {
+				require.Zero(t, got.AccessCount)
+				require.False(t, created.Equal(got.CreatedAt))
+			}
+			require.Equal(t, got.CreatedAt, got.UpdatedAt)
+			require.Equal(t, got.CreatedAt, got.LastAccess)
+			require.True(t, created.Equal(got.ValidFrom))
+			require.True(t, until.Equal(got.ValidUntil))
+			meta, err := replica.GetMetadata(ctx, dst, []storage.ULID{id})
+			require.NoError(t, err)
+			require.NotNil(t, meta[0])
+			require.Equal(t, got.AccessCount, meta[0].AccessCount)
+			model, err := replica.GetEmbedModel(dst)
+			require.NoError(t, err)
+			require.Equal(t, "coast-v1", model)
+			ordinal, ok, err := replica.ReadOrdinal(ctx, dst, id, other)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.EqualValues(t, 27, ordinal)
+			var recent []storage.ULID
+			require.NoError(t, replica.ScanLastAccessDesc(ctx, dst, func(id storage.ULID, _ int64) error { recent = append(recent, id); return nil }))
+			require.ElementsMatch(t, []storage.ULID{id, other}, recent)
+		})
+	}
+}

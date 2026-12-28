@@ -377,7 +377,7 @@ func TestVaultCountModel_CancelledMergeIsRecountedAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	ps := vmOpen(t, dir)
 	wsSrc, wsDst := vcWS("vm-msrc"), vcWS("vm-mdst")
-	items := make([]EngramBatchItem, cloneBatchSize+7)
+	items := make([]EngramBatchItem, bulkBatchSize+7)
 	for i := range items {
 		items[i] = EngramBatchItem{WSPrefix: wsSrc, Engram: &Engram{Concept: fmt.Sprintf("pebble %d", i), Content: "a pebble from the east beck"}}
 	}

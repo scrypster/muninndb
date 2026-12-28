@@ -205,12 +205,6 @@ func (e *Engine) reindexVault(ctx context.Context, ws [8]byte, job *vaultjob.Job
 			}
 		}
 
-		if job.Operation == "import" && !eng.LastAccess.IsZero() {
-			if err := e.store.WriteLastAccessEntry(ctx, ws, eng.ID, 0, eng.LastAccess.UnixMilli()); err != nil {
-				return fmt.Errorf("index last access for %s: %w", eng.ID, err)
-			}
-		}
-
 		indexed++
 		job.IndexCurrent.Store(indexed)
 		return nil

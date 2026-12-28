@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/prefix"
@@ -22,11 +23,17 @@ var vaultScopedSwapPrefixes = []byte{
 }
 
 const (
-	cloneBatchSize = 512
+	bulkBatchSize  = 512
 	bulkBatchBytes = 8 << 20
 )
 
+type copySource interface {
+	forEachRecord(func(ULID, []byte) error) error
+	advanceEmbedding(ULID) ([]byte, error)
+}
+
 type vaultCopy struct {
+	resetAt        time.Time
 	source, target [8]byte
 	merge          bool
 	skipped        map[ULID]bool
@@ -64,17 +71,8 @@ func (ps *PebbleStore) copyVault(ctx context.Context, plan vaultCopy, onCopy fun
 	if err != nil {
 		return 0, fmt.Errorf("read source embedding model: %w", err)
 	}
-	if plan.width > 0 {
-		if err := ps.CheckEmbeddingDim(plan.target, 0, plan.width); err != nil {
-			return 0, err
-		}
-		targetModel, err := ps.GetEmbedModel(plan.target)
-		if err != nil {
-			return 0, err
-		}
-		if len(plan.model) > 0 && targetModel != "" && targetModel != string(plan.model) {
-			return 0, fmt.Errorf("embedding model mismatch: source %q, target %q", plan.model, targetModel)
-		}
+	if err := ps.checkCopyTarget(plan.target, plan.width, string(plan.model)); err != nil {
+		return 0, err
 	}
 	defer ps.resetRetired(plan.target)
 	defer func() {
@@ -82,7 +80,12 @@ func (ps *PebbleStore) copyVault(ctx context.Context, plan vaultCopy, onCopy fun
 			slog.Warn("vault count reset failed after a bulk copy", "err", err)
 		}
 	}()
-	copied, err := ps.copyRecords(ctx, plan, scan, onCopy)
+	scan.embeddings.First()
+	if err := scan.embeddings.Error(); err != nil {
+		return 0, err
+	}
+	result, err := ps.copyRecords(ctx, plan, scan, onCopy)
+	copied := result.EngramCount
 	if err != nil {
 		return copied, err
 	}
@@ -96,7 +99,10 @@ func (ps *PebbleStore) copyVault(ctx context.Context, plan vaultCopy, onCopy fun
 				continue
 			}
 		}
-		if err := ps.copyIndex(ctx, plan, snap, p); err != nil {
+		scanIndex := func(ctx context.Context, visit func([]byte, []byte) error) error {
+			return ps.scanVaultPrefix(ctx, snap, plan.source, p, visit)
+		}
+		if _, err := ps.copyIndex(ctx, plan, plan.merge, scanIndex); err != nil {
 			return copied, fmt.Errorf("copy prefix 0x%02x: %w", p, err)
 		}
 	}
@@ -150,10 +156,11 @@ func (s *EngramScan) embeddingWidth() (int, error) {
 	return width, s.embeddings.Error()
 }
 
-func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan *EngramScan, onCopy func(int64)) (int64, error) {
+func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan copySource, onCopy func(int64)) (ExportResult, error) {
 	batch := ps.db.NewBatch()
 	defer batch.Close()
-	var copied, pending int64
+	var copied ExportResult
+	var pending int64
 	var decoder erf.ScanDecoder
 	var record []byte
 	var pendingWidth int
@@ -164,42 +171,36 @@ func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan *En
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		nKeys := int64(batch.Count())
 		if err := ps.commitCopyBatch(batch, plan.target, pendingWidth, plan.model); err != nil {
 			return err
 		}
-		copied += pending
+		copied.EngramCount += pending
+		copied.TotalKeys += nKeys
 		pending = 0
 		pendingWidth = 0
 		batch.Reset()
 		if onCopy != nil {
-			onCopy(copied)
+			onCopy(copied.EngramCount)
 		}
 		return ctx.Err()
 	}
-	scan.embeddings.First()
-	if err := scan.embeddings.Error(); err != nil {
-		return 0, err
-	}
 	err := scan.forEachRecord(func(id ULID, raw []byte) error {
-		key := keys.EngramKey(plan.target, id)
-		if plan.merge {
-			existing, err := getFromReader(ps.db, key)
-			if err != nil {
-				return err
-			}
-			if existing != nil {
-				if !bytes.Equal(existing, raw) {
-					plan.skipped[id] = true
-				}
-				return nil
-			}
-		}
 		meta, _, err := decoder.Decode(raw)
 		if err != nil {
 			return fmt.Errorf("copy engram %s: %w", id, err)
 		}
 		if meta.ID != id {
 			return fmt.Errorf("copy engram %s: record ID mismatch", id)
+		}
+		if !plan.merge || !plan.resetAt.IsZero() {
+			record = append(record[:0], raw...)
+			raw = record
+		}
+		key := keys.EngramKey(plan.target, id)
+		last, write, err := ps.prepareCopiedRecord(plan, key, raw, meta)
+		if err != nil || !write {
+			return err
 		}
 		vector, err := scan.advanceEmbedding(id)
 		if err != nil {
@@ -216,27 +217,8 @@ func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan *En
 			plan.width = len(legacy.Embedding)
 			vector = encodeEmbedding(legacy.Embedding)
 		}
-		last := meta.LastAccess
-		if !plan.merge {
-			record = append(record[:0], raw...)
-			raw = record
-			created, updated, access := normalizeEngramTimes(meta.CreatedAt, meta.UpdatedAt, meta.LastAccess)
-			last = access
-			binary.BigEndian.PutUint64(raw[erf.OffsetCreatedAt:], uint64(created.UnixNano()))
-			if err := erf.PatchAllMeta(raw, updated, last, meta.Confidence, meta.Relevance, meta.Stability, 0, meta.State); err != nil {
-				return err
-			}
-		}
-		if err := batch.Set(key, raw, nil); err != nil {
+		if err := putCopiedRecord(batch, plan.target, key, raw, last); err != nil {
 			return err
-		}
-		if err := batch.Set(keys.MetaKey(plan.target, id), erf.MetaKeySlice(raw), nil); err != nil {
-			return err
-		}
-		if !last.IsZero() {
-			if err := batch.Set(keys.LastAccessIndexKey(plan.target, last.UnixMilli(), id), nil, nil); err != nil {
-				return err
-			}
 		}
 		if len(vector) > 0 {
 			if err := batch.Set(keys.EmbeddingKey(plan.target, id), vector, nil); err != nil {
@@ -245,7 +227,7 @@ func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan *En
 			pendingWidth = plan.width
 		}
 		pending++
-		if pending == cloneBatchSize || batch.Len() >= bulkBatchBytes {
+		if pending == bulkBatchSize || batch.Len() >= bulkBatchBytes {
 			return flush()
 		}
 		return nil
@@ -255,6 +237,74 @@ func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan *En
 	}
 	err = flush()
 	return copied, err
+}
+
+func (ps *PebbleStore) prepareCopiedRecord(plan vaultCopy, key, raw []byte, meta *erf.EngramMeta) (time.Time, bool, error) {
+	if !plan.merge {
+		created, updated, last := normalizeEngramTimes(meta.CreatedAt, meta.UpdatedAt, meta.LastAccess)
+		return last, true, resetCopiedMetadata(raw, meta, created, updated, last)
+	}
+	existing, err := ps.pointGet(key)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	last := meta.LastAccess
+	if !plan.resetAt.IsZero() {
+		last = plan.resetAt
+		if existing != nil {
+			prior, err := erf.DecodeMeta(existing)
+			if err != nil {
+				return time.Time{}, false, err
+			}
+			last = prior.CreatedAt
+		}
+		if !meta.ValidFrom.IsZero() {
+			binary.BigEndian.PutUint64(raw[erf.OffsetValidFrom:], uint64(meta.ValidFrom.UnixNano()))
+		}
+		if err := resetCopiedMetadata(raw, meta, last, last, last); err != nil {
+			return time.Time{}, false, err
+		}
+	}
+	if existing != nil && !bytes.Equal(existing, raw) {
+		plan.skipped[meta.ID] = true
+	}
+	return last, existing == nil, nil
+}
+
+func (ps *PebbleStore) checkCopyTarget(target [8]byte, width int, model string) error {
+	if width == 0 {
+		return nil
+	}
+	if err := ps.CheckEmbeddingDim(target, 0, width); err != nil {
+		return err
+	}
+	targetModel, err := ps.GetEmbedModel(target)
+	if err != nil {
+		return err
+	}
+	if model != "" && targetModel != "" && targetModel != model {
+		return fmt.Errorf("embedding model mismatch: source %q, target %q", model, targetModel)
+	}
+	return nil
+}
+
+func resetCopiedMetadata(raw []byte, meta *erf.EngramMeta, created, updated, last time.Time) error {
+	binary.BigEndian.PutUint64(raw[erf.OffsetCreatedAt:], uint64(created.UnixNano()))
+	return erf.PatchAllMeta(raw, updated, last, meta.Confidence, meta.Relevance, meta.Stability, 0, meta.State)
+}
+
+func putCopiedRecord(batch *pebble.Batch, ws [8]byte, key, raw []byte, last time.Time) error {
+	if err := batch.Set(key, raw, nil); err != nil {
+		return err
+	}
+	id := ULID(key[9:])
+	if err := batch.Set(keys.MetaKey(ws, id), erf.MetaKeySlice(raw), nil); err != nil {
+		return err
+	}
+	if !last.IsZero() {
+		return batch.Set(keys.LastAccessIndexKey(ws, last.UnixMilli(), id), nil, nil)
+	}
+	return nil
 }
 
 func (ps *PebbleStore) commitCopyBatch(batch *pebble.Batch, ws [8]byte, width int, model []byte) error {
@@ -273,12 +323,30 @@ func (ps *PebbleStore) commitCopyBatch(batch *pebble.Batch, ws [8]byte, width in
 	return ps.commitBulkBatch(batch)
 }
 
-func (ps *PebbleStore) copyIndex(ctx context.Context, plan vaultCopy, snap *pebble.Snapshot, p byte) error {
+type indexScan func(context.Context, func(key, value []byte) error) error
+
+func (ps *PebbleStore) copyIndex(ctx context.Context, plan vaultCopy, preserveExisting bool, scan indexScan) (int64, error) {
+	var written int64
 	batch := ps.db.NewBatch()
 	defer batch.Close()
+	flush := func() error {
+		if batch.Empty() {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := int64(batch.Count())
+		if err := ps.commitBulkBatch(batch); err != nil {
+			return err
+		}
+		written += n
+		batch.Reset()
+		return nil
+	}
 	var key []byte
-	err := ps.scanVaultPrefix(ctx, snap, plan.source, p, func(k, value []byte) error {
-		if p == prefix.VaultCount && len(k) == 9 {
+	err := scan(ctx, func(k, value []byte) error {
+		if k[0] == prefix.VaultCount && len(k) == 9 {
 			return nil
 		}
 		if len(plan.skipped) > 0 && skipCopiedIndex(plan.skipped, k, value) {
@@ -286,7 +354,7 @@ func (ps *PebbleStore) copyIndex(ctx context.Context, plan vaultCopy, snap *pebb
 		}
 		key = append(key[:0], k...)
 		copy(key[1:9], plan.target[:])
-		if plan.merge {
+		if preserveExisting {
 			exists, err := ps.keyExists(key)
 			if err != nil || exists {
 				return err
@@ -295,21 +363,15 @@ func (ps *PebbleStore) copyIndex(ctx context.Context, plan vaultCopy, snap *pebb
 		if err := batch.Set(key, value, nil); err != nil {
 			return err
 		}
-		if batch.Count() == cloneBatchSize || batch.Len() >= bulkBatchBytes {
-			if err := ps.commitBulkBatch(batch); err != nil {
-				return err
-			}
-			batch.Reset()
+		if batch.Count() == bulkBatchSize || batch.Len() >= bulkBatchBytes {
+			return flush()
 		}
 		return nil
 	})
-	if err != nil {
-		return err
+	if err == nil {
+		err = flush()
 	}
-	if batch.Empty() {
-		return nil
-	}
-	return ps.commitBulkBatch(batch)
+	return written, err
 }
 
 func skipCopiedIndex(skipped map[ULID]bool, key, value []byte) bool {

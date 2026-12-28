@@ -89,6 +89,28 @@ var absenceVsFailureCases = []absenceVsFailureCase{
 		},
 	},
 	{
+		method:         "prepareCopiedRecord",
+		routesPointGet: true,
+		faultPrefix:    prefix.Engram,
+		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {
+			seedEndpoints(t, s, ws, src)
+			target := s.VaultPrefix("populated")
+			if _, err := s.WriteEngram(t.Context(), target, &Engram{ID: src, Concept: "target", Content: "preserve this version"}); err != nil {
+				t.Fatal(err)
+			}
+			s.DrainProvenance()
+			return keys.EngramKey(target, src)
+		},
+		absent: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			_, err := s.MergeVaultData(context.Background(), ws, s.VaultPrefix("empty"), nil)
+			return err
+		},
+		call: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			_, err := s.MergeVaultData(context.Background(), ws, s.VaultPrefix("populated"), nil)
+			return err
+		},
+	},
+	{
 		method:         "applyEmbedding",
 		routesPointGet: true,
 		faultPrefix:    prefix.Engram,
