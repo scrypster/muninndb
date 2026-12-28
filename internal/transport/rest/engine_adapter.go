@@ -482,25 +482,28 @@ func (w *RESTEngineWrapper) ResolveContradiction(ctx context.Context, vault, idA
 }
 
 func (w *RESTEngineWrapper) GetContradictions(ctx context.Context, vault string) (*ContradictionsResponse, error) {
-	pairs, err := w.engine.GetContradictions(ctx, vault)
+	store := w.engine.Store()
+	ws := store.ResolveVaultPrefix(vault)
+	pairs, err := store.GetContradictionRecords(ctx, ws)
 	if err != nil {
 		return nil, err
 	}
-	items := make([]ContradictionItem, 0, len(pairs))
-	for _, pair := range pairs {
-		engA, errA := w.engine.GetEngram(ctx, vault, pair[0])
-		engB, errB := w.engine.GetEngram(ctx, vault, pair[1])
-		item := ContradictionItem{
-			IDa: pair[0].String(),
-			IDb: pair[1].String(),
+	concept := func(id storage.ULID) string {
+		eng, err := store.GetEngram(ctx, ws, id)
+		if err != nil || eng == nil {
+			return ""
 		}
-		if errA == nil && engA != nil {
-			item.ConceptA = engA.Concept
+		return eng.Concept
+	}
+	items := make([]ContradictionItem, len(pairs))
+	for i, pair := range pairs {
+		items[i] = ContradictionItem{
+			IDa: pair.A.String(), ConceptA: concept(pair.A),
+			IDb: pair.B.String(), ConceptB: concept(pair.B),
 		}
-		if errB == nil && engB != nil {
-			item.ConceptB = engB.Concept
+		if !pair.DetectedAt.IsZero() {
+			items[i].DetectedAt = pair.DetectedAt.Unix()
 		}
-		items = append(items, item)
 	}
 	return &ContradictionsResponse{Contradictions: items}, nil
 }

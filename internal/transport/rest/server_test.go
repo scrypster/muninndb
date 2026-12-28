@@ -1512,8 +1512,28 @@ func TestRetryEnrichEndpoint(t *testing.T) {
 }
 
 func TestContradictionsEndpoint(t *testing.T) {
-	engine := &MockEngine{}
-	server := NewServer("localhost:8080", engine, nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
+	eng, cleanup := newRESTRetryEnrichEnv(t)
+	defer cleanup()
+	server := NewServer("", NewEngineWrapper(eng, nil), nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
+	ctx := t.Context()
+	store := eng.Store()
+	ws := store.ResolveVaultPrefix("default")
+	first := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	a, err := store.WriteEngram(ctx, ws, &storage.Engram{Concept: "open", Content: "Gate is open", CreatedAt: first})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.WriteEngram(ctx, ws, &storage.Engram{Concept: "closed", Content: "Gate is closed", CreatedAt: first.Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.FlagContradiction(ctx, ws, a, b); err != nil {
+		t.Fatal(err)
+	}
+	records, err := store.GetContradictionRecords(ctx, ws)
+	if err != nil || len(records) != 1 || records[0].DetectedAt.IsZero() {
+		t.Fatalf("stored detection: %+v, err=%v", records, err)
+	}
 
 	req := httptest.NewRequest("GET", "/api/contradictions?vault=default", nil)
 	w := httptest.NewRecorder()
@@ -1527,8 +1547,12 @@ func TestContradictionsEndpoint(t *testing.T) {
 	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
 		t.Fatalf("failed to decode response: %v", err)
 	}
-	if len(resp.Contradictions) == 0 {
-		t.Error("expected at least one contradiction")
+	want := ContradictionItem{
+		IDa: a.String(), ConceptA: "open", IDb: b.String(), ConceptB: "closed",
+		DetectedAt: records[0].DetectedAt.Unix(),
+	}
+	if len(resp.Contradictions) != 1 || resp.Contradictions[0] != want {
+		t.Errorf("got %+v, want one detected pair %+v", resp.Contradictions, want)
 	}
 }
 
