@@ -65,6 +65,9 @@ func TestWireApplierToStore_FollowerCountsAreNotCertified(t *testing.T) {
 	if err := applier.Apply(replication.ReplicationEntry{Seq: 1, Op: replication.OpBatch, Value: repr}); err != nil {
 		t.Fatal(err)
 	}
+	if got := store.GetVaultCount(ctx, ws); got != 5 {
+		t.Errorf("running follower counts %d records after deleting three of eight", got)
+	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}

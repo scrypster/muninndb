@@ -99,8 +99,7 @@ func TestVaultCountModel_PromotionResetOfManyVaultsIsFast(t *testing.T) {
 
 // After promotion, an entry a deposed leader still streams is applied without
 // moving the new leader's count. In this mode a foreign commit drops the
-// counter of every vault it touches, so the next read rescans. A follower
-// never enters the mode and pays nothing.
+// counter of every vault it touches, so the next read rescans.
 func TestVaultCountModel_LateForeignCommitAfterPromotionIsRecounted(t *testing.T) {
 	ctx := context.Background()
 	ps := openTestStore(t)

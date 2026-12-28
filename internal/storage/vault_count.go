@@ -188,44 +188,13 @@ func (ps *PebbleStore) dropAllCounters() {
 // Only safe while countKeysUntrusted is set: the next access seeds from a
 // scan, never from a saved key that may be stale.
 func (ps *PebbleStore) dropCounter(ws [8]byte) {
+	if _, loaded := ps.vaultCounters.Load(ws); !loaded {
+		return
+	}
 	l := ps.countLock(ws)
 	l.Lock()
 	ps.vaultCounters.Delete(ws)
 	l.Unlock()
-}
-
-// dropCountersTouchedBy runs for a batch committed past the store's write path
-// (the replication applier). On a follower it does nothing. Once the store
-// seeds counts from scans (after promotion), a late entry from a deposed
-// leader is applied without moving any count, so the counter of every vault
-// whose records the batch touches is dropped and the next read rescans. An
-// unreadable batch drops every counter.
-func (ps *PebbleStore) dropCountersTouchedBy(repr []byte) {
-	if !ps.countKeysUntrusted.Load() || len(repr) == 0 {
-		return
-	}
-	touched := make(map[[8]byte]struct{})
-	r, _ := pebble.ReadBatch(repr)
-	for {
-		kind, k, _, ok, err := r.Next()
-		if err != nil {
-			ps.dropAllCounters()
-			return
-		}
-		if !ok {
-			break
-		}
-		if kind == pebble.InternalKeyKindLogData || len(k) < 9 || k[0] != prefix.Engram {
-			continue
-		}
-		// A record key is ws|id. A range delete starts at a vault's records.
-		var ws [8]byte
-		copy(ws[:], k[1:9])
-		touched[ws] = struct{}{}
-	}
-	for ws := range touched {
-		ps.dropCounter(ws)
-	}
 }
 
 // cleanShutdownKey marks that the 0x15 keys were saved by a clean Close. It is

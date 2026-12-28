@@ -59,20 +59,8 @@ type PebbleStore struct {
 	// readOnly is set at open when the database refuses writes (a read-only
 	// open of a backup). No marker is read or written, and when the saved
 	// counts are not known to be clean every count is seeded by a scan.
-	readOnly bool
-	// countKeysUntrusted means every count is seeded from a scan, never from
-	// the saved key, for the rest of the process: set at a read-only open
-	// without a valid marker, a failed recount, or promotion. In
-	// that mode a foreign commit also drops the counter of every vault it
-	// touches (vault_count.go).
-	countKeysUntrusted atomic.Bool
-	// foreignCommits is set, for the rest of the process, the first time a
-	// batch committed to this DB past the store's write path is reported to
-	// the store (InvalidateCommittedRepr, NoteCommittedRepr,
-	// InvalidateAllCaches: a cluster follower's applier). Those records moved
-	// without moving any count, so Close writes no clean-shutdown marker and
-	// the next start recounts (STO-30).
-	foreignCommits                atomic.Bool
+	readOnly                      bool
+	countKeysUntrusted            atomic.Bool
 	clearBeforeRangeDeleteForTest func()
 	clearAfterRangeDeleteForTest  func()
 	// contradictsGen counts RelContradicts association writes per vault, so the
@@ -820,7 +808,7 @@ func (ps *PebbleStore) Close() error {
 			// and the next start recounts. Never after a foreign commit: the
 			// saved counts are this process's counts, and records it applied
 			// from elsewhere never moved them.
-			if !ps.readOnly && !ps.foreignCommits.Load() && !ps.countKeysUntrusted.Load() && ps.counterFlush.clean() {
+			if !ps.readOnly && !ps.countKeysUntrusted.Load() && ps.counterFlush.clean() {
 				ps.writeCleanShutdownMarker()
 			}
 		}

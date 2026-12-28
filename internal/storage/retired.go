@@ -313,7 +313,7 @@ func (ps *PebbleStore) noteCommittedBatch(b *pebble.Batch) {
 // InvalidateCommittedRepr, it marks this process's vault counts as not
 // certifiable (STO-30).
 func (ps *PebbleStore) NoteCommittedRepr(repr []byte) {
-	ps.foreignCommits.Store(true)
+	ps.countKeysUntrusted.Store(true)
 	if len(repr) == 0 || !ps.anyRetiredSet() {
 		return
 	}
