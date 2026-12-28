@@ -2,13 +2,8 @@ package rest
 
 import (
 	"context"
-	"os"
 	"testing"
 
-	"github.com/scrypster/muninndb/internal/engine"
-	"github.com/scrypster/muninndb/internal/engine/activation"
-	"github.com/scrypster/muninndb/internal/engine/trigger"
-	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
 )
@@ -27,90 +22,8 @@ func (p *restTestEnrichPlugin) Enrich(_ context.Context, _ *plugin.Engram) (*plu
 	return p.result, nil
 }
 
-type restNoopEmbedder struct{}
-
-func (e *restNoopEmbedder) Embed(_ context.Context, _ []string) ([]float32, error) {
-	return make([]float32, 384), nil
-}
-
-func (e *restNoopEmbedder) Tokenize(text string) []string {
-	var tokens []string
-	current := ""
-	for _, r := range text {
-		if r == ' ' || r == '\t' || r == '\n' {
-			if current != "" {
-				tokens = append(tokens, current)
-				current = ""
-			}
-			continue
-		}
-		current += string(r)
-	}
-	if current != "" {
-		tokens = append(tokens, current)
-	}
-	return tokens
-}
-
-type restFTSAdapter struct{ idx *fts.Index }
-
-func (a *restFTSAdapter) Search(ctx context.Context, ws [8]byte, query string, topK int) ([]activation.ScoredID, error) {
-	results, err := a.idx.Search(ctx, ws, query, topK)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]activation.ScoredID, len(results))
-	for i, r := range results {
-		out[i] = activation.ScoredID{ID: storage.ULID(r.ID), Score: r.Score}
-	}
-	return out, nil
-}
-
-type restFTSTriggerAdapter struct{ idx *fts.Index }
-
-func (a *restFTSTriggerAdapter) Search(ctx context.Context, ws [8]byte, query string, topK int) ([]trigger.ScoredID, error) {
-	results, err := a.idx.Search(ctx, ws, query, topK)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]trigger.ScoredID, len(results))
-	for i, r := range results {
-		out[i] = trigger.ScoredID{ID: storage.ULID(r.ID), Score: r.Score}
-	}
-	return out, nil
-}
-
-func newRESTRetryEnrichEnv(t *testing.T) (*engine.Engine, func()) {
-	t.Helper()
-
-	dir, err := os.MkdirTemp("", "muninndb-rest-retry-enrich-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		os.RemoveAll(dir)
-		t.Fatal(err)
-	}
-
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
-	ftsIdx := fts.New(db)
-	embedder := &restNoopEmbedder{}
-	actEngine := activation.New(store, &restFTSAdapter{idx: ftsIdx}, nil, embedder)
-	trigSystem := trigger.New(store, &restFTSTriggerAdapter{idx: ftsIdx}, nil, embedder)
-	eng := engine.NewEngine(engine.EngineConfig{Store: store, FTSIndex: ftsIdx, ActivationEngine: actEngine, TriggerSystem: trigSystem, Embedder: embedder})
-
-	return eng, func() {
-		eng.Stop()
-		store.Close()
-		os.RemoveAll(dir)
-	}
-}
-
 func TestRESTEngineWrapperRetryEnrich_PersistsDigestAndGraphData(t *testing.T) {
-	eng, cleanup := newRESTRetryEnrichEnv(t)
-	defer cleanup()
+	eng := newRESTEngine(t)
 
 	ctx := context.Background()
 	vault := "rest-retry-enrich"
@@ -245,8 +158,7 @@ func TestRESTEngineWrapperRetryEnrich_PersistsDigestAndGraphData(t *testing.T) {
 }
 
 func TestRESTEngineWrapperRetryEnrich_NilResultReturnsError(t *testing.T) {
-	eng, cleanup := newRESTRetryEnrichEnv(t)
-	defer cleanup()
+	eng := newRESTEngine(t)
 
 	ctx := context.Background()
 	vault := "rest-retry-enrich-nil"

@@ -37,8 +37,7 @@ func TestEngramRequestsRejectUnknownFields(t *testing.T) {
 }
 
 func TestActivateCreationWindowAndDefaultLimit(t *testing.T) {
-	eng, cleanup := newRESTRetryEnrichEnv(t)
-	defer cleanup()
+	eng := newRESTEngine(t)
 	s := NewServer("", NewEngineWrapper(eng, nil), nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
 	start := time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC)
 	var ids []string
@@ -86,8 +85,7 @@ func TestActivateCreationWindowAndDefaultLimit(t *testing.T) {
 }
 
 func TestEngramUTF8ByteLimits(t *testing.T) {
-	eng, cleanup := newRESTRetryEnrichEnv(t)
-	defer cleanup()
+	eng := newRESTEngine(t)
 	s := NewServer("", NewEngineWrapper(eng, nil), nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
 	for _, test := range []struct {
 		field string
@@ -112,8 +110,7 @@ func TestEngramUTF8ByteLimits(t *testing.T) {
 }
 
 func TestWriteReceiptUsesPersistedCreationTime(t *testing.T) {
-	eng, cleanup := newRESTRetryEnrichEnv(t)
-	defer cleanup()
+	eng := newRESTEngine(t)
 	s := NewServer("", NewEngineWrapper(eng, nil), nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
 	created := time.Date(2000, 1, 1, 0, 0, 0, 123456789, time.UTC)
 	post := func(content, key, hint string) WriteResponse {

@@ -43,8 +43,7 @@ func restErrMessage(out map[string]any) string {
 // RED on develop: 201 for every case — the fork is written, the forgotten
 // memory gains an edge, and the append credential's declaration is accepted.
 func TestCreateEngram_InlineSupersedesRefusalsAreActionable(t *testing.T) {
-	eng, cleanup := newRESTRetryEnrichEnv(t)
-	defer cleanup()
+	eng := newRESTEngine(t)
 	s := newTestServer(t, newTestAuthStore(t))
 	s.engine = NewEngineWrapper(eng, nil)
 
@@ -117,8 +116,7 @@ func TestCreateEngram_InlineSupersedesRefusalsAreActionable(t *testing.T) {
 // In a REST batch the refusal is per item, in the body, with the same message.
 // RED on develop: every item reports ok.
 func TestBatchCreate_InlineSupersedesRefusalIsPerItem(t *testing.T) {
-	eng, cleanup := newRESTRetryEnrichEnv(t)
-	defer cleanup()
+	eng := newRESTEngine(t)
 	s := newTestServer(t, newTestAuthStore(t))
 	s.engine = NewEngineWrapper(eng, nil)
 

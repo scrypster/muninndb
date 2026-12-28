@@ -13,8 +13,7 @@ import (
 // mapped, so the panel showed 0.0000 for every factor on every memory,
 // including a fully-matching one.
 func TestRESTExplain_ReportsComponents(t *testing.T) {
-	eng, cleanup := newRESTRetryEnrichEnv(t)
-	defer cleanup()
+	eng := newRESTEngine(t)
 	ctx := context.Background()
 	w, err := eng.Write(ctx, &mbp.WriteRequest{Vault: "default", Concept: "waterbar drainage", Content: "the waterbar on switchback four drains left"})
 	if err != nil {

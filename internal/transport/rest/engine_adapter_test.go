@@ -1,165 +1,129 @@
 package rest
 
 import (
-	"context"
+	"slices"
 	"testing"
+	"time"
 
-	"github.com/scrypster/muninndb/internal/cognitive"
+	"github.com/scrypster/muninndb/internal/engine"
+	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
-	mbp "github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/index/fts"
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
-// mockEngineAPI implements EngineAPI for testing the RESTEngineWrapper's
-// offset/limit slicing and stat injection logic without needing a real engine.
-type mockEngineAPI struct {
-	EngineAPI    // embed for unused methods
-	activateResp *ActivateResponse
-	activateErr  error
-	statResp     *StatResponse
-	statErr      error
-}
-
-func (m *mockEngineAPI) Activate(ctx context.Context, req *ActivateRequest) (*ActivateResponse, error) {
-	return m.activateResp, m.activateErr
-}
-
-func (m *mockEngineAPI) Stat(ctx context.Context, req *StatRequest) (*StatResponse, error) {
-	return m.statResp, m.statErr
-}
-
-func (m *mockEngineAPI) Hello(ctx context.Context, req *HelloRequest) (*HelloResponse, error) {
-	return nil, nil
-}
-func (m *mockEngineAPI) Write(ctx context.Context, req *WriteRequest) (*WriteResponse, error) {
-	return nil, nil
-}
-func (m *mockEngineAPI) Read(ctx context.Context, req *ReadRequest) (*ReadResponse, error) {
-	return nil, nil
-}
-func (m *mockEngineAPI) Link(ctx context.Context, req *mbp.LinkRequest) (*LinkResponse, error) {
-	return nil, nil
-}
-func (m *mockEngineAPI) Forget(ctx context.Context, req *ForgetRequest) (*ForgetResponse, error) {
-	return nil, nil
-}
-func (m *mockEngineAPI) ListEngrams(ctx context.Context, req *ListEngramsRequest) (*ListEngramsResponse, error) {
-	return nil, nil
-}
-func (m *mockEngineAPI) GetEngramLinks(ctx context.Context, req *GetEngramLinksRequest) (*GetEngramLinksResponse, error) {
-	return nil, nil
-}
-func (m *mockEngineAPI) GetBatchEngramLinks(ctx context.Context, req *BatchGetEngramLinksRequest) (*BatchGetEngramLinksResponse, error) {
-	return &BatchGetEngramLinksResponse{Links: map[string][]AssociationItem{}}, nil
-}
-func (m *mockEngineAPI) ListVaults(ctx context.Context) ([]string, error) {
-	return nil, nil
-}
-func (m *mockEngineAPI) GetSession(ctx context.Context, req *GetSessionRequest) (*GetSessionResponse, error) {
-	return nil, nil
-}
-func (m *mockEngineAPI) GetActivityCounts(ctx context.Context, req *ActivityCountsRequest) (*ActivityCountsResponse, error) {
-	return &ActivityCountsResponse{Counts: []ActivityCountItem{}}, nil
-}
-func (m *mockEngineAPI) WorkerStats() cognitive.EngineWorkerStats {
-	return cognitive.EngineWorkerStats{}
-}
-func (m *mockEngineAPI) SubscribeWithDeliver(ctx context.Context, req *mbp.SubscribeRequest, deliver trigger.DeliverFunc) (string, error) {
-	return "", nil
-}
-func (m *mockEngineAPI) Unsubscribe(ctx context.Context, subID string) error {
-	return nil
-}
-func (m *mockEngineAPI) CountEmbedded(ctx context.Context, vault string) int64 {
-	return 0
-}
-func (m *mockEngineAPI) RecordAccess(ctx context.Context, vault, id string) error {
-	return nil
-}
-
-// makeItems builds n ActivationItems with sequential IDs.
-func makeItems(n int) []ActivationItem {
-	items := make([]ActivationItem, n)
-	for i := range items {
-		items[i] = ActivationItem{ID: "id"}
+func newRESTEngine(t *testing.T) *engine.Engine {
+	t.Helper()
+	db, err := storage.OpenPebble(t.TempDir(), storage.DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
 	}
-	return items
+	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
+	idx := fts.New(db)
+	embedder := activation.NewNoopEmbedder()
+	eng := engine.NewEngine(engine.EngineConfig{
+		Store:            store,
+		FTSIndex:         idx,
+		ActivationEngine: activation.New(store, activation.NewFTSAdapter(idx), nil, embedder),
+		TriggerSystem:    trigger.New(store, trigger.NewFTSAdapter(idx), nil, embedder),
+		Embedder:         embedder,
+	})
+	t.Cleanup(func() {
+		eng.Stop()
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return eng
 }
 
-// wrapperWithMock creates a RESTEngineWrapper backed by a mockEngineAPI.
-// This tests the ListEngrams logic directly via the exported interface.
-func wrapperWithMock(mock EngineAPI) *RESTEngineWrapper {
-	return &RESTEngineWrapper{engine: nil, hnswReg: nil}
-}
-
-// Since RESTEngineWrapper delegates Activate to engine.Engine which we can't easily mock,
-// we test the slicing logic by calling ListEngrams on a wrapper that uses a mock.
-// We need a different approach: test via a thin wrapper around the slicing logic.
-
-func TestRESTEngineWrapperListEngrams_SlicingLogic(t *testing.T) {
-	// Test the offset/limit slicing inline to verify the logic is correct.
-	// This mirrors what ListEngrams does internally.
-	items := makeItems(10)
-	total := len(items)
-
-	// Case: offset=2, limit=3
-	offset, limit := 2, 3
-	if offset > len(items) {
-		items = nil
-	} else {
-		items = items[offset:]
-	}
-	if limit > 0 && len(items) > limit {
-		items = items[:limit]
+func TestRESTEngineWrapperListEngrams(t *testing.T) {
+	eng := newRESTEngine(t)
+	wrapper := NewEngineWrapper(eng, nil)
+	store := eng.Store()
+	ws := store.ResolveVaultPrefix("readings")
+	tags := []string{"north", "rain"}
+	for i, row := range []storage.Engram{
+		{Concept: "January", Tags: tags, Confidence: 0.8},
+		{Concept: "February", Tags: tags, Confidence: 0.7},
+		{Concept: "March", Tags: []string{"north"}, Confidence: 0.8},
+		{Concept: "April", Tags: tags, Confidence: 0.5},
+		{Concept: "May", Tags: tags, Confidence: 0.8, State: storage.StatePaused},
+		{Concept: "June", Tags: tags, Confidence: 0.9},
+		{Concept: "July", Tags: tags, Confidence: 1},
+		{Concept: "August", Tags: tags, Confidence: 0.8},
+		{Concept: "September", State: storage.StateArchived},
+		{Concept: "October", State: storage.StateSoftDeleted},
+	} {
+		row.CreatedAt = time.Date(2024, time.January+time.Month(i), 1, 0, 0, 0, 0, time.UTC)
+		row.Content = row.Concept + " rainfall"
+		if _, err := store.WriteEngram(t.Context(), ws, &row); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	if len(items) != 3 {
-		t.Errorf("expected 3 items after offset=2 limit=3, got %d", len(items))
-	}
-	if total != 10 {
-		t.Errorf("expected total=10, got %d", total)
+	for _, test := range []struct {
+		name     string
+		req      ListEngramsRequest
+		total    int
+		concepts []string
+	}{
+		{
+			name:     "newest first",
+			req:      ListEngramsRequest{Vault: "readings", Limit: 2, Offset: 1},
+			total:    8,
+			concepts: []string{"July", "June"},
+		},
+		{
+			name: "filter before paging",
+			req: ListEngramsRequest{
+				Vault: "readings", Limit: 1, Offset: 1, Tags: tags, State: "active",
+				Since: "2024-02-01T00:00:00Z", Before: "2024-08-01T00:00:00Z",
+				MinConf: 0.7, MaxConf: 0.9,
+			},
+			total:    2,
+			concepts: []string{"February"},
+		},
+		{
+			name:     "past the last page",
+			req:      ListEngramsRequest{Vault: "readings", Limit: 2, Offset: 1000},
+			total:    8,
+			concepts: []string{},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := wrapper.ListEngrams(t.Context(), &test.req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Total != test.total || got.Limit != test.req.Limit || got.Offset != test.req.Offset {
+				t.Errorf("total/limit/offset = %d/%d/%d, want %d/%d/%d", got.Total, got.Limit, got.Offset, test.total, test.req.Limit, test.req.Offset)
+			}
+			if got.Engrams == nil {
+				t.Fatal("expected an array of engrams, got nil")
+			}
+			var concepts []string
+			for _, item := range got.Engrams {
+				concepts = append(concepts, item.Concept)
+			}
+			if !slices.Equal(concepts, test.concepts) {
+				t.Errorf("concepts = %v, want %v", concepts, test.concepts)
+			}
+		})
 	}
 }
 
-func TestRESTEngineWrapperListEngrams_OffsetBeyondTotal(t *testing.T) {
-	items := makeItems(5)
-
-	offset := 10
-	if offset > len(items) {
-		items = nil
-	} else {
-		items = items[offset:]
+func TestRESTEngineWrapperStatWithoutHNSW(t *testing.T) {
+	wrapper := NewEngineWrapper(newRESTEngine(t), nil)
+	ctx := t.Context()
+	if _, err := wrapper.Write(ctx, &WriteRequest{Vault: "readings", Concept: "rain", Content: "3 mm"}); err != nil {
+		t.Fatal(err)
 	}
-
-	if items != nil {
-		t.Errorf("expected nil items when offset > total, got %v", items)
+	got, err := wrapper.Stat(ctx, &StatRequest{Vault: "readings"})
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestRESTEngineWrapperListEngrams_NoLimit(t *testing.T) {
-	items := makeItems(8)
-	originalLen := len(items)
-
-	offset := 0
-	limit := 0
-	if offset > len(items) {
-		items = nil
-	} else {
-		items = items[offset:]
-	}
-	if limit > 0 && len(items) > limit {
-		items = items[:limit]
-	}
-
-	if len(items) != originalLen {
-		t.Errorf("expected %d items with no limit, got %d", originalLen, len(items))
-	}
-}
-
-func TestRESTEngineWrapperStat_HNSWNilDoesNotPopulateIndexSize(t *testing.T) {
-	// When hnswReg is nil, IndexSize should remain as returned by the engine.
-	w := &RESTEngineWrapper{engine: nil, hnswReg: nil}
-	// We verify via the struct state — hnswReg nil means the if-branch is skipped.
-	if w.hnswReg != nil {
-		t.Error("expected hnswReg to be nil")
+	if got.EngramCount != 1 || got.IndexSize != 0 {
+		t.Errorf("want one engram and zero index bytes, got %+v", got)
 	}
 }

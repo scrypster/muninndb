@@ -11,8 +11,7 @@ import (
 )
 
 func TestGetEngramReadOnly(t *testing.T) {
-	eng, cleanup := newRESTRetryEnrichEnv(t)
-	defer cleanup()
+	eng := newRESTEngine(t)
 	s := NewServer("", NewEngineWrapper(eng, nil), nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
 	store := eng.Store()
 	ws := store.ResolveVaultPrefix("default")

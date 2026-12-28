@@ -26,11 +26,6 @@ import (
 	pb "github.com/scrypster/muninndb/proto/gen/go/muninn/v1"
 )
 
-// newConfidenceAdapterEnv wires a real *engine.Engine (live PebbleStore +
-// FTS) using only exported constructors — the same shape as
-// engine.testEnv / rest.newRESTRetryEnrichEnv, duplicated here because the
-// engine package's test helpers are internal. Returns the engine + adapter
-// pair + a cleanup.
 func newConfidenceAdapterEnv(t *testing.T) (*engine.Engine, transportgrpc.EngineAPI, func()) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "muninndb-grpc-conf-adapter-*")

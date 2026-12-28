@@ -308,11 +308,7 @@ func (m *MockEngine) RetryEnrich(ctx context.Context, vault, engramID string) (*
 }
 
 func (m *MockEngine) GetContradictions(ctx context.Context, vault string) (*ContradictionsResponse, error) {
-	return &ContradictionsResponse{
-		Contradictions: []ContradictionItem{
-			{IDa: "a1", ConceptA: "concept A", IDb: "b1", ConceptB: "concept B", DetectedAt: 1700000000},
-		},
-	}, nil
+	return &ContradictionsResponse{Contradictions: []ContradictionItem{}}, nil
 }
 
 func (m *MockEngine) ResolveContradiction(ctx context.Context, vault, idA, idB string) error {
@@ -1462,8 +1458,7 @@ func TestSetStateEndpoint_InvalidState(t *testing.T) {
 }
 
 func TestListDeletedEndpoint(t *testing.T) {
-	eng, cleanup := newRESTRetryEnrichEnv(t)
-	defer cleanup()
+	eng := newRESTEngine(t)
 	server := NewServer("", NewEngineWrapper(eng, nil), nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
 	item, err := eng.Write(t.Context(), &mbp.WriteRequest{Vault: "default", Concept: "archive", Content: "recover later"})
 	if err != nil {
@@ -1512,8 +1507,7 @@ func TestRetryEnrichEndpoint(t *testing.T) {
 }
 
 func TestContradictionsEndpoint(t *testing.T) {
-	eng, cleanup := newRESTRetryEnrichEnv(t)
-	defer cleanup()
+	eng := newRESTEngine(t)
 	server := NewServer("", NewEngineWrapper(eng, nil), nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
 	ctx := t.Context()
 	store := eng.Store()
