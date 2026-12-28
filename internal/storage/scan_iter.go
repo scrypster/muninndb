@@ -1,6 +1,6 @@
 package storage
 
-// scanIterator is the subset of *pebble.Iterator that the association range
+// scanIterator is the subset of *pebble.Iterator that the range
 // scans use. It exists so those scans can be handed a test-supplied iterator
 // that FAILS PARTWAY THROUGH — the one condition a real Pebble DB will not
 // produce on demand, and the exact condition #808 is about.
@@ -14,6 +14,7 @@ type scanIterator interface {
 	Valid() bool
 	Key() []byte
 	Value() []byte
+	ValueAndErr() ([]byte, error)
 	Error() error
 	Close() error
 }

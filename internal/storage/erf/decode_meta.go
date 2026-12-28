@@ -46,6 +46,11 @@ func DecodeMeta(data []byte) (*EngramMeta, error) {
 	}
 
 	meta := &EngramMeta{}
+	decodeMeta(data, meta)
+	return meta, nil
+}
+
+func decodeMeta(data []byte, meta *EngramMeta) {
 	copy(meta.ID[:], data[OffsetID:OffsetID+16])
 	// decodeTimestamp, not time.Unix: see the zero-time overflow note in decode.go (#810).
 	meta.CreatedAt = decodeTimestamp(binary.BigEndian.Uint64(data[OffsetCreatedAt : OffsetCreatedAt+8]))
@@ -62,6 +67,4 @@ func DecodeMeta(data []byte) (*EngramMeta, error) {
 	meta.Trust = data[OffsetTrust]
 	meta.ValidFrom, meta.ValidUntil = decodeValidity(data, meta.CreatedAt)
 	meta.Importance = math.Float32frombits(binary.BigEndian.Uint32(data[OffsetImportance : OffsetImportance+4]))
-
-	return meta, nil
 }

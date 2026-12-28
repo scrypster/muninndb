@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -37,102 +39,119 @@ func (e *Engine) ListEngrams(ctx context.Context, params ListEngramsParams) (*Li
 	if params.Limit <= 0 {
 		params.Limit = 20
 	}
-	if params.Sort == "" {
-		params.Sort = "created"
-	}
-
+	params.Offset = max(0, params.Offset)
 	ws := e.store.ResolveVaultPrefix(params.Vault)
+	scan, err := e.store.NewEngramScan(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	defer scan.Close()
 
-	// Parse optional state filter.
-	var stateFilter *storage.LifecycleState
-	if params.State != "" {
-		s, err := storage.ParseLifecycleState(params.State)
-		if err == nil {
-			stateFilter = &s
+	page, total, err := params.selectPage(scan)
+	if err != nil {
+		return nil, err
+	}
+	result := &ListEngramsResult{Engrams: make([]*storage.Engram, len(page)), Total: total}
+	for i, row := range page {
+		result.Engrams[i], err = scan.Read(row.id)
+		if err != nil {
+			return nil, err
 		}
 	}
+	return result, nil
+}
 
-	// Collect all matching engrams via passive scan.
-	var matched []*storage.Engram
+func (p *ListEngramsParams) matches(row storage.EngramFields, state *storage.LifecycleState) bool {
+	if state != nil {
+		if row.State != *state {
+			return false
+		}
+	} else if row.State == storage.StateSoftDeleted || row.State == storage.StateArchived {
+		return false
+	}
+	if p.MinConf > 0 && row.Confidence < p.MinConf {
+		return false
+	}
+	if p.MaxConf > 0 && row.Confidence > p.MaxConf {
+		return false
+	}
+	if !p.Since.IsZero() && row.CreatedAt.Before(p.Since) {
+		return false
+	}
+	if !p.Before.IsZero() && !row.CreatedAt.Before(p.Before) {
+		return false
+	}
+	for _, tag := range p.Tags {
+		if !row.HasTag(tag) {
+			return false
+		}
+	}
+	return true
+}
 
-	scanErr := e.store.ScanEngrams(ctx, ws, func(eng *storage.Engram) error {
-		// Always exclude soft-deleted unless explicitly requested.
-		if eng.State == storage.StateSoftDeleted {
-			if stateFilter == nil || *stateFilter != storage.StateSoftDeleted {
-				return nil
-			}
-		}
-		// Always exclude archived unless explicitly requested.
-		if eng.State == storage.StateArchived {
-			if stateFilter == nil || *stateFilter != storage.StateArchived {
-				return nil
-			}
-		}
+type listCandidate struct {
+	id storage.ULID
+	at time.Time
+}
 
-		// State filter.
-		if stateFilter != nil && eng.State != *stateFilter {
-			return nil
-		}
+func (p *ListEngramsParams) selectPage(scan *storage.EngramScan) ([]listCandidate, int, error) {
+	throughNextRow := math.MaxInt
+	if p.Limit < math.MaxInt-p.Offset {
+		throughNextRow = p.Offset + p.Limit + 1
+	}
+	rows, total, err := p.scanMatches(scan, nil, throughNextRow)
+	if err != nil || p.Offset >= total {
+		return nil, total, err
+	}
 
-		// Confidence range filters.
-		if params.MinConf > 0 && eng.Confidence < params.MinConf {
-			return nil
+	end := p.Offset + min(p.Limit, total-p.Offset)
+	if len(rows) < total && pageHasTies(rows, p.Offset, end) {
+		all := make([]listCandidate, 0, total)
+		rows, _, err = p.scanMatches(scan, all, total)
+		if err != nil {
+			return nil, 0, err
 		}
-		if params.MaxConf > 0 && eng.Confidence > params.MaxConf {
-			return nil
-		}
+	}
+	return rows[p.Offset:end], total, nil
+}
 
-		// Time range filters (based on creation time / ULID timestamp).
-		if !params.Since.IsZero() && eng.CreatedAt.Before(params.Since) {
-			return nil
+func (p *ListEngramsParams) scanMatches(scan *storage.EngramScan, rows []listCandidate, keep int) ([]listCandidate, int, error) {
+	var state *storage.LifecycleState
+	if p.State != "" {
+		if parsed, err := storage.ParseLifecycleState(p.State); err == nil {
+			state = &parsed
 		}
-		if !params.Before.IsZero() && !eng.CreatedAt.Before(params.Before) {
-			return nil
+	}
+	total := 0
+	err := scan.ForEach(func(row storage.EngramFields) {
+		if !p.matches(row, state) {
+			return
 		}
-
-		// Tag filter: engram must have ALL requested tags.
-		if len(params.Tags) > 0 {
-			tagSet := make(map[string]struct{}, len(eng.Tags))
-			for _, t := range eng.Tags {
-				tagSet[t] = struct{}{}
-			}
-			for _, required := range params.Tags {
-				if _, ok := tagSet[required]; !ok {
-					return nil
-				}
-			}
+		at := row.CreatedAt
+		if p.Sort == "accessed" {
+			at = row.LastAccess
 		}
-
-		matched = append(matched, eng)
-		return nil
+		total++
+		rows = append(rows, listCandidate{id: row.ID, at: at})
+		if len(rows)/2 >= keep {
+			slices.SortFunc(rows, func(a, b listCandidate) int { return b.at.Compare(a.at) })
+			rows = rows[:keep]
+		}
 	})
-	if scanErr != nil {
-		return nil, scanErr
+	if err != nil {
+		return nil, 0, err
 	}
-
-	// Sort.
-	switch params.Sort {
-	case "accessed":
-		sort.Slice(matched, func(i, j int) bool {
-			return matched[i].LastAccess.After(matched[j].LastAccess)
-		})
-	default: // "created" — descending (newest first)
-		sort.Slice(matched, func(i, j int) bool {
-			return matched[i].CreatedAt.After(matched[j].CreatedAt)
-		})
+	if p.Offset < total {
+		sort.Slice(rows, func(i, j int) bool { return rows[i].at.After(rows[j].at) })
 	}
+	return rows, total, nil
+}
 
-	total := len(matched)
-
-	// Paginate.
-	if params.Offset >= total {
-		return &ListEngramsResult{Engrams: []*storage.Engram{}, Total: total}, nil
+func pageHasTies(rows []listCandidate, start, end int) bool {
+	for i := max(1, start); i <= end && i < len(rows); i++ {
+		if rows[i-1].at.Equal(rows[i].at) {
+			return true
+		}
 	}
-	end := params.Offset + params.Limit
-	if end > total {
-		end = total
-	}
-	page := matched[params.Offset:end]
-
-	return &ListEngramsResult{Engrams: page, Total: total}, nil
+	return false
 }

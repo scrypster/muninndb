@@ -38,10 +38,14 @@ func Compress(content []byte) ([]byte, bool) {
 
 // Decompress decompresses zstd-compressed content.
 func Decompress(compressed []byte) ([]byte, error) {
+	return decompressInto(compressed, nil)
+}
+
+func decompressInto(compressed, dst []byte) ([]byte, error) {
 	dec := zstdDecoderPool.Get().(*zstd.Decoder)
 	defer zstdDecoderPool.Put(dec)
 
-	decompressed, err := dec.DecodeAll(compressed, nil)
+	decompressed, err := dec.DecodeAll(compressed, dst)
 	if err != nil {
 		return nil, err
 	}

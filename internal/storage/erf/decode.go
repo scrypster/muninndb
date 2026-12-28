@@ -10,19 +10,29 @@ import (
 	"github.com/vmihailenco/msgpack/v5"
 )
 
-// Decode deserializes ERF bytes into a full Engram.
-func Decode(data []byte) (*Engram, error) {
+type recordFields struct {
+	flags        uint8
+	concept      []byte
+	createdBy    []byte
+	content      []byte
+	tags         []byte
+	associations []byte
+	embedding    []byte
+	extensions   []byte
+}
+
+func readRecord(data, scratch []byte) (fields recordFields, err error) {
 	if len(data) < FixedOverhead {
-		return nil, errors.New("data too short for ERF record")
+		return fields, errors.New("data too short for ERF record")
 	}
 
 	if !VerifyCRC16(data[0:8]) {
-		return nil, errors.New("erf crc16 check failed")
+		return fields, errors.New("erf crc16 check failed")
 	}
 
 	ver := data[4]
 	if ver != Version && ver != Version2 {
-		return nil, fmt.Errorf("unsupported erf version 0x%02x", ver)
+		return fields, fmt.Errorf("unsupported erf version 0x%02x", ver)
 	}
 
 	flags := data[5]
@@ -45,91 +55,96 @@ func Decode(data []byte) (*Engram, error) {
 	// on malformed or truncated records.
 	dataLen := uint64(len(data))
 	if uint64(conceptOff)+uint64(conceptLen) > dataLen {
-		return nil, errors.New("erf: concept field out of bounds")
+		return fields, errors.New("erf: concept field out of bounds")
 	}
 	if uint64(createdByOff)+uint64(createdByLen) > dataLen {
-		return nil, errors.New("erf: createdBy field out of bounds")
+		return fields, errors.New("erf: createdBy field out of bounds")
 	}
 	if uint64(contentOff)+uint64(contentLen) > dataLen {
-		return nil, errors.New("erf: content field out of bounds")
+		return fields, errors.New("erf: content field out of bounds")
 	}
 	if uint64(tagsOff)+uint64(tagsLen) > dataLen {
-		return nil, errors.New("erf: tags field out of bounds")
+		return fields, errors.New("erf: tags field out of bounds")
 	}
 	if uint64(assocOff)+uint64(assocLen) > dataLen {
-		return nil, errors.New("erf: associations field out of bounds")
+		return fields, errors.New("erf: associations field out of bounds")
 	}
 	if uint64(embedOff)+uint64(embedLen) > dataLen {
-		return nil, errors.New("erf: embedding field out of bounds")
+		return fields, errors.New("erf: embedding field out of bounds")
 	}
 
-	concept := string(data[conceptOff : conceptOff+uint32(conceptLen)])
-	createdBy := string(data[createdByOff : createdByOff+uint32(createdByLen)])
-
-	content := data[contentOff : contentOff+contentLen]
-	if flags&FlagContentCompressed != 0 {
-		decompressed, err := Decompress(content)
-		if err != nil {
-			return nil, err
-		}
-		content = decompressed
+	if assocLen%AssocRecordSize != 0 {
+		return fields, errors.New("erf: association data length not multiple of record size")
 	}
-
-	var tags []string
-	if tagsLen > 0 {
-		if err := msgpack.Unmarshal(data[tagsOff:tagsOff+tagsLen], &tags); err != nil {
-			return nil, err
-		}
-	}
-
-	var associations []Association
-	if assocLen > 0 {
-		if assocLen%uint32(AssocRecordSize) != 0 {
-			return nil, errors.New("erf: association data length not multiple of record size")
-		}
-		numAssocs := assocLen / uint32(AssocRecordSize)
-		associations = make([]Association, numAssocs)
-		for i := uint32(0); i < numAssocs; i++ {
-			offset := assocOff + i*uint32(AssocRecordSize)
-			assoc, err := DecodeAssociation(data[offset : offset+uint32(AssocRecordSize)])
-			if err != nil {
-				return nil, err
-			}
-			associations[i] = assoc
-		}
-	}
-
-	var embedding []float32
 	if flags&FlagHasEmbedding != 0 && embedLen > 0 {
 		if flags&FlagEmbedQuantized != 0 {
 			if embedLen < 8 {
-				return nil, errors.New("erf: quantized embedding too short")
+				return fields, errors.New("erf: quantized embedding too short")
 			}
-			params := DecodeQuantizeParams([8]byte(data[embedOff : embedOff+8]))
-			quantized := make([]int8, embedLen-8)
-			for i := 0; i < len(quantized); i++ {
-				quantized[i] = int8(data[embedOff+8+uint32(i)])
-			}
-			embedding = Dequantize(quantized, params)
-		} else {
-			if embedLen%4 != 0 {
-				return nil, errors.New("erf: embedding length not multiple of 4")
-			}
-			numFloats := embedLen / 4
-			embedding = make([]float32, numFloats)
-			for i := uint32(0); i < numFloats; i++ {
-				embedding[i] = math.Float32frombits(binary.BigEndian.Uint32(data[embedOff+i*4 : embedOff+i*4+4]))
+		} else if embedLen%4 != 0 {
+			return fields, errors.New("erf: embedding length not multiple of 4")
+		}
+		fields.embedding = data[embedOff : embedOff+embedLen]
+	}
+	if !VerifyCRC32(data) {
+		return fields, errors.New("erf crc32 check failed")
+	}
+
+	fields.flags = flags
+	fields.concept = data[conceptOff : conceptOff+uint32(conceptLen)]
+	fields.createdBy = data[createdByOff : createdByOff+uint32(createdByLen)]
+	fields.content = data[contentOff : contentOff+contentLen]
+	if flags&FlagContentCompressed != 0 {
+		fields.content, err = decompressInto(fields.content, scratch)
+		if err != nil {
+			return fields, err
+		}
+	}
+	fields.tags = data[tagsOff : tagsOff+tagsLen]
+	fields.associations = data[assocOff : assocOff+assocLen]
+	varEnd := maxVarEnd(conceptOff, uint32(conceptLen), createdByOff, uint32(createdByLen),
+		contentOff, contentLen, tagsOff, tagsLen, assocOff, assocLen, embedOff, embedLen)
+	if trailer := uint32(len(data)) - TrailerSize; varEnd < trailer {
+		fields.extensions = data[varEnd:trailer]
+	}
+	return fields, nil
+}
+
+// Decode deserializes ERF bytes into a full Engram.
+func Decode(data []byte) (*Engram, error) {
+	fields, err := readRecord(data, nil)
+	if err != nil {
+		return nil, err
+	}
+	eng := &Engram{
+		Concept:   string(fields.concept),
+		CreatedBy: string(fields.createdBy),
+		Content:   string(fields.content),
+	}
+	if len(fields.tags) > 0 {
+		if err := msgpack.Unmarshal(fields.tags, &eng.Tags); err != nil {
+			return nil, err
+		}
+	}
+	if len(fields.associations) > 0 {
+		eng.Associations = make([]Association, len(fields.associations)/AssocRecordSize)
+		for i := range eng.Associations {
+			offset := i * AssocRecordSize
+			eng.Associations[i], err = DecodeAssociation(fields.associations[offset : offset+AssocRecordSize])
+			if err != nil {
+				return nil, err
 			}
 		}
 	}
-
-	eng := &Engram{
-		Concept:      concept,
-		CreatedBy:    createdBy,
-		Content:      string(content),
-		Tags:         tags,
-		Associations: associations,
-		Embedding:    embedding,
+	if raw := fields.embedding; len(raw) > 0 {
+		if fields.flags&FlagEmbedQuantized != 0 {
+			eng.Embedding = DecodeQuantizedEmbedding(raw)
+		} else {
+			eng.Embedding = make([]float32, len(raw)/4)
+			for i := range eng.Embedding {
+				eng.Embedding[i] = math.Float32frombits(binary.BigEndian.Uint32(raw[i*4:]))
+			}
+		}
 	}
 
 	copy(eng.ID[:], data[OffsetID:OffsetID+16])
@@ -148,18 +163,20 @@ func Decode(data []byte) (*Engram, error) {
 	eng.ValidFrom, eng.ValidUntil = decodeValidity(data, eng.CreatedAt)
 	eng.Importance = math.Float32frombits(binary.BigEndian.Uint32(data[OffsetImportance : OffsetImportance+4]))
 
-	// Parse tagged extension fields between the end of variable data and CRC32 trailer.
-	varEnd := maxVarEnd(conceptOff, uint32(conceptLen), createdByOff, uint32(createdByLen),
-		contentOff, contentLen, tagsOff, tagsLen, assocOff, assocLen, embedOff, embedLen)
-	if trailer := uint32(len(data)) - 4; varEnd < trailer {
-		parseTaggedFields(data[varEnd:trailer], eng)
-	}
-
-	if !VerifyCRC32(data) {
-		return nil, errors.New("erf crc32 check failed")
-	}
-
+	parseTaggedFields(fields.extensions, eng)
 	return eng, nil
+}
+
+func DecodeQuantizedEmbedding(data []byte) []float32 {
+	if len(data) < 8 {
+		return nil
+	}
+	params := DecodeQuantizeParams([8]byte(data[:8]))
+	quantized := make([]int8, len(data)-8)
+	for i := range quantized {
+		quantized[i] = int8(data[8+i])
+	}
+	return Dequantize(quantized, params)
 }
 
 // ZeroTimeSentinelNanos is the value uint64(time.Time{}.UnixNano()) stores: the

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
-	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/provenance"
 	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
@@ -1648,99 +1647,28 @@ func fromERFEngram(e *erf.Engram) *Engram {
 // For ERF v2 records, populates Embedding from the parallel 0x18 key space using a forward-seek join.
 // Corrupt ERF records are skipped with a warning log.
 func (ps *PebbleStore) ScanEngrams(ctx context.Context, ws [8]byte, fn func(*Engram) error) error {
-	wsNext := ws
-	for i := 7; i >= 0; i-- {
-		wsNext[i]++
-		if wsNext[i] != 0 {
-			break
+	scan, err := ps.NewEngramScan(ctx, ws)
+	if err != nil {
+		return err
+	}
+	defer scan.Close()
+
+	scan.embeddings.First()
+	if err := scan.embeddings.Error(); err != nil {
+		return err
+	}
+	return scan.forEachRecord(func(id ULID, raw []byte) error {
+		record, err := erf.Decode(raw)
+		if err != nil {
+			scan.warnCorrupt(id, err)
+			return nil
 		}
-	}
-
-	lo := make([]byte, 9)
-	lo[0] = prefix.Engram
-	copy(lo[1:], ws[:])
-	hi := make([]byte, 9)
-	hi[0] = prefix.Engram
-	copy(hi[1:], wsNext[:])
-
-	iter, err := ps.db.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: hi})
-	if err != nil {
-		return fmt.Errorf("scan engrams: create iter: %w", err)
-	}
-	defer iter.Close()
-
-	// Second iterator for 0x18 embedding keys — sorted by ws|id, same order as 0x01.
-	eLo := make([]byte, 9)
-	eLo[0] = prefix.Embedding
-	copy(eLo[1:], ws[:])
-	eHi := make([]byte, 9)
-	eHi[0] = prefix.Embedding
-	copy(eHi[1:], wsNext[:])
-
-	embedIter, err := ps.db.NewIter(&pebble.IterOptions{LowerBound: eLo, UpperBound: eHi})
-	if err != nil {
-		return fmt.Errorf("scan engrams: create embed iter: %w", err)
-	}
-	defer embedIter.Close()
-	embedValid := embedIter.First()
-
-	for valid := iter.First(); valid; valid = iter.Next() {
-		if err := ctx.Err(); err != nil {
+		vector, err := scan.advanceEmbedding(id)
+		if err != nil {
 			return err
 		}
-
-		k := iter.Key()
-		if len(k) < 25 { // 1 prefix + 8 ws + 16 ULID minimum
-			continue
-		}
-
-		rawVal := make([]byte, len(iter.Value()))
-		copy(rawVal, iter.Value())
-
-		erfEng, decErr := erf.Decode(rawVal)
-		if decErr != nil {
-			continue
-		}
-
-		eng := fromERFEngram(erfEng)
-
-		// Advance embedding iterator to the matching id using a forward seek.
-		var engID [16]byte
-		copy(engID[:], k[9:25])
-		for embedValid {
-			ek := embedIter.Key()
-			if len(ek) < 25 {
-				embedValid = embedIter.Next()
-				continue
-			}
-			var eID [16]byte
-			copy(eID[:], ek[9:25])
-			if eID == engID {
-				// Matching embedding found — decode and attach.
-				ev := make([]byte, len(embedIter.Value()))
-				copy(ev, embedIter.Value())
-				if len(ev) >= 8 {
-					params := erf.DecodeQuantizeParams([8]byte(ev[:8]))
-					quantized := make([]int8, len(ev)-8)
-					for i := range quantized {
-						quantized[i] = int8(ev[8+i])
-					}
-					eng.Embedding = erf.Dequantize(quantized, params)
-				}
-				embedValid = embedIter.Next()
-				break
-			} else if bytes.Compare(eID[:], engID[:]) > 0 {
-				// Embedding iterator is ahead — this engram has no embedding key.
-				break
-			}
-			embedValid = embedIter.Next()
-		}
-
-		if err := fn(eng); err != nil {
-			return err
-		}
-	}
-	return iter.Error()
+		return fn(fromScannedEngram(record, vector))
+	})
 }
 
 // ScanEngramsByState scans the 0x0B state secondary index for all engrams in
