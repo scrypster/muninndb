@@ -136,7 +136,7 @@ func (e *Engine) clearVault(ctx context.Context, vaultName string, remove bool) 
 	if !registered {
 		return fmt.Errorf("vault %q: %w", vaultName, ErrVaultNotFound)
 	}
-	finish, err := e.beginVaultClear(ctx, vaultName, ws)
+	finish, err := e.beginVaultClear(ctx, vaultName, ws, clearAllData)
 	if err != nil {
 		return err
 	}
@@ -172,59 +172,52 @@ func (e *Engine) clearVault(ctx context.Context, vaultName string, remove bool) 
 	return nil
 }
 
-func (e *Engine) beginVaultClear(ctx context.Context, vaultName string, ws [8]byte) (func(), error) {
-	// Establish the clear boundary before deleting storage. Each processor
-	// invalidates its current scan, closes admission for this vault, and waits
-	// for already-admitted calls to finish persistence. Admission and waiting
-	// are scoped per vault.
-	finishProcessorClears := make([]func(), 0, len(e.retroProcessors))
-	finishClears := func() {
-		for i := len(finishProcessorClears) - 1; i >= 0; i-- {
-			finishProcessorClears[i]()
+type clearScope uint8
+
+const (
+	clearAllData clearScope = iota
+	clearEmbeddings
+)
+
+func (e *Engine) beginVaultClear(ctx context.Context, vaultName string, ws [8]byte, scope clearScope) (func(), error) {
+	releases := make([]func(), 0, len(e.retroProcessors)+2)
+	finish := func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
 		}
+	}
+	abort := func(err error) (func(), error) {
+		finish()
+		if errors.Is(err, context.Canceled) && e.stopCtx != nil && e.stopCtx.Err() != nil {
+			return nil, fmt.Errorf("engine is shutting down: %w", err)
+		}
+		return nil, err
 	}
 	for _, processor := range e.retroProcessors {
-		if processor != nil {
-			finish, err := processor.BeginVaultClear(ctx, ws)
-			if err != nil {
-				// Abort the whole clear. Any boundary already established on an
-				// earlier processor must be released before returning.
-				finishClears()
-				return nil, fmt.Errorf("clear vault %q: wait for retroactive processor: %w", vaultName, err)
-			}
-			finishProcessorClears = append(finishProcessorClears, finish)
+		if processor == nil || scope == clearEmbeddings && processor.Mode() != "embed" {
+			continue
 		}
+		release, err := processor.BeginVaultClear(ctx, ws)
+		if err != nil {
+			return abort(fmt.Errorf("clear vault %q: wait for retroactive processor: %w", vaultName, err))
+		}
+		releases = append(releases, release)
 	}
-
-	// NOTE: Jobs already mid-flush may write ghost FTS entries after the range
-	// tombstones land. This is harmless — activation filtering skips engrams
-	// with no metadata, and ghost posting list entries are reclaimed by Pebble
-	// compaction. A drain barrier was considered but rejected as disproportionate
-	// complexity for a microsecond race with no correctness impact.
-
-	// Prevent FTS worker from re-creating keys during the range delete.
-	if e.ftsWorker != nil {
+	if err := ctx.Err(); err != nil {
+		return abort(err)
+	}
+	if scope == clearAllData && e.ftsWorker != nil {
 		e.ftsWorker.SetClearing(ws, true)
+		releases = append(releases, func() { e.ftsWorker.SetClearing(ws, false) })
 	}
-
-	// Stop the vault's vector-graph repair and drain its list writes BEFORE
-	// the keys are deleted, and keep the index uncached until we return: a
-	// repair that committed after the delete would write the old graph back
-	// as vector-less keys (STO-8).
 	if e.hnswRegistry != nil {
 		e.hnswRegistry.BeginClear(ws)
+		releases = append(releases, func() { e.hnswRegistry.EndClear(ws) })
 	}
-
-	e.dropLabelPartition(ws)
-	return func() {
-		if e.hnswRegistry != nil {
-			e.hnswRegistry.EndClear(ws)
-		}
-		if e.ftsWorker != nil {
-			e.ftsWorker.SetClearing(ws, false)
-		}
-		finishClears()
-	}, nil
+	if scope == clearAllData {
+		e.dropLabelPartition(ws)
+	}
+	return finish, nil
 }
 
 func (e *Engine) evictVault(vaultName string, ws [8]byte) {
@@ -417,7 +410,7 @@ func (e *Engine) reclaimWorkflowVault(ctx context.Context, name string, now time
 		}
 		clearCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		finish, err := e.beginVaultClear(clearCtx, name, ws)
+		finish, err := e.beginVaultClear(clearCtx, name, ws, clearAllData)
 		if err != nil {
 			return nil, err
 		}

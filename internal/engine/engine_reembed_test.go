@@ -3,12 +3,19 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
+	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/writetwin"
+	"github.com/stretchr/testify/require"
 )
 
 // TestStartReembedVault_VaultNotFound verifies that StartReembedVault with a
@@ -27,74 +34,107 @@ func TestStartReembedVault_VaultNotFound(t *testing.T) {
 	}
 }
 
-// TestStartReembedVault_Success writes engrams, sets embed flags, then runs
-// the reembed pipeline and verifies the flags are cleared and the job completes.
 func TestStartReembedVault_Success(t *testing.T) {
 	eng, cleanup := testEnv(t)
 	defer cleanup()
-	ctx := context.Background()
-
-	const vaultName = "reembed-success"
-	const DigestEmbed uint16 = 0x02
-
-	// Write a few engrams.
-	idStrings := make([]string, 3)
-	for i := range idStrings {
+	ctx := t.Context()
+	const vault = "reembed-success"
+	ws := eng.store.ResolveVaultPrefix(vault)
+	ids := make([]storage.ULID, 3)
+	for i := range ids {
 		resp, err := eng.Write(ctx, &mbp.WriteRequest{
-			Vault:   vaultName,
-			Concept: "concept",
-			Content: "content for reembed test",
+			Vault: vault, Concept: "concept", Content: fmt.Sprintf("record %d", i),
 		})
-		if err != nil {
-			t.Fatalf("Write[%d]: %v", i, err)
-		}
-		idStrings[i] = resp.ID
+		require.NoError(t, err)
+		ids[i], err = storage.ParseULID(resp.ID)
+		require.NoError(t, err)
+		require.NoError(t, eng.store.SetDigestFlag(ctx, ids[i], plugin.DigestEmbed))
 	}
+	require.NoError(t, eng.store.SetEmbedModel(ws, "original"))
 
-	// Parse string IDs to storage.ULID for flag operations.
-	storeIDs := make([]storage.ULID, len(idStrings))
-	for i, s := range idStrings {
-		parsed, err := storage.ParseULID(s)
-		if err != nil {
-			t.Fatalf("ParseULID[%d]: %v", i, err)
-		}
-		storeIDs[i] = parsed
-	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err := eng.StartReembedVault(canceled, vault, "next")
+	require.ErrorIs(t, err, context.Canceled)
+	model, err := eng.store.GetEmbedModel(ws)
+	require.NoError(t, err)
+	require.Equal(t, "original", model)
 
-	// Set embed flags on each engram.
-	for i, id := range storeIDs {
-		if err := eng.store.SetDigestFlag(ctx, id, DigestEmbed); err != nil {
-			t.Fatalf("SetDigestFlag[%d]: %v", i, err)
-		}
-	}
-
-	// Call StartReembedVault.
-	job, err := eng.StartReembedVault(ctx, vaultName, "test-model")
-	if err != nil {
-		t.Fatalf("StartReembedVault: %v", err)
-	}
-	if job == nil {
-		t.Fatal("StartReembedVault returned nil job")
-	}
-	if job.ID == "" {
-		t.Error("expected non-empty job ID")
-	}
-
-	// Wait for job to complete.
-	finalJob := waitForJob(t, eng, job.ID, 5*time.Second)
-	if finalJob.GetStatus() != vaultjob.StatusDone {
-		t.Fatalf("reembed job status = %s, want %s; err: %s",
-			finalJob.GetStatus(), vaultjob.StatusDone, finalJob.GetErr())
-	}
-
-	// Verify: embed flags are cleared.
-	for i, id := range storeIDs {
+	job, err := eng.StartReembedVault(ctx, vault, "next")
+	require.NoError(t, err)
+	require.NotEmpty(t, job.ID)
+	snapshot := waitForJob(t, eng, job.ID, 5*time.Second).Snapshot()
+	require.Equal(t, string(vaultjob.StatusDone), snapshot.Status, snapshot.Error)
+	require.Equal(t, int64(len(ids)), snapshot.CopyTotal)
+	require.Equal(t, snapshot.CopyTotal, snapshot.CopyCurrent)
+	model, err = eng.store.GetEmbedModel(ws)
+	require.NoError(t, err)
+	require.Empty(t, model)
+	for _, id := range ids {
 		flags, err := eng.store.GetDigestFlags(ctx, id)
-		if err != nil {
-			t.Fatalf("GetDigestFlags[%d] after reembed: %v", i, err)
-		}
-		if flags&DigestEmbed != 0 {
-			t.Errorf("engram %d still has DigestEmbed set after reembed", i)
+		require.NoError(t, err)
+		require.Zero(t, flags&plugin.DigestEmbed)
+	}
+}
+
+type pausedEmbedder struct {
+	batchJitterPlugin
+	started, resume chan struct{}
+	first           atomic.Bool
+}
+
+func (p *pausedEmbedder) Embed(ctx context.Context, texts []string) ([]float32, error) {
+	vector := twinUnit(20)
+	if !p.first.Swap(true) {
+		close(p.started)
+		select {
+		case <-p.resume:
+			vector = twinUnit(10)
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
+	out := make([]float32, 0, len(texts)*len(vector))
+	for range texts {
+		out = append(out, vector...)
+	}
+	return out, nil
+}
+
+func TestStartReembedVault_ReplacesInFlightEmbedding(t *testing.T) {
+	env := newTwinEnv(t, writetwin.Shadow, "bge-small-en-v1.5")
+	ctx := t.Context()
+	const vault = "reset"
+	ws := env.store.ResolveVaultPrefix(vault)
+	id := env.write(vault, "crossing", "bridge")
+	env.eng.WaitWriteTimeIdle()
+	provider := &pausedEmbedder{started: make(chan struct{}), resume: make(chan struct{})}
+	proc := plugin.NewRetroactiveProcessor(plugin.NewStoreAdapter(env.store, env.reg), provider, plugin.DigestEmbed)
+	env.eng.SetRetroactiveProcessors(proc)
+	env.eng.SetOnWrite(proc.Notify)
+	proc.Start(ctx)
+	defer proc.Stop()
+	resume := sync.OnceFunc(func() { close(provider.resume) })
+	defer resume()
+	select {
+	case <-provider.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not request the original embedding")
+	}
+
+	job, err := env.eng.StartReembedVault(ctx, vault, "next")
+	require.NoError(t, err)
+	_, err = env.eng.StartReembedVault(ctx, vault, "next")
+	require.ErrorIs(t, err, auth.ErrVaultBusy)
+	resume()
+	waitForJob(t, env.eng, job.ID, 5*time.Second)
+	require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
+	require.Eventually(t, func() bool {
+		flags, err := env.store.GetDigestFlags(ctx, id)
+		return err == nil && flags&plugin.DigestEmbed != 0
+	}, 5*time.Second, 5*time.Millisecond)
+	hits, err := env.reg.Search(ctx, ws, twinUnit(20), 1)
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	require.Greater(t, float64(hits[0].Score), 0.9999)
 }
