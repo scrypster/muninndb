@@ -73,7 +73,10 @@ func (w *RESTEngineWrapper) Stat(ctx context.Context, req *StatRequest) (*StatRe
 			vault = "default" // the scope engine.Stat answered for
 		}
 		if vault != "" {
-			ws := w.engine.Store().ResolveVaultPrefix(vault)
+			ws, _, err := w.engine.Store().ResolveVault(vault)
+			if err != nil {
+				return nil, err
+			}
 			resp.IndexSize = w.hnswReg.VaultVectorBytes(ws)
 		} else {
 			resp.IndexSize = w.hnswReg.TotalVectorBytes()
@@ -258,18 +261,14 @@ func (w *RESTEngineWrapper) RebuildVectorIndex(ctx context.Context, vaultName st
 	if w.hnswReg == nil {
 		return fmt.Errorf("no vector index configured")
 	}
-	names, err := w.engine.Store().ListVaultNames()
+	ws, registered, err := w.engine.Store().ResolveVault(vaultName)
 	if err != nil {
 		return err
 	}
-	found := false
-	for _, n := range names {
-		found = found || n == vaultName
-	}
-	if !found {
+	if !registered {
 		return engine.ErrVaultNotFound
 	}
-	return w.hnswReg.RebuildVault(w.engine.Store().ResolveVaultPrefix(vaultName))
+	return w.hnswReg.RebuildVault(ws)
 }
 
 func (w *RESTEngineWrapper) ResetRepairWatermark(ctx context.Context, vaultName string, which engine.RepairWatermarkKind) error {

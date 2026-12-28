@@ -574,7 +574,7 @@ func (s *Server) handleEntityGraph(w http.ResponseWriter, r *http.Request) {
 
 	graph, err := s.engine.ExportGraph(r.Context(), vault, includeEngrams)
 	if err != nil {
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendVaultError(r, w, err)
 		return
 	}
 
@@ -625,6 +625,10 @@ func (s *Server) handleEmbedStatus(w http.ResponseWriter, r *http.Request) {
 	// Admin route. With no vault named the count is the instance's, which is
 	// the server-wide answer; with one named it is that vault's either way.
 	statResp, err := s.engine.Stat(r.Context(), &StatRequest{Vault: vault, ServerWide: true})
+	if isVaultConflict(err) {
+		s.sendVaultError(r, w, err)
+		return
+	}
 	totalCount := int64(-1)
 	if err == nil {
 		totalCount = int64(statResp.EngramCount)
@@ -1127,13 +1131,10 @@ func (s *Server) handleRebuildVectorIndex(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err := s.engine.RebuildVectorIndex(r.Context(), name); err != nil {
-		switch {
-		case errors.Is(err, engine.ErrVaultNotFound):
-			s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
-		case errors.Is(err, hnswpkg.ErrRebuildInProgress):
+		if errors.Is(err, hnswpkg.ErrRebuildInProgress) {
 			s.sendError(r, w, http.StatusConflict, ErrIndexError, err.Error())
-		default:
-			s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		} else {
+			s.sendVaultError(r, w, err)
 		}
 		return
 	}
@@ -1223,11 +1224,7 @@ func (s *Server) handleReembedVault(w http.ResponseWriter, r *http.Request) {
 
 	job, err := s.engine.StartReembedVault(r.Context(), name, model)
 	if err != nil {
-		if errors.Is(err, engine.ErrVaultNotFound) {
-			s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
-			return
-		}
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendVaultError(r, w, err)
 		return
 	}
 	s.EmitAudit(r, "vault.reembed", "vault", name, "ok", map[string]string{"model": model})

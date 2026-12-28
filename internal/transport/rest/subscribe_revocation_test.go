@@ -18,6 +18,7 @@ import (
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/stretchr/testify/require"
 )
 
 // pushEnv is a REST server over a real engine whose trigger system is running,
@@ -328,4 +329,24 @@ func TestPushStreamEndsWhenItsAuthorisationDoes(t *testing.T) {
 		mustPush(t, admin, "the admin session's stream")
 		env.awaitSubscriptions(t, locked, 2, "after one of three streams ended")
 	})
+}
+
+func TestSubscribeAllowsVaultRetirement(t *testing.T) {
+	env := newPushEnv(t, 50*time.Millisecond)
+	const public, locked = "harbour-notices", "pilot-station"
+	require.NoError(t, env.store.ConfigureVault(public, func(cfg *auth.VaultConfig) { cfg.Public = true }))
+	require.NoError(t, env.eng.RegisterVaultName(locked))
+	token, _, err := env.store.GenerateAPIKey(locked, "operator", auth.ModeObserve, nil)
+	require.NoError(t, err)
+	publicStream := env.subscribe(t, public, "", false)
+	keyedStream := env.subscribe(t, locked, token, false)
+	adminStream := env.subscribe(t, locked, "", true)
+	client := scopeEnv{url: env.url, session: env.session}
+	client.adminVaultRequest(t, http.MethodDelete, "vaults/"+public, "", http.StatusNoContent)
+	client.adminVaultRequest(t, http.MethodPost, "vaults/"+locked+"/rename", `{"new_name":"archive"}`, http.StatusOK)
+	require.Contains(t, publicStream.endsWithout(t, "after delete").data, "requires an API key")
+	require.Contains(t, keyedStream.endsWithout(t, "after rename").data, "api key is no longer valid")
+	adminStream.close()
+	env.awaitSubscriptions(t, "archive", 0, "after rename")
+	env.awaitSubscriptions(t, public, 0, "after delete")
 }

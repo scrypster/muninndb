@@ -32,6 +32,7 @@ func TestHandleRebuildVectorIndex(t *testing.T) {
 	}{
 		{"accepted", nil, http.StatusAccepted},
 		{"in-progress", hnswpkg.ErrRebuildInProgress, http.StatusConflict},
+		{"renamed", engine.ErrVaultNameCollision, http.StatusConflict},
 		{"not-found", fmt.Errorf("x: %w", engine.ErrVaultNotFound), http.StatusNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

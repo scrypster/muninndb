@@ -10,6 +10,14 @@ import (
 	"strings"
 )
 
+type VaultRoute uint8
+
+const (
+	VaultRequest VaultRoute = iota
+	AdminSelectsVault
+	VaultStream
+)
+
 // VaultAuthMiddleware enforces vault-level API key auth.
 //
 // Authenticated path (Bearer token present):
@@ -23,6 +31,10 @@ import (
 //   - Vault is resolved from ?vault= query param, then JSON body, then "default".
 //   - Request is allowed only if the resolved vault is configured as public.
 func (s *Store) VaultAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return s.vaultAuthMiddleware(VaultRequest, next)
+}
+
+func (s *Store) vaultAuthMiddleware(route VaultRoute, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		authHeader := r.Header.Get("Authorization")
 
@@ -45,12 +57,14 @@ func (s *Store) VaultAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 				w.Write(errMsg)
 				return
 			}
-			release, err := s.BeginVaultUse(key.Vault)
-			if err != nil {
-				http.Error(w, `{"error":"vault unavailable"}`, http.StatusUnauthorized)
-				return
+			if route != VaultStream {
+				release, err := s.BeginVaultUse(key.Vault)
+				if err != nil {
+					http.Error(w, `{"error":"vault unavailable"}`, http.StatusUnauthorized)
+					return
+				}
+				defer release()
 			}
-			defer release()
 			ctx := context.WithValue(r.Context(), ContextVault, key.Vault)
 			ctx = context.WithValue(ctx, ContextMode, key.Mode)
 			ctx = context.WithValue(ctx, ContextAPIKey, &key)
@@ -76,12 +90,14 @@ func (s *Store) VaultAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			w.Write([]byte(`{"code":"VAULT_LOCKED","error":"invalid vault name"}`))
 			return
 		}
-		release, err := s.vaults.admit(vault)
-		if err != nil {
-			http.Error(w, `{"error":"vault unavailable"}`, http.StatusUnauthorized)
-			return
+		if route != VaultStream {
+			release, err := s.vaults.admit(vault)
+			if err != nil {
+				http.Error(w, `{"error":"vault unavailable"}`, http.StatusUnauthorized)
+				return
+			}
+			defer release()
 		}
-		defer release()
 		cfg, err := s.GetVaultConfig(vault)
 		if err != nil || !cfg.Public {
 			w.Header().Set("Content-Type", "application/json")
@@ -138,7 +154,8 @@ func (s *Store) AdminAPIMiddleware(secret []byte, next http.HandlerFunc) http.Ha
 // session bypass. A valid admin session cookie (muninn_session) grants full
 // write-mode access to any vault — the Web UI admin console uses this path.
 // External API clients continue to authenticate with Bearer tokens as before.
-func (s *Store) VaultAuthWithAdminBypass(secret []byte, next http.HandlerFunc) http.HandlerFunc {
+func (s *Store) VaultAuthWithAdminBypass(secret []byte, route VaultRoute, next http.HandlerFunc) http.HandlerFunc {
+	vaultAuth := s.vaultAuthMiddleware(route, next)
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Admin session bypass — authenticated Web UI gets full access to any vault.
 		cookie, err := r.Cookie("muninn_session")
@@ -147,12 +164,14 @@ func (s *Store) VaultAuthWithAdminBypass(secret []byte, next http.HandlerFunc) h
 			if vault == "" {
 				vault = "default"
 			}
-			release, err := s.BeginVaultUse(vault)
-			if err != nil {
-				http.Error(w, `{"error":"vault unavailable"}`, http.StatusConflict)
-				return
+			if route == VaultRequest {
+				release, err := s.BeginVaultUse(vault)
+				if err != nil {
+					http.Error(w, `{"error":"vault unavailable"}`, http.StatusConflict)
+					return
+				}
+				defer release()
 			}
-			defer release()
 			ctx := context.WithValue(r.Context(), ContextVault, vault)
 			ctx = context.WithValue(ctx, ContextMode, ModeFull)
 			ctx = context.WithValue(ctx, ContextAdminSession, true)
@@ -160,7 +179,7 @@ func (s *Store) VaultAuthWithAdminBypass(secret []byte, next http.HandlerFunc) h
 			return
 		}
 		// Fall through to standard vault auth (Bearer token or public vault).
-		s.VaultAuthMiddleware(next)(w, r)
+		vaultAuth(w, r)
 	}
 }
 

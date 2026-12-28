@@ -42,3 +42,34 @@ func (s *Store) StreamStillAuthorized(ctx context.Context, vault string) error {
 	}
 	return nil
 }
+
+func (s *Store) OpenStream(ctx context.Context, vault string, subscribe func() (string, error)) (string, func() error, error) {
+	if s == nil {
+		id, err := subscribe()
+		return id, func() error { return nil }, err
+	}
+	workspace, release, err := s.vaults.Begin(vault)
+	if err != nil {
+		return "", nil, err
+	}
+	defer release()
+
+	id, err := subscribe()
+	if err != nil {
+		return "", nil, err
+	}
+	check := func() error {
+		if err := s.StreamStillAuthorized(ctx, vault); err != nil || AdminSessionFromContext(ctx) {
+			return err
+		}
+		current, err := s.vaults.resolve(vault)
+		if err != nil || current != workspace {
+			if key, _ := ctx.Value(ContextAPIKey).(*APIKey); key != nil {
+				return ErrKeyNoLongerValid
+			}
+			return ErrVaultNoLongerPublic
+		}
+		return nil
+	}
+	return id, check, nil
+}

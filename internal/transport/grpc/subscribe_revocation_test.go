@@ -18,6 +18,7 @@ import (
 	transportgrpc "github.com/scrypster/muninndb/internal/transport/grpc"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	pb "github.com/scrypster/muninndb/proto/gen/go/muninn/v1"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -316,4 +317,19 @@ func TestSubscribeStreamEndsWhenItsAuthorisationDoes(t *testing.T) {
 		mustPush(t, kept, "the other key's stream")
 		p.awaitSubscriptions(t, locked, 1, "after one of two streams ended")
 	})
+}
+
+func TestSubscriptionCannotFollowRenamedVault(t *testing.T) {
+	p := newPushServer(t, func(s *transportgrpc.Server) { s.SetStreamRecheckForTest(100 * time.Millisecond) })
+	require.NoError(t, p.eng.RegisterVaultName("original"))
+	require.NoError(t, p.eng.RenameVault(t.Context(), "original", "alias"))
+	key, _, err := p.store.GenerateAPIKey("alias", "observer", auth.ModeObserve, nil)
+	require.NoError(t, err)
+	stream := p.subscribe(t, p.dial(t), "alias", key)
+	p.write(t, "alias", "four")
+	require.True(t, carriesMemory(stream.next(5*time.Second).push))
+	require.NoError(t, p.eng.RenameVault(t.Context(), "alias", "archive"))
+	p.write(t, "archive", "nine")
+	require.Equal(t, codes.Unauthenticated, status.Code(stream.endsWithout(t, "after the second rename")))
+	p.awaitSubscriptions(t, "archive", 0, "after the stream ended")
 }

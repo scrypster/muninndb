@@ -185,7 +185,7 @@ func TestVaultAuthWithAdminBypass_EmptySecretGrantsNoBypass(t *testing.T) {
 		t.Fatalf("SetVaultConfig: %v", err)
 	}
 	called := false
-	handler := store.VaultAuthWithAdminBypass(nil, func(w http.ResponseWriter, r *http.Request) {
+	handler := store.VaultAuthWithAdminBypass(nil, auth.VaultRequest, func(w http.ResponseWriter, r *http.Request) {
 		called = true
 	})
 	req := httptest.NewRequest("GET", "/api/engrams?vault=default", nil)

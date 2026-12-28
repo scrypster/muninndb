@@ -95,7 +95,7 @@ func TestVaultAuthWithAdminBypass_SetsFullMode(t *testing.T) {
 		}
 	})
 
-	handler := store.VaultAuthWithAdminBypass(secret, inner)
+	handler := store.VaultAuthWithAdminBypass(secret, auth.VaultRequest, inner)
 	req := httptest.NewRequest("GET", "/?vault=default", nil)
 	token := makeSessionToken(t, secret)
 	req.AddCookie(&http.Cookie{Name: "muninn_session", Value: token})

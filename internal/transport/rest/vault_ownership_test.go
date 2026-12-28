@@ -1,6 +1,7 @@
 package rest
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -137,6 +138,15 @@ func TestAdminVaultChangesDuringReclamation(t *testing.T) {
 		t.Run("export", func(t *testing.T) {
 			env.adminVaultRequest(t, http.MethodGet, "vaults/"+name+"/export", "", http.StatusConflict)
 		})
+		t.Run("markdown", func(t *testing.T) {
+			env.adminVaultRequest(t, http.MethodGet, "vaults/"+name+"/export-markdown", "", http.StatusConflict)
+		})
+		t.Run("reembed", func(t *testing.T) {
+			env.adminVaultRequest(t, http.MethodPost, "vaults/"+name+"/reembed", "", http.StatusConflict)
+		})
+		t.Run("rebuild", func(t *testing.T) {
+			env.adminVaultRequest(t, http.MethodPost, "vaults/"+name+"/reindex-hnsw", "", http.StatusConflict)
+		})
 		t.Run("reindex", func(t *testing.T) {
 			env.adminVaultRequest(t, http.MethodPost, "vaults/"+name+"/reindex-fts", "", http.StatusConflict)
 		})
@@ -203,4 +213,38 @@ func TestStalePublicConfigCannotOpenRenamedVault(t *testing.T) {
 	status, body = env.get(t, "/api/engrams?vault=archive", "", true)
 	require.Equal(t, http.StatusOK, status, string(body))
 	require.Contains(t, string(body), "Entry 0 in the "+env.public+" log.")
+}
+
+func TestAdminRequestsAfterDefaultRename(t *testing.T) {
+	env := newScopeEnv(t)
+	_, err := env.eng.Write(t.Context(), &mbp.WriteRequest{Vault: "default", Concept: "manifest", Content: "cargo at pier nine"})
+	require.NoError(t, err)
+	env.adminVaultRequest(t, http.MethodPost, "vaults/default/rename", `{"new_name":"archive"}`, http.StatusOK)
+
+	status, body := env.get(t, "/api/vaults", "", true)
+	assert.Equal(t, http.StatusOK, status, string(body))
+	assert.Contains(t, string(body), `"archive"`)
+	status, body = env.get(t, "/api/stats", "", true)
+	assert.Equal(t, http.StatusOK, status, string(body))
+	var stats statBody
+	require.NoError(t, json.Unmarshal(body, &stats))
+	assert.Equal(t, "server", stats.Scope)
+	assert.Equal(t, int64(11), stats.EngramCount)
+	status, body = env.post(t, "/api/hello", hello("archive"), "", true)
+	assert.Equal(t, http.StatusOK, status, string(body))
+	assert.Contains(t, string(body), `"vault_id":"archive"`)
+	status, body = env.post(t, "/api/hello", hello("default"), "", true)
+	assert.Equal(t, http.StatusConflict, status, string(body))
+
+	for _, path := range []string{"/api/engrams", "/api/stats?vault=default", "/api/admin/entity-graph?vault=default", "/api/admin/embed/status?vault=default", "/api/admin/vaults/default/export-markdown"} {
+		status, _ = env.get(t, path, "", true)
+		assert.Equal(t, http.StatusConflict, status, path)
+	}
+	status, body = env.get(t, "/api/engrams?vault=archive", "", true)
+	require.Equal(t, http.StatusOK, status, string(body))
+	require.Contains(t, string(body), "cargo at pier nine")
+	env.adminVaultRequest(t, http.MethodPost, "vaults/archive/rename", `{"new_name":"default"}`, http.StatusOK)
+	status, body = env.get(t, "/api/engrams", "", true)
+	require.Equal(t, http.StatusOK, status, string(body))
+	require.Contains(t, string(body), "cargo at pier nine")
 }

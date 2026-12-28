@@ -610,13 +610,7 @@ func (connTagger) HandleRPC(context.Context, stats.RPCStats) {}
 // job there.
 const subscribeRecheckInterval = 30 * time.Second
 
-// subscriptionEnded returns the error an open Subscribe stream ends with once
-// what authorised it no longer holds, and nil while it does.
-func (s *Server) subscriptionEnded(ctx context.Context, vault string) error {
-	if s.authStore == nil {
-		return nil
-	}
-	err := s.authStore.StreamStillAuthorized(ctx, vault)
+func subscriptionEnded(err error, vault string) error {
 	switch {
 	case err == nil:
 		return nil
@@ -686,7 +680,9 @@ func (s *Server) Subscribe(stream pb.MuninnDB_SubscribeServer) error {
 		}
 	}
 
-	subID, err := s.engine.SubscribeWithDeliver(ctx, req, deliver)
+	subID, stillAuthorized, err := s.authStore.OpenStream(ctx, vault, func() (string, error) {
+		return s.engine.SubscribeWithDeliver(ctx, req, deliver)
+	})
 	if err != nil {
 		// A full vault or a full server is the caller's to act on, not a server
 		// fault to log at ERROR for every refused stream.
@@ -725,14 +721,14 @@ func (s *Server) Subscribe(stream pb.MuninnDB_SubscribeServer) error {
 		case <-ctx.Done():
 			return nil
 		case <-recheck.C:
-			if err := s.subscriptionEnded(ctx, vault); err != nil {
+			if err := subscriptionEnded(stillAuthorized(), vault); err != nil {
 				return err
 			}
 		case push, ok := <-pushCh:
 			if !ok {
 				return nil
 			}
-			if err := s.subscriptionEnded(ctx, vault); err != nil {
+			if err := subscriptionEnded(stillAuthorized(), vault); err != nil {
 				return err
 			}
 			pbPush := &pb.ActivationPush{

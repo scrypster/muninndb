@@ -209,7 +209,7 @@ func NewServer(addr string, engine EngineAPI, authStore *auth.Store, sessionSecr
 	mux.HandleFunc("GET /api/openapi.yaml", s.withPublicMiddleware(s.handleOpenAPISpec))
 	// Hello registers a vault's name, which is a write. It is behind vault auth
 	// like every other route that names a vault (SEC-29).
-	mux.HandleFunc("POST /api/hello", s.withMiddleware(s.handleHello))
+	mux.HandleFunc("POST /api/hello", s.withVaultAuth(auth.AdminSelectsVault, s.handleHello))
 	mux.HandleFunc("GET /api/health", s.withPublicMiddleware(s.handleHealth))
 	mux.HandleFunc("GET /api/ready", s.withPublicMiddleware(s.handleReady))
 	mux.HandleFunc("GET /api/workers", s.withPublicMiddleware(s.handleWorkerStats))
@@ -221,16 +221,16 @@ func NewServer(addr string, engine EngineAPI, authStore *auth.Store, sessionSecr
 	mux.HandleFunc("DELETE /api/engrams/{id}", s.withMiddleware(auth.ReadOnlyGuard(s.withCortexWrite(s.handleDeleteEngram))))
 	mux.HandleFunc("POST /api/activate", s.withMiddleware(auth.WriteOnlyGuard(s.handleActivate)))
 	mux.HandleFunc("POST /api/link", s.withMiddleware(auth.ReadOnlyGuard(s.withCortexWrite(s.handleLink))))
-	mux.HandleFunc("GET /api/stats", s.withMiddleware(auth.WriteOnlyGuard(s.handleStats)))
+	mux.HandleFunc("GET /api/stats", s.withVaultAuth(auth.AdminSelectsVault, auth.WriteOnlyGuard(s.handleStats)))
 	mux.HandleFunc("GET /api/engrams", s.withMiddleware(auth.WriteOnlyGuard(s.handleListEngrams)))
 	mux.HandleFunc("GET /api/engrams/{id}/links", s.withMiddleware(auth.WriteOnlyGuard(s.handleGetEngramLinks)))
 	mux.HandleFunc("POST /api/engrams/links/batch", s.withMiddleware(auth.WriteOnlyGuard(s.handleBatchGetEngramLinks)))
-	mux.HandleFunc("GET /api/vaults", s.withMiddleware(auth.WriteOnlyGuard(s.handleListVaults)))
+	mux.HandleFunc("GET /api/vaults", s.withVaultAuth(auth.AdminSelectsVault, auth.WriteOnlyGuard(s.handleListVaults)))
 	mux.HandleFunc("GET /api/vaults/stats", s.withAdminMiddleware(s.handleVaultStats()))
 	mux.HandleFunc("GET /api/session", s.withMiddleware(auth.WriteOnlyGuard(s.handleGetSession)))
 	mux.HandleFunc("GET /api/activity-counts", s.withMiddleware(auth.WriteOnlyGuard(s.handleGetActivityCounts)))
 	// SSE subscribe — long-lived; bypasses write timeout via ResponseController.
-	mux.HandleFunc("GET /api/subscribe", s.withMiddleware(auth.WriteOnlyGuard(s.handleSubscribe)))
+	mux.HandleFunc("GET /api/subscribe", s.withVaultAuth(auth.VaultStream, auth.WriteOnlyGuard(s.handleSubscribe)))
 
 	// Extended vault routes — operations that were previously MCP-only.
 	// These POST operations mutate existing engrams and return engram data in
@@ -255,7 +255,7 @@ func NewServer(addr string, engine EngineAPI, authStore *auth.Store, sessionSecr
 	mux.HandleFunc("DELETE /api/admin/keys/{id}", s.withAdminMiddleware(s.withCortexWrite(s.handleRevokeAPIKey(authStore))))
 	mux.HandleFunc("PUT /api/admin/vaults/config", s.withAdminMiddleware(s.withCortexWrite(s.handleSetVaultConfig(authStore))))
 	mux.HandleFunc("PUT /api/admin/password", s.withAdminMiddleware(s.withCortexWrite(s.handleChangeAdminPassword(authStore))))
-	mux.HandleFunc("GET /api/admin/embed/status", s.withAdminMiddleware(s.handleEmbedStatus))
+	mux.HandleFunc("GET /api/admin/embed/status", s.withAdminVault(s.handleEmbedStatus))
 	mux.HandleFunc("GET /api/admin/mcp-info", s.withAdminMiddleware(s.handleMCPInfo))
 	mux.HandleFunc("GET /api/admin/entity-graph", s.withAdminMiddleware(s.handleEntityGraph))
 	mux.HandleFunc("GET /api/admin/plugins", s.withAdminMiddleware(s.handlePlugins))
@@ -271,10 +271,10 @@ func NewServer(addr string, engine EngineAPI, authStore *auth.Store, sessionSecr
 	mux.HandleFunc("POST /api/admin/vaults/{name}/merge-into", s.withAdminMiddleware(s.withCortexWrite(s.handleMergeVault)))
 	mux.HandleFunc("GET /api/admin/vaults/{name}/job-status", s.withAdminMiddleware(s.handleVaultJobStatus))
 	mux.HandleFunc("GET /api/admin/vaults/{name}/export", s.withAdminMiddleware(s.handleExportVault))
-	mux.HandleFunc("GET /api/admin/vaults/{name}/export-markdown", s.withAdminMiddleware(s.handleExportVaultMarkdown))
+	mux.HandleFunc("GET /api/admin/vaults/{name}/export-markdown", s.withAdminVault(s.handleExportVaultMarkdown))
 	mux.HandleFunc("POST /api/admin/vaults/import", s.withAdminMiddlewareNoSizeLimit(s.withLargeBody(s.withCortexWrite(s.handleImportVault))))
 	mux.HandleFunc("POST /api/admin/vaults/{name}/reindex-fts", s.withAdminMiddleware(s.withCortexWrite(s.handleReindexFTSVault)))
-	mux.HandleFunc("POST /api/admin/vaults/{name}/reindex-hnsw", s.withAdminMiddleware(s.withCortexWrite(s.handleRebuildVectorIndex)))
+	mux.HandleFunc("POST /api/admin/vaults/{name}/reindex-hnsw", s.withAdminVault(s.withCortexWrite(s.handleRebuildVectorIndex)))
 	mux.HandleFunc("POST /api/admin/vaults/{name}/repair-watermark/reset", s.withAdminMiddleware(s.handleResetRepairWatermark))
 	mux.HandleFunc("POST /api/admin/vaults/{name}/reembed", s.withAdminMiddleware(s.withCortexWrite(s.handleReembedVault)))
 	mux.HandleFunc("POST /api/admin/vaults/{name}/rename", s.withAdminMiddleware(s.withCortexWrite(s.handleRenameVault)))
@@ -607,10 +607,14 @@ func (s *Server) publicBodySizeMiddleware(next http.HandlerFunc) http.HandlerFun
 // Admin session cookies bypass vault locking so the Web UI can access any vault.
 // If authStore is nil (e.g. in tests), vault auth is skipped.
 func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
+	return s.withVaultAuth(auth.VaultRequest, handler)
+}
+
+func (s *Server) withVaultAuth(route auth.VaultRoute, handler http.HandlerFunc) http.HandlerFunc {
 	if s.authStore == nil {
 		return s.withPublicMiddleware(s.bodySizeMiddleware(handler))
 	}
-	return s.withPublicMiddleware(s.bodySizeMiddleware(s.authStore.VaultAuthWithAdminBypass(s.sessionSecret, handler)))
+	return s.withPublicMiddleware(s.bodySizeMiddleware(s.authStore.VaultAuthWithAdminBypass(s.sessionSecret, route, handler)))
 }
 
 // withAdminMiddleware applies observability + body size limit + admin session auth.
@@ -621,6 +625,24 @@ func (s *Server) withAdminMiddleware(handler http.HandlerFunc) http.HandlerFunc 
 		return s.withPublicMiddleware(s.bodySizeMiddleware(handler))
 	}
 	return s.withPublicMiddleware(s.bodySizeMiddleware(s.authStore.AdminAPIMiddleware(s.sessionSecret, handler)))
+}
+
+func (s *Server) withAdminVault(handler http.HandlerFunc) http.HandlerFunc {
+	return s.withAdminMiddleware(func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		if name == "" {
+			name = r.URL.Query().Get("vault")
+		}
+		if s.authStore != nil && name != "" {
+			release, err := s.authStore.BeginVaultUse(name)
+			if err != nil {
+				s.sendVaultError(r, w, err)
+				return
+			}
+			defer release()
+		}
+		handler(w, r)
+	})
 }
 
 // withAdminMiddlewareNoSizeLimit is like withAdminMiddleware but omits all body
@@ -723,6 +745,10 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 	req.Vault = vault
 	resp, err := s.engine.Hello(r.Context(), &req)
 	if err != nil {
+		if auth.AdminSessionFromContext(r.Context()) && isVaultConflict(err) {
+			s.sendVaultError(r, w, err)
+			return
+		}
 		s.sendError(r, w, http.StatusUnauthorized, ErrAuthFailed, err.Error())
 		return
 	}
@@ -1001,12 +1027,14 @@ func (s *Server) handleLink(w http.ResponseWriter, r *http.Request) {
 // or an open vault entitles the caller to one vault and to nothing about the
 // others (SEC-24).
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
-	resp, err := s.engine.Stat(r.Context(), &StatRequest{
-		Vault:      ctxVault(r),
-		ServerWide: auth.AdminSessionFromContext(r.Context()),
-	})
+	vault := ctxVault(r)
+	admin := auth.AdminSessionFromContext(r.Context())
+	if admin {
+		vault = r.URL.Query().Get("vault")
+	}
+	resp, err := s.engine.Stat(r.Context(), &StatRequest{Vault: vault, ServerWide: admin})
 	if err != nil {
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendVaultError(r, w, err)
 		return
 	}
 	s.sendJSON(w, http.StatusOK, resp)
@@ -1845,7 +1873,7 @@ func (s *Server) handleResolveContradiction(w http.ResponseWriter, r *http.Reque
 	}
 	vault := ctxVault(r)
 	if err := s.engine.ResolveContradiction(r.Context(), vault, req.IDA, req.IDB); err != nil {
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendVaultError(r, w, err)
 		return
 	}
 	s.sendJSON(w, http.StatusOK, ResolveContradictionResponse{Resolved: true})
@@ -1861,14 +1889,7 @@ func (s *Server) handleGuide(w http.ResponseWriter, r *http.Request) {
 	s.sendJSON(w, http.StatusOK, GuideResponse{Guide: guide})
 }
 
-// subscriptionEnded reports why an open subscription stream is no longer
-// authorised, or "" while it is. A server with no auth store authorised nothing
-// at open and has nothing to ask again.
-func (s *Server) subscriptionEnded(ctx context.Context, vault string) string {
-	if s.authStore == nil {
-		return ""
-	}
-	err := s.authStore.StreamStillAuthorized(ctx, vault)
+func subscriptionEnded(err error, vault string) string {
 	switch {
 	case err == nil:
 		return ""
@@ -1949,22 +1970,11 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	pushOnWrite := pushOnWriteParam("on_write") || pushOnWriteParam("push_on_write")
 
-	// Set SSE headers before any write to the body.
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no") // disable nginx buffering
-
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming not supported", http.StatusInternalServerError)
 		return
 	}
-
-	// Clear the server write deadline so long-lived SSE streams are not killed
-	// by the REST server's 15-second WriteTimeout.
-	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Time{})
 
 	// Buffered channel for pushes. The deliver func is non-blocking: it drops
 	// pushes when the channel is full rather than blocking the trigger worker.
@@ -1997,10 +2007,24 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 		PushOnWrite: pushOnWrite,
 	}
 
-	subID, err := s.engine.SubscribeWithDeliver(r.Context(), req, deliver)
+	subID, stillAuthorized, err := s.authStore.OpenStream(r.Context(), vault, func() (string, error) {
+		return s.engine.SubscribeWithDeliver(r.Context(), req, deliver)
+	})
+	if isVaultConflict(err) {
+		if auth.AdminSessionFromContext(r.Context()) {
+			s.sendVaultError(r, w, err)
+		} else {
+			http.Error(w, `{"error":"vault unavailable"}`, http.StatusUnauthorized)
+		}
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
 	if err != nil {
-		// SSE headers have already been written (200 OK, text/event-stream), so
-		// we cannot change the status code. Send an SSE error event instead.
 		var errMsg string
 		if errors.Is(err, trigger.ErrVaultSubscriptionLimitReached) || errors.Is(err, trigger.ErrGlobalSubscriptionLimitReached) {
 			errMsg = "subscription limit reached"
@@ -2016,6 +2040,9 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		s.engine.Unsubscribe(ctx, subID)
 	}()
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
 
 	// Confirm subscription to client.
 	fmt.Fprintf(w, "event: subscribed\ndata: {\"id\":%q}\n\n", subID)
@@ -2034,7 +2061,7 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 	// vault that is no longer public (SEC-23). Returning ends the subscription
 	// too (the deferred Unsubscribe), so it stops counting against the vault.
 	streamEnded := func() bool {
-		reason := s.subscriptionEnded(r.Context(), vault)
+		reason := subscriptionEnded(stillAuthorized(), vault)
 		if reason == "" {
 			return false
 		}
