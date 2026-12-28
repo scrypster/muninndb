@@ -2096,7 +2096,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 
 	return &mbp.WriteResponse{
 		ID:        id.String(),
-		CreatedAt: time.Now().UnixNano(),
+		CreatedAt: eng.CreatedAt.UnixNano(),
 	}, nil
 }
 
@@ -2243,7 +2243,7 @@ func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.Wri
 		metrics.WriteDuration.WithLabelValues(vaultName).Observe(d.Seconds())
 		return &mbp.WriteResponse{
 			ID:        existingID.String(),
-			CreatedAt: time.Now().UnixNano(),
+			CreatedAt: head.CreatedAt.UnixNano(),
 			Hint:      "upsert-identical",
 		}, nil
 	}
@@ -2262,7 +2262,7 @@ func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.Wri
 	// asserted verified clears — and confidence is NOT inherited (the successor
 	// is written at 1.0).
 	concept := req.Concept // "" → EvolveAt inherits the predecessor's concept
-	newID, evErr := e.evolveAtInternal(
+	successor, evErr := e.evolveAtInternal(
 		ctx,
 		req.Vault,
 		existingID.String(),
@@ -2292,8 +2292,8 @@ func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.Wri
 	metrics.WriteDuration.WithLabelValues(vaultName).Observe(d.Seconds())
 
 	return &mbp.WriteResponse{
-		ID:        newID.String(),
-		CreatedAt: time.Now().UnixNano(),
+		ID:        successor.ID.String(),
+		CreatedAt: successor.CreatedAt.UnixNano(),
 		Hint:      "upsert-evolved",
 	}, nil
 }
@@ -2677,7 +2677,7 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 		}
 		responses[origIdx] = &mbp.WriteResponse{
 			ID:        batchIDs[fi].String(),
-			CreatedAt: time.Now().UnixNano(),
+			CreatedAt: prepared[origIdx].eng.CreatedAt.UnixNano(),
 		}
 		// Store content hash → engram ID mapping for future dedup lookups.
 		if err := e.store.PutContentHash(ctx, prepared[origIdx].wsPrefix, prepared[origIdx].contentHash, batchIDs[fi]); err != nil {
@@ -4881,7 +4881,11 @@ func (e *Engine) Evolve(ctx context.Context, vault, oldID, newContent, reason st
 // predecessor's ValidUntil stamp (half-open [from, until) windows meet exactly);
 // the zero time defaults to now.
 func (e *Engine) EvolveAt(ctx context.Context, vault, oldID, newContent, reason string, embedding []float32, concept string, entities []mbp.InlineEntity, importance *float32, effectiveAt time.Time) (storage.ULID, error) {
-	return e.evolveAtInternal(ctx, vault, oldID, newContent, reason, embedding, concept, entities, importance, effectiveAt, nil, nil, nil)
+	successor, err := e.evolveAtInternal(ctx, vault, oldID, newContent, reason, embedding, concept, entities, importance, effectiveAt, nil, nil, nil)
+	if err != nil {
+		return storage.ULID{}, err
+	}
+	return successor.ID, nil
 }
 
 // evolveAtInternal is EvolveAt with an optional upsert key hash and optional
@@ -4907,26 +4911,26 @@ func (e *Engine) EvolveAt(ctx context.Context, vault, oldID, newContent, reason 
 // level. A nil trustOverride that would INHERIT verified is checked here, by the
 // same resolveTrust: an inherited verified clears the same gate as an asserted
 // one.
-func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent, reason string, embedding []float32, concept string, entities []mbp.InlineEntity, importance *float32, effectiveAt time.Time, upsertKeyHash *[32]byte, trustOverride *storage.TrustLevel, confOverride *float32) (storage.ULID, error) {
+func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent, reason string, embedding []float32, concept string, entities []mbp.InlineEntity, importance *float32, effectiveAt time.Time, upsertKeyHash *[32]byte, trustOverride *storage.TrustLevel, confOverride *float32) (*storage.Engram, error) {
 	// Append-mode credentials cannot evolve (modify an existing memory). Guarding
 	// EvolveAt covers Evolve too, since Evolve delegates here (#687 + valid-time).
 	// Via refuseWrite so the cluster single-writer gate lands here too (#596) —
 	// the previous inline AppendFromContext check silently opted out of it.
 	if err := e.refuseWrite(ctx); err != nil {
-		return storage.ULID{}, err
+		return nil, err
 	}
 	wsPrefix := e.store.ResolveVaultPrefix(vault)
 
 	// Refuse a mismatched caller-supplied embedding before anything is
 	// persisted (issue #582).
 	if err := e.validateClientEmbeddingDim(wsPrefix, embedding); err != nil {
-		return storage.ULID{}, err
+		return nil, err
 	}
 
 	// Parse the old ULID before any writes.
 	oldULID, err := storage.ParseULID(oldID)
 	if err != nil {
-		return storage.ULID{}, fmt.Errorf("evolve: parse old id: %w", err)
+		return nil, fmt.Errorf("evolve: parse old id: %w", err)
 	}
 
 	mu := e.evolveLock(wsPrefix, oldULID)
@@ -4936,16 +4940,16 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 	// Refuse to fork: a target that already has a successor gets an error
 	// naming the current head instead of a second, rival successor.
 	if err := e.refuseSupersededEvolveTarget(ctx, wsPrefix, oldULID, storage.ULID{}); err != nil {
-		return storage.ULID{}, err
+		return nil, err
 	}
 
 	// Read the old engram to inherit Concept and Tags.
 	oldEng, err := e.store.GetEngram(ctx, wsPrefix, oldULID)
 	if err != nil {
-		return storage.ULID{}, fmt.Errorf("evolve: read old engram: %w", err)
+		return nil, fmt.Errorf("evolve: read old engram: %w", err)
 	}
 	if oldEng == nil {
-		return storage.ULID{}, fmt.Errorf("evolve: engram %s not found", oldID)
+		return nil, fmt.Errorf("evolve: engram %s not found", oldID)
 	}
 
 	// Build the new engram with a pre-assigned ULID so we can reference it in the
@@ -4961,7 +4965,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		// An explicit effective_at must be a real instant after the predecessor
 		// began: epoch would collapse the successor's ValidFrom to CreatedAt AND
 		// leave the predecessor's ValidUntil raw-0 (= open), silently un-superseding.
-		return storage.ULID{}, err
+		return nil, err
 	}
 	if concept == "" {
 		concept = oldEng.Concept
@@ -5014,7 +5018,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		newTrust = *trustOverride
 	} else if newTrust == storage.TrustVerified {
 		if _, err := resolveTrust(ctx, "verified"); err != nil {
-			return storage.ULID{}, fmt.Errorf("evolve: predecessor is trust=verified: %w", err)
+			return nil, fmt.Errorf("evolve: predecessor is trust=verified: %w", err)
 		}
 	}
 	// CONFIDENCE is NOT carried from the predecessor: the successor is written
@@ -5064,13 +5068,13 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 			carriedEntities = append(carriedEntities, name)
 			return nil
 		}); err != nil {
-			return storage.ULID{}, fmt.Errorf("evolve: scan predecessor entities: %w", err)
+			return nil, fmt.Errorf("evolve: scan predecessor entities: %w", err)
 		}
 		if err := e.store.ScanEngramRelationships(ctx, wsPrefix, oldULID, func(rec storage.RelationshipRecord) error {
 			carriedRels = append(carriedRels, rec)
 			return nil
 		}); err != nil {
-			return storage.ULID{}, fmt.Errorf("evolve: scan predecessor relationships: %w", err)
+			return nil, fmt.Errorf("evolve: scan predecessor relationships: %w", err)
 		}
 	}
 
@@ -5102,25 +5106,25 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		EffectiveAt:   &effectiveAt,
 	}
 	if err := batch.WriteEngramOpDetails(ctx, wsPrefix, newEng, "evolve", evolveDetails); err != nil {
-		return storage.ULID{}, fmt.Errorf("evolve: batch write new engram: %w", err)
+		return nil, fmt.Errorf("evolve: batch write new engram: %w", err)
 	}
 	if err := batch.WriteAssociation(ctx, wsPrefix, newULID, oldULID, supersedes); err != nil {
-		return storage.ULID{}, fmt.Errorf("evolve: batch write association: %w", err)
+		return nil, fmt.Errorf("evolve: batch write association: %w", err)
 	}
 	// Supersede = soft-delete (hidden from the present) + ValidUntil stamp
 	// (re-opens the record for as_of time-travel only) in the same atomic
 	// batch. Invalidation is always a stamp, never a delete (COG-19).
 	if err := batch.SupersedeEngram(ctx, wsPrefix, oldULID, effectiveAt); err != nil {
-		return storage.ULID{}, fmt.Errorf("evolve: batch supersede old: %w", err)
+		return nil, fmt.Errorf("evolve: batch supersede old: %w", err)
 	}
 	for _, name := range carriedEntities {
 		if err := batch.WriteEntityEngramLink(ctx, wsPrefix, newULID, name); err != nil {
-			return storage.ULID{}, fmt.Errorf("evolve: batch carry entity link: %w", err)
+			return nil, fmt.Errorf("evolve: batch carry entity link: %w", err)
 		}
 	}
 	for _, rec := range carriedRels {
 		if err := batch.WriteRelationshipRecord(ctx, wsPrefix, newULID, rec); err != nil {
-			return storage.ULID{}, fmt.Errorf("evolve: batch carry relationship: %w", err)
+			return nil, fmt.Errorf("evolve: batch carry relationship: %w", err)
 		}
 	}
 	// Upsert re-point (#556): when called from writeUpsert's content-change
@@ -5130,7 +5134,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		batch.RepointUpsertKey(wsPrefix, *upsertKeyHash, newULID)
 	}
 	if err := batch.Commit(); err != nil {
-		return storage.ULID{}, fmt.Errorf("evolve: batch commit: %w", err)
+		return nil, fmt.Errorf("evolve: batch commit: %w", err)
 	}
 
 	// Fund the ledgers for the carried links. The mention-count and
@@ -5294,7 +5298,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		e.ftsWorker.Submit(keywordIndexJob(wsPrefix, newULID, newEng))
 	}
 
-	return newULID, nil
+	return newEng, nil
 }
 
 // Consolidate merges multiple engrams into a single new engram and SUPERSEDES

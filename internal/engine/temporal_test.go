@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -387,5 +388,25 @@ func TestCustomCreatedAt_FilterUsesCustomTimestamp(t *testing.T) {
 	// The backdated engram MUST appear (it has CreatedAt = 10 days ago, before the cutoff)
 	if !returnedIDs[backdatedResp.ID] {
 		t.Errorf("custom CreatedAt test failed: backdated engram (10 days ago) missing from results — temporal filter should use the custom CreatedAt, not the actual write time")
+	}
+}
+
+func TestBatchReceiptsUseSourceTimes(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	created := time.Date(2000, 1, 1, 0, 0, 0, 123456789, time.UTC)
+	batch := make([]*mbp.WriteRequest, MaxBatchSize)
+	for i := range batch {
+		when := created.Add(time.Duration(i) * time.Nanosecond)
+		batch[i] = &mbp.WriteRequest{Vault: "default", Concept: "kiln", Content: fmt.Sprintf("sample %d", i), CreatedAt: &when}
+	}
+	replies, errs := eng.WriteBatch(t.Context(), batch)
+	for i, req := range batch {
+		if errs[i] != nil {
+			t.Fatal(errs[i])
+		}
+		if got, want := replies[i].CreatedAt, req.CreatedAt.UnixNano(); got != want {
+			t.Errorf("item %d timestamp %d, want %d", i, got, want)
+		}
 	}
 }

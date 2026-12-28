@@ -110,3 +110,42 @@ func TestEngramUTF8ByteLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteReceiptUsesPersistedCreationTime(t *testing.T) {
+	eng, cleanup := newRESTRetryEnrichEnv(t)
+	defer cleanup()
+	s := NewServer("", NewEngineWrapper(eng, nil), nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
+	created := time.Date(2000, 1, 1, 0, 0, 0, 123456789, time.UTC)
+	post := func(content, key, hint string) WriteResponse {
+		t.Helper()
+		body := map[string]any{"concept": "kiln", "content": content, "created_at": created}
+		if key != "" {
+			body["idempotent_id"] = key
+			body["upsert_mode"] = true
+		}
+		w, _ := postEngram(t, s, auth.ModeFull, body)
+		var receipt WriteResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &receipt); err != nil || w.Code != http.StatusCreated || receipt.Hint != hint {
+			t.Fatalf("%s: %d %s", content, w.Code, w.Body.String())
+		}
+		read, err := eng.Read(t.Context(), &ReadRequest{Vault: "default", ID: receipt.ID, ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if read.CreatedAt != receipt.CreatedAt || hint != "upsert-evolved" && read.CreatedAt != created.UnixNano() {
+			t.Errorf("%s (%s): receipt %d, persisted %d, requested %d", content, hint, receipt.CreatedAt, read.CreatedAt, created.UnixNano())
+		}
+		return receipt
+	}
+	first := post("First firing", "", "")
+	if dup := post("First firing", "", "duplicate_content"); dup.ID != first.ID {
+		t.Fatal("changed ID on duplicate")
+	}
+	head := post("Plan", "schedule", "upsert-created")
+	if same := post("Plan", "schedule", "upsert-identical"); same.ID != head.ID {
+		t.Fatal("changed ID on identical upsert")
+	}
+	if next := post("Revised plan", "schedule", "upsert-evolved"); next.ID == head.ID {
+		t.Fatal("missing successor")
+	}
+}
