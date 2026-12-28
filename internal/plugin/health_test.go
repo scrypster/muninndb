@@ -67,18 +67,8 @@ func TestHealthChecker_StartStop(t *testing.T) {
 }
 
 func TestHealthChecker_HealthyEmbed(t *testing.T) {
-	reg := NewRegistry()
 	embed := &healthMockEmbed{name: "test-embed", dim: 384}
-	if err := reg.Register(embed); err != nil {
-		t.Fatal(err)
-	}
-
-	hc := &PluginHealthChecker{
-		registry: reg,
-		stopCh:   make(chan struct{}),
-	}
-
-	err := hc.probeEmbed(context.Background(), embed)
+	err := probeEmbed(t.Context(), embed)
 	if err != nil {
 		t.Errorf("healthy embed probe should not error: %v", err)
 	}
@@ -88,18 +78,8 @@ func TestHealthChecker_HealthyEmbed(t *testing.T) {
 }
 
 func TestHealthChecker_UnhealthyEmbed(t *testing.T) {
-	reg := NewRegistry()
 	embed := &healthMockEmbed{name: "failing-embed", dim: 384, embedErr: errors.New("connection refused")}
-	if err := reg.Register(embed); err != nil {
-		t.Fatal(err)
-	}
-
-	hc := &PluginHealthChecker{
-		registry: reg,
-		stopCh:   make(chan struct{}),
-	}
-
-	err := hc.probeEmbed(context.Background(), embed)
+	err := probeEmbed(t.Context(), embed)
 	if err == nil {
 		t.Error("unhealthy embed probe should return error")
 	}

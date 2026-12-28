@@ -62,7 +62,7 @@ func (h *PluginHealthChecker) run(ctx context.Context) {
 			embed := h.registry.GetEmbed()
 			if embed != nil {
 				name := embed.Name()
-				err := h.probeEmbed(ctx, embed)
+				err := probeEmbed(ctx, embed)
 				if err != nil {
 					failures[name]++
 					if failures[name] >= 3 {
@@ -99,7 +99,7 @@ func (h *PluginHealthChecker) run(ctx context.Context) {
 }
 
 // probeEmbed attempts to embed a health check text.
-func (h *PluginHealthChecker) probeEmbed(ctx context.Context, embed EmbedPlugin) error {
+func probeEmbed(ctx context.Context, embed EmbedPlugin) error {
 	_, err := embed.Embed(ctx, []string{"health check"})
 	return err
 }

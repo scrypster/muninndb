@@ -61,7 +61,6 @@ func IsProviderError(err error) bool {
 func isPermanentContentStatus(code int) bool {
 	switch code {
 	case http.StatusBadRequest, // 400 (e.g. context_length_exceeded)
-		http.StatusNotFound,              // 404 (e.g. unknown model/deployment)
 		http.StatusRequestEntityTooLarge, // 413 (payload too large)
 		http.StatusUnprocessableEntity:   // 422 (content rejected)
 		return true
@@ -76,13 +75,6 @@ func isPermanentContentStatus(code int) bool {
 // rather than breaking the pass and wedging every engram sorted after it (#587).
 func (e *ProviderError) IsPermanentContent() bool {
 	return !e.Retryable && isPermanentContentStatus(e.StatusCode)
-}
-
-// IsPermanentContentProviderError reports whether err contains a content-caused
-// provider failure that is permanent for the originating engram.
-func IsPermanentContentProviderError(err error) bool {
-	var providerErr *ProviderError
-	return errors.As(err, &providerErr) && providerErr.IsPermanentContent()
 }
 
 // ProviderHTTPError builds a ProviderError from a non-2xx HTTP response,

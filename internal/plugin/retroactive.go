@@ -614,21 +614,9 @@ func (rp *RetroactiveProcessor) processEnrichEngram(ctx context.Context, ref Eng
 			if errors.Is(err, circuit.ErrOpen) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return err
 			}
-			if IsRetryableProviderError(err) {
-				return fmt.Errorf("transient enrichment provider failure: %w", err)
-			}
-			if IsPermanentContentProviderError(err) {
-				// Content-caused 4xx (400/413/422/404): this engram's content is
-				// too large or malformed and will fail identically forever. Wrap
-				// with errLLMFailed so the caller stamps DigestEnrichFailed and
-				// continues, exactly as develop did for LLM failures (#587).
-				return fmt.Errorf("%w: %w", errLLMFailed, err)
-			}
-			if IsProviderError(err) {
+			if providerErr, ok := errors.AsType[*ProviderError](err); ok && !providerErr.IsPermanentContent() {
 				return fmt.Errorf("enrichment provider failure: %w", err)
 			}
-			// Permanent per-engram LLM failure (bad output or parse error).
-			// Wrap with errLLMFailed so the caller can mark DigestEnrichFailed.
 			return fmt.Errorf("%w: %w", errLLMFailed, err)
 		}
 		if result == nil {

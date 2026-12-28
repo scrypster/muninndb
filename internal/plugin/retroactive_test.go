@@ -115,24 +115,23 @@ func TestProcessEnrichEngram_PermanentProviderWrappingPreservesMetadata(t *testi
 	}
 }
 
-func TestRetroactiveProcessor_AuthenticationFailureRemainsPendingAndStopsBatch(t *testing.T) {
-	eng := &Engram{Concept: "pending", Content: "content"}
-	store := &mockPluginStore{
-		countResult: 2,
-		scanResult:  &mockIterator{engrams: []*Engram{eng, &Engram{Concept: "later"}}},
-	}
-	enrichPlugin := &enrichMockForRetro{
-		mockPlugin: mockPlugin{name: "auth-failed", tier: TierEnrich},
-		enrichErr:  &ProviderError{Provider: "fake", StatusCode: 401, Retryable: false},
-	}
-	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
-
-	rp.processBatch(context.Background())
-	if enrichPlugin.callCount != 1 {
-		t.Fatalf("provider calls = %d, want 1 after systemic auth failure", enrichPlugin.callCount)
-	}
-	if store.setFlagCalls != 0 {
-		t.Fatalf("authentication failure set permanent flags: %v", store.setFlags)
+func TestRetroactiveEnrichmentRetriesProviderConfigurationErrors(t *testing.T) {
+	for _, status := range []int{401, 404} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			store := newFlagAwareStore(&Engram{ID: ULID{1}, Content: "pending"}, &Engram{ID: ULID{2}, Content: "later"})
+			enrich := &enrichMockForRetro{enrichErr: &ProviderError{Provider: "fake", StatusCode: status}}
+			rp := NewRetroactiveProcessor(store, enrich, DigestEnrich)
+			rp.processBatch(t.Context())
+			if enrich.callCount != 1 || len(store.flags) != 0 {
+				t.Fatalf("provider calls=%d flags=%v", enrich.callCount, store.flags)
+			}
+			enrich.enrichErr = nil
+			enrich.enrichResult = &EnrichmentResult{Summary: "ready"}
+			rp.processBatch(t.Context())
+			if rp.Stats().Processed != 2 || store.flags[ULID{1}] != DigestEnrich || store.flags[ULID{2}] != DigestEnrich {
+				t.Fatalf("after recovery: stats=%+v flags=%v", rp.Stats(), store.flags)
+			}
+		})
 	}
 }
 
@@ -1074,15 +1073,17 @@ func TestRetroactiveProcessorScanFailure(t *testing.T) {
 
 func TestRetroactiveEmbeddingRetriesTransientFailure(t *testing.T) {
 	for _, test := range []struct {
-		name string
-		err  error
+		name     string
+		err      error
+		maxCalls int32
 	}{
-		{"cancelled", context.Canceled},
-		{"timeout", context.DeadlineExceeded},
-		{"unavailable", &ProviderError{StatusCode: 503, Retryable: true}},
-		{"quota", &ProviderError{StatusCode: 429, Retryable: true}},
-		{"missing model", &ProviderError{StatusCode: 404}},
-		{"credentials", &ProviderError{StatusCode: 401}},
+		{"cancelled", context.Canceled, 1},
+		{"timeout", context.DeadlineExceeded, 1},
+		{"unavailable", &ProviderError{StatusCode: 503, Retryable: true}, 1},
+		{"quota", &ProviderError{StatusCode: 429, Retryable: true}, 1},
+		{"missing model", &ProviderError{StatusCode: 404}, 1},
+		{"credentials", &ProviderError{StatusCode: 401}, 1},
+		{"rejects every input", &ProviderError{StatusCode: 400}, 7},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			items := make([]*Engram, 65)
@@ -1093,7 +1094,7 @@ func TestRetroactiveEmbeddingRetriesTransientFailure(t *testing.T) {
 			p := &healthMockEmbed{dim: 384, embedErr: test.err}
 			rp := NewRetroactiveProcessor(s, p, DigestEmbed)
 			rp.processBatch(t.Context())
-			if p.callCount.Load() != 1 || len(s.flags) != 0 {
+			if calls := p.callCount.Load(); calls < 1 || calls > test.maxCalls || len(s.flags) != 0 {
 				t.Errorf("transient failure: attempted %d batches and marked %d rows", p.callCount.Load(), len(s.flags))
 			}
 			p.embedErr = nil
@@ -1132,14 +1133,15 @@ func TestRetroactiveStorageFailuresLeaveWorkPending(t *testing.T) {
 
 type rejectedBatchEmbedder struct {
 	mockEmbedPlugin
-	shape string
+	shape     string
+	rejection int
 }
 
 func (p *rejectedBatchEmbedder) Embed(_ context.Context, texts []string) ([]float32, error) {
 	out := make([]float32, len(texts)*p.Dimension())
 	for i, text := range texts {
 		if strings.Contains(text, "rejected") {
-			return nil, &ProviderError{StatusCode: 422}
+			return nil, &ProviderError{StatusCode: p.rejection}
 		}
 		out[i*p.Dimension()] = 1
 	}
@@ -1157,15 +1159,19 @@ func (p *rejectedBatchEmbedder) Embed(_ context.Context, texts []string) ([]floa
 }
 
 func TestRejectedEmbeddingDoesNotDiscardPeers(t *testing.T) {
-	good := &Engram{ID: ULID{1}, Content: "safe"}
-	bad := &Engram{ID: ULID{2}, Content: "rejected"}
-	other := &Engram{ID: ULID{3}, Content: "safe"}
-	s := newFlagAwareStore(good, bad, other)
-	p := &rejectedBatchEmbedder{}
-	rp := NewRetroactiveProcessor(s, p, DigestEmbed)
-	rp.processBatch(t.Context())
-	if s.flags[good.ID] != DigestEmbed || s.flags[bad.ID] != DigestEmbedFailed || s.flags[other.ID] != DigestEmbed || rp.Stats().Processed != 2 {
-		t.Fatalf("one rejected row: flags=%v, stats=%+v", s.flags, rp.Stats())
+	for _, status := range []int{400, 413, 422} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			bad := &Engram{ID: ULID{1}, Content: "rejected"}
+			good := &Engram{ID: ULID{2}, Content: "safe"}
+			other := &Engram{ID: ULID{3}, Content: "safe"}
+			s := newFlagAwareStore(bad, good, other)
+			p := &rejectedBatchEmbedder{rejection: status}
+			rp := NewRetroactiveProcessor(s, p, DigestEmbed)
+			rp.processBatch(t.Context())
+			if s.flags[good.ID] != DigestEmbed || s.flags[bad.ID] != DigestEmbedFailed || s.flags[other.ID] != DigestEmbed || rp.Stats().Processed != 2 {
+				t.Fatalf("one rejected row: flags=%v, stats=%+v", s.flags, rp.Stats())
+			}
+		})
 	}
 }
 
