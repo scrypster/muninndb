@@ -359,6 +359,7 @@ type ActivateRequest struct {
 	Context          []string
 	Embedding        []float32
 	Threshold        float64
+	ThresholdSet     bool
 	MaxResults       int
 	HopDepth         int
 	IncludeWhy       bool
@@ -888,8 +889,7 @@ func (e *ActivationEngine) Run(ctx context.Context, req *ActivateRequest) (*Acti
 	// gets a full score card. Explain depends on this — without it, the
 	// below-bar engrams it exists to explain are gated out before they can be
 	// scored, and their absence is indistinguishable from "never a candidate".
-	// (Zero still means "unset": pick a mode-appropriate default.)
-	if req.Threshold == 0 {
+	if req.Threshold == 0 && !req.ThresholdSet {
 		// RRF scores are rank-based, typically in [0, 0.05] -- far lower than ACT-R.
 		if w.UseRRFFusion {
 			req.Threshold = 0.001

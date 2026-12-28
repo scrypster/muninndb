@@ -39,7 +39,7 @@ func knownLastAccess(ns int64) *time.Time {
 // Summary-first by design (#112): Summary carries the enrichment summary, while Content
 // carries the real engram content (truncated to a preview). The summary is never copied
 // into Content, so the same string is not serialized twice (#502).
-func activationToMemory(item *mbp.ActivationItem) Memory {
+func activationToMemory(item *mbp.ActivationItem) recalledMemory {
 	// Content is the real engram content, truncated to a preview length. The summary
 	// stays in its own field; recall never overwrites Content with Summary.
 	previewContent := item.Content
@@ -90,7 +90,6 @@ func activationToMemory(item *mbp.ActivationItem) Memory {
 		Concept:         item.Concept,
 		Content:         previewContent,
 		Summary:         item.Summary,
-		Score:           roundScore(item.Score),
 		VectorScore:     roundScore(item.ScoreComponents.SemanticSimilarity),
 		VectorScoreRaw:  roundScore(item.ScoreComponents.SemanticSimilarityRaw),
 		EntityBoost:     roundScore(item.ScoreComponents.EntityBoost),
@@ -135,7 +134,7 @@ func activationToMemory(item *mbp.ActivationItem) Memory {
 		vu := time.Unix(0, item.ValidUntil).UTC()
 		m.ValidUntil = &vu
 	}
-	return m
+	return recalledMemory{Memory: m, Score: roundScore(item.Score)}
 }
 
 // readResponseToMemory converts a ReadResponse to a Memory for the muninn_read tool.

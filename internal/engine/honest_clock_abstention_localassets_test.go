@@ -362,6 +362,7 @@ func TestWeakOnly_CalibratedWeakOnlyResponseAbstains(t *testing.T) {
 	// Explicit threshold, explicit filter, and deep keep returning the rows.
 	for name, req := range map[string]*mbp.ActivateRequest{
 		"explicit threshold": {Context: []string{weakOnlyQuery}, Threshold: 0.1},
+		"zero threshold":     {Context: []string{weakOnlyQuery}, ThresholdSet: true},
 		"mode deep":          {Context: []string{weakOnlyQuery}, Mode: "deep"},
 		"time filter":        {Context: []string{weakOnlyQuery}, Filters: []mbp.Filter{{Field: "created_after", Op: "gte", Value: time.Now().Add(-1000 * 24 * time.Hour)}}},
 	} {

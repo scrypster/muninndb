@@ -474,23 +474,11 @@ func (s *MCPServer) handleRecall(ctx context.Context, w http.ResponseWriter, id 
 		}
 	}
 
-	// A caller-omitted threshold is forwarded as 0 ("unset") and the ENGINE
-	// applies its fusion-aware default (rrf -> 0.001 per #590, ACT-R -> 0.1,
-	// weighted_sum -> 0.5 — each the value its scoring path was calibrated
-	// against). MCP was the only transport that pre-filled a default here;
-	// REST /activate, gRPC and MBP all forward 0 already, and the surface
-	// pre-fill is how an ACT-R-calibrated number ended up gating rrf and
-	// weighted_sum vaults it was never derived for (COG-6, and the #754
-	// review's finding 5). An explicit caller threshold is never modified.
-	threshold := float32(0)
-	_, thresholdSet := args["threshold"]
-	if t, ok := args["threshold"].(float64); ok {
-		if t < 0 {
-			t = 0
-		} else if t > 1 {
-			t = 1
-		}
-		threshold = float32(t)
+	threshold, thresholdSet := args["threshold"].(float64)
+	if threshold < 0 {
+		threshold, thresholdSet = 0, false
+	} else if threshold > 1 {
+		threshold = 1
 	}
 	limit := 10
 	if l, ok := args["limit"].(float64); ok {
@@ -522,14 +510,12 @@ func (s *MCPServer) handleRecall(ctx context.Context, w http.ResponseWriter, id 
 		Vault:             vault,
 		Context:           contexts,
 		Mode:              mode,
-		Threshold:         threshold,
-		// weak_only abstention never overrides an explicit threshold — and
-		// the wire cannot tell an explicit 0 from "unset", so an explicit
-		// threshold argument (any value) opts out here.
-		IncludeWeak: includeWeak || thresholdSet,
-		MaxResults:  limit,
-		Profile:     profile,
-		ReadOnly:    readOnly,
+		Threshold:         float32(threshold),
+		ThresholdSet:      thresholdSet,
+		IncludeWeak:       includeWeak,
+		MaxResults:        limit,
+		Profile:           profile,
+		ReadOnly:          readOnly,
 	}
 
 	// Ownership-lease work-queue visibility (#548).
@@ -644,7 +630,7 @@ func (s *MCPServer) handleRecall(ctx context.Context, w http.ResponseWriter, id 
 		return
 	}
 
-	var memories []Memory
+	var memories []recalledMemory
 	for i := range resp.Activations {
 		memories = append(memories, activationToMemory(&resp.Activations[i]))
 	}
@@ -660,7 +646,7 @@ func (s *MCPServer) handleRecall(ctx context.Context, w http.ResponseWriter, id 
 			// Augment (not replace) the always-on supersession annotation that
 			// activationToMemory already attached, so superseded_by/current_version
 			// from the ranking phase are preserved.
-			augmentAnnotations(&memories[i], &item, ann)
+			augmentAnnotations(&memories[i].Memory, &item, ann)
 		}
 	}
 
@@ -777,6 +763,9 @@ func (s *MCPServer) handleRecall(ctx context.Context, w http.ResponseWriter, id 
 			}
 		}
 		hint := hintBase
+		if thresholdSet && threshold == 0 {
+			hint = "No memories matched with the score floor at zero. Check the filters or rephrase the query."
+		}
 		if mode == "recent" {
 			hint += recentNote
 		}

@@ -81,12 +81,16 @@ type WriteResult struct {
 	Related *RelatedBlock `json:"related,omitempty"`
 }
 
+type recalledMemory struct {
+	Memory
+	Score float64 `json:"score"`
+}
+
 type Memory struct {
 	ID          string  `json:"id"`
 	Concept     string  `json:"concept"`
 	Content     string  `json:"content"` // recall: real content (truncated); read: full content
 	Summary     string  `json:"summary,omitempty"`
-	Score       float64 `json:"score,omitempty"`
 	VectorScore float64 `json:"vector_score,omitempty"`
 	// VectorScoreRaw is the uncalibrated cosine similarity behind VectorScore
 	// (COG-26's honesty backstop — see activation.ScoreComponents.
@@ -100,9 +104,7 @@ type Memory struct {
 	// default (ACT-R) scoring they do not change the order except to break an
 	// exact content tie (COG-35) — with a real embedder matched rows practically
 	// never tie exactly (0 in 27,000 adjacent top-10 pairs measured), so there
-	// they do not change the order of matched rows; a row whose score is 0 was
-	// injected by that
-	// association, after every matched row. HebbianBoost and TransitionBoost
+	// they do not change the order of matched rows. HebbianBoost and TransitionBoost
 	// were computed on every row and dropped here until COG-35.
 	EntityBoost     float64 `json:"entity_boost,omitempty"`
 	HebbianBoost    float64 `json:"hebbian_boost,omitempty"`

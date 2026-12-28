@@ -27,8 +27,7 @@ func (e *weakOnlyFakeEngine) Activate(ctx context.Context, req *mbp.ActivateRequ
 // TestHandleRecall_WeakOnlyIsLoudAndRecoverable: the MCP response map is
 // hand-built, so a new engine field reaches REST by alias and silently
 // vanishes here unless it is mapped. weak_only must arrive with its count and
-// a hint naming include_weak; include_weak and an explicit threshold must
-// reach the engine as IncludeWeak.
+// a hint naming include_weak.
 func TestHandleRecall_WeakOnlyIsLoudAndRecoverable(t *testing.T) {
 	eng := &weakOnlyFakeEngine{}
 	srv := newTestServerWith(eng)
@@ -55,7 +54,7 @@ func TestHandleRecall_WeakOnlyIsLoudAndRecoverable(t *testing.T) {
 		t.Errorf("include_weak must reach the engine and return rows: req=%v out=%v", eng.got.IncludeWeak, out)
 	}
 	call(`"threshold":0.1`)
-	if !eng.got.IncludeWeak {
-		t.Errorf("an explicit threshold must opt out of weak_only abstention")
+	if !eng.got.HasThreshold() {
+		t.Errorf("an explicit threshold must reach the engine")
 	}
 }

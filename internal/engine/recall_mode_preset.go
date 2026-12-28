@@ -47,7 +47,7 @@ func presetCarriesWeights(p auth.RecallModePreset) bool {
 //     preset carries it. Under rrf fusion it is inert (phase 6 dispatches on
 //     UseRRFFusion first, and the rrf config branch sets the same bits).
 func applyRecallModePreset(actReq *activation.ActivateRequest, req *mbp.ActivateRequest, preset auth.RecallModePreset) {
-	if preset.Threshold > 0 && req.Threshold == 0 && !actReq.Weights.UseRRFFusion {
+	if preset.Threshold > 0 && !req.HasThreshold() && !actReq.Weights.UseRRFFusion {
 		actReq.Threshold = float64(preset.Threshold)
 	}
 	if preset.MaxHops > 0 && req.MaxHops == 0 && !req.DisableHops {

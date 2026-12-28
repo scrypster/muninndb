@@ -2327,7 +2327,7 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 		VaultPrefix:        wsPrefix,
 		Context:            req.Context,
 		Embedding:          req.Embedding,
-		Threshold:          float64(req.Threshold),
+		ThresholdSet:       req.HasThreshold(),
 		MaxResults:         req.MaxResults,
 		HopDepth:           req.MaxHops,
 		IncludeWhy:         req.IncludeWhy,
@@ -5731,7 +5731,7 @@ func resolveScoringPlan(req *mbp.ActivateRequest, resolved *auth.ResolvedPlastic
 	// rrf default (0.001, #590's mechanism); coercing to 0.1 here — an
 	// ACT-R-calibrated value — made #590's fix unreachable on every production
 	// transport. ACT-R/weighted_sum default behavior is unchanged.
-	if threshold == 0 && !w.UseRRFFusion {
+	if !req.HasThreshold() && !w.UseRRFFusion {
 		threshold = cog6DefaultThreshold(w.UseRRFFusion, w.UseACTR)
 	}
 

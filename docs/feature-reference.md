@@ -128,6 +128,21 @@ The ACTIVATE pipeline has **6 phases**:
 - `balanced` — engine defaults
 - `deep` — lowest threshold (0.1), 4 hops (hop count has no effect today, #801)
 
+#### Recall thresholds
+
+Omit `threshold` to use the mode preset or the vault's scoring default.
+ACT-R uses 0.1, weighted sum uses 0.5, and reciprocal rank fusion (RRF) uses 0.001.
+RRF ignores preset thresholds because its rank scores are smaller.
+
+| Request | Meaning of `threshold: 0` |
+|---|---|
+| MCP `muninn_recall` | Accept scores down to and including zero. This overrides the preset and includes weak results. |
+| REST `POST /api/activate`, gRPC `Activate`, MBP `ACTIVATE` | Use the same default as omission. Existing clients send zero for an unset threshold. |
+
+For example, `{"query":"harbor navigation","mode":"recent","threshold":0,"read_only":true}` can return candidates with no content match.
+The score cutoff does not change which candidates the indexes retrieve, the vault's semantic calibration, visibility rules, filters, or the result limit.
+Use `include_weak: true` on MCP, REST, or MBP to see weak matches while keeping the default cutoff.
+
 #### Filtering
 
 `POST /api/activate` returns up to 20 matches by default, plus any required contradiction partners. Set `max_results` to change the limit. Use `since` and `before` with RFC 3339 timestamps to select a creation window that includes the start and excludes the end. Use `as_of` to select the facts valid at a particular instant.

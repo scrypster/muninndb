@@ -190,8 +190,9 @@ type ReadResponse struct {
 
 // ActivateRequest queries for relevant engrams.
 type ActivateRequest struct {
-	Context   []string `msgpack:"context" json:"context"`
-	Threshold float32  `msgpack:"threshold,omitempty" json:"threshold,omitempty"`
+	Context      []string `msgpack:"context" json:"context"`
+	Threshold    float32  `msgpack:"threshold,omitempty" json:"threshold,omitempty"`
+	ThresholdSet bool     `msgpack:"-" json:"-"`
 	// MaxResults bounds the rows returned, except for the bounded COG-29
 	// partner overflow (ConflictBlock.AdjacencyOverflow, at most
 	// min(MaxResults, 3)).
@@ -237,6 +238,10 @@ type ActivateRequest struct {
 	// returns the block at all (WithAssociatedRendered); every other surface
 	// never gets one.
 	ExcludeAssociated bool `json:"exclude_associated,omitempty" msgpack:"exclude_associated,omitempty"`
+}
+
+func (r *ActivateRequest) HasThreshold() bool {
+	return r.ThresholdSet || r.Threshold != 0
 }
 
 // Weights defines scoring weight distribution.
