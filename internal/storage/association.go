@@ -148,23 +148,10 @@ func (ps *PebbleStore) writeAssociationUnguarded(ctx context.Context, wsPrefix [
 	batch := ps.db.NewBatch()
 	defer batch.Close()
 
-	// Forward association (0x03 key)
-	// PeakWeight is seeded to Weight on initial write — this is the association's first peak.
-	// Creation is itself a co-activation event; always seed at 1.
-	// Callers should not set CoActivationCount on new associations.
-	const seedCount uint32 = 1
-	fwdKey := keys.AssocFwdKey(wsPrefix, [16]byte(src), assoc.Weight, [16]byte(dst))
-	assocValue := encodeAssocValue(assoc.RelType, assoc.Confidence, assoc.CreatedAt, assoc.LastActivated, assoc.Weight, seedCount)
-	batch.Set(fwdKey, assocValue[:], nil)
-
-	// Reverse association (0x04 key)
-	revKey := keys.AssocRevKey(wsPrefix, [16]byte(dst), assoc.Weight, [16]byte(src))
-	batch.Set(revKey, assocValue[:], nil)
-
-	// Write forward weight index (0x14 key) for O(1) GetAssocWeight lookups.
-	var weightBuf [4]byte
-	binary.BigEndian.PutUint32(weightBuf[:], math.Float32bits(assoc.Weight))
-	batch.Set(keys.AssocWeightIndexKey(wsPrefix, [16]byte(src), [16]byte(dst)), weightBuf[:], nil)
+	initial := *assoc
+	initial.PeakWeight = assoc.Weight
+	initial.CoActivationCount = 1
+	queueAssociation(batch, wsPrefix, src, dst, &initial)
 
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
 		return fmt.Errorf("commit batch: %w", err)
@@ -175,13 +162,6 @@ func (ps *PebbleStore) writeAssociationUnguarded(ctx context.Context, wsPrefix [
 	// self-heals.
 	ps.noteContradictsWrite(wsPrefix, assoc.RelType)
 	ps.replicateBatch(batch)
-
-	// Invalidate the source node's cached FORWARD list and the destination
-	// node's cached REVERSE list, so both endpoints see the new edge
-	// immediately instead of waiting for TTL expiry. The reverse eviction is
-	// keyed on dst because that is the 0x04 key's first ULID (COG-31).
-	ps.assocCache.Remove(assocCacheKey(wsPrefix, src))
-	ps.revAssocCache.Remove(assocCacheKey(wsPrefix, dst))
 
 	return nil
 }

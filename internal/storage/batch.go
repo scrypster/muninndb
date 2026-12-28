@@ -4,14 +4,12 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/provenance"
 	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
-	"github.com/scrypster/muninndb/internal/wal"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
@@ -34,12 +32,7 @@ type pebbleStoreBatch struct {
 	// stateUpdatedIDs tracks engrams whose state was changed by UpdateEngramState.
 	// Their cache entries are invalidated in Commit after the batch flushes to Pebble.
 	stateUpdatedIDs []stateUpdate
-	// assocEdges records every (src, dst) whose 0x03/0x04 rows this batch
-	// writes, so Commit can evict the forward cache (keyed on src) and the
-	// reverse cache (keyed on dst) — #818. Deferred to Commit deliberately:
-	// the batch may be Discarded, and evicting at queue time would drop a
-	// CORRECT cache entry on behalf of a write that never lands.
-	assocEdges []batchAssocEdge
+	assocEdges      []batchAssocEdge
 	// contradictsQueued records the vaults with a RelContradicts edge staged in
 	// this batch. The generation is bumped in Commit, AFTER the data is
 	// visible — see noteContradictsWrite.
@@ -78,7 +71,6 @@ type pendingStamp struct {
 	applied bool
 }
 
-// batchAssocEdge is one association-cache invalidation owed by a batch.
 type batchAssocEdge struct {
 	ws  [8]byte
 	src ULID
@@ -135,27 +127,7 @@ func (b *pebbleStoreBatch) WriteEngramOp(ctx context.Context, wsPrefix [8]byte, 
 // is exactly WriteEngramOp: no payload is recorded, and none is invented.
 func (b *pebbleStoreBatch) WriteEngramOpDetails(ctx context.Context, wsPrefix [8]byte, eng *Engram, operation string, details *provenance.Details) error {
 	// Apply defaults — same as PebbleStore.WriteEngram.
-	if eng.ID == (ULID{}) {
-		if !eng.CreatedAt.IsZero() {
-			eng.ID = NewULIDWithTime(eng.CreatedAt)
-		} else {
-			eng.ID = NewULID()
-		}
-	}
-	if eng.State == 0 {
-		eng.State = StateActive
-	}
-	if eng.Confidence == 0 {
-		eng.Confidence = 1.0
-	}
-	if eng.Stability == 0 {
-		eng.Stability = 30.0
-	}
-	eng.CreatedAt, eng.UpdatedAt, eng.LastAccess = normalizeEngramTimes(eng.CreatedAt, eng.UpdatedAt, eng.LastAccess)
-
-	// The mirror of mutateEngramOpt's check: a mutation of this engram queued
-	// earlier would be applied at Commit over the stored record, after this
-	// write, and discard it.
+	setEngramDefaults(eng)
 	for _, m := range b.mutations {
 		if m.ws == wsPrefix && m.id == eng.ID {
 			return fmt.Errorf("batch write: engram %s already has a mutation queued in the same batch; the mutation would discard this write", eng.ID.String())
@@ -172,75 +144,13 @@ func (b *pebbleStoreBatch) WriteEngramOpDetails(ctx context.Context, wsPrefix [8
 		return err
 	}
 
-	erfEng := toERFEngram(eng)
-	erfBytes, err := erf.EncodeV2(erfEng)
+	data, err := encodeNewEngram(eng)
 	if err != nil {
-		return fmt.Errorf("batch encode engram: %w", err)
+		return err
 	}
-
-	id16 := [16]byte(eng.ID)
-
-	// 0x01: full engram record
-	b.batch.Set(keys.EngramKey(wsPrefix, id16), erfBytes, nil)
-	// 0x02: metadata-only slim form
-	b.batch.Set(keys.MetaKey(wsPrefix, id16), erf.MetaKeySlice(erfBytes), nil)
-
-	// 0x18: standalone embedding key
-	if len(eng.Embedding) > 0 {
-		params, quantized := erf.Quantize(eng.Embedding)
-		paramsBuf := erf.EncodeQuantizeParams(params)
-		embedBytes := make([]byte, 8+len(quantized))
-		copy(embedBytes[:8], paramsBuf[:])
-		for i, v := range quantized {
-			embedBytes[8+i] = byte(v)
-		}
-		b.batch.Set(keys.EmbeddingKey(wsPrefix, id16), embedBytes, nil)
+	if queueEngram(b.batch, wsPrefix, eng, data) {
+		b.contradictsQueued = append(b.contradictsQueued, wsPrefix)
 	}
-
-	// 0x03/0x04/weight-index: association keys
-	for _, assoc := range eng.Associations {
-		// Seed PeakWeight from Weight if not set (legacy or newly created associations).
-		peak := assoc.PeakWeight
-		if peak == 0 {
-			peak = assoc.Weight
-		}
-		av := encodeAssocValue(assoc.RelType, assoc.Confidence, assoc.CreatedAt, assoc.LastActivated, peak, assoc.CoActivationCount)
-		if assoc.RelType == RelContradicts {
-			b.contradictsQueued = append(b.contradictsQueued, wsPrefix)
-		}
-		b.batch.Set(keys.AssocFwdKey(wsPrefix, id16, assoc.Weight, [16]byte(assoc.TargetID)), av[:], nil)
-		b.batch.Set(keys.AssocRevKey(wsPrefix, [16]byte(assoc.TargetID), assoc.Weight, id16), av[:], nil)
-		var wiBuf [4]byte
-		binary.BigEndian.PutUint32(wiBuf[:], math.Float32bits(assoc.Weight))
-		b.batch.Set(keys.AssocWeightIndexKey(wsPrefix, id16, [16]byte(assoc.TargetID)), wiBuf[:], nil)
-		// #818: the INLINE association writer sets the same 0x03/0x04 rows as
-		// WriteAssociation and owes the same post-commit eviction. The source
-		// is usually a brand-new engram with no cache entry, but the TARGET is
-		// an existing one whose reverse list is now stale.
-		b.assocEdges = append(b.assocEdges, batchAssocEdge{ws: wsPrefix, src: eng.ID, dst: assoc.TargetID})
-	}
-
-	// 0x0B: state index
-	indexState(b.batch, wsPrefix, eng.ID, eng.State, eng.UpdatedAt)
-	// 0x0C: tag indexes
-	for _, tag := range eng.Tags {
-		b.batch.Set(keys.TagIndexKey(wsPrefix, keys.Hash(tag), id16), []byte{}, nil)
-	}
-	// 0x2C: ordered raw-tag-range index (key:value tags only)
-	for _, tag := range eng.Tags {
-		if err := WriteRawTagIndexEntry(b.batch, wsPrefix, tag, id16); err != nil {
-			return err
-		}
-	}
-	// 0x0D: creator index
-	b.batch.Set(keys.CreatorIndexKey(wsPrefix, keys.Hash(eng.CreatedBy), id16), []byte{}, nil)
-	// 0x10: relevance bucket key
-	b.batch.Set(keys.RelevanceBucketKey(wsPrefix, eng.Relevance, id16), []byte{}, nil)
-
-	// 0x22: LastAccess index — seed with LastAccess (= CreatedAt for new engrams).
-	laMillis := eng.LastAccess.UnixMilli()
-	laKey := keys.LastAccessIndexKey(wsPrefix, laMillis, id16)
-	b.batch.Set(laKey, nil, nil)
 
 	// The writer identity (label pipeline) is captured here, where ctx is in
 	// scope; Commit has none.
@@ -275,19 +185,10 @@ func (b *pebbleStoreBatch) WriteAssociation(ctx context.Context, ws [8]byte, src
 		return err
 	}
 	// Seed PeakWeight from Weight if not set (new association initial write).
-	peak := assoc.PeakWeight
-	if peak == 0 {
-		peak = assoc.Weight
-	}
-	av := encodeAssocValue(assoc.RelType, assoc.Confidence, assoc.CreatedAt, assoc.LastActivated, peak, assoc.CoActivationCount)
+	queueAssociation(b.batch, ws, src, dst, assoc)
 	if assoc.RelType == RelContradicts {
 		b.contradictsQueued = append(b.contradictsQueued, ws)
 	}
-	b.batch.Set(keys.AssocFwdKey(ws, [16]byte(src), assoc.Weight, [16]byte(dst)), av[:], nil)
-	b.batch.Set(keys.AssocRevKey(ws, [16]byte(dst), assoc.Weight, [16]byte(src)), av[:], nil)
-	var weightBuf [4]byte
-	binary.BigEndian.PutUint32(weightBuf[:], math.Float32bits(assoc.Weight))
-	b.batch.Set(keys.AssocWeightIndexKey(ws, [16]byte(src), [16]byte(dst)), weightBuf[:], nil)
 	b.assocEdges = append(b.assocEdges, batchAssocEdge{ws: ws, src: src, dst: dst, guarded: true, weight: assoc.Weight, relType: assoc.RelType})
 	return nil
 }
@@ -724,45 +625,8 @@ func (b *pebbleStoreBatch) Commit() error {
 		}
 	}
 
-	// Association caches — #818. Same post-commit placement and the same
-	// forward-on-src / reverse-on-dst keying as PebbleStore.WriteAssociation.
-	// Without this an edge written through a batch was invisible from BOTH
-	// endpoints for the 2s TTL.
-	for _, e := range b.assocEdges {
-		b.ps.assocCache.Remove(assocCacheKey(e.ws, e.src))
-		b.ps.revAssocCache.Remove(assocCacheKey(e.ws, e.dst))
-	}
-
-	// Post-commit side effects — mirrors PebbleStore.WriteEngram post-commit work.
 	for _, item := range b.pendingItems {
-		ws := item.wsPrefix
-		eng := item.eng
-
-		hold.add(ws, 1)
-
-		if b.ps.gc != nil {
-			idBytes := [16]byte(eng.ID)
-			vaultID := binary.BigEndian.Uint32(ws[:4])
-			wal.AppendAsync(b.ps.gc, &wal.MOLEntry{
-				OpType:  wal.OpEngramWrite,
-				VaultID: vaultID,
-				Payload: idBytes[:],
-			})
-		}
-
-		if b.ps.provWork != nil {
-			op := item.operation
-			if op == "" {
-				op = "create" // defensive default; WriteEngram/WriteEngramOp always set this
-			}
-			b.ps.provWork.Submit(ws, eng.ID, provenance.ProvenanceEntry{
-				Timestamp: eng.CreatedAt,
-				Source:    provenance.SourceHuman,
-				AgentID:   eng.CreatedBy,
-				Operation: op,
-				Details:   item.details,
-			})
-		}
+		b.ps.finishEngramWrite(hold, item.wsPrefix, item.eng, item.operation, item.details)
 	}
 
 	if syncErr != nil {
