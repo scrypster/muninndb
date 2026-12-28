@@ -72,6 +72,26 @@ type absenceVsFailureCase struct {
 // requires every pointGet-routed reader to appear here.
 var absenceVsFailureCases = []absenceVsFailureCase{
 	{
+		method:         "queueEmbedReset",
+		routesPointGet: true,
+		faultPrefix:    prefix.DigestFlags,
+		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {
+			seedEndpoints(t, s, ws, src)
+			if err := s.UpdateEmbedding(t.Context(), ws, src, []float32{1, 2, 3}); err != nil {
+				t.Fatal(err)
+			}
+			return keys.EmbeddingKey(ws, src)
+		},
+		absent: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			_, err := s.ClearEmbedFlagsForVault(context.Background(), ws)
+			return err
+		},
+		call: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			_, err := s.ClearEmbedFlagsForVault(context.Background(), ws)
+			return err
+		},
+	},
+	{
 		method:         "GetAssocWeight",
 		routesPointGet: true,
 		faultPrefix:    prefix.AssocWeightIndex,

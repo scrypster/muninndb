@@ -1,153 +1,194 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/prefix"
+	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 )
 
-// ClearEmbedFlagsForVault clears the DigestEmbed (0x02) and DigestEmbedFailed
-// (0x80) flags on every engram's 0x11 digest record within the given vault, and
-// range-deletes all 0x18 (embedding) keys for the vault. This causes the
-// RetroactiveProcessor to re-embed every engram on its next scan cycle,
-// including engrams that previously failed to embed.
-//
-// Engrams that have no existing digest record are written a zero record so they
-// are explicitly tracked and eligible for re-embedding.
-//
-// Returns the number of digest records that were written (created or updated).
+type embedReset struct {
+	id        ULID
+	hasVector bool
+}
+
+// ClearEmbedFlagsForVault clears DigestEmbed and DigestEmbedFailed, stored
+// vectors and their dimensions. It returns the number of digest records
+// created or updated in committed batches.
 func (ps *PebbleStore) ClearEmbedFlagsForVault(ctx context.Context, ws [8]byte) (int64, error) {
-	const DigestEmbed uint16 = 0x02
-	const DigestEmbedFailed uint16 = 0x80
-	const embedMask uint16 = DigestEmbed | DigestEmbedFailed
-
-	wsPlus, err := keys.IncrementWSPrefix(ws)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	live, snapshot := ps.NewSnapshotContext(ctx)
+	defer snapshot.Close()
+	scan, err := ps.NewEngramScan(live, ws)
 	if err != nil {
-		return 0, fmt.Errorf("clear embed flags: increment ws: %w", err)
+		return 0, fmt.Errorf("clear embed flags: %w", err)
 	}
+	defer scan.Close()
 
-	// Step 1: Range-delete all 0x18 embedding keys for this vault.
-	lo := make([]byte, 9)
-	lo[0] = prefix.Embedding
-	copy(lo[1:], ws[:])
-	hi := make([]byte, 9)
-	hi[0] = prefix.Embedding
-	copy(hi[1:], wsPlus[:])
-
-	if err := ps.db.DeleteRange(lo, hi, pebble.Sync); err != nil {
-		return 0, fmt.Errorf("clear embed flags: delete embedding keys: %w", err)
-	}
-
-	// Step 2: Scan all 0x01 (engram) keys for this vault. For each, read the 0x11
-	// digest flag, clear bit 0x02, and write back. Skip engrams where the bit is
-	// already cleared.
-	engramLo := make([]byte, 9)
-	engramLo[0] = prefix.Engram
-	copy(engramLo[1:], ws[:])
-	engramHi := make([]byte, 9)
-	engramHi[0] = prefix.Engram
-	copy(engramHi[1:], wsPlus[:])
-
-	iter, err := ps.db.NewIter(&pebble.IterOptions{
-		LowerBound: engramLo,
-		UpperBound: engramHi,
-	})
-	if err != nil {
-		return 0, fmt.Errorf("clear embed flags: create iter: %w", err)
-	}
-	defer iter.Close()
-
+	scan.records.First()
+	scan.embeddings.First()
 	var cleared int64
-	batch := ps.db.NewBatch()
-	// Close whichever batch is current at return. A plain `defer batch.Close()`
-	// binds the FIRST batch, which the loop below has already closed and handed
-	// back to Pebble's pool; closing it again at return released it a second
-	// time while another writer could be committing it, and two commits then
-	// shared one batch (a re-embed hanging forever in its next synced write).
-	defer func() { batch.Close() }()
-
-	for valid := iter.First(); valid; valid = iter.Next() {
-		if ctx.Err() != nil {
-			return cleared, ctx.Err()
+	rows := make([]embedReset, 0, 64)
+	for {
+		rows, err = scan.nextEmbedResets(rows[:0])
+		if err != nil || len(rows) == 0 {
+			break
 		}
-
-		k := iter.Key()
-		if len(k) < 25 {
-			continue
+		var n int64
+		n, err = ps.clearEmbedBatch(ctx, ws, rows)
+		if err != nil {
+			break
 		}
-		var id [16]byte
-		copy(id[:], k[9:25])
-
-		raw, err := ps.getDigestFlagsRaw(id)
-		noRecord := errors.Is(err, pebble.ErrNotFound)
-		if err != nil && !noRecord {
-			return cleared, fmt.Errorf("clear embed flags: get digest: %w", err)
-		}
-		if noRecord {
-			raw = 0
-		}
-
-		// If an existing record already has both flags clear, there is nothing to
-		// do — skip it. But if there is NO record at all (noRecord), we must fall
-		// through and write the zero record so the RetroactiveProcessor explicitly
-		// sees this engram as pending embedding (fixes the silent skip introduced
-		// by the Bug 3 guard: raw=0 caused raw&embedMask==0 to be true, meaning
-		// the zero write was never reached for freshly imported engrams).
-		if !noRecord && raw&embedMask == 0 {
-			continue
-		}
-
-		raw &^= embedMask
-		flagKey := keys.DigestFlagsKey(id)
-		if err := batch.Set(flagKey, encodeDigestFlags(raw), nil); err != nil {
-			return cleared, fmt.Errorf("clear embed flags: batch set: %w", err)
-		}
-		cleared++
-
-		// Flush in micro-batches to avoid unbounded memory use.
-		if cleared%1000 == 0 {
-			if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-				return cleared, fmt.Errorf("clear embed flags: commit batch: %w", err)
-			}
-			batch.Close()
-			batch = ps.db.NewBatch()
-		}
+		cleared += n
 	}
-
-	if err := iter.Error(); err != nil {
-		return cleared, fmt.Errorf("clear embed flags: iter error: %w", err)
+	if err := errors.Join(err, ps.syncWAL()); err != nil {
+		return cleared, fmt.Errorf("clear embed flags: %w", err)
 	}
-
-	// Final flush.
-	if err := ps.commitBatch(batch, pebble.Sync); err != nil {
-		return cleared, fmt.Errorf("clear embed flags: final commit: %w", err)
-	}
-
 	return cleared, nil
+}
+
+func (s *EngramScan) nextEmbedResets(rows []embedReset) ([]embedReset, error) {
+	records, vectors := s.records, s.embeddings
+	for len(rows) < cap(rows) && (records.Valid() || vectors.Valid()) {
+		if err := s.ctx.Err(); err != nil {
+			return nil, err
+		}
+		if records.Valid() && len(records.Key()) != 25 || vectors.Valid() && len(vectors.Key()) != 25 {
+			return nil, errors.New("invalid engram or embedding key")
+		}
+		if !vectors.Valid() || records.Valid() && bytes.Compare(records.Key()[9:], vectors.Key()[9:]) < 0 {
+			rows = append(rows, embedReset{id: ULID(records.Key()[9:])})
+			records.Next()
+			continue
+		}
+		id := ULID(vectors.Key()[9:])
+		rows = append(rows, embedReset{id: id, hasVector: true})
+		vectors.Next()
+		if records.Valid() && ULID(records.Key()[9:]) == id {
+			records.Next()
+		}
+	}
+	return rows, errors.Join(records.Error(), vectors.Error())
+}
+
+func (ps *PebbleStore) clearEmbedBatch(ctx context.Context, ws [8]byte, rows []embedReset) (int64, error) {
+	var stripes stripeSet
+	for _, row := range rows {
+		stripes.add(row.id[:])
+	}
+	unlock := stripes.lock(&ps.casLocks)
+	defer unlock()
+
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	var cleared int64
+	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		updated, err := ps.queueEmbedReset(batch, ws, row)
+		if err != nil {
+			return 0, fmt.Errorf("reset embedding for %s: %w", row.id, err)
+		}
+		if updated {
+			cleared++
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if !batch.Empty() {
+		if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
+			return 0, err
+		}
+		for _, row := range rows {
+			testCommittedPoint("ClearEmbedFlagsForVault", ws, row.id)
+		}
+		ps.replicateBatch(batch)
+	}
+	return cleared, nil
+}
+
+func (ps *PebbleStore) queueEmbedReset(batch *pebble.Batch, ws [8]byte, row embedReset) (bool, error) {
+	const embedMask = 0x02 | 0x80
+	id := row.id
+	engramKey := keys.EngramKey(ws, id)
+	raw, err := ps.pointGet(engramKey)
+	if err != nil {
+		return false, err
+	}
+	if raw == nil {
+		return false, batch.Delete(keys.EmbeddingKey(ws, id), nil)
+	}
+	flagKey := keys.DigestFlagsKey(id)
+	digest, err := ps.pointGet(flagKey)
+	if err != nil {
+		return false, err
+	}
+	flags := decodeDigestFlags(digest)
+	testRMWPoint("ClearEmbedFlagsForVault", ws, id)
+	writeDigest := digest == nil || flags&embedMask != 0
+	if writeDigest {
+		if err := batch.Set(flagKey, encodeDigestFlags(flags&^embedMask), nil); err != nil {
+			return false, err
+		}
+	}
+
+	patched, err := withoutEmbedding(raw)
+	if err != nil {
+		return false, err
+	}
+	if patched != nil {
+		if err := batch.Set(engramKey, patched, nil); err != nil {
+			return false, err
+		}
+		if err := batch.Set(keys.MetaKey(ws, id), erf.MetaKeySlice(patched), nil); err != nil {
+			return false, err
+		}
+	}
+	if row.hasVector || patched != nil {
+		if err := batch.Delete(keys.EmbeddingKey(ws, id), nil); err != nil {
+			return false, err
+		}
+	}
+	return writeDigest, nil
+}
+
+func withoutEmbedding(raw []byte) ([]byte, error) {
+	if len(raw) < erf.VariableDataStart+erf.TrailerSize || !erf.VerifyCRC16(raw) || !erf.VerifyCRC32(raw) {
+		return nil, errors.New("invalid engram record")
+	}
+	if raw[5]&erf.FlagHasEmbedding != 0 {
+		record, err := erf.Decode(raw)
+		if err != nil {
+			return nil, err
+		}
+		record.Embedding = nil
+		record.EmbedDim = 0
+		return erf.Encode(record)
+	}
+	if raw[erf.OffsetEmbedDim] == 0 {
+		return nil, nil
+	}
+	return raw, erf.PatchEmbedDim(raw, 0)
 }
 
 // ClearHNSWForVault range-deletes all 0x07 (HNSW node) keys for the given vault.
 func (ps *PebbleStore) ClearHNSWForVault(ws [8]byte) error {
-	wsPlus, err := keys.IncrementWSPrefix(ws)
-	if err != nil {
-		return fmt.Errorf("clear hnsw: increment ws: %w", err)
+	lo := append([]byte{prefix.HNSWNode}, ws[:]...)
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	if err := batch.DeleteRange(lo, keys.PrefixUpperBound(lo), nil); err != nil {
+		return fmt.Errorf("clear hnsw: %w", err)
 	}
-
-	lo := make([]byte, 9)
-	lo[0] = prefix.HNSWNode
-	copy(lo[1:], ws[:])
-	hi := make([]byte, 9)
-	hi[0] = prefix.HNSWNode
-	copy(hi[1:], wsPlus[:])
-
-	if err := ps.db.DeleteRange(lo, hi, pebble.Sync); err != nil {
-		return fmt.Errorf("clear hnsw: delete range: %w", err)
-	}
-	return nil
+	return ps.commitVaultBatch(batch)
 }
 
 // GetEmbedModel reads the vault-level embed model marker (0x1D key).
@@ -169,10 +210,16 @@ func (ps *PebbleStore) GetEmbedModel(ws [8]byte) (string, error) {
 // Pass empty string to clear it.
 func (ps *PebbleStore) SetEmbedModel(ws [8]byte, model string) error {
 	key := keys.EmbedModelKey(ws)
+	batch := ps.db.NewBatch()
+	defer batch.Close()
 	if model == "" {
-		return ps.db.Delete(key, pebble.Sync)
+		if err := batch.Delete(key, nil); err != nil {
+			return err
+		}
+	} else if err := batch.Set(key, []byte(model), nil); err != nil {
+		return err
 	}
-	return ps.db.Set(key, []byte(model), pebble.Sync)
+	return ps.commitVaultBatch(batch)
 }
 
 // VaultEmbedDimOnDisk returns the embedding dimension established by a vault's
@@ -182,29 +229,15 @@ func (ps *PebbleStore) SetEmbedModel(ws [8]byte, model string) error {
 // (the same layout migration v1 derives dimensions from). Returns 0 when the
 // vault has no stored embeddings.
 func (ps *PebbleStore) VaultEmbedDimOnDisk(ws [8]byte) (int, error) {
-	wsPlus, err := keys.IncrementWSPrefix(ws)
-	if err != nil {
-		return 0, fmt.Errorf("vault embed dim: increment ws: %w", err)
-	}
-
-	lo := make([]byte, 9)
-	lo[0] = prefix.Embedding
-	copy(lo[1:], ws[:])
-	hi := make([]byte, 9)
-	hi[0] = prefix.Embedding
-	copy(hi[1:], wsPlus[:])
-
-	iter, err := ps.db.NewIter(&pebble.IterOptions{
-		LowerBound: lo,
-		UpperBound: hi,
-	})
+	lo := append([]byte{prefix.Embedding}, ws[:]...)
+	it, err := PrefixIterator(ps.db, lo)
 	if err != nil {
 		return 0, fmt.Errorf("vault embed dim: create iter: %w", err)
 	}
+	iter := ps.scanIter(lo, it)
 	defer iter.Close()
-
 	if !iter.First() {
-		return 0, nil
+		return 0, iter.Error()
 	}
 	val, err := iter.ValueAndErr()
 	if err != nil {

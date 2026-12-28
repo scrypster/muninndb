@@ -96,6 +96,17 @@ func TestReplication_SameEngramBatchesShipInCommitOrder(t *testing.T) {
 		write      func(ctx context.Context, ps *PebbleStore, ws [8]byte, id ULID) error
 		concurrent func(ctx context.Context, ps *PebbleStore, ws [8]byte, id ULID) error
 	}{
+		{"embedding reset vs forget", "ClearEmbedFlagsForVault",
+			func(ctx context.Context, ps *PebbleStore, ws [8]byte, id ULID) error {
+				if err := ps.UpdateEmbedding(ctx, ws, id, vec); err != nil {
+					return err
+				}
+				_, err := ps.ClearEmbedFlagsForVault(ctx, ws)
+				return err
+			},
+			func(ctx context.Context, ps *PebbleStore, ws [8]byte, id ULID) error {
+				return ps.SoftDelete(ctx, ws, id)
+			}},
 		{"UpdateEmbedding vs forget", "UpdateEmbedding",
 			func(ctx context.Context, ps *PebbleStore, ws [8]byte, id ULID) error {
 				return ps.UpdateEmbedding(ctx, ws, id, vec)
