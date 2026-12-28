@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/stretchr/testify/require"
@@ -278,6 +279,36 @@ func TestActivate_ACTRExplicitSemanticMode_MatchesStampedEquivalent(t *testing.T
 		require.InDelta(t, explicitResp.Activations[i].Score, modeResp.Activations[i].Score, 1e-9,
 			"score at index %d must match the stamped-equivalent call", i)
 	}
+}
+
+func TestActivate_SemanticRanksByConfidenceBeforeTruncation(t *testing.T) {
+	env := openRCEnv(t, vfs.NewMem())
+	defer env.stop()
+	exact, near := make([]float32, rcDim), make([]float32, rcDim)
+	exact[0] = 1
+	near[0], near[1] = 0.8, 0.6
+	const query = "harbor navigation charts"
+	ids := env.writeBatch([]*mbp.WriteRequest{
+		{Vault: "default", Concept: query, Content: query, Confidence: 0.5, Embedding: exact},
+		{Vault: "default", Concept: "harbor lights", Content: "harbor navigation lights", Confidence: 0.9, Embedding: near},
+	})
+	env.eng.WaitWriteTimeIdle()
+
+	recall := func(limit int) *mbp.ActivateResponse {
+		t.Helper()
+		resp, err := env.eng.Activate(t.Context(), &mbp.ActivateRequest{
+			Vault: "default", Context: []string{query}, Embedding: exact,
+			Mode: "semantic", ReadOnly: true, MaxResults: limit,
+		})
+		require.NoError(t, err)
+		return resp
+	}
+	both := recall(2)
+	require.Equal(t, []string{ids[1], ids[0]}, idsOf(both))
+	first, second := both.Activations[0], both.Activations[1]
+	require.Greater(t, second.ScoreComponents.SemanticSimilarity, first.ScoreComponents.SemanticSimilarity)
+	require.Greater(t, first.Score, second.Score)
+	require.Equal(t, []string{ids[1]}, idsOf(recall(1)))
 }
 
 // idsOf extracts activation IDs for order-insensitive set comparison.

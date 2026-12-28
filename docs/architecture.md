@@ -157,18 +157,7 @@ The BFS step discovers engrams that were not in the original retrieval set but a
 
 ### Phase 6: Final Scoring, Filter, and Response
 
-**Composite score:**
-
-```
-score = (semantic × 0.35)
-      + (FTS      × 0.25)
-      + (temporal × 0.20)
-      + (Hebbian  × 0.10)
-      + (access   × 0.05)
-      + (recency  × 0.05)
-```
-
-Then multiplied by confidence. A 0.3-confidence engram scores 30% of what it would at full confidence — it ranks lower automatically, without being excluded from results.
+The default ACT-R scorer ranks by content match multiplied by confidence. Weighted sum and reciprocal rank fusion also apply confidence before the result limit. Low confidence can push a match below the threshold or outside the requested number of results, [even in semantic mode](feature-reference.md#how-confidence-affects-recall).
 
 **Filters** are applied: lifecycle state (ARCHIVED engrams excluded by default), tag filters, date ranges, creator filters.
 

@@ -95,15 +95,17 @@ The ACTIVATE pipeline has **6 phases**:
 | **Phase 4** | Hebbian Boost | Boosts candidates that were co-activated with previous results (learned associations) |
 | **Phase 4.5** | PAS Transition Boost | Boosts candidates that sequentially followed previous activations (predictive) |
 | **Phase 5** | BFS Traversal | Walks the association graph from top candidates, discovering related memories up to N hops deep. **Currently inert:** its hop threshold has been above the mechanism's own score ceiling since the initial commit, so on real corpora it discovers nothing (measured, #801 — see `docs/internals/decision-record.md`). The association graph reaches your results through Phase 4, not through hops. |
-| **Phase 6** | Final Scoring + Filter | Computes ACT-R score, applies filters, ranks, truncates, and builds response |
+| **Phase 6** | Final Scoring + Filter | Applies the selected scorer and filters, ranks candidates, then limits the results |
 
 #### Scoring Models
-- **ACT-R** (default, production) — results are ordered by `min(ContentMatch, 1) × Confidence` (content-first, COG-35). The contextual prior `softplus(BaseLevel + HebbianScale × (HebbianBoost + TransitionBoost))` is still computed and reported in `raw`, but it no longer orders results; BaseLevel is the neutral constant `bLevelCap` for every memory (honest clock), so age and access history change neither findability nor score (see ACT-R Scoring below). This is the only production scorer
+- **ACT-R** (default) orders results by `min(ContentMatch, 1) × Confidence` (COG-35). The diagnostic `raw` value includes a contextual prior that does not determine the order. Age and access history leave the score unchanged.
+- **Weighted sum** multiplies the weighted combination of signals by confidence. An explicit `semantic` request without custom weights uses this scorer unless the vault uses RRF.
+- **Reciprocal rank fusion (RRF)** combines list ranks, applies association boosts, and multiplies by confidence.
 - **CGDN** (Cognitive-Gated Divisive Normalization) — experimental, and **currently inert at any positive activation threshold**: its component producer never sets the field the abstention gate reads, so `absolute` is 0.0 for every non-tag-pool candidate and every threshold above zero drops the whole result set (measured, #768 — see `docs/internals/decision-record.md`). Requires `experimental_cgdn: true` in vault plasticity config
 
 #### Score Components
-- Semantic Similarity (vector cosine)
-- Full-Text Relevance (BM25)
+- Semantic Similarity (cosine similarity adjusted for the semantic noise floor)
+- Full-Text Relevance (query coverage from the BM25 index)
 - Decay Factor (temporal, ACT-R power-law)
 - Hebbian Boost (co-activation strength) — association evidence; on ACT-R it breaks exact ties only
 - Transition Boost (PAS sequential prediction) — association evidence; on ACT-R it breaks exact ties only
@@ -123,7 +125,7 @@ The ACTIVATE pipeline has **6 phases**:
 - Auto-inferred from query context if not specified
 
 #### Recall Modes (MCP shortcuts)
-- `semantic` — high-precision vector search (threshold=0.3)
+- `semantic` — emphasizes vector similarity and still [applies confidence before the result limit](#how-confidence-affects-recall) (preset threshold 0.3)
 - `recent` — alias of `balanced`: engine-default scoring and threshold. Like any mode passed on a request, it replaces (ignores) the vault's default recall mode. It declares session-orientation intent only (on MCP it attaches the unresolved-contradiction readout); it does not list recent memories or favour recency beyond the default ranking. For topic-free orientation use `muninn_where_left_off` (single-user) or `tags_any` with your per-user tag (shared vault)
 - `balanced` — engine defaults
 - `deep` — lowest threshold (0.1), 4 hops (hop count has no effect today, #801)
@@ -142,6 +144,18 @@ RRF ignores preset thresholds because its rank scores are smaller.
 For example, `{"query":"harbor navigation","mode":"recent","threshold":0,"read_only":true}` can return candidates with no content match.
 The score cutoff does not change which candidates the indexes retrieve, the vault's semantic calibration, visibility rules, filters, or the result limit.
 Use `include_weak: true` on MCP, REST, or MBP to see weak matches while keeping the default cutoff.
+
+#### How confidence affects recall
+
+Confidence measures belief in a stored fact. It affects both the score cutoff and which matches fit within `max_results` (MCP `limit`). Even a query that repeats the exact text can miss a low-confidence memory. `read_only: true` suppresses learning and leaves scoring unchanged.
+
+When you explicitly request `mode: "semantic"` without custom weights on a non-RRF vault, the score is
+`(0.8 × semantic_similarity + 0.2 × full_text_relevance) × confidence`.
+In the REST response, `score_components.semantic_similarity` accounts for the semantic noise floor and `semantic_similarity_raw` gives the original cosine.
+
+For example, a perfect match at confidence 0.5 scores 0.5. A nearby match with semantic similarity 0.97, full-text relevance 1 and confidence 0.9 scores 0.8784. Both clear the preset threshold of 0.3. With a limit of one, only the nearby match returns.
+
+Lowering the threshold can admit more candidates. Raise the limit to see more candidates that already cleared it, or read a known ID directly. To correct a stored confidence value, use [gRPC AdjustConfidence](#bayesian-confidence).
 
 #### Filtering
 
@@ -256,10 +270,21 @@ Co-activated memories have their association weights strengthened automatically.
 The default scoring. A memory's score is its content match × confidence, and results are ordered by it ("content-first", COG-35). Association evidence — rare named entities shared with the top matches, learned Hebbian co-activation, PAS transitions — is still learned, still reported per row (`entity_boost`, `hebbian_boost`, `transition_boost`) and still injects associated memories the query did not match (with score 0, after every matched row), but it no longer changes the order except to break an exact content tie — and with a real embedder matched rows practically never tie exactly (0 in 27,000 adjacent top-10 pairs measured), so on embedder vaults it does not change their order at all; ties occur on keyword-only vaults. A row's score equals its absolute score except where a declared contradiction (0.9x demotion) or declared supersession (head raised to its chain's best score, superseded row 0.01 below it) moved it. The first N results do not depend on `limit`. The ACT-R base level is neutral for every memory. **Guaranteed:** age and access history do not change whether a memory is found, its absolute score or its relevance band, and neither does cache state, uptime or a restart — a freshly restarted server finds exactly what a long-running one does — and matched results with different content scores keep their order across other recalls and restarts. **Not guaranteed:** the order of memories whose content scores are EXACTLY equal: that tie is broken by association evidence, and the Hebbian/PAS halves read an in-memory activation log that a restart clears (a known residual, pinned by `TestContentFirst_KnownResidual_TieOrderReadsTheInMemoryLog`). Remaining ties go to the newer memory. `scoring_fusion: rrf` and `weighted_sum` keep association boosts in their score. `actr_decay` is accepted but currently inert (it WARNs once per vault); it is reserved for a planned earned-use salience term. Memories retire through `valid_until`, `muninn_evolve`/`muninn_forget`, `retention_days` or `max_engrams` — not age. `scoring_fusion: weighted_sum` keeps additive recency/decay terms.
 
 ### Bayesian Confidence
-Memories have a confidence score (0.0–1.0) that's adjusted based on evidence:
-- Corroboration increases confidence
-- Contradiction decreases confidence
-- Background `ConfidenceWorker` processes updates
+
+Detected and declared contradictions can lower confidence. Recalling a memory or marking it useful leaves confidence unchanged.
+
+To adjust an existing memory in place, call [`muninn.v1.MuninnDB/AdjustConfidence`](../proto/muninn/v1/service.proto) over gRPC with a full-mode API key in `x-api-key` metadata. REST and MCP have no equivalent operation. For a simple adjustment, supply the vault and the memory's ID and omit `contradicted_by_id`.
+
+```json
+{
+  "vault": "charts",
+  "engram_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  "delta": 0.25,
+  "reason": "verified chart"
+}
+```
+
+The server adds the signed `delta` and clamps the result to [0, 1]. Starting at 0.5, this request returns `new_confidence` of 0.75 and preserves the ID and creation time. Repeating it raises confidence to 1.0, so check the stored value before retrying an uncertain call.
 
 ### Contradiction Detection
 Background `ContradictWorker` analyzes new writes for semantic conflicts with existing memories. When detected:

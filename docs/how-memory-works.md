@@ -85,7 +85,7 @@ Here's a problem that no database has ever seriously addressed: you can be wrong
 
 You remember something confidently. Then you encounter contradicting information. How confident should you be now? If someone tells you the opposite thing three times, but you've heard the original ten times, what's the right confidence level?
 
-The answer is Bayesian updating. MuninnDB maintains a confidence score between 0 and 1 for every engram. That score is not a label you set manually — it updates automatically when new information arrives.
+The answer is Bayesian updating. MuninnDB maintains a confidence score between 0 and 1 for every engram. Contradictions can lower it automatically. You can also [adjust it in place over gRPC](feature-reference.md#bayesian-confidence).
 
 The update formula:
 
@@ -103,7 +103,7 @@ The practical implication: if you tell MuninnDB something and later tell it the 
 
 This is how expert knowledge management actually works. A good analyst doesn't replace their model every time they see new data — they update it. MuninnDB is doing the same thing with every engram.
 
-Confidence is also visible as a query parameter. You can ask MuninnDB to return only engrams above a confidence threshold. You can filter out low-confidence memories when you need reliable information. You can surface low-confidence memories specifically when you're doing a review or audit. The confidence score is a first-class property of every memory, not an afterthought.
+The recall threshold applies to a score that combines confidence with other signals. Low confidence can also push an exact match outside the result limit. See [how confidence affects recall](feature-reference.md#how-confidence-affects-recall).
 
 ---
 

@@ -92,7 +92,7 @@ What this engram is about. Maximum 512 bytes. Think of it as the headline. The c
 The actual information. Maximum 16KB. Automatically compressed with zstd when it exceeds 512 bytes. The content field carries a 1.0x FTS weight — it is searched, but a match here is a weaker signal than a match in concept or tags.
 
 **Confidence (float32, 0.0–1.0)**
-A Bayesian score representing how reliable this information is believed to be. Updated automatically when contradictions or reinforcements are detected. Every activation result is multiplied by this score — a 0.3-confidence engram scores 30% of what it would at full confidence. Low-confidence memories rank lower automatically, without being excluded.
+An estimate of how reliable the stored fact is. Confidence affects the recall score, so a close match can [fall below the threshold or outside the result limit](feature-reference.md#how-confidence-affects-recall). Detected or declared contradictions can lower confidence. [gRPC AdjustConfidence](feature-reference.md#bayesian-confidence) adjusts it in place.
 
 **Relevance (float32, 0.0–1.0)**
 A stored relevance estimate used for candidate retrieval and score reporting. The primary temporal scoring in production is ACT-R, which is computed at query time from AccessCount and LastAccess — not from this stored value. Relevance is not permanent. It must be earned through use.

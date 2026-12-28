@@ -9,8 +9,10 @@ import (
 	"github.com/scrypster/muninndb/internal/auth"
 	transportgrpc "github.com/scrypster/muninndb/internal/transport/grpc"
 	pb "github.com/scrypster/muninndb/proto/gen/go/muninn/v1"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 )
 
 // TestGRPCWireRoundTrip exercises the gRPC proto codec end-to-end: a real
@@ -200,6 +202,36 @@ func TestGRPCWireRoundTrip_BatchWrite_GetVault(t *testing.T) {
 		t.Fatalf("engine saw vault %q, want %q (BatchWriteRequest.GetVault must return first item's vault)",
 			gotVault, "wire-batch")
 	}
+}
+
+func TestGRPCWireRoundTrip_AdjustConfidence(t *testing.T) {
+	p := newPushServer(t, nil)
+	const vault = "charts"
+	require.NoError(t, p.store.SetVaultConfig(auth.VaultConfig{Name: vault}))
+	key, _, err := p.store.GenerateAPIKey(vault, "editor", auth.ModeFull, nil)
+	require.NoError(t, err)
+	client := p.dial(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ctx = metadata.AppendToOutgoingContext(ctx, "x-api-key", key)
+	written, err := client.Write(ctx, &pb.WriteRequest{
+		Vault: vault, Concept: "harbor", Content: "harbor navigation charts", Confidence: 0.5,
+	})
+	require.NoError(t, err)
+	read := &pb.ReadRequest{Vault: vault, Id: written.Id}
+	before, err := client.Read(ctx, read)
+	require.NoError(t, err)
+	require.Equal(t, float32(0.5), before.Confidence)
+	adjusted, err := client.AdjustConfidence(ctx, &pb.AdjustConfidenceRequest{
+		Vault: vault, EngramId: written.Id, Delta: 0.25, Reason: "verified chart",
+	})
+	require.NoError(t, err)
+	require.Equal(t, float32(0.75), adjusted.NewConfidence)
+	stored, err := client.Read(ctx, read)
+	require.NoError(t, err)
+	require.Equal(t, written.Id, stored.Id)
+	require.Equal(t, before.CreatedAt, stored.CreatedAt)
+	require.Equal(t, adjusted.NewConfidence, stored.Confidence)
 }
 
 // waitListening polls addr until it accepts a TCP connection or the deadline

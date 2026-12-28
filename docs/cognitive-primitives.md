@@ -191,21 +191,11 @@ A low-confidence belief drops further (0.4 → 0.09) because there was less evid
 
 ### How Confidence Enters Scoring
 
-In Phase 6 of the activation engine, every composite score is multiplied by the engram's confidence:
-
-```
-final_score = composite_score × confidence
-```
-
-An engram with confidence 0.3 appears in results, but at 30% of the score it would receive at full confidence. It ranks lower. It is not excluded — it is appropriately discounted. Callers who want to filter by confidence threshold can do so, but the default behavior is to include uncertain memories with reduced weight rather than hide them entirely.
+Confidence contributes to the score before recall applies its threshold and result limit. A low-confidence memory can miss either cutoff, even if it has the highest semantic similarity. See [how confidence affects recall](feature-reference.md#how-confidence-affects-recall) for a worked example.
 
 ### What Triggers Confidence Updates
 
-**Contradiction events:** When the contradiction worker detects a contradiction, both engrams involved receive a Bayesian update with a low signal strength (toward 0.5 mutual uncertainty). The confident one drops more.
-
-**Reinforcing writes:** When a new write produces a concept-cluster match with an existing engram — same concept, overlapping content, compatible confidence — the existing engram receives a positive signal. Its confidence increases.
-
-**Explicit API updates:** Clients can directly set confidence with a justification string. Human-in-the-loop corrections are first-class operations.
+Detected and declared contradictions submit evidence for both memories to the confidence worker. Co-activation and `muninn_feedback` leave confidence unchanged. To correct a stored value in place, use [gRPC AdjustConfidence](feature-reference.md#bayesian-confidence).
 
 ---
 
