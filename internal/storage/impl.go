@@ -108,14 +108,9 @@ type PebbleStore struct {
 	// Caches metadata for hot read-path engrams so GetMetadata never goes to Pebble twice.
 	// Populated by GetMetadata on first Pebble read. Invalidated by UpdateMetadata/WriteEngram.
 	// Bounded to 100_000 entries.
-	metaCache *lru.Cache[[16]byte, *EngramMeta]
-	// vaultPrefixCache: vault name (string) → [8]byte workspace prefix
-	// Eliminates the Pebble.Get in ResolveVaultPrefix on every write/activation.
-	// Bounded to 10_000 entries.
-	vaultPrefixCache *lru.Cache[string, [8]byte]
-	// vaultNameWritten: [8]byte → struct{} — tracks vaults whose name has been persisted.
-	// Eliminates the Pebble.Get existence check in WriteVaultName on every write.
-	vaultNameWritten sync.Map
+	metaCache        *lru.Cache[[16]byte, *EngramMeta]
+	vaultPrefixCache *lru.Cache[[8]byte, vaultIndex]
+	vaultOwners      *lru.Cache[[8]byte, string]
 	// recentActiveCache: [8]byte (wsPrefix) → *recentActiveCacheEntry
 	// Caches RecentActive results per vault with a 100ms TTL to avoid repeated SSTable scans.
 	recentActiveCache sync.Map
@@ -387,7 +382,8 @@ func (ps *PebbleStore) GetVaultCount(ctx context.Context, wsPrefix [8]byte) int6
 func NewPebbleStore(db *pebble.DB, cfg PebbleStoreConfig) *PebbleStore {
 	prov := provenance.NewStore(db)
 	metaCache, _ := lru.New[[16]byte, *EngramMeta](100_000)
-	vaultPrefixCache, _ := lru.New[string, [8]byte](10_000)
+	vaultPrefixCache, _ := lru.New[[8]byte, vaultIndex](10_000)
+	vaultOwners, _ := lru.New[[8]byte, string](10_000)
 	assocCache := expirable.NewLRU[[24]byte, *assocCacheEntry](500_000, nil, assocCacheTTL)
 	revAssocCache := expirable.NewLRU[[24]byte, *revAssocCacheEntry](500_000, nil, assocCacheTTL)
 	ps := &PebbleStore{
@@ -398,6 +394,7 @@ func NewPebbleStore(db *pebble.DB, cfg PebbleStoreConfig) *PebbleStore {
 		noSyncEngrams:    cfg.NoSyncEngrams,
 		metaCache:        metaCache,
 		vaultPrefixCache: vaultPrefixCache,
+		vaultOwners:      vaultOwners,
 		assocCache:       assocCache,
 		revAssocCache:    revAssocCache,
 	}

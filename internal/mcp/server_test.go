@@ -18,17 +18,10 @@ import (
 )
 
 // fakeEngine implements EngineInterface for tests.
-type fakeEngine struct {
-	existingVaults map[string]bool
-}
+type fakeEngine struct{}
 
-func (f *fakeEngine) RegisterVaultName(name string) error { return nil }
-
-// VaultNameExists is map-backed so tests can simulate a pre-existing vault
-// (issue #614). A nil map (the zero value) returns false for every name,
-// preserving all existing tests that construct &fakeEngine{}.
-func (f *fakeEngine) VaultNameExists(name string) bool {
-	return f.existingVaults != nil && f.existingVaults[name]
+func (f *fakeEngine) CreateWorkflowVault(context.Context, string, string, time.Time, time.Time) (string, auth.Capability, error) {
+	return "", auth.Capability{}, fmt.Errorf("workflow vault creation unavailable")
 }
 
 func (f *fakeEngine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteResponse, error) {

@@ -11,6 +11,56 @@ import (
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
+func (e *Engine) createVaultJob(ctx context.Context, operation, source, target string) (*vaultjob.Job, error) {
+	if operation != "import" {
+		_, release, err := e.vaults.Begin(source)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		if !e.store.VaultNameExists(source) {
+			return nil, fmt.Errorf("source vault %q: %w", source, ErrVaultNotFound)
+		}
+	}
+	if operation == "merge" {
+		_, release, err := e.vaults.Begin(target)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		if !e.store.VaultNameExists(target) {
+			return nil, fmt.Errorf("target vault %q: %w", target, ErrVaultNotFound)
+		}
+		return e.jobManager.Create(operation, source, target)
+	}
+	release := e.vaults.TryReserve(target)
+	if release == nil {
+		return nil, ErrVaultNameCollision
+	}
+	defer release()
+	keyed, err := e.authStore.HasVaultCredentials(target)
+	if err != nil {
+		return nil, err
+	}
+	if keyed {
+		return nil, ErrVaultNameCollision
+	}
+	created, err := e.store.CreateVaultIfAbsent(target, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !created {
+		return nil, fmt.Errorf("target vault %q: %w", target, ErrVaultNameCollision)
+	}
+	job, err := e.jobManager.Create(operation, source, target)
+	if err != nil {
+		if cleanupErr := e.store.DeleteVaultNameOnly(ctx, target, e.store.VaultPrefix(target)); cleanupErr != nil {
+			slog.Error("vault job: failed to remove reserved name", "vault", target, "err", cleanupErr)
+		}
+	}
+	return job, err
+}
+
 // StartClone starts an async job to clone sourceVault to a new vault named newName.
 // Returns the job immediately (202 pattern). The clone runs in a background goroutine.
 // Returns an error if sourceVault does not exist or newName already exists.
@@ -23,50 +73,11 @@ func (e *Engine) StartClone(ctx context.Context, sourceVault, newName string) (*
 	}
 	defer e.endVaultOp()
 
-	// I3: Hold vaultOpsMu for the entire check+reserve window so that a
-	// concurrent clone/delete cannot race between the existence check and the
-	// WriteVaultName reservation.
-	e.vaultOpsMu.Lock()
-	defer e.vaultOpsMu.Unlock()
-
-	names, err := e.store.ListVaultNames()
+	job, err := e.createVaultJob(ctx, "clone", sourceVault, newName)
 	if err != nil {
-		return nil, fmt.Errorf("start clone: list vaults: %w", err)
-	}
-	sourceFound := false
-	targetExists := false
-	for _, n := range names {
-		if n == sourceVault {
-			sourceFound = true
-		}
-		if n == newName {
-			targetExists = true
-		}
-	}
-	if !sourceFound {
-		return nil, fmt.Errorf("start clone: source vault %q: %w", sourceVault, ErrVaultNotFound)
-	}
-	if targetExists {
-		return nil, fmt.Errorf("start clone: target vault %q: %w", newName, ErrVaultNameCollision)
-	}
-
-	// Reserve the target vault name before releasing the mutex.
-	// CloneVaultData no longer calls WriteVaultName; we do it here atomically.
-	wsTarget := e.store.VaultPrefix(newName)
-	if err := e.store.WriteVaultName(wsTarget, newName); err != nil {
-		return nil, fmt.Errorf("start clone: reserve vault name: %w", err)
-	}
-
-	job, err := e.jobManager.Create("clone", sourceVault, newName)
-	if err != nil {
-		// Clean up the reserved vault name so it can be used in future clone attempts.
-		if cleanupErr := e.store.DeleteVaultNameOnly(ctx, newName, wsTarget); cleanupErr != nil {
-			slog.Error("start clone: failed to clean up reserved vault name after job creation failure",
-				"vault", newName, "err", cleanupErr)
-		}
 		return nil, fmt.Errorf("start clone: %w", err)
 	}
-
+	wsTarget := e.store.VaultPrefix(newName)
 	// ResolveVaultPrefix to handle renamed source vaults (ws ≠ siphash(currentName)).
 	wsSource := e.store.ResolveVaultPrefix(sourceVault)
 
@@ -106,7 +117,6 @@ func (e *Engine) runClone(job *vaultjob.Job, wsSource, wsTarget [8]byte, newName
 	}()
 
 	// Phase 1: Copy data via storage layer.
-	// Note: WriteVaultName was already called under vaultOpsMu in StartClone.
 	// I8: SetClearing(wsTarget) removed — reindexVault writes are idempotent
 	// last-write-wins KV ops; duplicate FTS posting list entries are harmless.
 	copied, err := e.store.CloneVaultData(ctx, wsSource, wsTarget, func(n int64) {
@@ -200,33 +210,7 @@ func (e *Engine) StartMerge(ctx context.Context, sourceVault, targetVault string
 		return nil, fmt.Errorf("source and target vault must be different")
 	}
 
-	// I3: Hold vaultOpsMu during existence checks so a concurrent delete cannot
-	// remove a vault between our check and the goroutine launch.
-	e.vaultOpsMu.Lock()
-	defer e.vaultOpsMu.Unlock()
-
-	names, err := e.store.ListVaultNames()
-	if err != nil {
-		return nil, fmt.Errorf("start merge: list vaults: %w", err)
-	}
-	sourceFound := false
-	targetFound := false
-	for _, n := range names {
-		if n == sourceVault {
-			sourceFound = true
-		}
-		if n == targetVault {
-			targetFound = true
-		}
-	}
-	if !sourceFound {
-		return nil, fmt.Errorf("start merge: source vault %q: %w", sourceVault, ErrVaultNotFound)
-	}
-	if !targetFound {
-		return nil, fmt.Errorf("start merge: target vault %q: %w", targetVault, ErrVaultNotFound)
-	}
-
-	job, err := e.jobManager.Create("merge", sourceVault, targetVault)
+	job, err := e.createVaultJob(ctx, "merge", sourceVault, targetVault)
 	if err != nil {
 		return nil, fmt.Errorf("start merge: %w", err)
 	}
@@ -299,7 +283,7 @@ func (e *Engine) runMerge(job *vaultjob.Job, wsSource, wsTarget [8]byte, sourceV
 			deleteCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 		}
-		if err := e.deleteVault(deleteCtx, sourceVault); err != nil {
+		if err := e.deleteVault(deleteCtx, sourceVault, job); err != nil {
 			e.jobManager.Fail(job, fmt.Errorf("post-merge source cleanup: %w", err))
 			slog.Warn("post-merge source vault deletion failed; source vault still exists",
 				"vault", sourceVault, "err", err)

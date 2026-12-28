@@ -32,8 +32,8 @@ type MCPServer struct {
 	token            string              // required Bearer token (mdb_ static token); empty = no auth
 	authKeys         apiKeyValidator     // optional: enables mk_ vault API key auth; nil = disabled
 	capKeys          capabilityValidator // optional: enables cap_ capability auth (RFC #597); nil = disabled
-	authStore        *auth.Store         // privileged: SetVaultConfig + GenerateCapability (create-workflow-vault); nil = tool disabled
-	agentVaultCreate bool                // opt-in: MUNINN_AGENT_VAULT_CREATE (default off, secure-by-default)
+	authStore        *auth.Store
+	agentVaultCreate bool // opt-in: MUNINN_AGENT_VAULT_CREATE (default off, secure-by-default)
 	srv              *http.Server
 	// writeGate is the cluster single-writer gate (#596); nil = standalone.
 	writeGate func() error
@@ -94,12 +94,6 @@ func New(addr string, eng EngineInterface, token string, keyAuth apiKeyValidator
 		noticeSeen:         make(map[string]map[string]struct{}),
 		tlsConfig:          tlsConfig,
 	}
-	// The create-workflow-vault handler needs the concrete *auth.Store for
-	// SetVaultConfig + GenerateCapability. capAuth is typed capabilityValidator
-	// for testability (stub cap_ stores in tests), but in production it holds a
-	// real *auth.Store. Derive authStore via type assertion so the constructor
-	// signature stays unchanged; stub-based tests get authStore == nil (the
-	// recursion guard still fires, the handler returns "not configured").
 	if as, ok := capAuth.(*auth.Store); ok {
 		s.authStore = as
 	}
@@ -307,6 +301,22 @@ func (s *MCPServer) dispatchToolCall(ctx context.Context, w http.ResponseWriter,
 		if !(a.IsAPIKey && a.Mode == auth.ModeFull) {
 			sendError(w, req.ID, -32001, "forbidden: muninn_create_workflow_vault requires a full-mode mk_ key")
 			return
+		}
+	}
+
+	if s.authStore != nil {
+		release, err := s.authStore.BeginVaultUse(vault)
+		if err != nil {
+			sendError(w, req.ID, -32001, "forbidden: vault unavailable")
+			return
+		}
+		defer release()
+		if a.IsCapability {
+			cap, err := s.authStore.ValidateCapability(a.Token)
+			if err != nil || cap.Vault != vault {
+				sendError(w, req.ID, -32001, "forbidden: invalid capability")
+				return
+			}
 		}
 	}
 

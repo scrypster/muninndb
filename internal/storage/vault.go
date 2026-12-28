@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/cockroachdb/pebble"
@@ -8,63 +9,137 @@ import (
 	"github.com/scrypster/muninndb/internal/storage/keys"
 )
 
-// WriteVaultName persists the vault name under two keys:
-//
-//	0x0E | wsPrefix → name   (prefix → name, for listing)
-//	0x0F | siphash(name) → wsPrefix  (name → prefix, for resolution)
-//
-// Idempotent — safe to call on every write.
-func (ps *PebbleStore) WriteVaultName(wsPrefix [8]byte, name string) error {
-	// Fast path: already written this session — skip Pebble existence check.
-	if _, ok := ps.vaultNameWritten.Load(wsPrefix); ok {
-		return nil
-	}
-	metaKey := keys.VaultMetaKey(wsPrefix)
-	// Only write if key doesn't already exist.
-	_, closer, err := ps.db.Get(metaKey)
-	if err == nil {
-		closer.Close()
-		// Mark as written so future calls skip this check.
-		ps.vaultNameWritten.Store(wsPrefix, struct{}{})
-		ps.vaultPrefixCache.Add(name, wsPrefix)
-		return nil
-	}
-	batch := ps.db.NewBatch()
-	defer batch.Close()
-	batch.Set(metaKey, []byte(name), nil)
-	idxKey := keys.VaultNameIndexKey(name)
-	batch.Set(idxKey, wsPrefix[:], nil)
-	if err := ps.commitBatch(batch, nil); err != nil {
-		return err
-	}
-	ps.vaultNameWritten.Store(wsPrefix, struct{}{})
-	ps.vaultPrefixCache.Add(name, wsPrefix)
-	return nil
+var ErrVaultNameCollision = errors.New("vault name already exists")
+
+type vaultIndex struct {
+	prefix     [8]byte
+	registered bool
 }
 
-// ResolveVaultPrefix looks up the actual workspace prefix for a vault name.
-// Uses an in-memory cache to avoid Pebble reads on the common hot path.
-func (ps *PebbleStore) ResolveVaultPrefix(name string) [8]byte {
-	// Hot path: in-memory cache (populated by WriteVaultName and prior lookups).
-	if ws, ok := ps.vaultPrefixCache.Get(name); ok {
-		return ws
+func (ps *PebbleStore) vaultIndex(name string) (vaultIndex, error) {
+	hash := keys.VaultPrefix(name)
+	if idx, ok := ps.vaultPrefixCache.Get(hash); ok {
+		return idx, nil
 	}
-	// Cold path: read from Pebble (once per vault name per process lifetime).
-	idxKey := keys.VaultNameIndexKey(name)
-	val, closer, err := ps.db.Get(idxKey)
-	if err == nil {
-		defer closer.Close()
-		if len(val) == 8 {
-			var ws [8]byte
-			copy(ws[:], val)
-			ps.vaultPrefixCache.Add(name, ws)
-			return ws
+	tok := ps.cache.guard.token()
+	data, err := Get(ps.db, keys.VaultNameIndexKey(name))
+	if err != nil {
+		return vaultIndex{}, err
+	}
+	idx := vaultIndex{prefix: hash}
+	if data != nil {
+		if len(data) != len(hash) {
+			return vaultIndex{}, fmt.Errorf("invalid vault index for %q", name)
+		}
+		idx = vaultIndex{prefix: [8]byte(data), registered: true}
+	}
+	if ps.cache.guard.vaultClean(tok) {
+		ps.vaultPrefixCache.Add(hash, idx)
+		if !ps.cache.guard.vaultClean(tok) {
+			ps.vaultPrefixCache.Remove(hash)
 		}
 	}
-	// Fall back to computing the SipHash and cache it.
-	ws := keys.VaultPrefix(name)
-	ps.vaultPrefixCache.Add(name, ws)
-	return ws
+	return idx, nil
+}
+
+func (ps *PebbleStore) vaultOwner(ws [8]byte) (string, error) {
+	if owner, ok := ps.vaultOwners.Get(ws); ok {
+		return owner, nil
+	}
+	tok := ps.cache.guard.token()
+	data, err := Get(ps.db, keys.VaultMetaKey(ws))
+	if err != nil {
+		return "", err
+	}
+	owner := string(data)
+	if ps.cache.guard.vaultClean(tok) {
+		ps.vaultOwners.Add(ws, owner)
+		if !ps.cache.guard.vaultClean(tok) {
+			ps.vaultOwners.Remove(ws)
+		}
+	}
+	return owner, nil
+}
+
+func (ps *PebbleStore) ResolveVaultPrefix(name string) [8]byte {
+	if name == "" {
+		name = "default"
+	}
+	idx, err := ps.vaultIndex(name)
+	if err != nil {
+		return keys.VaultPrefix(name)
+	}
+	return idx.prefix
+}
+
+func (ps *PebbleStore) ResolveVault(name string) ([8]byte, bool, error) {
+	idx, err := ps.vaultIndex(name)
+	if err != nil {
+		return [8]byte{}, false, err
+	}
+	owner, err := ps.vaultOwner(idx.prefix)
+	if err != nil {
+		return [8]byte{}, false, err
+	}
+	if owner != name && (owner != "" || idx.registered) {
+		return [8]byte{}, false, ErrVaultNameCollision
+	}
+	return idx.prefix, idx.registered, nil
+}
+
+func (ps *PebbleStore) WriteVaultName(ws [8]byte, name string) error {
+	return ps.CommitVaultRegistration(ws, name, nil)
+}
+
+func (ps *PebbleStore) CommitVaultRegistration(ws [8]byte, name string, batch *pebble.Batch) error {
+	idx, err := ps.vaultIndex(name)
+	if err != nil {
+		return err
+	}
+	if idx.registered && idx.prefix != ws {
+		return ErrVaultNameCollision
+	}
+	owner, err := ps.vaultOwner(ws)
+	if err != nil {
+		return err
+	}
+	if owner != "" && owner != name {
+		return ErrVaultNameCollision
+	}
+	if idx.registered && owner == name {
+		if batch == nil {
+			return nil
+		}
+		return ps.commitVaultBatch(batch)
+	}
+	return ps.registerVaultName(ws, name, batch)
+}
+
+func (ps *PebbleStore) registerVaultName(ws [8]byte, name string, batch *pebble.Batch) error {
+	if batch == nil {
+		registration := ps.db.NewBatch()
+		defer registration.Close()
+		batch = registration
+	}
+	if err := queueVaultName(batch, ws, name); err != nil {
+		return err
+	}
+	return ps.commitVaultBatch(batch)
+}
+
+func queueVaultName(batch *pebble.Batch, ws [8]byte, name string) error {
+	if err := batch.Set(keys.VaultMetaKey(ws), []byte(name), nil); err != nil {
+		return err
+	}
+	return batch.Set(keys.VaultNameIndexKey(name), ws[:], nil)
+}
+
+func (ps *PebbleStore) commitVaultBatch(batch *pebble.Batch) error {
+	if err := ps.commitBatch(batch, pebble.Sync); err != nil {
+		return err
+	}
+	ps.replicateBatch(batch)
+	return nil
 }
 
 // BackfillVaultNames scans all 0x01 engram keys, finds vault prefixes that have
@@ -144,40 +219,49 @@ func (ps *PebbleStore) VaultNameExists(name string) bool {
 // Returns an error if oldName doesn't match the stored name for ws, or if
 // newName already exists (collision).
 func (ps *PebbleStore) RenameVault(ws [8]byte, oldName, newName string) error {
-	// Verify 0x0E meta key exists and matches oldName.
-	metaKey := keys.VaultMetaKey(ws)
-	val, closer, err := ps.db.Get(metaKey)
+	return ps.RenameVaultWithConfig(ws, oldName, newName, nil)
+}
+
+type VaultRetirement func(*pebble.Batch, string, string) error
+
+func (ps *PebbleStore) RenameVaultWithConfig(ws [8]byte, oldName, newName string, retire VaultRetirement) error {
+	current, registered, err := ps.ResolveVault(oldName)
 	if err != nil {
-		return fmt.Errorf("vault prefix not found: %w", err)
+		return err
 	}
-	storedName := string(val)
-	closer.Close()
-	if storedName != oldName {
-		return fmt.Errorf("vault name mismatch: stored %q, expected %q", storedName, oldName)
+	if !registered || current != ws {
+		return fmt.Errorf("vault prefix not found for %q", oldName)
 	}
-
-	// Verify newName doesn't already exist (collision check).
-	if ps.VaultNameExists(newName) {
-		return fmt.Errorf("vault name %q already exists", newName)
+	idx, err := ps.vaultIndex(newName)
+	if err != nil {
+		return err
 	}
-
-	// Atomic batch: update 0x0E, set new 0x0F, delete old 0x0F.
+	if idx.registered {
+		return ErrVaultNameCollision
+	}
+	if idx.prefix != ws {
+		owner, err := ps.vaultOwner(idx.prefix)
+		if err != nil {
+			return err
+		}
+		if owner != "" {
+			return ErrVaultNameCollision
+		}
+	}
 	batch := ps.db.NewBatch()
 	defer batch.Close()
-	batch.Set(metaKey, []byte(newName), nil)
-	batch.Set(keys.VaultNameIndexKey(newName), ws[:], nil)
-	batch.Delete(keys.VaultNameIndexKey(oldName), nil)
-	if err := ps.commitBatch(batch, nil); err != nil {
-		return fmt.Errorf("rename vault commit: %w", err)
+	if retire != nil {
+		if err := retire(batch, oldName, newName); err != nil {
+			return err
+		}
 	}
-
-	// Update cache: evict old, insert new.
-	ps.vaultPrefixCache.Remove(oldName)
-	ps.vaultPrefixCache.Add(newName, ws)
-	// Clear the written flag so WriteVaultName re-checks if called with the old name.
-	ps.vaultNameWritten.Delete(ws)
-
-	return nil
+	if err := queueVaultName(batch, ws, newName); err != nil {
+		return err
+	}
+	if err := batch.Delete(keys.VaultNameIndexKey(oldName), nil); err != nil {
+		return err
+	}
+	return ps.commitVaultBatch(batch)
 }
 
 // ListVaultNames scans the 0x0E prefix and returns all known vault names.

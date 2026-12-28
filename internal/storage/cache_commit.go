@@ -66,7 +66,15 @@ func (ps *PebbleStore) InvalidateAllCaches() {
 	ps.invalidateAllCaches()
 }
 
+func (ps *PebbleStore) invalidateVaultCaches() {
+	ps.cache.guard.bumpVault()
+	ps.vaultOwners.Purge()
+	ps.vaultPrefixCache.Purge()
+	ps.recentActiveCache.Clear()
+}
+
 func (ps *PebbleStore) invalidateAllCaches() {
+	ps.invalidateVaultCaches()
 	ps.cache.InvalidateAll()
 	ps.metaCache.Purge()
 	ps.assocCache.Purge()
@@ -106,6 +114,19 @@ func (ps *PebbleStore) invalidateCommittedRepr(repr []byte) {
 //	0x01|ws|id, 0x02|ws|id            → L1 engram cache, metaCache
 //	0x03|ws|src|wc|dst, 0x04|ws|dst|wc|src → assocCache(src), revAssocCache(dst)
 func (ps *PebbleStore) invalidateKey(k []byte) {
+	if len(k) == 9 {
+		id := [8]byte(k[1:])
+		switch k[0] {
+		case prefix.VaultMeta:
+			ps.cache.guard.bumpVault()
+			ps.vaultOwners.Remove(id)
+			ps.recentActiveCache.Delete(id)
+		case prefix.VaultNameIndex:
+			ps.cache.guard.bumpVault()
+			ps.vaultPrefixCache.Remove(id)
+		}
+		return
+	}
 	if len(k) < 25 {
 		return
 	}
@@ -148,19 +169,25 @@ func (ps *PebbleStore) invalidateKey(k []byte) {
 // source), and scoping it would need a key-shape change. It is purged
 // whole; the cost is one cold metadata read per engram afterwards.
 func (ps *PebbleStore) invalidateRange(start, end []byte) {
+	if bytes.Compare(start, []byte{prefix.VaultNameIndex + 1}) < 0 && (len(end) == 0 || bytes.Compare(end, []byte{prefix.VaultMeta}) > 0) {
+		ps.invalidateVaultCaches()
+	}
 	lo, hi := []byte{prefix.Engram}, []byte{prefix.AssocRev + 1}
 	if bytes.Compare(start, hi) >= 0 || (len(end) > 0 && bytes.Compare(end, lo) <= 0) {
 		return // entirely outside 0x01..0x04
 	}
 	ps.cache.guard.bumpAll()
+	ps.cache.guard.bumpVault()
 	ps.metaCache.Purge()
 	ws, scoped := vaultOfRange(start, end)
 	if !scoped {
+		ps.recentActiveCache.Clear()
 		ps.cache.InvalidateAll()
 		ps.assocCache.Purge()
 		ps.revAssocCache.Purge()
 		return
 	}
+	ps.recentActiveCache.Delete(ws)
 	ps.cache.DeleteByVault(ws)
 	for _, k := range ps.assocCache.Keys() {
 		if [8]byte(k[:8]) == ws {

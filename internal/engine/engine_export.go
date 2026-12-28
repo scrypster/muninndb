@@ -59,39 +59,11 @@ func (e *Engine) StartImport(ctx context.Context, vaultName, embedderModel strin
 	}
 	defer e.endVaultOp()
 
-	e.vaultOpsMu.Lock()
-
-	names, err := e.store.ListVaultNames()
+	job, err := e.createVaultJob(ctx, "import", "", vaultName)
 	if err != nil {
-		e.vaultOpsMu.Unlock()
-		return nil, fmt.Errorf("start import: list vaults: %w", err)
-	}
-	for _, n := range names {
-		if n == vaultName {
-			e.vaultOpsMu.Unlock()
-			return nil, fmt.Errorf("start import: vault %q: %w", vaultName, ErrVaultNameCollision)
-		}
-	}
-
-	// Reserve the vault name before releasing the lock.
-	wsTarget := e.store.VaultPrefix(vaultName)
-	if err := e.store.WriteVaultName(wsTarget, vaultName); err != nil {
-		e.vaultOpsMu.Unlock()
-		return nil, fmt.Errorf("start import: reserve vault name: %w", err)
-	}
-
-	e.vaultOpsMu.Unlock()
-
-	job, err := e.jobManager.Create("import", "", vaultName)
-	if err != nil {
-		// Clean up the reserved vault name.
-		if cleanupErr := e.store.DeleteVaultNameOnly(ctx, vaultName, wsTarget); cleanupErr != nil {
-			slog.Error("start import: failed to clean up reserved vault name after job creation failure",
-				"vault", vaultName, "err", cleanupErr)
-		}
 		return nil, fmt.Errorf("start import: %w", err)
 	}
-
+	wsTarget := e.store.VaultPrefix(vaultName)
 	opts := storage.ImportOpts{
 		ResetMetadata:     resetMeta,
 		ExpectedModel:     embedderModel,
@@ -112,6 +84,22 @@ func (e *Engine) StartImport(ctx context.Context, vaultName, embedderModel strin
 		return job, nil // job is already failed; return it so the caller can report the job_id
 	}
 	return job, nil
+}
+
+func (e *Engine) releaseImportName(ctx context.Context, job *vaultjob.Job, ws [8]byte) error {
+	release := e.vaults.TryReserve(job.Target)
+	if release == nil {
+		return nil
+	}
+	defer release()
+	if e.jobManager.HasActiveJobUsing(job.Target, job) {
+		return nil
+	}
+	inUse, err := e.authStore.VaultNameInUse(job.Target)
+	if inUse || err != nil {
+		return err
+	}
+	return e.store.DeleteVaultNameOnly(ctx, job.Target, ws)
 }
 
 func (e *Engine) runImport(job *vaultjob.Job, wsTarget [8]byte, vaultName string, r io.ReadCloser, opts storage.ImportOpts) {
@@ -137,15 +125,15 @@ func (e *Engine) runImport(job *vaultjob.Job, wsTarget [8]byte, vaultName string
 	result, err := e.store.ImportVaultData(ctx, wsTarget, vaultName, opts, r)
 	if err != nil {
 		metrics.ImportJobsTotal.WithLabelValues("failed").Inc()
-		e.jobManager.Fail(job, fmt.Errorf("import phase: %w", err))
 		// Clean up the reserved vault name so it does not linger as a ghost entry.
 		// Skip if the engine is shutting down — Pebble may already be closed.
 		if ctx.Err() == nil {
-			if cleanupErr := e.store.DeleteVaultNameOnly(context.Background(), vaultName, wsTarget); cleanupErr != nil {
+			if cleanupErr := e.releaseImportName(ctx, job, wsTarget); cleanupErr != nil {
 				slog.Error("runImport: failed to clean up orphaned vault name after phase 1 failure",
 					"vault", vaultName, "err", cleanupErr)
 			}
 		}
+		e.jobManager.Fail(job, fmt.Errorf("import phase: %w", err))
 		return
 	}
 	job.CopyCurrent.Store(result.EngramCount)

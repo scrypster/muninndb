@@ -323,7 +323,7 @@ type Engine struct {
 	stopOnce sync.Once
 
 	// Vault lifecycle fields
-	vaultOpsMu sync.Mutex        // guards name reservation in StartClone/StartMerge
+	vaults     *auth.VaultAccess
 	jobManager *vaultjob.Manager // tracks async clone/merge jobs
 	stopCtx    context.Context   // cancelled on Stop() to signal goroutines
 	stopCancel context.CancelFunc
@@ -592,6 +592,7 @@ func NewEngine(cfg EngineConfig) *Engine {
 	e := &Engine{
 		store:            store,
 		authStore:        cfg.AuthStore,
+		vaults:           cfg.AuthStore.BindVaults(store),
 		fts:              cfg.FTSIndex,
 		activation:       cfg.ActivationEngine,
 		triggers:         cfg.TriggerSystem,
@@ -1172,7 +1173,11 @@ func (e *Engine) Store() *storage.PebbleStore {
 
 // GetEngram fetches a single engram by vault and ULID.
 func (e *Engine) GetEngram(ctx context.Context, vault string, id storage.ULID) (*storage.Engram, error) {
-	wsPrefix := e.store.ResolveVaultPrefix(vault)
+	wsPrefix, release, err := e.vaults.Begin(vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	return e.store.GetEngram(ctx, wsPrefix, id)
 }
 
@@ -1430,9 +1435,8 @@ func (e *Engine) Hello(ctx context.Context, req *mbp.HelloRequest) (*mbp.HelloRe
 		vaultName = "default"
 	}
 	if e.refuseNonLeaderWrite() == nil {
-		wsPrefix := e.store.ResolveVaultPrefix(vaultName)
-		if err := e.store.WriteVaultName(wsPrefix, vaultName); err != nil {
-			slog.Warn("engine: Hello: failed to persist vault name", "vault", vaultName, "err", err)
+		if err := e.RegisterVaultName(vaultName); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1557,7 +1561,11 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		}
 	}
 	writeStart := time.Now()
-	wsPrefix := e.store.ResolveVaultPrefix(req.Vault)
+	wsPrefix, release, err := e.vaults.Begin(req.Vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	e.activity.Record(wsPrefix)
 
 	// ── Upsert mode: key-pinned create-or-evolve (#556) ─────────────────
@@ -2013,8 +2021,19 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 	// through Engine.Write after the bulk commit. See the routing below.
 	var routedSupersedes []int
 
+	workspaces := make(map[string][8]byte)
 	for i, req := range reqs {
-		wsPrefix := e.store.ResolveVaultPrefix(req.Vault)
+		wsPrefix, ok := workspaces[req.Vault]
+		if !ok {
+			ws, release, err := e.vaults.Begin(req.Vault)
+			if err != nil {
+				errs[i] = err
+				continue
+			}
+			defer release()
+			wsPrefix = ws
+			workspaces[req.Vault] = ws
+		}
 		e.activity.Record(wsPrefix)
 
 		if req.UpsertMode {
@@ -2151,7 +2170,11 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 // Read implements mbp.EngineAPI.Read.
 func (e *Engine) Read(ctx context.Context, req *mbp.ReadRequest) (*mbp.ReadResponse, error) {
 	readStart := time.Now()
-	wsPrefix := e.store.ResolveVaultPrefix(req.Vault)
+	wsPrefix, release, err := e.vaults.Begin(req.Vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	id, err := storage.ParseULID(req.ID)
 	if err != nil {
@@ -2295,6 +2318,12 @@ func (e *Engine) ActivateWithStructuredFilter(ctx context.Context, req *mbp.Acti
 // activateCore is the shared implementation for Activate and ActivateWithStructuredFilter.
 // structuredFilter may be nil (plain Activate) or a typed predicate (structured query).
 func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, structuredFilter activation.EngramFilter) (*mbp.ActivateResponse, error) {
+	wsPrefix, release, err := e.vaults.Begin(req.Vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	// Pin a Pebble snapshot so all read phases see a consistent point-in-time view.
 	ctx, snap := e.store.NewSnapshotContext(ctx)
 	defer snap.Close()
@@ -2318,7 +2347,6 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 	}
 
 	// Build activation.ActivateRequest
-	wsPrefix := e.store.ResolveVaultPrefix(req.Vault)
 	e.activity.Record(wsPrefix)
 	vaultSize := e.store.GetVaultCount(ctx, wsPrefix)
 	vaultID := wsVaultID(wsPrefix)
@@ -3190,7 +3218,11 @@ func (e *Engine) Link(ctx context.Context, req *mbp.LinkRequest) (*mbp.LinkRespo
 	if err := e.refuseWrite(ctx); err != nil {
 		return nil, err
 	}
-	wsPrefix := e.store.ResolveVaultPrefix(req.Vault)
+	wsPrefix, release, err := e.vaults.Begin(req.Vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	sourceID, err := storage.ParseULID(req.SourceID)
 	if err != nil {
@@ -3413,7 +3445,11 @@ func (e *Engine) Forget(ctx context.Context, req *mbp.ForgetRequest) (*mbp.Forge
 	if err := e.refuseWrite(ctx); err != nil {
 		return nil, err
 	}
-	wsPrefix := e.store.ResolveVaultPrefix(req.Vault)
+	wsPrefix, release, err := e.vaults.Begin(req.Vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	id, err := storage.ParseULID(req.ID)
 	if err != nil {
@@ -4082,7 +4118,11 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 	if err := e.refuseWrite(ctx); err != nil {
 		return nil, err
 	}
-	wsPrefix := e.store.ResolveVaultPrefix(vault)
+	wsPrefix, release, err := e.vaults.Begin(vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	// Refuse a mismatched caller-supplied embedding before anything is
 	// persisted (issue #582).
@@ -4897,6 +4937,10 @@ func semanticFloorExplicitlyDisabled(resolved auth.ResolvedPlasticity) bool {
 // persist in the relevance bucket index and cause an infinite prune loop.
 // Returns the number of engrams pruned.
 func (e *Engine) PruneVault(ctx context.Context, vaultName string) (int64, error) {
+	return e.pruneVaultAt(ctx, vaultName, time.Now())
+}
+
+func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Time) (int64, error) {
 	if err := e.refuseWrite(ctx); err != nil {
 		return 0, err
 	}
@@ -4908,12 +4952,17 @@ func (e *Engine) PruneVault(ctx context.Context, vaultName string) (int64, error
 	opCtx, stop := e.vaultOpContext(ctx)
 	defer stop()
 
+	ws, release, err := e.vaults.Begin(vaultName)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+
 	mu := e.getVaultMutex(vaultName)
 	mu.Lock()
 	defer mu.Unlock()
 
 	resolved := e.ResolveVaultPlasticity(vaultName)
-	ws := e.store.ResolveVaultPrefix(vaultName)
 
 	var pruned int64
 
@@ -4955,7 +5004,6 @@ func (e *Engine) PruneVault(ctx context.Context, vaultName string) (int64, error
 				score float64
 			}
 			const actrDecay = 0.5
-			now := time.Now()
 			scored := make([]scoredCandidate, 0, len(candidates))
 			var exempted int
 
@@ -5040,7 +5088,7 @@ func (e *Engine) PruneVault(ctx context.Context, vaultName string) (int64, error
 
 	// RetentionDays: hard-delete engrams older than the retention threshold.
 	if resolved.RetentionDays > 0 {
-		cutoff := time.Now().Add(-time.Duration(float64(resolved.RetentionDays) * float64(24*time.Hour)))
+		cutoff := now.Add(-time.Duration(float64(resolved.RetentionDays) * float64(24*time.Hour)))
 		// Scan 0x01 EngramKey range for engrams created before cutoff.
 		// EngramIDsByCreatedRange with epoch→cutoff returns IDs of old engrams.
 		const retentionBatchSize = 500
@@ -5092,21 +5140,49 @@ func (e *Engine) runPruneWorker() {
 	defer timer.Stop()
 	for {
 		select {
-		case <-timer.C:
+		case now := <-timer.C:
 			vaults, _ := e.ListVaults(e.stopCtx)
-			for _, vaultName := range vaults {
-				resolved := e.ResolveVaultPlasticity(vaultName)
-				if resolved.MaxEngrams > 0 || resolved.RetentionDays > 0 {
-					if _, err := e.PruneVault(e.stopCtx, vaultName); err != nil {
-						slog.Debug("vault prune failed", "vault", vaultName, "err", err)
-					}
-				}
-			}
-			e.decayAllVaults(e.stopCtx, vaults)
+			e.pruneVaults(e.stopCtx, vaults, now)
 			jitter = time.Duration(rand.Intn(10)) * time.Second
 			timer.Reset(60*time.Second + jitter)
 		case <-e.stopCtx.Done():
 			return
+		}
+	}
+}
+
+func (e *Engine) pruneVaults(ctx context.Context, vaults []string, now time.Time) {
+	var expired []string
+	for _, name := range vaults {
+		if ctx.Err() != nil {
+			return
+		}
+		if e.authStore == nil {
+			break
+		}
+		record, err := e.authStore.GetVaultRecord(name)
+		if err != nil {
+			slog.Warn("vault prune: read config", "vault", name, "err", err)
+			continue
+		}
+		resolved := auth.ResolvePlasticity(record.Plasticity)
+		if resolved.MaxEngrams > 0 || resolved.RetentionDays > 0 {
+			if _, err := e.pruneVaultAt(ctx, name, now); err != nil {
+				slog.Debug("vault prune failed", "vault", name, "err", err)
+				continue
+			}
+		}
+		if record.WorkflowExpired(now) {
+			expired = append(expired, name)
+		}
+	}
+	e.decayAllVaults(ctx, vaults)
+	for _, name := range expired {
+		if ctx.Err() != nil || e.refuseNonLeaderWrite() != nil {
+			return
+		}
+		if err := e.reclaimWorkflowVault(ctx, name, now); err != nil {
+			slog.Warn("workflow vault reclamation failed", "vault", name, "err", err)
 		}
 	}
 }

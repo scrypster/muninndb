@@ -27,6 +27,12 @@ func (s *Store) GenerateAPIKey(vault, label, mode string, expiresAt *time.Time) 
 		return
 	}
 
+	release, err := s.BeginVaultUse(vault)
+	if err != nil {
+		return
+	}
+	defer release()
+
 	raw := make([]byte, 32)
 	if _, err = rand.Read(raw); err != nil {
 		err = fmt.Errorf("generate random bytes: %w", err)
@@ -94,6 +100,9 @@ func (s *Store) ValidateAPIKey(token string) (APIKey, error) {
 	if key.ExpiresAt != nil && time.Now().After(*key.ExpiresAt) {
 		return APIKey{}, fmt.Errorf("api key has expired")
 	}
+	if _, err := s.vaults.resolve(key.Vault); err != nil {
+		return APIKey{}, ErrKeyNoLongerValid
+	}
 	return key, nil
 }
 
@@ -134,6 +143,9 @@ func (s *Store) APIKeyStillValid(key *APIKey) error {
 		return ErrKeyNoLongerValid
 	}
 	if current.ID != key.ID || current.Vault != key.Vault || current.Mode != key.Mode {
+		return ErrKeyNoLongerValid
+	}
+	if _, err := s.vaults.resolve(current.Vault); err != nil {
 		return ErrKeyNoLongerValid
 	}
 	if current.ExpiresAt != nil && time.Now().After(*current.ExpiresAt) {

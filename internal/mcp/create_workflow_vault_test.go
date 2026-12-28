@@ -6,18 +6,22 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
+	"github.com/scrypster/muninndb/internal/engine"
+	"github.com/scrypster/muninndb/internal/engine/activation"
+	"github.com/scrypster/muninndb/internal/engine/trigger"
+	"github.com/scrypster/muninndb/internal/index/fts"
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/stretchr/testify/require"
 )
 
-// newWorkflowTestStore builds an *auth.Store over an in-memory Pebble DB for
-// create-workflow-vault tests. The store satisfies both apiKeyValidator and
-// capabilityValidator (and is the concrete type the handler needs for
-// SetVaultConfig + GenerateCapability).
 func newWorkflowTestStore(t *testing.T) *auth.Store {
 	t.Helper()
 	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
@@ -26,6 +30,26 @@ func newWorkflowTestStore(t *testing.T) *auth.Store {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	return auth.NewStore(db)
+}
+
+func newWorkflowServer(t *testing.T) (*MCPServer, *auth.Store, string) {
+	t.Helper()
+	t.Setenv("MUNINN_WORKFLOW_CAP_TTL_HOURS", "")
+	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
+	require.NoError(t, err)
+	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
+	as := auth.NewStore(db)
+	idx := fts.New(db)
+	embedder := activation.NewNoopEmbedder()
+	act := activation.New(store, activation.NewFTSAdapter(idx), nil, embedder)
+	trig := trigger.New(store, trigger.NewFTSAdapter(idx), nil, embedder)
+	eng := engine.NewEngine(engine.EngineConfig{Store: store, AuthStore: as, FTSIndex: idx, ActivationEngine: act, TriggerSystem: trig, Embedder: embedder})
+	t.Cleanup(func() { eng.Stop(); store.Close() })
+	srv := New(":0", NewEngineAdapter(eng, nil, nil), "", as, as, nil)
+	srv.agentVaultCreate = true
+	token, _, err := as.GenerateAPIKey("admin", "admin", auth.ModeFull, nil)
+	require.NoError(t, err)
+	return srv, as, token
 }
 
 func decodeWorkflowResult(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
@@ -128,14 +152,7 @@ func TestCreateWorkflowVault_NonFullKeyRejected(t *testing.T) {
 // working preset + multi_user, and the returned cap_ token validates as
 // full-mode against the new vault.
 func TestCreateWorkflowVault_HappyPath(t *testing.T) {
-	store := newWorkflowTestStore(t)
-	mkToken, _, err := store.GenerateAPIKey("admin", "admin", auth.ModeFull, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := New(":0", &fakeEngine{}, "", store, store, nil)
-	srv.agentVaultCreate = true
-	t.Setenv("MUNINN_WORKFLOW_CAP_TTL_HOURS", "") // no env override
+	srv, store, mkToken := newWorkflowServer(t)
 
 	body := mkToolCallBody("muninn_create_workflow_vault", map[string]any{"name": "wf-happy"})
 	w := doAuthenticatedPost(srv, mkToken, body)
@@ -181,16 +198,8 @@ func TestCreateWorkflowVault_HappyPath(t *testing.T) {
 // to the minted capability's ExpiresAt. With ttl_hours=1 and no env override,
 // the cap expires ~1h from now and validates successfully (not yet expired).
 func TestCreateWorkflowVault_TTLHonored(t *testing.T) {
-	store := newWorkflowTestStore(t)
-	mkToken, _, err := store.GenerateAPIKey("admin", "admin", auth.ModeFull, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := New(":0", &fakeEngine{}, "", store, store, nil)
-	srv.agentVaultCreate = true
-	t.Setenv("MUNINN_WORKFLOW_CAP_TTL_HOURS", "") // arg, not env, drives the TTL
+	srv, store, mkToken := newWorkflowServer(t)
 
-	before := time.Now()
 	body := mkToolCallBody("muninn_create_workflow_vault", map[string]any{
 		"name":      "wf-ttl",
 		"ttl_hours": float64(1), // JSON numbers arrive as float64
@@ -206,24 +215,14 @@ func TestCreateWorkflowVault_TTLHonored(t *testing.T) {
 	if cap.ExpiresAt == nil {
 		t.Fatal("minted cap has nil ExpiresAt — TTL not applied")
 	}
-	want := before.Add(time.Hour)
-	got := *cap.ExpiresAt
-	if tol := 5 * time.Minute; got.Sub(want).Abs() > tol {
-		t.Errorf("ttl expiry = %v, want ~%v (tol %v)", got, want, tol)
-	}
+	require.True(t, cap.CreatedAt.Add(time.Hour).Equal(*cap.ExpiresAt))
+	require.Equal(t, cap.ExpiresAt.Format(time.RFC3339), result["expires_at"])
 }
 
 // TestCreateWorkflowVault_AutoName verifies that omitting "name" auto-generates
 // a wf-<8hex> vault name and the flow still succeeds.
 func TestCreateWorkflowVault_AutoName(t *testing.T) {
-	store := newWorkflowTestStore(t)
-	mkToken, _, err := store.GenerateAPIKey("admin", "admin", auth.ModeFull, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := New(":0", &fakeEngine{}, "", store, store, nil)
-	srv.agentVaultCreate = true
-	t.Setenv("MUNINN_WORKFLOW_CAP_TTL_HOURS", "")
+	srv, _, mkToken := newWorkflowServer(t)
 
 	body := mkToolCallBody("muninn_create_workflow_vault", map[string]any{})
 	w := doAuthenticatedPost(srv, mkToken, body)
@@ -337,22 +336,46 @@ func TestSSEMessage_CapRevokedMidSession_RejectedOnPost(t *testing.T) {
 	}
 }
 
-// TestCreateWorkflowVault_RejectsExistingVault closes the coverage gap on the
-// "vault already exists" rejection branch (issue #614). fakeEngine.VaultNameExists
-// is toggled true for "wf-taken", so the handler must reject with -32602 and
-// MUST NOT proceed to RegisterVaultName/SetVaultConfig/GenerateCapability.
 func TestCreateWorkflowVault_RejectsExistingVault(t *testing.T) {
-	store := newWorkflowTestStore(t)
-	mkToken, _, err := store.GenerateAPIKey("admin", "admin", auth.ModeFull, nil)
-	if err != nil {
-		t.Fatal(err)
+	srv, store, mkToken := newWorkflowServer(t)
+	require.NoError(t, store.SetVaultConfig(auth.VaultConfig{Name: "wf-config", Public: true}))
+	_, _, err := store.GenerateAPIKey("wf-key", "operator", auth.ModeFull, nil)
+	require.NoError(t, err)
+	_, err = srv.engine.Write(t.Context(), &mbp.WriteRequest{Vault: "wf-stored", Concept: "data", Content: "keep"})
+	require.NoError(t, err)
+	for _, name := range []string{"wf-config", "wf-key", "wf-stored"} {
+		body := mkToolCallBody("muninn_create_workflow_vault", map[string]any{"name": name})
+		assertRPCError(t, doAuthenticatedPost(srv, mkToken, body), -32602, "vault already exists: "+name)
+		caps, err := store.ListCapabilities(name)
+		require.NoError(t, err)
+		require.Empty(t, caps)
 	}
-	srv := New(":0", &fakeEngine{existingVaults: map[string]bool{"wf-taken": true}}, "", store, store, nil)
-	srv.agentVaultCreate = true
+}
 
-	body := mkToolCallBody("muninn_create_workflow_vault", map[string]any{"name": "wf-taken"})
-	w := doAuthenticatedPost(srv, mkToken, body)
-	assertRPCError(t, w, -32602, "vault already exists: wf-taken")
+func TestCreateWorkflowVault_ConcurrentReservation(t *testing.T) {
+	srv, store, mkToken := newWorkflowServer(t)
+	body := mkToolCallBody("muninn_create_workflow_vault", map[string]any{"name": "wf-shared"})
+	var calls sync.WaitGroup
+	results := make([]*httptest.ResponseRecorder, 32)
+	for i := range results {
+		calls.Go(func() { results[i] = doAuthenticatedPost(srv, mkToken, body) })
+	}
+	calls.Wait()
+	successes := 0
+	for _, w := range results {
+		if decodeResp(t, w.Body.String()).Error != nil {
+			assertRPCError(t, w, -32602, "vault already exists")
+			continue
+		}
+		secret := decodeWorkflowResult(t, w)["capability_secret"].(string)
+		_, err := store.ValidateCapability(secret)
+		require.NoError(t, err)
+		successes++
+	}
+	require.Equal(t, 1, successes)
+	caps, err := store.ListCapabilities("wf-shared")
+	require.NoError(t, err)
+	require.Len(t, caps, 1)
 }
 
 func TestSSEMessage_APIKeyRevokedMidSession_RejectedOnPost(t *testing.T) {

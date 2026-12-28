@@ -34,6 +34,21 @@ func (s *Store) GenerateCapability(vault, label, mode, origin string, expiresAt 
 		return
 	}
 
+	release, err := s.BeginVaultUse(vault)
+	if err != nil {
+		return
+	}
+	defer release()
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	token, cap, err = mintCapability(batch, vault, label, mode, origin, time.Now(), expiresAt)
+	if err == nil {
+		err = s.commit(batch)
+	}
+	return
+}
+
+func mintCapability(batch *pebble.Batch, vault, label, mode, origin string, createdAt time.Time, expiresAt *time.Time) (token string, cap Capability, err error) {
 	raw := make([]byte, 32)
 	if _, err = rand.Read(raw); err != nil {
 		err = fmt.Errorf("generate random bytes: %w", err)
@@ -51,7 +66,7 @@ func (s *Store) GenerateCapability(vault, label, mode, origin string, expiresAt 
 		Label:       label,
 		Mode:        mode,
 		Origin:      origin,
-		CreatedAt:   time.Now(),
+		CreatedAt:   createdAt,
 		StorageHash: storageHash,
 		ExpiresAt:   expiresAt,
 	}
@@ -62,19 +77,10 @@ func (s *Store) GenerateCapability(vault, label, mode, origin string, expiresAt 
 		return
 	}
 
-	batch := s.db.NewBatch()
-	if setErr := batch.Set(capabilityStorageKey(storageHash), data, nil); setErr != nil {
-		batch.Close()
-		err = setErr
+	if err = batch.Set(capabilityStorageKey(storageHash), data, nil); err != nil {
 		return
 	}
-	if setErr := batch.Set(capabilityVaultIdxKey(vault, capID), storageHash, nil); setErr != nil {
-		batch.Close()
-		err = setErr
-		return
-	}
-	err = s.commit(batch)
-	batch.Close()
+	err = batch.Set(capabilityVaultIdxKey(vault, capID), storageHash, nil)
 	return
 }
 
@@ -101,6 +107,9 @@ func (s *Store) ValidateCapability(token string) (Capability, error) {
 	}
 	if cap.ExpiresAt == nil || time.Now().After(*cap.ExpiresAt) {
 		return Capability{}, fmt.Errorf("capability has expired")
+	}
+	if _, err := s.vaults.resolve(cap.Vault); err != nil {
+		return Capability{}, ErrCapabilityNotFound
 	}
 	return cap, nil
 }
@@ -144,6 +153,11 @@ func (s *Store) RevokeCapability(vault, capID string) error {
 	if err != nil || len(idBytes) != 8 {
 		return ErrCapabilityNotFound
 	}
+	release, err := s.vaults.admit(vault)
+	if err != nil {
+		return err
+	}
+	defer release()
 	idxKey := capabilityVaultIdxKey(vault, idBytes)
 	storageHash, closer, err := s.db.Get(idxKey)
 	if err != nil {

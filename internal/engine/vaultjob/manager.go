@@ -218,16 +218,11 @@ func (m *Manager) Fail(j *Job, err error) {
 	m.mu.Unlock()
 }
 
-// HasActiveJobTargeting returns true if any currently-running job lists vaultName
-// as its Target. Used to guard vault deletion: a vault being written to by an
-// active clone/merge must not be deleted mid-operation.
-// Deleting a source vault is not blocked here — the merge's own cleanup path
-// calls DeleteVault on the source after the copy phase, which must be allowed.
-func (m *Manager) HasActiveJobTargeting(vaultName string) bool {
+func (m *Manager) HasActiveJobUsing(vaultName string, except *Job) bool {
 	found := false
 	m.jobs.Range(func(_, v any) bool {
 		j := v.(*Job)
-		if j.GetStatus() == StatusRunning && j.Target == vaultName {
+		if j != except && (j.Target == vaultName || j.Source == vaultName) && j.GetStatus() == StatusRunning {
 			found = true
 			return false // stop iteration
 		}

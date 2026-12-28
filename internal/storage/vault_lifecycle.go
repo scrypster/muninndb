@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 
@@ -67,6 +66,26 @@ var clearVaultDataPrefixes = []byte{
 //   - 0x0F name index    (global by name hash, deleted by DeleteVaultNameOnly)
 //   - 0x11 digest flags  (globally keyed by ULID — orphans are acceptable)
 func (ps *PebbleStore) ClearVault(ctx context.Context, ws [8]byte) (int64, error) {
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	return ps.clearVault(ctx, ws, batch)
+}
+
+func (ps *PebbleStore) DeleteVault(ctx context.Context, ws [8]byte, name string, retire VaultRetirement) (int64, error) {
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	if err := ps.queueVaultNameRemoval(batch, ws, name); err != nil {
+		return 0, err
+	}
+	if retire != nil {
+		if err := retire(batch, name, ""); err != nil {
+			return 0, err
+		}
+	}
+	return ps.clearVault(ctx, ws, batch)
+}
+
+func (ps *PebbleStore) clearVault(ctx context.Context, ws [8]byte, batch *pebble.Batch) (int64, error) {
 	// Retired set (retired.go): derived from the records this range-deletes.
 	// Deferred so it runs on every exit, including a failed commit that may
 	// still have landed — dropping the set is always safe (it is rebuilt).
@@ -95,8 +114,6 @@ func (ps *PebbleStore) ClearVault(ctx context.Context, ws [8]byte) (int64, error
 	if err != nil {
 		return 0, fmt.Errorf("clear vault: %w", err)
 	}
-	batch := ps.db.NewBatch()
-	defer batch.Close()
 	for _, p := range dataPrefixes {
 		lo := make([]byte, 9)
 		lo[0] = p
@@ -116,7 +133,7 @@ func (ps *PebbleStore) ClearVault(ctx context.Context, ws [8]byte) (int64, error
 	if h := ps.clearBeforeRangeDeleteForTest; h != nil {
 		h()
 	}
-	if err := ps.commitBatch(batch, pebble.Sync); err != nil {
+	if err := ps.commitVaultBatch(batch); err != nil {
 		return 0, fmt.Errorf("clear vault: commit: %w", err)
 	}
 	if h := ps.clearAfterRangeDeleteForTest; h != nil {
@@ -188,16 +205,30 @@ func (ps *PebbleStore) deleteVaultEntityReverseIndex(batch *pebble.Batch, ws [8]
 // and evicts the in-memory vault name caches.
 // Must be called AFTER ClearVault so that the data keys are already gone.
 func (ps *PebbleStore) DeleteVaultNameOnly(ctx context.Context, name string, ws [8]byte) error {
-	// Point-delete 0x0E vault meta key (prefix → name mapping).
-	if err := ps.db.Delete(keys.VaultMetaKey(ws), pebble.Sync); err != nil && !errors.Is(err, pebble.ErrNotFound) {
-		return fmt.Errorf("delete vault name: remove meta key: %w", err)
+	lock := ps.countLock(ws)
+	lock.Lock()
+	defer lock.Unlock()
+	if present, err := ps.vaultHasEngrams(ws); present || err != nil {
+		return err
 	}
-	// Point-delete 0x0F name index key (name → prefix mapping).
-	if err := ps.db.Delete(keys.VaultNameIndexKey(name), pebble.Sync); err != nil && !errors.Is(err, pebble.ErrNotFound) {
-		return fmt.Errorf("delete vault name: remove name index key: %w", err)
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	if err := ps.queueVaultNameRemoval(batch, ws, name); err != nil {
+		return err
 	}
-	// Evict in-memory name caches.
-	ps.vaultPrefixCache.Remove(name)
-	ps.vaultNameWritten.Delete(ws)
-	return nil
+	return ps.commitVaultBatch(batch)
+}
+
+func (ps *PebbleStore) queueVaultNameRemoval(batch *pebble.Batch, ws [8]byte, name string) error {
+	current, registered, err := ps.ResolveVault(name)
+	if err != nil {
+		return err
+	}
+	if !registered || current != ws {
+		return ErrVaultNameCollision
+	}
+	if err := batch.Delete(keys.VaultMetaKey(ws), nil); err != nil {
+		return err
+	}
+	return batch.Delete(keys.VaultNameIndexKey(name), nil)
 }

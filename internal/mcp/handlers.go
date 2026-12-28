@@ -3294,23 +3294,6 @@ func (s *MCPServer) handleRelease(ctx context.Context, w http.ResponseWriter, id
 	})))
 }
 
-// isWorkflowVaultName reports whether name is a valid workflow-vault identifier:
-// it MUST start with the "wf-" namespace prefix and satisfy the general vault
-// name format (1-64 chars, lowercase alphanumeric, hyphen, underscore).
-// This is the structural anti-clobber guard (RedTeam finding CRITICAL #1):
-// it makes muninn_create_workflow_vault incapable of targeting an operator
-// vault such as "default" or "production", because those names lack the prefix.
-func isWorkflowVaultName(name string) bool {
-	const prefix = "wf-"
-	if !strings.HasPrefix(name, prefix) {
-		return false
-	}
-	if len(name) <= len(prefix) {
-		return false // "wf-" alone has no body
-	}
-	return auth.IsValidVaultName(name)
-}
-
 // handleCreateWorkflowVault implements muninn_create_workflow_vault (RFC #597).
 // It creates a shared working vault and mints a scoped, TTL'd cap_ capability
 // token for worker agents. The tool is privileged: dispatchToolCall's recursion
@@ -3331,25 +3314,8 @@ func (s *MCPServer) handleCreateWorkflowVault(ctx context.Context, w http.Respon
 			return
 		}
 		name = "wf-" + hex.EncodeToString(rb)
-	} else if !isWorkflowVaultName(name) {
-		// Structural anti-clobber guard (RedTeam finding CRITICAL #1): a caller-
-		// supplied name MUST be namespaced to workflow vaults (wf-*). This makes
-		// the tool structurally incapable of targeting an operator vault
-		// (default, production, etc.) — IsValidVaultName alone was format-only
-		// and allowed any well-formed name, so SetVaultConfig could overwrite
-		// an existing vault's config and mint a cap_ against it.
-		sendError(w, id, -32602, "invalid vault name: must start with 'wf-' and be workflow-scoped (1-64 lowercase alphanumeric or hyphen)")
-		return
-	}
-
-	// Existence check (RedTeam finding CRITICAL #1): reject if the vault is
-	// already registered. RegisterVaultName is idempotent and SetVaultConfig is
-	// a destructive overwrite, so without this gate a second call against an
-	// existing wf-* vault would silently clobber its config + mint a fresh cap.
-	// Auto-generated names should not collide in practice (4 bytes of entropy)
-	// but are checked anyway — cheap and fails-closed.
-	if s.engine.VaultNameExists(name) {
-		sendError(w, id, -32602, "vault already exists: "+name)
+	} else if !auth.IsWorkflowVaultName(name) {
+		sendError(w, id, -32602, "invalid vault name: must start with 'wf-' and contain 4 to 64 lowercase letters, digits, hyphens or underscores")
 		return
 	}
 
@@ -3380,28 +3346,15 @@ func (s *MCPServer) handleCreateWorkflowVault(ctx context.Context, w http.Respon
 		}
 	}
 
-	// 1. Register vault name (idempotent 2-key write in the engine's vault registry).
-	if err := s.engine.RegisterVaultName(name); err != nil {
-		sendError(w, id, -32603, "register vault: "+err.Error())
+	now := time.Now()
+	expiresAt := now.Add(time.Duration(ttlHours) * time.Hour)
+	token, cap, err := s.engine.CreateWorkflowVault(ctx, name, label, now, expiresAt)
+	if errors.Is(err, auth.ErrWorkflowVaultExists) {
+		sendError(w, id, -32602, "vault already exists: "+name)
 		return
 	}
-
-	// 2. Configure the vault: working preset (default cognition + 7-day
-	// auto-evaporation) + multi_user (guidance steers toward per-user recall).
-	mu := true
-	if err := s.authStore.SetVaultConfig(auth.VaultConfig{
-		Name:       name,
-		Plasticity: &auth.PlasticityConfig{Preset: "working", MultiUser: &mu},
-	}); err != nil {
-		sendError(w, id, -32603, "set vault config: "+err.Error())
-		return
-	}
-
-	// 3. Mint a full-mode capability with the TTL. The token is shown once.
-	expiresAt := time.Now().Add(time.Duration(ttlHours) * time.Hour)
-	token, cap, err := s.authStore.GenerateCapability(name, label, auth.ModeFull, "workflow_vault", &expiresAt)
 	if err != nil {
-		sendError(w, id, -32603, "mint capability: "+err.Error())
+		sendError(w, id, -32603, "create workflow vault: "+err.Error())
 		return
 	}
 

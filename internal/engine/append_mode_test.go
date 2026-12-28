@@ -180,6 +180,10 @@ func guardedOps(eng *Engine, ap context.Context) map[string]func() error {
 		"Forget":               func() error { _, e := eng.Forget(ap, &mbp.ForgetRequest{Vault: v, ID: id}); return e },
 		"Restore":              func() error { _, e := eng.Restore(ap, v, id); return e },
 		"Link":                 func() error { _, e := eng.Link(ap, &mbp.LinkRequest{Vault: v, SourceID: id, TargetID: id}); return e },
+		"CreateWorkflowVault": func() error {
+			_, _, err := eng.CreateWorkflowVault(ap, "wf-example", "worker", time.Time{}, time.Time{})
+			return err
+		},
 		"PruneVault":           func() error { _, e := eng.PruneVault(ap, v); return e },
 		"ClearVault":           func() error { return eng.ClearVault(ap, v) },
 		"DeleteVault":          func() error { return eng.DeleteVault(ap, v) },

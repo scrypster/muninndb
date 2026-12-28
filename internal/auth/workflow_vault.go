@@ -1,0 +1,193 @@
+package auth
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/cockroachdb/pebble"
+)
+
+type WorkflowVaultRegistry interface {
+	CreateVaultIfAbsent(name string, batch *pebble.Batch) (bool, error)
+	DeleteVaultIfEmpty(name string, batch *pebble.Batch, beginClear func() (func(), error)) (bool, error)
+}
+
+var ErrWorkflowVaultExists = errors.New("workflow vault already exists")
+
+func (s *Store) CreateWorkflowVault(registry WorkflowVaultRegistry, name, label string, now, expiry time.Time) (string, Capability, error) {
+	if err := s.refuseNonLeaderWrite(); err != nil {
+		return "", Capability{}, err
+	}
+	if !IsWorkflowVaultName(name) || !expiry.After(now) {
+		return "", Capability{}, errors.New("invalid workflow vault name or expiry")
+	}
+
+	release := s.vaults.TryReserve(name)
+	if release == nil {
+		return "", Capability{}, ErrWorkflowVaultExists
+	}
+	defer release()
+	inUse, err := s.VaultNameInUse(name)
+	if err != nil {
+		return "", Capability{}, err
+	}
+	if inUse {
+		return "", Capability{}, ErrWorkflowVaultExists
+	}
+
+	multiUser := true
+	record := VaultRecord{
+		VaultConfig:       VaultConfig{Name: name, Plasticity: &PlasticityConfig{Preset: "working", MultiUser: &multiUser}},
+		WorkflowExpiresAt: &expiry,
+	}
+	data, err := json.Marshal(record)
+	if err != nil {
+		return "", Capability{}, err
+	}
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	if err := batch.Set(vaultConfigKey(name), data, nil); err != nil {
+		return "", Capability{}, err
+	}
+	token, cap, err := mintCapability(batch, name, label, ModeFull, "workflow_vault", now, &expiry)
+	if err != nil {
+		return "", Capability{}, err
+	}
+	created, err := registry.CreateVaultIfAbsent(name, batch)
+	if err != nil {
+		return "", Capability{}, err
+	}
+	if !created {
+		return "", Capability{}, ErrWorkflowVaultExists
+	}
+	return token, cap, nil
+}
+
+func (s *Store) HasVaultConfig(name string) (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	_, found, err := s.lookupVaultRecord(name)
+	return found, err
+}
+
+func (s *Store) VaultNameInUse(name string) (bool, error) {
+	configured, err := s.HasVaultConfig(name)
+	if configured || err != nil {
+		return configured, err
+	}
+	return s.HasVaultCredentials(name)
+}
+
+func (s *Store) HasVaultCredentials(name string) (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	for _, prefix := range [][]byte{apiKeyVaultIdxPrefix(name), capabilityVaultIdxPrefix(name)} {
+		present, err := s.hasCredential(prefix)
+		if err != nil {
+			return false, err
+		}
+		if present {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Store) hasCredential(prefix []byte) (bool, error) {
+	iter, err := s.db.NewIter(nil)
+	if err != nil {
+		return false, err
+	}
+	found := iter.SeekGE(prefix) && bytes.HasPrefix(iter.Key(), prefix)
+	return found, iter.Close()
+}
+
+func (r VaultRecord) WorkflowExpired(now time.Time) bool {
+	return !r.Public && IsWorkflowVaultName(r.Name) && r.WorkflowExpiresAt != nil && !r.WorkflowExpiresAt.IsZero() && now.After(*r.WorkflowExpiresAt)
+}
+
+func (s *Store) ReclaimWorkflowVault(registry WorkflowVaultRegistry, name string, now time.Time, beginClear func() (func(), error)) (bool, error) {
+	if err := s.refuseNonLeaderWrite(); err != nil {
+		return false, err
+	}
+	release := s.vaults.TryReserve(name)
+	if release == nil {
+		return false, nil
+	}
+	defer release()
+	record, err := s.GetVaultRecord(name)
+	if err != nil {
+		return false, err
+	}
+	if record.Name != name || !record.WorkflowExpired(now) {
+		return false, nil
+	}
+	if keyed, err := s.hasCredential(apiKeyVaultIdxPrefix(name)); err != nil || keyed {
+		return false, err
+	}
+
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	if err := s.QueueVaultRetirement(batch, name, ""); err != nil {
+		return false, err
+	}
+	return registry.DeleteVaultIfEmpty(name, batch, beginClear)
+}
+
+func (s *Store) QueueVaultRetirement(batch *pebble.Batch, name, newName string) error {
+	if s == nil {
+		return nil
+	}
+	if err := s.refuseNonLeaderWrite(); err != nil {
+		return err
+	}
+	if newName != "" {
+		record, found, err := s.lookupVaultRecord(name)
+		if err != nil {
+			return err
+		}
+		if found {
+			if err := queueVaultConfig(batch, newName, record.VaultConfig); err != nil {
+				return err
+			}
+		}
+	}
+	if err := batch.Delete(vaultConfigKey(name), nil); err != nil {
+		return err
+	}
+	prefix := capabilityVaultIdxPrefix(name)
+	iter, err := s.db.NewIter(nil)
+	if err != nil {
+		return err
+	}
+	defer iter.Close()
+	for valid := iter.SeekGE(prefix); valid && bytes.HasPrefix(iter.Key(), prefix); valid = iter.Next() {
+		hash := iter.Value()
+		if len(hash) != 16 || !bytes.Equal(iter.Key(), capabilityVaultIdxKey(name, hash[:8])) {
+			return fmt.Errorf("invalid capability index for %q", name)
+		}
+		key := capabilityStorageKey(hash)
+		data, closer, err := s.db.Get(key)
+		if err != nil {
+			return err
+		}
+		var cap Capability
+		err = json.Unmarshal(data, &cap)
+		closer.Close()
+		if err != nil || cap.Vault != name || !bytes.Equal(cap.StorageHash, hash) {
+			return fmt.Errorf("invalid capability record for %q", name)
+		}
+		if err := batch.Delete(key, nil); err != nil {
+			return err
+		}
+		if err := batch.Delete(iter.Key(), nil); err != nil {
+			return err
+		}
+	}
+	return iter.Error()
+}

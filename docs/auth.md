@@ -149,11 +149,11 @@ When unset (or any value other than `1`), the tool returns `forbidden: agent vau
 
 | Arg | Default | Notes |
 |-----|---------|-------|
-| `name` | auto `wf-<8hex>` | 1-64 lowercase alphanumeric / hyphen / underscore |
+| `name` | auto `wf-<8hex>` | A new name beginning with `wf-`, 4 to 64 lowercase letters, digits, hyphens or underscores |
 | `label` | `agent-minted` | Stamped on the capability for audit and listing |
 | `ttl_hours` | `168` (7 days) | Matches the `working` preset's 7-day retention |
 
-**Response:**
+Read the following JSON from `result.content[0].text`. Clients that read these fields directly from `result` receive the same values.
 
 ```json
 {
@@ -168,6 +168,12 @@ When unset (or any value other than `1`), the tool returns `forbidden: agent vau
 ```
 
 The vault is created with the `working` preset (default cognition + 7-day auto-evaporation) and `multi_user` enabled, so the agent guide steers worker agents toward per-user-scoped recall. `capability_secret` is returned **once** — distribute it to worker agents out-of-band.
+
+The capability and the workflow vault share the same `expires_at`. Expiry ends access through the capability. Memories follow the vault's retention policy, which defaults to seven days. Once the expired vault is empty, the next prune sweep removes its registration, configuration, and capabilities. You can then reuse the name.
+
+The sweep skips a vault while a request or vault job is active or an API key is attached. It also skips operator-created vaults and older workflow vaults without a recorded expiry, even if their names start with `wf-`. If an operator changes the vault's access policy or plasticity through the admin API, the vault no longer expires automatically.
+
+Deleting or renaming a vault revokes its capabilities. A rename keeps the data in place, so the old name stays unavailable while the renamed vault uses that storage. API keys stay bound to the old name and cannot access the renamed vault. Revoke those keys before you reuse the name for a workflow.
 
 ### TTL configuration
 

@@ -40,6 +40,7 @@ func (ps *PebbleStore) RecentActive(ctx context.Context, wsPrefix [8]byte, topK 
 		}
 	}
 
+	tok := ps.readFillToken(ctx)
 	// Scan bounds for the whole vault: 0x10 | wsPrefix | storedBucket | id.
 	// storedBucket 0 is the highest relevance (keys.RelevanceBucketKey).
 	lowerBound := make([]byte, 1+8)
@@ -115,11 +116,15 @@ func (ps *PebbleStore) RecentActive(ctx context.Context, wsPrefix [8]byte, topK 
 		return nil, fmt.Errorf("recent active iter: %w", err)
 	}
 
-	// Cache the result for recentActiveCacheTTL.
-	ps.recentActiveCache.Store(wsPrefix, &recentActiveCacheEntry{
-		ids:     ids,
-		expires: time.Now().Add(recentActiveCacheTTL).UnixNano(),
-	})
+	if ps.cache.guard.vaultClean(tok) {
+		ps.recentActiveCache.Store(wsPrefix, &recentActiveCacheEntry{
+			ids:     ids,
+			expires: time.Now().Add(recentActiveCacheTTL).UnixNano(),
+		})
+		if !ps.cache.guard.vaultClean(tok) {
+			ps.recentActiveCache.Delete(wsPrefix)
+		}
+	}
 
 	return ids, nil
 }

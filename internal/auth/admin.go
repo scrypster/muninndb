@@ -11,14 +11,15 @@ import (
 
 // Store provides auth persistence on top of the shared Pebble database.
 type Store struct {
-	db *pebble.DB
+	db     *pebble.DB
+	vaults VaultAccess
 	// cluster carries the replication + single-writer seams. Both zero on a
 	// standalone server; see cluster.go.
 	cluster clusterHooks
 }
 
 func NewStore(db *pebble.DB) *Store {
-	return &Store{db: db}
+	return &Store{db: db, vaults: VaultAccess{users: make(map[string]int)}}
 }
 
 // CreateAdmin hashes the password and persists the admin user.

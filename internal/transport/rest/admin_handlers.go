@@ -119,6 +119,10 @@ func (s *Server) handleCreateAPIKey(authStore *auth.Store) http.HandlerFunc {
 		}
 		token, key, err := authStore.GenerateAPIKey(req.Vault, req.Label, req.Mode, expiresAt)
 		if err != nil {
+			if isVaultConflict(err) {
+				s.sendVaultError(r, w, err)
+				return
+			}
 			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, err.Error())
 			return
 		}
@@ -277,7 +281,7 @@ func (s *Server) handleRevokeCapability(authStore *auth.Store) http.HandlerFunc 
 				s.sendError(r, w, http.StatusNotFound, ErrEngramNotFound, err.Error())
 				return
 			}
-			s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+			s.sendVaultError(r, w, err)
 			return
 		}
 		s.sendJSON(w, http.StatusOK, map[string]interface{}{"revoked": capID})
@@ -343,22 +347,28 @@ func (s *Server) handleSetVaultConfig(authStore *auth.Store) http.HandlerFunc {
 			}
 		}
 
-		if err := authStore.SetVaultConfig(cfg); err != nil {
-			s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		err := authStore.ConfigureVault(cfg.Name, func(stored *auth.VaultConfig) { *stored = cfg })
+		if err != nil {
+			s.sendVaultError(r, w, err)
 			return
-		}
-		// Register the vault in the Pebble name index so admin operations
-		// (reindex-fts, vault export) can find it before the first engram is written.
-		type vaultNameRegistrar interface {
-			RegisterVaultName(name string) error
-		}
-		if reg, ok := s.engine.(vaultNameRegistrar); ok {
-			if rErr := reg.RegisterVaultName(cfg.Name); rErr != nil {
-				slog.Warn("vault create: failed to register vault name", "vault", cfg.Name, "err", rErr)
-			}
 		}
 		s.sendJSON(w, http.StatusOK, cfg)
 		s.EmitAudit(r, "vault.config_update", "vault", cfg.Name, "ok", nil)
+	}
+}
+
+func isVaultConflict(err error) bool {
+	return errors.Is(err, engine.ErrVaultNameCollision) || errors.Is(err, auth.ErrVaultBusy) || errors.Is(err, engine.ErrVaultJobActive)
+}
+
+func (s *Server) sendVaultError(r *http.Request, w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, engine.ErrVaultNotFound):
+		s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
+	case isVaultConflict(err):
+		s.sendError(r, w, http.StatusConflict, ErrVaultForbidden, err.Error())
+	default:
+		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
 	}
 }
 
@@ -477,15 +487,9 @@ func (s *Server) handlePutVaultPlasticity(as *auth.Store) http.HandlerFunc {
 		}
 		cfg.Preset = preset
 
-		vc, err := as.GetVaultConfig(name)
+		err := as.ConfigureVault(name, func(stored *auth.VaultConfig) { stored.Plasticity = &cfg })
 		if err != nil {
-			slog.Warn("put vault plasticity: failed to read existing config, creating new",
-				"vault", name, "err", err)
-			vc = auth.VaultConfig{Name: name}
-		}
-		vc.Plasticity = &cfg
-		if err := as.SetVaultConfig(vc); err != nil {
-			s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, "store error: "+err.Error())
+			s.sendVaultError(r, w, err)
 			return
 		}
 		resolved := auth.ResolvePlasticity(&cfg)
@@ -845,19 +849,7 @@ func (s *Server) handleRenameVault(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.engine.RenameVault(r.Context(), name, req.NewName); err != nil {
-		if errors.Is(err, engine.ErrVaultNotFound) {
-			s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
-			return
-		}
-		if errors.Is(err, engine.ErrVaultJobActive) {
-			s.sendError(r, w, http.StatusConflict, ErrVaultForbidden, err.Error())
-			return
-		}
-		if errors.Is(err, engine.ErrVaultNameCollision) {
-			s.sendError(r, w, http.StatusConflict, ErrVaultForbidden, err.Error())
-			return
-		}
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendVaultError(r, w, err)
 		return
 	}
 	s.sendJSON(w, http.StatusOK, map[string]string{
@@ -886,36 +878,19 @@ func (s *Server) handleDeleteVault(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.engine.DeleteVault(r.Context(), name); err != nil {
-		if errors.Is(err, engine.ErrVaultNotFound) {
-			// Vault may exist only in auth config (created via UI but no engrams written yet).
-			// Clean up the phantom vault so the UI can remove it cleanly.
-			if s.authStore != nil {
-				if cfgs, cfgErr := s.authStore.ListVaultConfigs(); cfgErr == nil {
-					for _, cfg := range cfgs {
-						if cfg.Name == name {
-							if delErr := s.authStore.DeleteVaultConfig(name); delErr != nil {
-								s.emitAuditErr(r, "vault.delete", "vault", name, delErr, nil)
-								s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, delErr.Error())
-								return
-							}
-							s.EmitAudit(r, "vault.delete", "vault", name, "ok", nil)
-							w.WriteHeader(http.StatusNoContent)
-							return
-						}
-					}
-				}
+		if errors.Is(err, engine.ErrVaultNotFound) && s.authStore != nil {
+			deleted, delErr := s.authStore.DeleteUnregisteredVault(name)
+			if delErr != nil {
+				err = delErr
 			}
-			s.emitAuditErr(r, "vault.delete", "vault", name, err, nil)
-			s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
-			return
-		}
-		if errors.Is(err, engine.ErrVaultJobActive) {
-			s.emitAuditErr(r, "vault.delete", "vault", name, err, nil)
-			s.sendError(r, w, http.StatusConflict, ErrVaultForbidden, err.Error())
-			return
+			if deleted {
+				s.EmitAudit(r, "vault.delete", "vault", name, "ok", nil)
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 		}
 		s.emitAuditErr(r, "vault.delete", "vault", name, err, nil)
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendVaultError(r, w, err)
 		return
 	}
 	s.EmitAudit(r, "vault.delete", "vault", name, "ok", nil)
@@ -941,11 +916,7 @@ func (s *Server) handleClearVault(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.engine.ClearVault(r.Context(), name); err != nil {
-		if errors.Is(err, engine.ErrVaultNotFound) {
-			s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
-			return
-		}
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendVaultError(r, w, err)
 		return
 	}
 	s.EmitAudit(r, "vault.clear", "vault", name, "ok", nil)
@@ -979,15 +950,7 @@ func (s *Server) handleCloneVault(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := s.engine.StartClone(r.Context(), name, req.NewName)
 	if err != nil {
-		if errors.Is(err, engine.ErrVaultNotFound) {
-			s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
-			return
-		}
-		if errors.Is(err, engine.ErrVaultNameCollision) {
-			s.sendError(r, w, http.StatusConflict, ErrVaultForbidden, err.Error())
-			return
-		}
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendVaultError(r, w, err)
 		return
 	}
 	s.EmitAudit(r, "vault.clone", "vault", name, "ok", map[string]string{"new_name": req.NewName})
@@ -1024,11 +987,7 @@ func (s *Server) handleMergeVault(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := s.engine.StartMerge(r.Context(), source, req.Target, req.DeleteSource)
 	if err != nil {
-		if errors.Is(err, engine.ErrVaultNotFound) {
-			s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
-			return
-		}
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendVaultError(r, w, err)
 		return
 	}
 	s.EmitAudit(r, "vault.merge", "vault", source, "ok", map[string]string{"target": req.Target})
@@ -1079,12 +1038,7 @@ func (s *Server) streamVaultExport(w http.ResponseWriter, r *http.Request, suffi
 		panic(http.ErrAbortHandler)
 	}
 	w.Header().Del("Content-Disposition")
-	if errors.Is(err, engine.ErrVaultNotFound) {
-		s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
-		return
-	}
-	slog.Error("rest: export vault failed before streaming", "vault", name, "err", err)
-	s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, "export failed")
+	s.sendVaultError(r, w, err)
 }
 
 // handleImportVault imports a .muninn archive into a new vault.
@@ -1111,15 +1065,7 @@ func (s *Server) handleImportVault(w http.ResponseWriter, r *http.Request) {
 	job, err := s.engine.StartImport(r.Context(), vaultName, s.embedModel, 0, resetMeta, pr)
 	if err != nil {
 		pw.CloseWithError(err)
-		if errors.Is(err, engine.ErrVaultNotFound) {
-			s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
-			return
-		}
-		if errors.Is(err, engine.ErrVaultNameCollision) {
-			s.sendError(r, w, http.StatusConflict, ErrVaultForbidden, err.Error())
-			return
-		}
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendVaultError(r, w, err)
 		return
 	}
 
@@ -1154,11 +1100,7 @@ func (s *Server) handleReindexFTSVault(w http.ResponseWriter, r *http.Request) {
 	}
 	count, err := s.engine.ReindexFTSVault(r.Context(), name)
 	if err != nil {
-		if errors.Is(err, engine.ErrVaultNotFound) {
-			s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
-			return
-		}
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendVaultError(r, w, err)
 		return
 	}
 	s.EmitAudit(r, "vault.reindex", "vault", name, "ok", nil)
@@ -1236,15 +1178,11 @@ func (s *Server) handleResetRepairWatermark(w http.ResponseWriter, r *http.Reque
 	}
 
 	if err := s.engine.ResetRepairWatermark(r.Context(), name, engine.RepairWatermarkKind(req.Which)); err != nil {
-		if errors.Is(err, engine.ErrVaultNotFound) {
-			s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
-			return
-		}
 		if errors.Is(err, engine.ErrUnknownRepairWatermark) {
 			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, err.Error())
 			return
 		}
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendVaultError(r, w, err)
 		return
 	}
 	s.EmitAudit(r, "vault.repair_watermark_reset", "vault", name, "ok", map[string]string{"which": req.Which})

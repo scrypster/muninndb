@@ -5,9 +5,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"log/slog"
+	"time"
 
 	"github.com/scrypster/muninndb/internal/auth"
+	"github.com/scrypster/muninndb/internal/engine/vaultjob"
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // ErrVaultNotFound is returned when an operation references a vault that does not exist.
@@ -38,7 +40,7 @@ var ErrEngramArchived = errors.New("engram is archived")
 
 // ErrVaultNameCollision is returned when a rename or clone targets a vault name
 // that already exists. Use errors.Is to check for this error in callers.
-var ErrVaultNameCollision = errors.New("vault name already exists")
+var ErrVaultNameCollision = storage.ErrVaultNameCollision
 
 // ErrInvalidID is returned when a caller passes an ID that cannot be parsed as
 // a valid ULID. Use errors.Is to check for this error in callers; REST handlers
@@ -114,88 +116,38 @@ func (e *Engine) ClearVault(ctx context.Context, vaultName string) error {
 	opCtx, stop := e.vaultOpContext(ctx)
 	defer stop()
 
-	return e.clearVault(opCtx, vaultName)
+	_, release, err := e.vaults.Begin(vaultName)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return e.clearVault(opCtx, vaultName, false)
 }
 
-func (e *Engine) clearVault(ctx context.Context, vaultName string) error {
+func (e *Engine) clearVault(ctx context.Context, vaultName string, remove bool) error {
 	mu := e.getVaultMutex(vaultName)
 	mu.Lock()
 	defer mu.Unlock()
 
-	// Verify the vault exists in the registered name list.
-	names, err := e.store.ListVaultNames()
+	ws, registered, err := e.store.ResolveVault(vaultName)
 	if err != nil {
-		return fmt.Errorf("clear vault: list vault names: %w", err)
+		return err
 	}
-	found := false
-	for _, n := range names {
-		if n == vaultName {
-			found = true
-			break
-		}
-	}
-	if !found {
+	if !registered {
 		return fmt.Errorf("vault %q: %w", vaultName, ErrVaultNotFound)
 	}
-
-	// Use ResolveVaultPrefix so renamed vaults (ws ≠ siphash(currentName))
-	// are cleared at their actual workspace. With raw VaultPrefix(name) here,
-	// ClearVault on a renamed vault would silently range-delete an empty
-	// prefix and leave the real engrams orphaned.
-	ws := e.store.ResolveVaultPrefix(vaultName)
-	// The vault's in-memory label bookkeeping (feedback_labels.go) goes with
-	// its data; DeleteVault reaches here too.
-	e.dropLabelPartition(ws)
-
-	// Establish the clear boundary before deleting storage. Each processor
-	// invalidates its current scan, closes admission for this vault, and waits
-	// for already-admitted calls to finish persistence. Admission and waiting
-	// are scoped per vault.
-	finishProcessorClears := make([]func(), 0, len(e.retroProcessors))
-	finishClears := func() {
-		for i := len(finishProcessorClears) - 1; i >= 0; i-- {
-			finishProcessorClears[i]()
-		}
+	finish, err := e.beginVaultClear(ctx, vaultName, ws)
+	if err != nil {
+		return err
 	}
-	for _, processor := range e.retroProcessors {
-		if processor != nil {
-			finish, err := processor.BeginVaultClear(ctx, ws)
-			if err != nil {
-				// Abort the whole clear. Any boundary already established on an
-				// earlier processor must be released before returning.
-				finishClears()
-				return fmt.Errorf("clear vault %q: wait for retroactive processor: %w", vaultName, err)
-			}
-			finishProcessorClears = append(finishProcessorClears, finish)
-		}
+	defer finish()
+
+	var vaultCount int64
+	if remove {
+		vaultCount, err = e.store.DeleteVault(ctx, ws, vaultName, e.authStore.QueueVaultRetirement)
+	} else {
+		vaultCount, err = e.store.ClearVault(ctx, ws)
 	}
-	// Keep this defer registered before the FTS clearing defer below. Defers run
-	// in LIFO order, so FTS accepts writes again before processors are released
-	// and notified to discover post-clear records.
-	defer finishClears()
-
-	// NOTE: Jobs already mid-flush may write ghost FTS entries after the range
-	// tombstones land. This is harmless — activation filtering skips engrams
-	// with no metadata, and ghost posting list entries are reclaimed by Pebble
-	// compaction. A drain barrier was considered but rejected as disproportionate
-	// complexity for a microsecond race with no correctness impact.
-
-	// Prevent FTS worker from re-creating keys during the range delete.
-	if e.ftsWorker != nil {
-		e.ftsWorker.SetClearing(ws, true)
-		defer e.ftsWorker.SetClearing(ws, false)
-	}
-
-	// Stop the vault's vector-graph repair and drain its list writes BEFORE
-	// the keys are deleted, and keep the index uncached until we return: a
-	// repair that committed after the delete would write the old graph back
-	// as vector-less keys (STO-8).
-	if e.hnswRegistry != nil {
-		e.hnswRegistry.BeginClear(ws)
-		defer e.hnswRegistry.EndClear(ws)
-	}
-
-	vaultCount, err := e.store.ClearVault(ctx, ws)
 	if err != nil {
 		return fmt.Errorf("clear vault %q: %w", vaultName, err)
 	}
@@ -213,6 +165,66 @@ func (e *Engine) clearVault(ctx context.Context, vaultName string) error {
 		}
 	}
 
+	e.evictVault(vaultName, ws)
+	return nil
+}
+
+func (e *Engine) beginVaultClear(ctx context.Context, vaultName string, ws [8]byte) (func(), error) {
+	// Establish the clear boundary before deleting storage. Each processor
+	// invalidates its current scan, closes admission for this vault, and waits
+	// for already-admitted calls to finish persistence. Admission and waiting
+	// are scoped per vault.
+	finishProcessorClears := make([]func(), 0, len(e.retroProcessors))
+	finishClears := func() {
+		for i := len(finishProcessorClears) - 1; i >= 0; i-- {
+			finishProcessorClears[i]()
+		}
+	}
+	for _, processor := range e.retroProcessors {
+		if processor != nil {
+			finish, err := processor.BeginVaultClear(ctx, ws)
+			if err != nil {
+				// Abort the whole clear. Any boundary already established on an
+				// earlier processor must be released before returning.
+				finishClears()
+				return nil, fmt.Errorf("clear vault %q: wait for retroactive processor: %w", vaultName, err)
+			}
+			finishProcessorClears = append(finishProcessorClears, finish)
+		}
+	}
+
+	// NOTE: Jobs already mid-flush may write ghost FTS entries after the range
+	// tombstones land. This is harmless — activation filtering skips engrams
+	// with no metadata, and ghost posting list entries are reclaimed by Pebble
+	// compaction. A drain barrier was considered but rejected as disproportionate
+	// complexity for a microsecond race with no correctness impact.
+
+	// Prevent FTS worker from re-creating keys during the range delete.
+	if e.ftsWorker != nil {
+		e.ftsWorker.SetClearing(ws, true)
+	}
+
+	// Stop the vault's vector-graph repair and drain its list writes BEFORE
+	// the keys are deleted, and keep the index uncached until we return: a
+	// repair that committed after the delete would write the old graph back
+	// as vector-less keys (STO-8).
+	if e.hnswRegistry != nil {
+		e.hnswRegistry.BeginClear(ws)
+	}
+
+	e.dropLabelPartition(ws)
+	return func() {
+		if e.hnswRegistry != nil {
+			e.hnswRegistry.EndClear(ws)
+		}
+		if e.ftsWorker != nil {
+			e.ftsWorker.SetClearing(ws, false)
+		}
+		finishClears()
+	}, nil
+}
+
+func (e *Engine) evictVault(vaultName string, ws [8]byte) {
 	// The vault's recent-write vectors and guard go with its data (COG-36).
 	// Runs inside the processors' clear boundary, so no embed hook can
 	// re-insert a pre-clear vector after this.
@@ -226,7 +238,6 @@ func (e *Engine) clearVault(ctx context.Context, vaultName string) error {
 	if e.activity != nil {
 		e.activity.Evict(ws)
 	}
-	return nil
 }
 
 // ErrVaultJobActive is returned by DeleteVault when a clone or merge job is
@@ -235,14 +246,6 @@ var ErrVaultJobActive = fmt.Errorf("vault has an active clone/merge job in progr
 
 // DeleteVault removes all memories and the vault name registration.
 // Returns ErrVaultJobActive if any clone/merge job is currently running against this vault.
-// It calls ClearVault (which adjusts engramCount and in-memory state),
-// then deletes the vault name keys from storage.
-//
-// Note: ws is resolved via ResolveVaultPrefix BEFORE calling ClearVault,
-// because ClearVault evicts vaultPrefixCache for the vault name. After
-// eviction, a subsequent ResolveVaultPrefix call would still read the
-// persisted 0x0F index — but for renamed vaults we need the index lookup
-// (not raw SipHash) to find the real ws, so we capture it up front.
 func (e *Engine) DeleteVault(ctx context.Context, vaultName string) error {
 	if err := e.refuseWrite(ctx); err != nil {
 		return err
@@ -255,107 +258,60 @@ func (e *Engine) DeleteVault(ctx context.Context, vaultName string) error {
 	opCtx, stop := e.vaultOpContext(ctx)
 	defer stop()
 
-	return e.deleteVault(opCtx, vaultName)
+	return e.deleteVault(opCtx, vaultName, nil)
 }
 
-func (e *Engine) deleteVault(ctx context.Context, vaultName string) error {
-	// Reject deletion if a clone/merge job is actively writing into this vault
-	// (i.e., the vault is the Target of a running job). Deleting a vault that is
-	// a Source is allowed — the merge's own post-copy cleanup calls DeleteVault
-	// on the source and must not be blocked.
-	if e.jobManager != nil && e.jobManager.HasActiveJobTargeting(vaultName) {
+func (e *Engine) deleteVault(ctx context.Context, vaultName string, merging *vaultjob.Job) error {
+	release := e.vaults.TryReserve(vaultName)
+	if release == nil {
+		return auth.ErrVaultBusy
+	}
+	defer release()
+
+	if e.jobManager != nil && e.jobManager.HasActiveJobUsing(vaultName, merging) {
 		return fmt.Errorf("delete vault %q: %w", vaultName, ErrVaultJobActive)
 	}
-
-	// Capture ws BEFORE ClearVault evicts the in-memory name cache.
-	// ResolveVaultPrefix so renamed vaults (ws ≠ siphash(currentName))
-	// have their actual workspace passed to DeleteVaultNameOnly.
-	ws := e.store.ResolveVaultPrefix(vaultName)
-
-	if err := e.clearVault(ctx, vaultName); err != nil {
-		return fmt.Errorf("delete vault (clear phase): %w", err)
+	if err := e.clearVault(ctx, vaultName, true); err != nil {
+		return fmt.Errorf("delete vault: %w", err)
 	}
-
-	if err := e.store.DeleteVaultNameOnly(ctx, vaultName, ws); err != nil {
-		// Data is already gone (ClearVault succeeded). Only the name registration
-		// remains. Retry of DeleteVault is idempotent — it will re-clear (0 engrams)
-		// then attempt DeleteVaultNameOnly again.
-		slog.Warn("vault data cleared but name registration not removed",
-			"vault", vaultName, "err", err)
-		return fmt.Errorf("delete vault (name cleanup): %w", err)
-	}
-
-	// NOTE: vaultMu.Delete runs outside the per-vault lock. Any concurrent
-	// caller that reaches getVaultMutex after DeleteVaultNameOnly returns will
-	// find the vault name gone from storage and abort via ErrVaultNotFound
-	// before it ever uses the mutex. The re-insertion/deletion race window is
-	// therefore harmless in practice.
 	e.vaultMu.Delete(vaultName)
-
-	// Auth config: remove config entry if present.
-	if e.authStore != nil {
-		if err := e.authStore.DeleteVaultConfig(vaultName); err != nil {
-			slog.Warn("delete vault: auth config cleanup failed", "vault", vaultName, "err", err)
-		}
-	}
-
 	return nil
 }
 
-// ensureVaultRegistered checks whether vaultName appears in the Pebble 0x0E
-// name index. If it does not, it checks the auth store — a vault created via
-// `muninn vault create` only writes an auth config entry until the first engram
-// is stored, leaving a gap between the auth registry and the Pebble index.
-// When found exclusively in the auth store the name is written into the Pebble
-// index so subsequent admin operations (reindex-fts, vault export, etc.) can
-// find it. Returns false only when the vault is absent from both registries.
 func (e *Engine) ensureVaultRegistered(name string) (bool, error) {
-	names, err := e.store.ListVaultNames()
+	ws, release, err := e.vaults.Begin(name)
 	if err != nil {
 		return false, err
 	}
-	for _, n := range names {
-		if n == name {
-			return true, nil
-		}
+	defer release()
+	if e.store.VaultNameExists(name) {
+		return true, nil
 	}
-	// Fall back to the auth store which only holds explicitly configured vaults.
-	// GetVaultConfig is fail-closed (returns a default for unknown vaults), so use
-	// ListVaultConfigs which exclusively returns persisted entries.
-	if e.authStore != nil {
-		cfgs, lErr := e.authStore.ListVaultConfigs()
-		if lErr == nil {
-			for _, cfg := range cfgs {
-				if cfg.Name == name {
-					ws := e.store.ResolveVaultPrefix(name)
-					if wErr := e.store.WriteVaultName(ws, name); wErr != nil {
-						slog.Warn("vault registry repair failed", "vault", name, "err", wErr)
-					}
-					return true, nil
-				}
-			}
-		}
+	configured, err := e.authStore.HasVaultConfig(name)
+	if err != nil || !configured {
+		return false, err
 	}
-	return false, nil
+	if err := e.store.WriteVaultName(ws, name); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-// RegisterVaultName writes the vault name into the Pebble 0x0E name index.
-// Called by the admin REST handler when a vault is created so that admin
-// operations (reindex-fts, vault export, vault clear) can find it immediately,
-// even before the first engram has been written.
 func (e *Engine) RegisterVaultName(name string) error {
 	// Cluster single-writer gate (#596).
 	if err := e.refuseNonLeaderWrite(); err != nil {
 		return err
 	}
-	ws := e.store.ResolveVaultPrefix(name)
+	ws, release, err := e.vaults.Begin(name)
+	if err != nil {
+		return err
+	}
+	defer release()
 	return e.store.WriteVaultName(ws, name)
 }
 
 // VaultNameExists reports whether a vault with the given name is registered.
 // Delegates to PebbleStore.VaultNameExists (0x0F name→prefix index lookup).
-// Used by muninn_create_workflow_vault to reject names that already exist,
-// preventing cross-vault config clobber (RFC #597 RedTeam finding).
 func (e *Engine) VaultNameExists(name string) bool {
 	return e.store.VaultNameExists(name)
 }
@@ -373,47 +329,31 @@ func (e *Engine) RenameVault(ctx context.Context, oldName, newName string) error
 	}
 	defer e.endVaultOp()
 
-	e.vaultOpsMu.Lock()
-	defer e.vaultOpsMu.Unlock()
+	release := e.vaults.TryReserve(oldName, newName)
+	if release == nil {
+		return auth.ErrVaultBusy
+	}
+	defer release()
 
-	// Validate oldName exists and newName doesn't.
-	names, err := e.store.ListVaultNames()
+	ws, registered, err := e.store.ResolveVault(oldName)
 	if err != nil {
-		return fmt.Errorf("rename vault: list names: %w", err)
+		return err
 	}
-	var oldFound, newFound bool
-	for _, n := range names {
-		if n == oldName {
-			oldFound = true
-		}
-		if n == newName {
-			newFound = true
-		}
-	}
-	if !oldFound {
+	if !registered {
 		return fmt.Errorf("vault %q: %w", oldName, ErrVaultNotFound)
 	}
-	if newFound {
-		return fmt.Errorf("vault %q: %w", newName, ErrVaultNameCollision)
-	}
-
-	// Reject if a clone/merge job is targeting this vault.
-	if e.jobManager != nil && e.jobManager.HasActiveJobTargeting(oldName) {
+	if e.jobManager != nil && e.jobManager.HasActiveJobUsing(oldName, nil) {
 		return fmt.Errorf("rename vault %q: %w", oldName, ErrVaultJobActive)
 	}
-
-	ws := e.store.ResolveVaultPrefix(oldName)
-
-	// Storage: atomic batch rename.
-	if err := e.store.RenameVault(ws, oldName, newName); err != nil {
-		return fmt.Errorf("rename vault storage: %w", err)
+	inUse, err := e.authStore.VaultNameInUse(newName)
+	if err != nil {
+		return err
 	}
-
-	// Auth config: move config entry if present.
-	if e.authStore != nil {
-		if err := e.authStore.RenameVaultConfig(oldName, newName); err != nil {
-			slog.Warn("rename vault: auth config rename failed", "err", err)
-		}
+	if inUse {
+		return fmt.Errorf("vault %q: %w", newName, ErrVaultNameCollision)
+	}
+	if err := e.store.RenameVaultWithConfig(ws, oldName, newName, e.authStore.QueueVaultRetirement); err != nil {
+		return fmt.Errorf("rename vault storage: %w", err)
 	}
 
 	// Coherence: move counters.
@@ -427,4 +367,57 @@ func (e *Engine) RenameVault(ctx context.Context, oldName, newName string) error
 	}
 
 	return nil
+}
+
+func (e *Engine) CreateWorkflowVault(ctx context.Context, name, label string, now, expiry time.Time) (string, auth.Capability, error) {
+	if err := e.refuseWrite(ctx); err != nil {
+		return "", auth.Capability{}, err
+	}
+	if e.authStore == nil {
+		return "", auth.Capability{}, errors.New("auth store not configured")
+	}
+	if !e.beginVaultOp() {
+		return "", auth.Capability{}, errors.New("engine is shutting down")
+	}
+	defer e.endVaultOp()
+	return e.authStore.CreateWorkflowVault(e.store, name, label, now, expiry)
+}
+
+func (e *Engine) reclaimWorkflowVault(ctx context.Context, name string, now time.Time) error {
+	if err := e.refuseWrite(ctx); err != nil {
+		return err
+	}
+	if !e.beginVaultOp() {
+		return errors.New("engine is shutting down")
+	}
+	defer e.endVaultOp()
+	mu := e.getVaultMutex(name)
+	if !mu.TryLock() {
+		return nil
+	}
+	defer mu.Unlock()
+
+	ws := e.store.VaultPrefix(name)
+	reclaimed, err := e.authStore.ReclaimWorkflowVault(e.store, name, now, func() (func(), error) {
+		if e.jobManager != nil && e.jobManager.HasActiveJobUsing(name, nil) {
+			return nil, ErrVaultJobActive
+		}
+		clearCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		finish, err := e.beginVaultClear(clearCtx, name, ws)
+		if err != nil {
+			return nil, err
+		}
+		return func() {
+			defer finish()
+			e.evictVault(name, ws)
+		}, nil
+	})
+	if reclaimed {
+		e.vaultMu.Delete(name)
+	}
+	if errors.Is(err, ErrVaultJobActive) {
+		return nil
+	}
+	return err
 }

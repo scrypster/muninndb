@@ -45,6 +45,7 @@ import (
 // miss pays one atomic load for t and two for the stripe.
 type fillGuard struct {
 	clock atomic.Uint64
+	vault atomic.Uint64
 	// eng guards per-engram values (L1 engram cache, metaCache), keyed on
 	// the engram ID. assoc guards the association-list caches (forward keyed
 	// on source, reverse keyed on destination); it is a separate array so
@@ -97,4 +98,10 @@ func (g *fillGuard) engramClean(id [16]byte, t uint64) bool {
 
 func (g *fillGuard) assocClean(id [16]byte, t uint64) bool {
 	return t != noFillToken && g.assoc[stripeOf(id)].Load() <= t
+}
+
+func (g *fillGuard) bumpVault() { bumpStripe(&g.vault, g.clock.Add(1)) }
+
+func (g *fillGuard) vaultClean(t uint64) bool {
+	return t != noFillToken && g.vault.Load() <= t
 }

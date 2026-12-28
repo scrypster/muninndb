@@ -288,7 +288,7 @@ var censusKnownSites = map[string]string{
 	"internal/engine/activation/legacy_clock_cognitiontrial.go:legacyComputeACTR": "the pre-honest-clock ACT-R base level, " +
 		"kept for the cognitiontrial A/B control arm only; it degraded SOONEST as LastAccess was rewound (measured: 7 days of " +
 		"source age vs weighted_sum's ~45)",
-	"internal/engine/engine.go:Engine.PruneVault": "the pruner's base-level scan — an unset LastAccess here means ~740,000 days " +
+	"internal/engine/engine.go:Engine.pruneVaultAt": "the pruner's base-level scan — an unset LastAccess here means ~740,000 days " +
 		"idle, i.e. prune everything",
 	"internal/engine/trigger/system.go:TriggerScore": "the push path's recency term (wRecency = 0.10). Live, fed persisted " +
 		"metadata by the periodic sweep, and named as DEAD by the enumeration this census replaced",
@@ -924,7 +924,7 @@ func elapsedFromLastAccess(body *ast.BlockStmt, t lastAccessTaint) []ast.Expr {
 // code, all of them arithmetic that merely happened to mention a tainted value
 // downstream of an already-guarded Sub — `len(entries) - 1` in
 // Engine.activateCore, and the `ln(n) - d*ln(...)` base-level term in both
-// computeACTR and Engine.PruneVault. A census that cries wolf gets exemptions
+// computeACTR and Engine.pruneVaultAt. A census that cries wolf gets exemptions
 // written to silence it, and exemptions are how coverage rots.
 func elapsedNanosFromLastAccess(body *ast.BlockStmt, t lastAccessTaint, callSinks []ast.Expr) []ast.Expr {
 	var out []ast.Expr

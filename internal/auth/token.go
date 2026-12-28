@@ -44,3 +44,7 @@ func IsValidVaultName(name string) bool {
 	}
 	return true
 }
+
+func IsWorkflowVaultName(name string) bool {
+	return strings.HasPrefix(name, "wf-") && len(name) > len("wf-") && IsValidVaultName(name)
+}

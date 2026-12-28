@@ -45,6 +45,12 @@ func (s *Store) VaultAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 				w.Write(errMsg)
 				return
 			}
+			release, err := s.BeginVaultUse(key.Vault)
+			if err != nil {
+				http.Error(w, `{"error":"vault unavailable"}`, http.StatusUnauthorized)
+				return
+			}
+			defer release()
 			ctx := context.WithValue(r.Context(), ContextVault, key.Vault)
 			ctx = context.WithValue(ctx, ContextMode, key.Mode)
 			ctx = context.WithValue(ctx, ContextAPIKey, &key)
@@ -70,6 +76,12 @@ func (s *Store) VaultAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			w.Write([]byte(`{"code":"VAULT_LOCKED","error":"invalid vault name"}`))
 			return
 		}
+		release, err := s.vaults.admit(vault)
+		if err != nil {
+			http.Error(w, `{"error":"vault unavailable"}`, http.StatusUnauthorized)
+			return
+		}
+		defer release()
 		cfg, err := s.GetVaultConfig(vault)
 		if err != nil || !cfg.Public {
 			w.Header().Set("Content-Type", "application/json")
@@ -135,6 +147,12 @@ func (s *Store) VaultAuthWithAdminBypass(secret []byte, next http.HandlerFunc) h
 			if vault == "" {
 				vault = "default"
 			}
+			release, err := s.BeginVaultUse(vault)
+			if err != nil {
+				http.Error(w, `{"error":"vault unavailable"}`, http.StatusConflict)
+				return
+			}
+			defer release()
 			ctx := context.WithValue(r.Context(), ContextVault, vault)
 			ctx = context.WithValue(ctx, ContextMode, ModeFull)
 			ctx = context.WithValue(ctx, ContextAdminSession, true)

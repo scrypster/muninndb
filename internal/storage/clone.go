@@ -65,10 +65,6 @@ const cloneBatchSize = 512
 //   - VaultCountKey[wsTarget] is written with the number of engrams copied.
 //   - CoherenceKey[wsTarget] is written with zeroed [7]int64 counters.
 //
-// NOTE: WriteVaultName must be called by the caller (under vaultOpsMu) before
-// launching the goroutine that calls CloneVaultData. The name cache entry is
-// cleared here so the caller's prior WriteVaultName persists correctly.
-//
 // onCopy is called after every batch commit with the running engram total.
 // Returns the number of engrams copied.
 func (ps *PebbleStore) CloneVaultData(
@@ -293,10 +289,6 @@ func (ps *PebbleStore) CloneVaultData(
 		}
 		batch.Close()
 	}
-
-	// ---- Phase 3: VaultCountKey for target ----
-	// (WriteVaultName was already called by the engine under vaultOpsMu before
-	// this goroutine was launched; the cache entry was written there.)
 
 	// ---- Phase 4: the target's count ----
 	// Reset by the defer at the top of this function (vault_count.go).

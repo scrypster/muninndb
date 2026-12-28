@@ -2,11 +2,13 @@ package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cockroachdb/pebble"
 )
@@ -115,8 +117,29 @@ func unconfiguredVaultWarningsHeld() (names, bytes int) {
 //
 //	store.SetVaultConfig(auth.VaultConfig{Name: "myvault", Public: true})
 func (s *Store) GetVaultConfig(vault string) (VaultConfig, error) {
-	data, closer, err := s.db.Get(vaultConfigKey(vault))
+	record, err := s.GetVaultRecord(vault)
 	if err != nil {
+		return VaultConfig{}, err
+	}
+	if record.Public {
+		if _, err := s.vaults.resolve(vault); err != nil {
+			return VaultConfig{}, err
+		}
+	}
+	return record.VaultConfig, nil
+}
+
+type VaultRecord struct {
+	VaultConfig
+	WorkflowExpiresAt *time.Time `json:"workflow_expires_at,omitempty"`
+}
+
+func (s *Store) GetVaultRecord(vault string) (VaultRecord, error) {
+	record, found, err := s.lookupVaultRecord(vault)
+	if err != nil {
+		return VaultRecord{}, err
+	}
+	if !found {
 		// Fail-closed: any vault that has never been explicitly configured
 		// requires an API key. Operators should call SetVaultConfig to
 		// establish an explicit policy for each vault.
@@ -128,15 +151,29 @@ func (s *Store) GetVaultConfig(vault string) (VaultConfig, error) {
 		// startup line (UnconfiguredVaults); a caller without a key still gets
 		// the auth error at the request, which is where it is actionable.
 		noteUnconfiguredVault(vault)
-		return VaultConfig{Name: vault, Public: false}, nil
+		return VaultRecord{VaultConfig: VaultConfig{Name: vault}}, nil
+	}
+	return record, nil
+}
+
+func (s *Store) lookupVaultRecord(vault string) (VaultRecord, bool, error) {
+	data, closer, err := s.db.Get(vaultConfigKey(vault))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return VaultRecord{}, false, nil
+	}
+	if err != nil {
+		return VaultRecord{}, false, err
 	}
 	defer closer.Close()
 
-	var cfg VaultConfig
+	var cfg VaultRecord
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return VaultConfig{}, fmt.Errorf("corrupt vault config: %w", err)
+		return VaultRecord{}, false, fmt.Errorf("corrupt vault config: %w", err)
 	}
-	return cfg, nil
+	if cfg.Name != vault {
+		return VaultRecord{}, false, fmt.Errorf("vault config name mismatch for %q", vault)
+	}
+	return cfg, true, nil
 }
 
 // UnconfiguredVaults returns, sorted, the names in vaults that have no stored
@@ -162,19 +199,91 @@ func (s *Store) UnconfiguredVaults(vaults []string) ([]string, error) {
 }
 
 // SetVaultConfig persists the vault configuration.
-//
-// This is where per-vault plasticity lives, so it is the write behind
-// PUT /api/admin/vault/{v}/plasticity. On a Lobe it is refused (#596); on the
-// Cortex it now enters the replication stream like any engram write.
 func (s *Store) SetVaultConfig(cfg VaultConfig) error {
 	if err := s.refuseNonLeaderWrite(); err != nil {
 		return err
 	}
-	data, err := json.Marshal(cfg)
+	release, err := s.BeginVaultUse(cfg.Name)
+	if err != nil {
+		return err
+	}
+	defer release()
+	record := VaultRecord{VaultConfig: cfg}
+	if !cfg.Public && IsWorkflowVaultName(cfg.Name) {
+		existing, err := s.GetVaultRecord(cfg.Name)
+		if err != nil {
+			return err
+		}
+		record.WorkflowExpiresAt = existing.WorkflowExpiresAt
+	}
+	data, err := json.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("marshal vault config: %w", err)
 	}
 	return s.set(vaultConfigKey(cfg.Name), data)
+}
+
+func (s *Store) ConfigureVault(name string, edit func(*VaultConfig)) error {
+	if err := s.refuseNonLeaderWrite(); err != nil {
+		return err
+	}
+	ws, release, err := s.vaults.Begin(name)
+	if err != nil {
+		return err
+	}
+	defer release()
+	cfg, err := s.GetVaultConfig(name)
+	if err != nil {
+		return err
+	}
+	edit(&cfg)
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	if err := queueVaultConfig(batch, name, cfg); err != nil {
+		return err
+	}
+	if s.vaults.registry == nil {
+		return s.commit(batch)
+	}
+	return s.vaults.registry.CommitVaultRegistration(ws, name, batch)
+}
+
+func queueVaultConfig(batch *pebble.Batch, name string, cfg VaultConfig) error {
+	cfg.Name = name
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	return batch.Set(vaultConfigKey(name), data, nil)
+}
+
+func (s *Store) DeleteUnregisteredVault(name string) (bool, error) {
+	if err := s.refuseNonLeaderWrite(); err != nil {
+		return false, err
+	}
+	release := s.vaults.TryReserve(name)
+	if release == nil {
+		return false, ErrVaultBusy
+	}
+	defer release()
+	if registry := s.vaults.registry; registry != nil {
+		_, registered, err := registry.ResolveVault(name)
+		if err != nil || registered {
+			return false, err
+		}
+	}
+	if _, found, err := s.lookupVaultRecord(name); err != nil || !found {
+		return false, err
+	}
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	if err := s.QueueVaultRetirement(batch, name, ""); err != nil {
+		return false, err
+	}
+	if err := s.commit(batch); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // RenameVaultConfig moves a vault's config from oldName to newName.
@@ -183,33 +292,26 @@ func (s *Store) RenameVaultConfig(oldName, newName string) error {
 	if gerr := s.refuseNonLeaderWrite(); gerr != nil {
 		return gerr
 	}
-	cfg, err := s.GetVaultConfig(oldName)
-	if err != nil {
-		return nil // no config → no-op
+	release := s.vaults.TryReserve(oldName, newName)
+	if release == nil {
+		return ErrVaultBusy
 	}
-	// Check if config was explicitly stored (not the fail-closed default).
-	_, closer, getErr := s.db.Get(vaultConfigKey(oldName))
-	if getErr != nil {
-		return nil // no persisted config → no-op
+	defer release()
+	record, found, err := s.lookupVaultRecord(oldName)
+	if err != nil || !found {
+		return nil
 	}
-	closer.Close()
-
-	cfg.Name = newName
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		return fmt.Errorf("rename vault config: marshal: %w", err)
-	}
-
-	// Atomic batch: write new key + delete old key in a single commit.
-	// Prevents duplicate config entries if the process crashes mid-operation.
 	batch := s.db.NewBatch()
-	batch.Set(vaultConfigKey(newName), data, nil)
-	batch.Delete(vaultConfigKey(oldName), nil)
+	defer batch.Close()
+	if err := queueVaultConfig(batch, newName, record.VaultConfig); err != nil {
+		return err
+	}
+	if err := batch.Delete(vaultConfigKey(oldName), nil); err != nil {
+		return err
+	}
 	if err := s.commit(batch); err != nil {
-		batch.Close()
 		return fmt.Errorf("rename vault config: commit: %w", err)
 	}
-	batch.Close()
 	return nil
 }
 
@@ -219,6 +321,11 @@ func (s *Store) DeleteVaultConfig(name string) error {
 	if err := s.refuseNonLeaderWrite(); err != nil {
 		return err
 	}
+	release := s.vaults.TryReserve(name)
+	if release == nil {
+		return ErrVaultBusy
+	}
+	defer release()
 	return s.del(vaultConfigKey(name))
 }
 

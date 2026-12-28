@@ -132,7 +132,11 @@ func (e *Engine) RememberTree(ctx context.Context, req *RememberTreeRequest) (*R
 	if err := validateTreeNode(req.Root, 0); err != nil {
 		return nil, fmt.Errorf("RememberTree: %w", err)
 	}
-	ws := e.store.ResolveVaultPrefix(req.Vault)
+	ws, release, err := e.vaults.Begin(req.Vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	items := flattenTree(req.Root)
 
 	// Build storage.Engram objects for every node.
@@ -256,7 +260,11 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 	if input == nil {
 		return nil, fmt.Errorf("add child: input must not be nil")
 	}
-	ws := e.store.ResolveVaultPrefix(vault)
+	ws, release, err := e.vaults.Begin(vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	pid, err := storage.ParseULID(parentID)
 	if err != nil {
 		return nil, fmt.Errorf("add child: parse parent id: %w", err)
