@@ -3,13 +3,16 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strconv"
@@ -114,10 +117,15 @@ func runVault(args []string) {
 		runVaultRename(subArgs)
 	case "merge":
 		runVaultMerge(subArgs)
-	case "export":
-		runVaultExport(subArgs)
-	case "export-markdown":
-		runVaultExportMarkdown(subArgs)
+	case "export", "export-markdown":
+		export := runVaultExport
+		if sub == "export-markdown" {
+			export = runVaultExportMarkdown
+		}
+		if err := export(subArgs); err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			osExit(1)
+		}
 	case "import":
 		runVaultImport(subArgs)
 	case "reindex-fts":
@@ -892,16 +900,19 @@ type statusSnap struct {
 
 // printHTTPError decodes and prints the JSON error body from a non-success response.
 func printHTTPError(resp *http.Response) {
+	fmt.Printf("  Error: %v\n", responseError(resp))
+}
+
+func responseError(resp *http.Response) error {
 	var errResp struct {
 		Error struct {
 			Message string `json:"message"`
 		} `json:"error"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&errResp); err == nil && errResp.Error.Message != "" {
-		fmt.Printf("  Error: %s\n", errResp.Error.Message)
-		return
+		return errors.New(errResp.Error.Message)
 	}
-	fmt.Printf("  Error: HTTP %d\n", resp.StatusCode)
+	return fmt.Errorf("HTTP %d", resp.StatusCode)
 }
 
 const pollTimeout = 30 * time.Minute
@@ -1004,7 +1015,7 @@ func isTerminal() bool {
 // vault export
 // ---------------------------------------------------------------------------
 
-func runVaultExport(args []string) {
+func runVaultExport(args []string) error {
 	var vaultName, outputFile string
 	var resetMetadata bool
 
@@ -1033,8 +1044,7 @@ func runVaultExport(args []string) {
 	}
 
 	if vaultName == "" {
-		fmt.Println("Usage: muninn vault export --vault <name> [--output <file>] [--reset-metadata]")
-		return
+		return errors.New("Usage: muninn vault export --vault <name> [--output <file>] [--reset-metadata]")
 	}
 
 	if outputFile == "" {
@@ -1048,46 +1058,14 @@ func runVaultExport(args []string) {
 
 	fmt.Printf("Exporting vault %q to %q...\n", vaultName, outputFile)
 
-	client := httpClientForURL(exportURL, 30*time.Minute)
-	req, err := http.NewRequest("GET", exportURL, nil)
-	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		return
-	}
-	addSessionCookie(req)
-	resp, err := client.Do(req)
-	if err != nil {
-		fmt.Printf("Error connecting to MuninnDB: %v\n", err)
-		fmt.Println("Is muninn running? Try: muninn status")
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		printHTTPError(resp)
-		return
-	}
-
-	f, err := os.Create(outputFile)
-	if err != nil {
-		fmt.Printf("Error creating output file: %v\n", err)
-		return
-	}
-	defer f.Close()
-
-	n, err := io.Copy(f, resp.Body)
-	if err != nil {
-		fmt.Printf("Error writing archive: %v\n", err)
-		return
-	}
-	fmt.Printf("  Exported %d bytes to %q\n", n, outputFile)
+	return downloadVaultArchive(exportURL, outputFile)
 }
 
 // ---------------------------------------------------------------------------
 // vault export-markdown
 // ---------------------------------------------------------------------------
 
-func runVaultExportMarkdown(args []string) {
+func runVaultExportMarkdown(args []string) error {
 	var vaultName, outputFile string
 	var allVaults bool
 
@@ -1118,40 +1096,36 @@ func runVaultExportMarkdown(args []string) {
 	if allVaults {
 		names, err := listVaultNamesAdmin()
 		if err != nil {
-			fmt.Printf("Error listing vaults: %v\n", err)
-			return
+			return fmt.Errorf("listing vaults: %w", err)
 		}
-		outDir := outputFile
-		if outDir == "" {
-			outDir = "."
-		}
+		var failures []error
 		for _, name := range names {
 			fmt.Printf("Exporting vault %q...\n", name)
-			dest := fmt.Sprintf("%s/%s.markdown.tgz", outDir, name)
+			dest := filepath.Join(outputFile, name+".markdown.tgz")
 			if err := exportVaultMarkdownOne(name, dest); err != nil {
-				fmt.Printf("  Error exporting %q: %v\n", name, err)
+				failures = append(failures, fmt.Errorf("exporting %q: %w", name, err))
 			}
 		}
-		return
+		return errors.Join(failures...)
 	}
 
 	if vaultName == "" {
-		fmt.Println("Usage: muninn vault export-markdown --vault <name> [--output <file>] [--all-vaults]")
-		return
+		return errors.New("Usage: muninn vault export-markdown --vault <name> [--output <file>] [--all-vaults]")
 	}
 
 	if outputFile == "" {
 		outputFile = vaultName + ".markdown.tgz"
 	}
 
-	if err := exportVaultMarkdownOne(vaultName, outputFile); err != nil {
-		fmt.Printf("Error: %v\n", err)
-	}
+	return exportVaultMarkdownOne(vaultName, outputFile)
 }
 
 func exportVaultMarkdownOne(vaultName, outputFile string) error {
 	exportURL := fmt.Sprintf("%s/api/admin/vaults/%s/export-markdown", vaultAdminBase, url.PathEscape(vaultName))
+	return downloadVaultArchive(exportURL, outputFile)
+}
 
+func downloadVaultArchive(exportURL, outputFile string) error {
 	client := httpClientForURL(exportURL, 30*time.Minute)
 	req, err := http.NewRequest("GET", exportURL, nil)
 	if err != nil {
@@ -1160,26 +1134,50 @@ func exportVaultMarkdownOne(vaultName, outputFile string) error {
 	addSessionCookie(req)
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("connect to MuninnDB: %w", err)
+		return fmt.Errorf("connecting to MuninnDB: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		return responseError(resp)
 	}
 
-	f, err := os.Create(outputFile)
+	if info, err := os.Lstat(outputFile); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to replace non-regular file %q", outputFile)
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(outputFile), ".muninn-export-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create output file: %w", err)
 	}
-	defer f.Close()
+	defer os.Remove(f.Name())
 
-	n, err := io.Copy(f, resp.Body)
+	n, err := copyVaultArchive(f, resp.Body)
+	closeErr := f.Close()
 	if err != nil {
-		return fmt.Errorf("write archive: %w", err)
+		return fmt.Errorf("writing archive: %w", err)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close archive: %w", closeErr)
+	}
+	if err := os.Rename(f.Name(), outputFile); err != nil {
+		return fmt.Errorf("save archive: %w", err)
 	}
 	fmt.Printf("  Exported %d bytes to %q\n", n, outputFile)
 	return nil
+}
+
+func copyVaultArchive(dst *os.File, src io.Reader) (int64, error) {
+	gz, err := gzip.NewReader(io.TeeReader(src, dst))
+	if err != nil {
+		return 0, err
+	}
+	defer gz.Close()
+	if _, err := io.Copy(io.Discard, gz); err != nil {
+		return 0, err
+	}
+	return dst.Seek(0, io.SeekCurrent)
 }
 
 // listVaultNamesAdmin lists every vault on the server. It needs the admin

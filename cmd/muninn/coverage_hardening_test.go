@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -383,11 +385,82 @@ func TestRunVaultReindexFTS_Unauthorized(t *testing.T) {
 // vault.go: runVaultExport with httptest
 // ---------------------------------------------------------------------------
 
+func testVaultArchive(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write([]byte("vault data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestVaultExportIncompleteArchive(t *testing.T) {
+	oldHost := vaultCookieHost
+	defer func() { vaultCookieHost = oldHost }()
+	archive := testVaultArchive(t)
+	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth/login":
+			http.SetCookie(w, &http.Cookie{Name: "muninn_session", Value: "test"})
+		case "/api/vaults":
+			json.NewEncoder(w).Encode([]string{"broken", "good"})
+		case "/api/admin/vaults/broken/export":
+			w.Header().Set("Content-Length", fmt.Sprint(len(archive)))
+			w.Write(archive[:len(archive)-1])
+		case "/api/admin/vaults/broken/export-markdown":
+			w.Write(archive[:len(archive)-1])
+		case "/api/admin/vaults/good/export-markdown":
+			w.Write(archive)
+		default:
+			t.Errorf("unexpected request: %s", r.URL)
+			http.NotFound(w, r)
+		}
+	})
+	defer cleanup()
+
+	for _, format := range []string{"export", "export-markdown"} {
+		t.Run(format, func(t *testing.T) {
+			dir := t.TempDir()
+			dest := filepath.Join(dir, "backup")
+			if err := os.WriteFile(dest, []byte("previous"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			code, out := exitStatus(t, func() { runVault([]string{format, "--vault", "broken", "-o", dest}) })
+			if code == 0 || strings.Contains(out, "Exported") {
+				t.Errorf("incomplete archive reported success: exit %d, %s", code, out)
+			}
+			if got, err := os.ReadFile(dest); err != nil || string(got) != "previous" {
+				t.Errorf("previous backup changed: %q, %v", got, err)
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+				t.Errorf("expected only the previous backup, got %v, %v", entries, err)
+			}
+		})
+	}
+
+	dir := t.TempDir()
+	code, out := exitStatus(t, func() { runVault([]string{"export-markdown", "--all-vaults", "-o", dir}) })
+	if code == 0 {
+		t.Errorf("partial batch reported success: %s", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "broken.markdown.tgz")); !os.IsNotExist(err) {
+		t.Errorf("incomplete archive published: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "good.markdown.tgz")); err != nil || !bytes.Equal(got, archive) {
+		t.Errorf("later vault did not export: %v", err)
+	}
+}
+
 func TestRunVaultExport_Success(t *testing.T) {
+	archive := testVaultArchive(t)
 	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" && strings.Contains(r.URL.Path, "/export") {
 			w.WriteHeader(http.StatusOK)
-			w.Write([]byte("archive-data-here"))
+			w.Write(archive)
 			return
 		}
 	})
@@ -404,15 +477,16 @@ func TestRunVaultExport_Success(t *testing.T) {
 	if err != nil {
 		t.Fatalf("export file not written: %v", err)
 	}
-	if string(data) != "archive-data-here" {
+	if !bytes.Equal(data, archive) {
 		t.Errorf("unexpected file content: %s", data)
 	}
 }
 
 func TestRunVaultExport_DefaultOutputFile(t *testing.T) {
+	archive := testVaultArchive(t)
 	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("data"))
+		w.Write(archive)
 	})
 	defer cleanup()
 
@@ -430,20 +504,19 @@ func TestRunVaultExport_DefaultOutputFile(t *testing.T) {
 }
 
 func TestRunVaultExport_MissingVault(t *testing.T) {
-	out := captureStdout(func() {
-		runVaultExport([]string{})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected usage: %s", out)
+	err := runVaultExport([]string{})
+	if err == nil || !strings.Contains(err.Error(), "Usage:") {
+		t.Errorf("expected usage error, got %v", err)
 	}
 }
 
 func TestRunVaultExport_ResetMetadata(t *testing.T) {
+	archive := testVaultArchive(t)
 	var gotURL string
 	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
 		gotURL = r.URL.String()
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("data"))
+		w.Write(archive)
 	})
 	defer cleanup()
 
@@ -457,10 +530,11 @@ func TestRunVaultExport_ResetMetadata(t *testing.T) {
 }
 
 func TestRunVaultExportMarkdown_Success(t *testing.T) {
+	archive := testVaultArchive(t)
 	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" && strings.Contains(r.URL.Path, "/export-markdown") {
 			w.WriteHeader(http.StatusOK)
-			w.Write([]byte("md-archive"))
+			w.Write(archive)
 			return
 		}
 	})
@@ -477,12 +551,13 @@ func TestRunVaultExportMarkdown_Success(t *testing.T) {
 	if err != nil {
 		t.Fatalf("markdown export file not written: %v", err)
 	}
-	if string(data) != "md-archive" {
+	if !bytes.Equal(data, archive) {
 		t.Errorf("unexpected markdown export file content: %q", string(data))
 	}
 }
 
 func TestRunVaultExportMarkdown_AllVaults(t *testing.T) {
+	archive := testVaultArchive(t)
 	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/vaults":
@@ -490,7 +565,7 @@ func TestRunVaultExportMarkdown_AllVaults(t *testing.T) {
 			_ = json.NewEncoder(w).Encode([]string{"default", "team"})
 		case r.Method == "GET" && strings.Contains(r.URL.Path, "/export-markdown"):
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("archive"))
+			_, _ = w.Write(archive)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -1025,11 +1100,9 @@ func TestRunVaultExport_ServerError(t *testing.T) {
 	})
 	defer cleanup()
 
-	out := captureStdout(func() {
-		runVaultExport([]string{"nonexistent"})
-	})
-	if !strings.Contains(out, "vault not found") {
-		t.Errorf("expected 'vault not found': %s", out)
+	err := runVaultExport([]string{"nonexistent"})
+	if err == nil || !strings.Contains(err.Error(), "vault not found") {
+		t.Errorf("expected vault not found, got %v", err)
 	}
 }
 
@@ -1039,11 +1112,9 @@ func TestRunVaultExport_ConnectionError(t *testing.T) {
 	vaultCookie = "test"
 	defer func() { vaultAdminBase = oldAdmin; vaultCookie = oldCookie }()
 
-	out := captureStdout(func() {
-		runVaultExport([]string{"test"})
-	})
-	if !strings.Contains(out, "Error connecting") {
-		t.Errorf("expected connection error: %s", out)
+	err := runVaultExport([]string{"test"})
+	if err == nil || !strings.Contains(err.Error(), "connecting") {
+		t.Errorf("expected connection error, got %v", err)
 	}
 }
 
@@ -1242,11 +1313,12 @@ func TestRunVault_ExportDispatch(t *testing.T) {
 	})
 	defer cleanup()
 
-	out := captureStdout(func() {
-		runVault([]string{"export"})
+	var stderr string
+	code, _ := exitStatus(t, func() {
+		stderr = captureStderr(func() { runVault([]string{"export"}) })
 	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected usage: %s", out)
+	if code == 0 || !strings.Contains(stderr, "Usage:") {
+		t.Errorf("expected usage and a failing exit, got %d and %q", code, stderr)
 	}
 }
 

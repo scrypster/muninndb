@@ -1013,6 +1013,17 @@ func (s *Server) handleMergeVault(w http.ResponseWriter, r *http.Request) {
 // Query params: reset_metadata=true (optional)
 // Response: application/gzip stream with Content-Disposition attachment.
 func (s *Server) handleExportVault(w http.ResponseWriter, r *http.Request) {
+	s.streamVaultExport(w, r, ".muninn", func(name string, dst io.Writer) error {
+		resetMeta := r.URL.Query().Get("reset_metadata") == "true"
+		_, err := s.engine.ExportVault(r.Context(), name, s.embedModel, 0, resetMeta, dst)
+		if err == nil {
+			s.EmitAudit(r, "vault.export", "vault", name, "ok", nil)
+		}
+		return err
+	})
+}
+
+func (s *Server) streamVaultExport(w http.ResponseWriter, r *http.Request, suffix string, export func(string, io.Writer) error) {
 	name := r.PathValue("name")
 	if name == "" {
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "vault name required")
@@ -1022,38 +1033,29 @@ func (s *Server) handleExportVault(w http.ResponseWriter, r *http.Request) {
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "vault name contains invalid characters")
 		return
 	}
-	resetMeta := r.URL.Query().Get("reset_metadata") == "true"
 
-	filename := name + ".muninn"
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil {
+		slog.Warn("rest: cannot clear export write deadline", "vault", name, "err", err)
+	}
 	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", "attachment; filename=\""+filename+"\"")
+	w.Header().Set("Content-Disposition", "attachment; filename=\""+name+suffix+"\"")
 
-	// Wrap the response writer to track how many bytes have been streamed.
-	// This lets us distinguish between a pre-stream error (safe to send HTTP 500)
-	// and a mid-stream error (headers already committed; must abort the connection).
 	cw := &countingWriter{ResponseWriter: w}
-
-	_, err := s.engine.ExportVault(r.Context(), name, s.embedModel, 0, resetMeta, cw)
-	if err != nil {
-		if errors.Is(err, engine.ErrVaultNotFound) && cw.n == 0 {
-			// No bytes written yet — safe to send a proper JSON error response.
-			s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
-			return
-		}
-		if cw.n == 0 {
-			// Error before any bytes were written — safe to send HTTP 500.
-			slog.Error("rest: export vault failed before streaming", "vault", name, "err", err)
-			s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, "export failed")
-			return
-		}
-		// If ExportVault fails after streaming has begun (cw.n > 0),
-		// we abort the handler to signal the client with a truncated stream.
-		// The client's gzip decoder will return an error on the incomplete data.
-		// See https://pkg.go.dev/net/http#ErrAbortHandler
+	err := export(name, cw)
+	if err == nil {
+		return
+	}
+	if cw.n > 0 {
 		slog.Error("rest: export vault failed mid-stream; aborting connection", "vault", name, "err", err, "bytes_written", cw.n)
 		panic(http.ErrAbortHandler)
 	}
-	s.EmitAudit(r, "vault.export", "vault", name, "ok", nil)
+	w.Header().Del("Content-Disposition")
+	if errors.Is(err, engine.ErrVaultNotFound) {
+		s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
+		return
+	}
+	slog.Error("rest: export vault failed before streaming", "vault", name, "err", err)
+	s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, "export failed")
 }
 
 // handleImportVault imports a .muninn archive into a new vault.
@@ -1271,35 +1273,9 @@ func (s *Server) handleReembedVault(w http.ResponseWriter, r *http.Request) {
 // GET /api/admin/vaults/{name}/export-markdown
 // Response: application/gzip stream with Content-Disposition attachment.
 func (s *Server) handleExportVaultMarkdown(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if name == "" {
-		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "vault name required")
-		return
-	}
-	if !isValidVaultName(name) {
-		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "vault name contains invalid characters")
-		return
-	}
-
-	// Check vault exists by listing engrams (limit 1).
-	_, err := s.engine.ListEngrams(r.Context(), &ListEngramsRequest{Vault: name, Limit: 1})
-	if err != nil {
-		if errors.Is(err, engine.ErrVaultNotFound) {
-			s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, fmt.Sprintf("vault %q not found", name))
-			return
-		}
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, "failed to access vault")
-		return
-	}
-
-	filename := name + ".markdown.tgz"
-	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", "attachment; filename=\""+filename+"\"")
-
-	if err := writeVaultMarkdownExport(r.Context(), s.engine, name, w); err != nil {
-		slog.Error("rest: markdown export failed", "vault", name, "err", err)
-		// Headers already committed; nothing to do but log.
-	}
+	s.streamVaultExport(w, r, ".markdown.tgz", func(name string, dst io.Writer) error {
+		return writeVaultMarkdownExport(r.Context(), s.engine, name, dst)
+	})
 }
 
 // handleVaultJobStatus returns the current status of a vault clone/merge job.
