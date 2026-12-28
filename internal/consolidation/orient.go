@@ -17,56 +17,29 @@ type VaultSummary struct {
 	IsLegal      bool
 }
 
-// runPhase0Orient scans the vault to produce a VaultSummary.
-// Pure read-only -- no mutations even when DryRun is false.
-func (w *Worker) runPhase0Orient(ctx context.Context, store *storage.PebbleStore, wsPrefix [8]byte, vault string) (*VaultSummary, error) {
-	allIDs, err := scanAllEngramIDs(ctx, store, wsPrefix)
+func scanDedupVault(ctx context.Context, store *storage.PebbleStore, ws [8]byte, vault string) (*VaultSummary, []*storage.Engram, error) {
+	summary := &VaultSummary{Vault: vault, IsLegal: isLegalVault(vault)}
+	var candidates []*storage.Engram
+	var relevance, stability float64
+	err := store.ScanEngrams(ctx, ws, func(eng *storage.Engram) error {
+		summary.EngramCount++
+		relevance += float64(eng.Relevance)
+		stability += float64(eng.Stability)
+		if len(eng.Embedding) != 0 && eng.State != storage.StateArchived && eng.State != storage.StateSoftDeleted {
+			candidates = append(candidates, eng)
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	summary := &VaultSummary{
-		Vault:       vault,
-		EngramCount: len(allIDs),
-		IsLegal:     isLegalVault(vault),
+	summary.WithEmbed = len(candidates)
+	if n := float64(summary.EngramCount); n > 0 {
+		summary.AvgRelevance = float32(relevance / n)
+		summary.AvgStability = float32(stability / n)
 	}
-
-	if len(allIDs) == 0 {
-		return summary, nil
-	}
-
-	engrams, err := store.GetEngrams(ctx, wsPrefix, allIDs)
-	if err != nil {
-		return nil, err
-	}
-
-	var totalRelevance, totalStability float64
-	var count int
-	for _, eng := range engrams {
-		if eng == nil {
-			continue
-		}
-		count++
-		totalRelevance += float64(eng.Relevance)
-		totalStability += float64(eng.Stability)
-
-		embed := eng.Embedding
-		if len(embed) == 0 {
-			if loaded, err := store.GetEmbedding(ctx, wsPrefix, eng.ID); err == nil && len(loaded) > 0 {
-				embed = loaded
-			}
-		}
-		if len(embed) > 0 {
-			summary.WithEmbed++
-		}
-	}
-
-	if count > 0 {
-		summary.AvgRelevance = float32(totalRelevance / float64(count))
-		summary.AvgStability = float32(totalStability / float64(count))
-	}
-
-	return summary, nil
+	return summary, candidates, nil
 }
 
 // isLegalVault returns true if the vault is the "legal" vault or uses the legal prefix convention.

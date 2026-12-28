@@ -7,12 +7,6 @@ import (
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
-// TestDedup_DoesNotMutateCachedRepresentative pins the contract that dedup's
-// frequency-absorption must NOT mutate the representative engram in place.
-// GetEngrams returns pointers into the L1 cache that concurrent recalls may be
-// reading; mutating representative.AccessCount there is a data race. The new
-// access count must be computed locally and only persisted via UpdateMetadata
-// (which invalidates the cache), leaving any already-handed-out pointer intact.
 func TestDedup_DoesNotMutateCachedRepresentative(t *testing.T) {
 	store, db, cleanup := testStoreWithDB(t)
 	defer cleanup()
@@ -35,8 +29,6 @@ func TestDedup_DoesNotMutateCachedRepresentative(t *testing.T) {
 		})
 	}
 
-	// Pre-warm the L1 cache and hold the representative pointer, exactly as a
-	// concurrent recall would. dedup will fetch the same pointer from the cache.
 	held, err := store.GetEngrams(ctx, wsPrefix, []storage.ULID{repID})
 	if err != nil || len(held) != 1 || held[0] == nil {
 		t.Fatalf("pre-warm GetEngrams: %v (n=%d)", err, len(held))
@@ -59,8 +51,6 @@ func TestDedup_DoesNotMutateCachedRepresentative(t *testing.T) {
 			heldRep.AccessCount, startAccess)
 	}
 
-	// The persisted value must still reflect the absorbed duplicates (cache was
-	// invalidated by UpdateMetadata, so this re-reads from storage).
 	rep, err := store.GetEngram(ctx, wsPrefix, repID)
 	if err != nil {
 		t.Fatal(err)

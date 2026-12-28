@@ -20,7 +20,6 @@ type DreamOpts struct {
 type DreamReport = consolidation.DreamReport
 
 // Dream runs a dream consolidation pass across vaults.
-// It uses a lowered dedup threshold (0.85) to surface near-duplicates.
 func (db *DB) Dream(ctx context.Context, opts DreamOpts) (*DreamReport, error) {
 	w := consolidation.NewWorker(db.eng)
 

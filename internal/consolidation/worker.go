@@ -41,6 +41,8 @@ type Worker struct {
 }
 
 // NewWorker creates a new consolidation worker with sensible defaults.
+const defaultMinDedupVaultSize = 20
+
 func NewWorker(engine EngineInterface) *Worker {
 	return &Worker{
 		Engine:            engine,
@@ -48,7 +50,7 @@ func NewWorker(engine EngineInterface) *Worker {
 		MaxDedup:          100,
 		MaxTransitive:     1000,
 		DryRun:            false,
-		MinDedupVaultSize: 20,
+		MinDedupVaultSize: defaultMinDedupVaultSize,
 	}
 }
 

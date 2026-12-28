@@ -1,510 +1,212 @@
 package consolidation
 
 import (
-	"context"
 	"testing"
+	"time"
 
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
-// TestDream_SmallVault_SkipsDedup verifies that Phase 2 dedup is skipped when
-// the vault has fewer engrams than MinDedupVaultSize. This guards against the
-// normalization anchor flip documented in issue #311: removing even a small
-// duplicate cluster from a <20 engram vault can shift the per-query
-// normalization landscape and flip top-1 recall results.
-func TestDream_SmallVault_SkipsDedup(t *testing.T) {
-	t.Parallel()
-	store, db, cleanup := testStoreWithDB(t)
-	defer cleanup()
-	ctx := context.Background()
+func dreamVector(axis int, components ...float32) []float32 {
+	vector := make([]float32, 20)
+	copy(vector[axis:], components)
+	return vector
+}
 
-	const vault = "small-vault-guard"
-	wsPrefix := store.ResolveVaultPrefix(vault)
-
-	// Write a vault that's below MinDedupVaultSize (default 20) but contains
-	// a clear duplicate pair (cosine >= 0.95) that WOULD be merged if dedup ran.
-	// We use 9 engrams: below the 20-engram threshold.
-	dup := []float32{1.0, 0.0, 0.0, 0.0}
-	dupClose := []float32{0.97, 0.24310, 0.0, 0.0} // cosine ≈ 0.97
-
-	var dupAID, dupBID storage.ULID
-	for i := 0; i < 9; i++ {
-		embed := []float32{0, 0, float32(i + 1), 0}
-		if i == 0 {
-			embed = dup
-		} else if i == 1 {
-			embed = dupClose
-		}
-		eng := &storage.Engram{
-			Concept: "engram", Content: "content", Confidence: 0.8, Relevance: 0.7, Stability: 20,
-			Embedding: embed,
-		}
-		id := writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, eng)
-		if i == 0 {
-			dupAID = id
-		} else if i == 1 {
-			dupBID = id
+func dreamRows(size int) []storage.Engram {
+	rows := make([]storage.Engram, size)
+	for i := range rows {
+		rows[i] = storage.Engram{
+			Concept: "unique", Content: "unrelated note", Confidence: .8, Relevance: .7, Stability: 25,
+			Embedding: dreamVector(i, 1),
 		}
 	}
+	rows[0].Content = "The capital of France is Paris."
+	rows[1].Content = "Paris is the capital of France."
+	rows[1].Confidence = .5
+	rows[1].Embedding = dreamVector(0, .97, .243105)
+	return rows
+}
 
-	mock := &mockEngineInterface{store: store}
-	w := NewWorker(mock)
-	// MinDedupVaultSize defaults to 20; vault has 9 engrams — guard must fire.
-
-	report, err := w.DreamOnce(ctx, DreamOpts{Force: true, Scope: vault})
-	if err != nil {
-		t.Fatal(err)
+func writeDreamRows(t *testing.T, vault string, rows []storage.Engram) (*Worker, []storage.ULID) {
+	t.Helper()
+	store, cleanup := testStore(t)
+	t.Cleanup(cleanup)
+	ws := store.ResolveVaultPrefix(vault)
+	items := make([]storage.EngramBatchItem, len(rows))
+	for i := range rows {
+		items[i] = storage.EngramBatchItem{WSPrefix: ws, Engram: &rows[i]}
 	}
-	if len(report.Reports) != 1 {
-		t.Fatalf("expected 1 report, got %d", len(report.Reports))
-	}
-
-	// Phase 2 must not have run — MergedEngrams must be zero.
-	if report.Reports[0].MergedEngrams != 0 {
-		t.Errorf("small vault: MergedEngrams = %d, want 0 (guard should have skipped dedup)",
-			report.Reports[0].MergedEngrams)
-	}
-
-	// Both engrams (including the duplicate pair) must still be active.
-	for _, id := range []storage.ULID{dupAID, dupBID} {
-		eng, err := store.GetEngram(ctx, wsPrefix, id)
+	ids, errs := store.WriteEngramBatch(t.Context(), items)
+	for i, err := range errs {
 		if err != nil {
-			t.Fatalf("GetEngram %v: %v", id, err)
-		}
-		if eng.State == storage.StateArchived {
-			t.Errorf("engram %v was archived in a small vault — guard should have prevented this", id)
+			t.Fatalf("write row %d: %v", i, err)
 		}
 	}
+	return NewWorker(&mockEngineInterface{store: store}), ids
 }
 
-// TestDream_SufficientVault_RunsDedup verifies that Phase 2 dedup DOES run when
-// the vault meets MinDedupVaultSize, and correctly archives the lower-quality
-// member of a duplicate pair while preserving the representative.
-func TestDream_SufficientVault_RunsDedup(t *testing.T) {
-	t.Parallel()
-	store, db, cleanup := testStoreWithDB(t)
-	defer cleanup()
-	ctx := context.Background()
-
-	const vault = "sufficient-vault-dedup"
-	wsPrefix := store.ResolveVaultPrefix(vault)
-
-	// Build a vault at exactly MinDedupVaultSize (20 engrams) with one clear
-	// duplicate pair. All other engrams are orthogonal (unique class).
-	dup := []float32{1.0, 0.0, 0.0, 0.0}
-	dupClose := []float32{0.97, 0.24310, 0.0, 0.0} // cosine ≈ 0.97
-
-	representativeEng := &storage.Engram{
-		Concept: "dup-representative", Content: "France's capital is Paris.",
-		Confidence: 0.9, Relevance: 0.85, Stability: 30, Embedding: dup,
-	}
-	memberEng := &storage.Engram{
-		Concept: "dup-member", Content: "Paris is the capital of France.",
-		Confidence: 0.5, Relevance: 0.5, Stability: 20, Embedding: dupClose,
-	}
-
-	repID := writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, representativeEng)
-	memID := writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, memberEng)
-
-	// Pad to 20 engrams with orthogonal unique engrams.
-	for i := 0; i < 18; i++ {
-		embed := make([]float32, 20)
-		embed[i+2] = 1.0 // orthogonal unit vector in 20-dim space
-		writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: "unique", Content: "unique content", Confidence: 0.8, Relevance: 0.7,
-			Stability: 25, Embedding: embed,
-		})
-	}
-
-	mock := &mockEngineInterface{store: store}
-	w := NewWorker(mock)
-
-	report, err := w.DreamOnce(ctx, DreamOpts{Force: true, Scope: vault})
+func runDream(t *testing.T, w *Worker, vault string, dry bool) *DreamReport {
+	t.Helper()
+	report, err := w.DreamOnce(t.Context(), DreamOpts{Scope: vault, Force: true, DryRun: dry})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(report.Reports) != 1 {
-		t.Fatalf("expected 1 report, got %d", len(report.Reports))
+		t.Fatalf("got %d reports, want one", len(report.Reports))
 	}
-
-	// Dedup must have run and merged exactly 1 pair.
-	if report.Reports[0].MergedEngrams != 1 {
-		t.Errorf("MergedEngrams = %d, want 1", report.Reports[0].MergedEngrams)
+	r := report.Reports[0]
+	if r.Orient == nil || len(r.Errors) > 0 || r.DryRun != dry {
+		t.Fatalf("incomplete report: %+v", r)
 	}
-
-	// Representative (higher confidence*relevance = 0.9*0.85 = 0.765) must be active.
-	rep, err := store.GetEngram(ctx, wsPrefix, repID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rep.State == storage.StateArchived {
-		t.Error("representative engram was archived — wrong member elected")
-	}
-
-	// Member (lower confidence*relevance = 0.5*0.5 = 0.25) must be archived.
-	mem, err := store.GetEngram(ctx, wsPrefix, memID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mem.State != storage.StateArchived {
-		t.Errorf("member engram state = %v, want StateArchived", mem.State)
-	}
+	return report
 }
 
-// TestDream_Dedup_PreservesUniqueEngrams verifies that engrams with low cross-similarity
-// (the "unique" class) are never archived by Phase 2, regardless of vault size.
-func TestDream_Dedup_PreservesUniqueEngrams(t *testing.T) {
-	t.Parallel()
-	store, db, cleanup := testStoreWithDB(t)
-	defer cleanup()
-	ctx := context.Background()
-
-	const vault = "unique-preservation"
-	wsPrefix := store.ResolveVaultPrefix(vault)
-
-	// Build a 20-engram vault using the synthetic vault helper.
-	// The helper writes 9 labeled engrams; pad to 20 with neutrals.
-	entries := buildSyntheticVault(t, ctx, store, db, wsPrefix)
-	for i := 0; i < 11; i++ {
-		embed := make([]float32, 20)
-		embed[i+4] = 1.0
-		writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: "pad", Content: "padding engram", Confidence: 0.6, Relevance: 0.5,
-			Stability: 20, Embedding: embed,
+func TestDream_DedupGuard(t *testing.T) {
+	for _, tc := range []struct {
+		vault                            string
+		embedded, withoutVector, minimum int
+		retire                           storage.LifecycleState
+		eligible                         int
+		wantMerges                       int
+		protected                        bool
+	}{
+		{vault: "small", embedded: 9, eligible: 9},
+		{vault: "just-enough", embedded: 20, eligible: 20, wantMerges: 1},
+		{vault: "paralegal-notes", embedded: 20, eligible: 20, wantMerges: 1},
+		{vault: "legal/contracts", embedded: 20, eligible: 20, protected: true},
+		{vault: "below-limit", embedded: 15, minimum: 20, eligible: 15},
+		{vault: "above-limit", embedded: 15, minimum: 10, eligible: 15, wantMerges: 1},
+		{vault: "missing-embeddings", embedded: 8, withoutVector: 17, eligible: 8},
+		{vault: "archived", embedded: 20, retire: storage.StateArchived, eligible: 19},
+		{vault: "deleted", embedded: 20, retire: storage.StateSoftDeleted, eligible: 19},
+	} {
+		t.Run(tc.vault, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			rows := dreamRows(tc.embedded)
+			for range tc.withoutVector {
+				rows = append(rows, storage.Engram{Concept: "unembedded", Content: "no embedding"})
+			}
+			w, ids := writeDreamRows(t, tc.vault, rows)
+			store := w.Engine.Store()
+			ws := store.ResolveVaultPrefix(tc.vault)
+			if tc.minimum != 0 {
+				w.MinDedupVaultSize = tc.minimum
+			}
+			last := len(ids) - 1
+			switch tc.retire {
+			case storage.StateArchived:
+				if err := w.Engine.UpdateLifecycleState(ctx, tc.vault, ids[last].String(), "archived"); err != nil {
+					t.Fatal(err)
+				}
+			case storage.StateSoftDeleted:
+				if err := store.SoftDelete(ctx, ws, ids[last]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, dry := range []bool{true, false} {
+				report := runDream(t, w, tc.vault, dry)
+				r := report.Reports[0]
+				if r.Orient.EngramCount != len(rows) || r.Orient.WithEmbed != tc.eligible {
+					t.Errorf("dry=%t: summary %+v, want %d of %d eligible", dry, r.Orient, tc.eligible, len(rows))
+				}
+				if tc.protected {
+					if len(report.Skipped) != 1 || report.Skipped[0] != tc.vault || r.LegalSkipped != len(rows) {
+						t.Errorf("expected protected vault, skipped %v, rows %d", report.Skipped, r.LegalSkipped)
+					}
+				} else if len(report.Skipped) > 0 {
+					t.Errorf("unexpected skip: %v", report.Skipped)
+				}
+				if r.DedupClusters != tc.wantMerges || r.MergedEngrams != tc.wantMerges {
+					t.Errorf("dry=%t: clusters=%d merged=%d, want %d of each", dry, r.DedupClusters, r.MergedEngrams, tc.wantMerges)
+				}
+				for i, id := range ids {
+					eng, err := store.GetEngramUncached(ctx, ws, id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					want := storage.StateActive
+					if i == 1 && !dry && tc.wantMerges == 1 {
+						want = storage.StateArchived
+					}
+					if i == last && tc.retire != 0 {
+						want = tc.retire
+					}
+					if eng.State != want {
+						t.Errorf("dry=%t row %d state=%s, want %s", dry, i, eng.State, want)
+					}
+				}
+			}
 		})
 	}
-
-	mock := &mockEngineInterface{store: store}
-	w := NewWorker(mock)
-
-	_, err := w.DreamOnce(ctx, DreamOpts{Force: true, Scope: vault})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// All unique-class engrams must still be active.
-	for _, class := range []syntheticClass{classUniqueA, classUniqueB, classLowAccessUnique} {
-		for _, id := range findByClass(entries, class) {
-			eng, err := store.GetEngram(ctx, wsPrefix, id)
-			if err != nil {
-				t.Fatalf("GetEngram %v: %v", id, err)
-			}
-			if eng.State == storage.StateArchived {
-				t.Errorf("unique engram (class %d, id %v) was archived — information loss", class, id)
-			}
-		}
-	}
 }
 
-// TestDream_NearDuplicates_NotAutoMerged verifies that engrams in the 0.85–0.95
-// cosine similarity band are NOT automatically archived at the default 0.95 threshold.
-// These require human or LLM review (Phase 2b, future PR).
 func TestDream_NearDuplicates_NotAutoMerged(t *testing.T) {
-	t.Parallel()
-	store, db, cleanup := testStoreWithDB(t)
-	defer cleanup()
-	ctx := context.Background()
-
-	const vault = "near-dup-review-band"
-	wsPrefix := store.ResolveVaultPrefix(vault)
-
-	entries := buildSyntheticVault(t, ctx, store, db, wsPrefix)
-	for i := 0; i < 11; i++ {
-		embed := make([]float32, 20)
-		embed[i+4] = 1.0
-		writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: "pad", Content: "padding", Confidence: 0.6, Relevance: 0.5,
-			Stability: 20, Embedding: embed,
-		})
-	}
-
-	mock := &mockEngineInterface{store: store}
-	w := NewWorker(mock) // default threshold 0.95
-
-	_, err := w.DreamOnce(ctx, DreamOpts{Force: true, Scope: vault})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Both near-duplicate engrams must remain active — cosine 0.90 < threshold 0.95.
-	for _, class := range []syntheticClass{classNearDuplicateA, classNearDuplicateB} {
-		for _, id := range findByClass(entries, class) {
-			eng, err := store.GetEngram(ctx, wsPrefix, id)
-			if err != nil {
-				t.Fatalf("GetEngram %v: %v", id, err)
+	for _, tc := range []struct {
+		name      string
+		threshold float32
+		merges    int
+	}{
+		{"default", 0, 1},
+		{"strict", .99, 0},
+		{"explicit-lower", .85, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const vault = "match-quality"
+			rows := dreamRows(20)
+			rows[2].Content = "Tony works as an engineer in Dublin."
+			rows[3].Content = "Tony is a software developer based in Dublin."
+			rows[3].Embedding = dreamVector(2, .90, .43589)
+			rows[3].Confidence = .5
+			rows[4].Content = "The limit was 1000 requests."
+			rows[5].Content = "The limit is 2000 requests."
+			rows[5].Embedding = dreamVector(4, 1)
+			rows[6].CreatedAt = time.Unix(1600000000, 0)
+			rows[6].LastAccess = rows[6].CreatedAt
+			rows[6].AccessCount = 1
+			w, ids := writeDreamRows(t, vault, rows)
+			w.DedupThreshold = tc.threshold
+			r := runDream(t, w, vault, false).Reports[0]
+			if r.Orient.WithEmbed != 20 || r.DedupClusters != tc.merges+1 || r.DedupSeparated != 1 || r.MergedEngrams != tc.merges {
+				t.Errorf("got %d embedded, %d clusters, %d separated, %d merged; want 20, %d, 1, %d", r.Orient.WithEmbed, r.DedupClusters, r.DedupSeparated, r.MergedEngrams, tc.merges+1, tc.merges)
 			}
-			if eng.State == storage.StateArchived {
-				t.Errorf("near-duplicate engram %v was auto-archived; cosine=0.90 is below the 0.95 threshold and requires review", id)
+			store := w.Engine.Store()
+			ws := store.ResolveVaultPrefix(vault)
+			for i, id := range ids {
+				eng, err := store.GetEngramUncached(t.Context(), ws, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := storage.StateActive
+				if i == 1 && tc.merges >= 1 || i == 3 && tc.merges == 2 {
+					want = storage.StateArchived
+				}
+				if eng.State != want {
+					t.Errorf("row %d (%s) state=%s, want %s", i, rows[i].Content, eng.State, want)
+				}
 			}
-		}
+		})
 	}
 }
 
-// TestDream_LegalVault_ZeroWrites verifies that legal-scoped vaults receive zero
-// mutations across all dream phases. The vault name "legal/contracts" must match
-// the isLegalVault() prefix convention.
-func TestDream_LegalVault_ZeroWrites(t *testing.T) {
-	t.Parallel()
-	store, db, cleanup := testStoreWithDB(t)
-	defer cleanup()
-	ctx := context.Background()
-
-	const vault = "legal/contracts"
-	wsPrefix := store.ResolveVaultPrefix(vault)
-
-	// Write a clear duplicate pair into the legal vault — if dedup ran, one would be archived.
-	dup := []float32{1.0, 0.0, 0.0, 0.0}
-	dupClose := []float32{0.97, 0.24310, 0.0, 0.0}
-	id1 := writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-		Concept: "clause-a", Content: "Party A agrees to pay Party B.", Confidence: 0.9,
-		Relevance: 0.9, Stability: 40, Embedding: dup,
-	})
-	id2 := writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-		Concept: "clause-a-copy", Content: "Party A shall pay Party B.", Confidence: 0.85,
-		Relevance: 0.85, Stability: 35, Embedding: dupClose,
-	})
-
-	mock := &mockEngineInterface{store: store}
-	w := NewWorker(mock)
-
-	report, err := w.DreamOnce(ctx, DreamOpts{Force: true, Scope: vault})
-	if err != nil {
+func TestDream_DryRunPreservesRecallRecency(t *testing.T) {
+	const vault = "recency"
+	w, ids := writeDreamRows(t, vault, dreamRows(20))
+	store := w.Engine.Store()
+	ws := store.ResolveVaultPrefix(vault)
+	if _, err := store.GetEngram(t.Context(), ws, ids[0]); err != nil {
 		t.Fatal(err)
 	}
-
-	// Vault must appear in Skipped list.
-	if len(report.Skipped) != 1 || report.Skipped[0] != vault {
-		t.Errorf("expected %q in Skipped, got %v", vault, report.Skipped)
+	before := make([]int64, len(ids))
+	for i, id := range ids {
+		before[i] = store.EngramLastAccessNs(ws, id)
 	}
-	if len(report.Reports) != 1 || report.Reports[0].MergedEngrams != 0 {
-		t.Errorf("legal vault: MergedEngrams = %d, want 0", report.Reports[0].MergedEngrams)
-	}
-
-	// Both engrams must be untouched.
-	for _, id := range []storage.ULID{id1, id2} {
-		eng, err := store.GetEngram(ctx, wsPrefix, id)
-		if err != nil {
-			t.Fatalf("GetEngram %v: %v", id, err)
+	runDream(t, w, vault, true)
+	for i, id := range ids {
+		if after := store.EngramLastAccessNs(ws, id); after != before[i] {
+			t.Fatalf("dry run changed row %d recall timestamp from %d to %d", i, before[i], after)
 		}
-		if eng.State != storage.StateActive {
-			t.Errorf("legal vault engram %v state = %v, want StateActive (legal vaults must not be touched)", id, eng.State)
-		}
-	}
-}
-
-// TestDream_LegalAdjacent_IsProcessed verifies that vaults whose names contain
-// "legal" as a substring (e.g. "paralegal-notes") are NOT classified as legal
-// vaults and ARE processed normally by the dream engine.
-// This guards against an overly broad legal-vault check that would silence
-// legitimate vaults via substring match.
-func TestDream_LegalAdjacent_IsProcessed(t *testing.T) {
-	t.Parallel()
-	store, db, cleanup := testStoreWithDB(t)
-	defer cleanup()
-	ctx := context.Background()
-
-	const vault = "paralegal-notes"
-	wsPrefix := store.ResolveVaultPrefix(vault)
-
-	// Write 20 engrams including a clear duplicate pair. If the vault is incorrectly
-	// treated as legal, dedup will be skipped and MergedEngrams will be 0.
-	dup := []float32{1.0, 0.0, 0.0, 0.0}
-	dupClose := []float32{0.97, 0.24310, 0.0, 0.0}
-
-	writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-		Concept: "note-a", Content: "The hearing is on Monday.", Confidence: 0.9,
-		Relevance: 0.85, Stability: 30, Embedding: dup,
-	})
-	writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-		Concept: "note-a-dup", Content: "Monday is when the hearing takes place.", Confidence: 0.5,
-		Relevance: 0.5, Stability: 20, Embedding: dupClose,
-	})
-	for i := 0; i < 18; i++ {
-		embed := make([]float32, 20)
-		embed[i+2] = 1.0
-		writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: "unique", Content: "unique note", Confidence: 0.7, Relevance: 0.6,
-			Stability: 22, Embedding: embed,
-		})
-	}
-
-	mock := &mockEngineInterface{store: store}
-	w := NewWorker(mock)
-
-	report, err := w.DreamOnce(ctx, DreamOpts{Force: true, Scope: vault})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// "paralegal-notes" must NOT be in the Skipped list.
-	for _, skipped := range report.Skipped {
-		if skipped == vault {
-			t.Errorf("vault %q was incorrectly classified as legal and skipped", vault)
-		}
-	}
-
-	// Dedup must have run and merged the duplicate pair.
-	if len(report.Reports) != 1 || report.Reports[0].MergedEngrams == 0 {
-		t.Errorf("paralegal-notes vault: MergedEngrams = %d, want > 0 (vault should be processed normally)",
-			report.Reports[0].MergedEngrams)
-	}
-}
-
-// TestDream_MinDedupVaultSize_Configurable verifies that MinDedupVaultSize is
-// respected when set explicitly on the Worker. Two independent stores/vaults of
-// 15 engrams are used: one processed with MinDedupVaultSize=10 (dedup runs) and
-// one with MinDedupVaultSize=20 (dedup skips). Using separate stores ensures the
-// two worker instances do not share state even if DryRun semantics change.
-func TestDream_MinDedupVaultSize_Configurable(t *testing.T) {
-	t.Parallel()
-
-	dup := []float32{1.0, 0.0, 0.0, 0.0}
-	dupClose := []float32{0.97, 0.24310, 0.0, 0.0}
-
-	// sub-test: MinDedupVaultSize=10, vault=15 engrams -> dedup runs.
-	t.Run("threshold_below_vault", func(t *testing.T) {
-		t.Parallel()
-		store, db, cleanup := testStoreWithDB(t)
-		defer cleanup()
-		ctx := context.Background()
-		const vault = "configurable-guard-low"
-		wsPrefix := store.ResolveVaultPrefix(vault)
-		writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: "d-a", Content: "content a", Confidence: 0.9, Relevance: 0.8,
-			Stability: 25, Embedding: dup,
-		})
-		writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: "d-b", Content: "content b", Confidence: 0.5, Relevance: 0.5,
-			Stability: 20, Embedding: dupClose,
-		})
-		for i := 0; i < 13; i++ {
-			embed := make([]float32, 15)
-			embed[i+2] = 1.0
-			writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-				Concept: "u", Content: "u", Confidence: 0.7, Relevance: 0.6,
-				Stability: 20, Embedding: embed,
-			})
-		}
-		mock := &mockEngineInterface{store: store}
-		w := NewWorker(mock)
-		w.MinDedupVaultSize = 10
-		report, err := w.DreamOnce(ctx, DreamOpts{DryRun: true, Force: true, Scope: vault})
-		if err != nil {
-			t.Fatal(err)
-		}
-		// DedupClusters > 0 confirms Phase 2 was reached and found the pair.
-		if report.Reports[0].DedupClusters == 0 {
-			t.Errorf("MinDedupVaultSize=10, vault=15: expected DedupClusters > 0 (dedup should have run)")
-		}
-	})
-
-	// sub-test: MinDedupVaultSize=20, vault=15 engrams -> dedup skips.
-	t.Run("threshold_above_vault", func(t *testing.T) {
-		t.Parallel()
-		store, db, cleanup := testStoreWithDB(t)
-		defer cleanup()
-		ctx := context.Background()
-		const vault = "configurable-guard-high"
-		wsPrefix := store.ResolveVaultPrefix(vault)
-		writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: "d-a", Content: "content a", Confidence: 0.9, Relevance: 0.8,
-			Stability: 25, Embedding: dup,
-		})
-		writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: "d-b", Content: "content b", Confidence: 0.5, Relevance: 0.5,
-			Stability: 20, Embedding: dupClose,
-		})
-		for i := 0; i < 13; i++ {
-			embed := make([]float32, 15)
-			embed[i+2] = 1.0
-			writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-				Concept: "u", Content: "u", Confidence: 0.7, Relevance: 0.6,
-				Stability: 20, Embedding: embed,
-			})
-		}
-		mock := &mockEngineInterface{store: store}
-		w := NewWorker(mock)
-		w.MinDedupVaultSize = 20
-		report, err := w.DreamOnce(ctx, DreamOpts{DryRun: true, Force: true, Scope: vault})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if report.Reports[0].DedupClusters != 0 || report.Reports[0].MergedEngrams != 0 {
-			t.Errorf("MinDedupVaultSize=20, vault=15: DedupClusters=%d MergedEngrams=%d, want both 0 (guard should skip)",
-				report.Reports[0].DedupClusters, report.Reports[0].MergedEngrams)
-		}
-	})
-}
-
-// TestDream_WithEmbedCount_GuardIgnoresNoEmbedEngrams verifies that the vault-size
-// guard uses WithEmbed (embedding-bearing engrams) rather than EngramCount (all
-// engrams). A vault with 25 total engrams but only 8 with embeddings must fire
-// the guard (8 < 20) even though EngramCount would pass it (25 >= 20).
-//
-// This covers the blocking issue from the PR #359 review: EngramCount includes
-// embed-less engrams that never participate in dedup and do not affect the
-// normalization anchor.
-func TestDream_WithEmbedCount_GuardIgnoresNoEmbedEngrams(t *testing.T) {
-	t.Parallel()
-	store, db, cleanup := testStoreWithDB(t)
-	defer cleanup()
-	ctx := context.Background()
-
-	const vault = "embed-count-guard"
-	wsPrefix := store.ResolveVaultPrefix(vault)
-
-	dup := []float32{1.0, 0.0, 0.0, 0.0}
-	dupClose := []float32{0.97, 0.24310, 0.0, 0.0}
-
-	// 8 engrams WITH embeddings (including a duplicate pair that WOULD merge if dedup ran).
-	writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-		Concept: "dup-a", Content: "content a", Confidence: 0.9, Relevance: 0.8,
-		Stability: 25, Embedding: dup,
-	})
-	writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-		Concept: "dup-b", Content: "content b", Confidence: 0.5, Relevance: 0.5,
-		Stability: 20, Embedding: dupClose,
-	})
-	for i := 0; i < 6; i++ {
-		embed := make([]float32, 10)
-		embed[i+2] = 1.0
-		writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: "unique", Content: "unique", Confidence: 0.7, Relevance: 0.6,
-			Stability: 20, Embedding: embed,
-		})
-	}
-	// WithEmbed = 8
-
-	// 17 engrams WITHOUT embeddings — inflates EngramCount to 25 but contributes
-	// nothing to WithEmbed and has no effect on the normalization anchor.
-	for i := 0; i < 17; i++ {
-		writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
-			Concept: "no-embed", Content: "no embedding engram",
-			Confidence: 0.5, Relevance: 0.5, Stability: 10,
-			// Embedding intentionally absent
-		})
-	}
-	// EngramCount = 25, WithEmbed = 8
-
-	mock := &mockEngineInterface{store: store}
-	w := NewWorker(mock) // MinDedupVaultSize = 20
-
-	report, err := w.DreamOnce(ctx, DreamOpts{Force: true, Scope: vault})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(report.Reports) != 1 {
-		t.Fatalf("expected 1 report, got %d", len(report.Reports))
-	}
-
-	// Guard must fire: WithEmbed=8 < MinDedupVaultSize=20.
-	// MergedEngrams and DedupClusters must both be 0.
-	if report.Reports[0].MergedEngrams != 0 {
-		t.Errorf("embed-count-guard: MergedEngrams = %d, want 0 (WithEmbed=8 should have triggered guard)",
-			report.Reports[0].MergedEngrams)
-	}
-	if report.Reports[0].DedupClusters != 0 {
-		t.Errorf("embed-count-guard: DedupClusters = %d, want 0 (guard should have prevented dedup)",
-			report.Reports[0].DedupClusters)
 	}
 }

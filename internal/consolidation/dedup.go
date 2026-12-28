@@ -10,77 +10,22 @@ import (
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
-// runPhase2Dedup scans all engrams with embeddings and merges semantically similar ones
-// (cosine similarity >= 0.95). The higher-confidence engram is kept as the representative,
-// and the other is archived. In DryRun mode, no mutations occur.
 func (w *Worker) runPhase2Dedup(ctx context.Context, store *storage.PebbleStore, wsPrefix [8]byte, report *ConsolidationReport, vault string) error {
+	_, candidates, err := scanDedupVault(ctx, store, wsPrefix, vault)
+	if err != nil {
+		return err
+	}
+	return w.deduplicate(ctx, store, wsPrefix, report, vault, candidates)
+}
+
+func (w *Worker) deduplicate(ctx context.Context, store *storage.PebbleStore, wsPrefix [8]byte, report *ConsolidationReport, vault string, candidates []*storage.Engram) error {
 	similarityThreshold := float32(0.95)
 	if w.DedupThreshold > 0 {
 		similarityThreshold = w.DedupThreshold
 	}
 
-	// Scan all engrams in the vault
-	allIDs, err := scanAllEngramIDs(ctx, store, wsPrefix)
-	if err != nil {
-		return err
-	}
-
-	if len(allIDs) == 0 {
-		return nil
-	}
-
-	// Fetch full engrams (expensive but necessary to access embeddings)
-	allEngrams, err := store.GetEngrams(ctx, wsPrefix, allIDs)
-	if err != nil {
-		return err
-	}
-
-	// Build a list of engrams with embeddings only.
-	// ERF v2 stores embeddings in a separate 0x18 key, so GetEngrams()
-	// returns nil embeddings. Fall back to GetEmbedding() in that case.
-	type engramWithEmbed struct {
-		engram    *storage.Engram
-		embedding []float32
-	}
-	withEmbed := make([]engramWithEmbed, 0)
-	for _, eng := range allEngrams {
-		if eng == nil {
-			continue
-		}
-		// #728: an already-archived (or soft-deleted) engram is dedup's OWN
-		// output — GetEngrams/scanAllEngramIDs do not filter by lifecycle
-		// state, so without this check a member this phase archived on an
-		// earlier run (or an earlier cluster in the SAME run) keeps
-		// reappearing in every future cluster it embeds near. That is
-		// silently harmless when the whole cluster fits under one run's
-		// MaxDedup — the absorb loop just re-issues an idempotent archive —
-		// but it BREAKS the hard cap's deferral guarantee: a cluster larger
-		// than the remaining budget is trimmed to its FIRST N members in
-		// cluster order, and if the already-archived member keeps sorting
-		// into that same leading position, the next run spends its whole
-		// budget re-selecting it and never reaches the genuinely still-live
-		// duplicate — "deferred" would silently become "never," which is
-		// exactly the kind of plausible-looking wrong answer this project
-		// treats as worse than an honest failure. Skipping a non-live state
-		// here is also just correct on its own terms: dedup's job is to
-		// reduce the set of engrams recall still serves, and an
-		// already-retired one is not a candidate for that job twice.
-		if eng.State == storage.StateArchived || eng.State == storage.StateSoftDeleted {
-			continue
-		}
-		embed := eng.Embedding
-		if len(embed) == 0 {
-			if loaded, err := store.GetEmbedding(ctx, wsPrefix, eng.ID); err == nil && len(loaded) > 0 {
-				embed = loaded
-			}
-		}
-		if len(embed) > 0 {
-			withEmbed = append(withEmbed, engramWithEmbed{engram: eng, embedding: embed})
-		}
-	}
-
-	if len(withEmbed) < 2 {
-		slog.Debug("consolidation phase 2 (dedup): not enough engrams with embeddings", "count", len(withEmbed))
+	if len(candidates) < 2 {
+		slog.Debug("consolidation phase 2 (dedup): not enough engrams with embeddings", "count", len(candidates))
 		return nil
 	}
 
@@ -91,24 +36,27 @@ func (w *Worker) runPhase2Dedup(ctx context.Context, store *storage.PebbleStore,
 	visited := make(map[storage.ULID]bool)
 	var clusters []cluster
 
-	for i := 0; i < len(withEmbed); i++ {
-		if visited[withEmbed[i].engram.ID] {
+	for i := range candidates {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if visited[candidates[i].ID] {
 			continue
 		}
 
-		clust := cluster{members: []*storage.Engram{withEmbed[i].engram}}
-		visited[withEmbed[i].engram.ID] = true
+		clust := cluster{members: []*storage.Engram{candidates[i]}}
+		visited[candidates[i].ID] = true
 
 		// Find all engrams similar to this one
-		for j := i + 1; j < len(withEmbed); j++ {
-			if visited[withEmbed[j].engram.ID] {
+		for j := i + 1; j < len(candidates); j++ {
+			if visited[candidates[j].ID] {
 				continue
 			}
 
-			sim := cosineSimilarity(withEmbed[i].embedding, withEmbed[j].embedding)
+			sim := cosineSimilarity(candidates[i].Embedding, candidates[j].Embedding)
 			if sim >= similarityThreshold {
-				clust.members = append(clust.members, withEmbed[j].engram)
-				visited[withEmbed[j].engram.ID] = true
+				clust.members = append(clust.members, candidates[j])
+				visited[candidates[j].ID] = true
 			}
 		}
 
@@ -122,8 +70,8 @@ func (w *Worker) runPhase2Dedup(ctx context.Context, store *storage.PebbleStore,
 
 	// Process each cluster: keep representative, archive others
 	for _, clust := range clusters {
-		if len(clust.members) < 2 {
-			continue
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		// Cap at MaxDedup pairs per run
@@ -232,18 +180,6 @@ func (w *Worker) runPhase2Dedup(ctx context.Context, store *storage.PebbleStore,
 			report.MergedEngrams++
 		}
 
-		// Persist representative updates when anything changed: tag-merge
-		// added tags, or frequency-absorption bumped AccessCount.
-		//
-		// The bump is field-scoped (AddAccessCount adds to the COMMITTED count
-		// under the engram's stripe lock). This used to write the
-		// representative's whole metadata — State, Confidence, Relevance,
-		// Stability, LastAccess — from the copy GetEngrams returned at the top
-		// of the pass, so anything committed to the representative while the
-		// dream ran was reverted, and a representative forgotten mid-pass came
-		// back active (TestDedup_ConcurrentForgetOfRepresentativeSticks). It
-		// also never mutates representative, which is the L1 cache's shared
-		// struct (see the immutability contract on storage.L1Cache.Get).
 		tagsChanged := len(mergedTags) != len(representative.Tags)
 		if !w.DryRun && archivedCount > 0 {
 			if err := store.AddAccessCount(ctx, wsPrefix, representative.ID, archivedCount); err != nil {

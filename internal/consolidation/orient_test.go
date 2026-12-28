@@ -15,10 +15,7 @@ func TestOrient_EmptyVault(t *testing.T) {
 	vault := "empty_vault"
 	wsPrefix := store.ResolveVaultPrefix(vault)
 
-	mock := &mockEngineInterface{store: store}
-	w := &Worker{Engine: mock}
-
-	summary, err := w.runPhase0Orient(ctx, store, wsPrefix, vault)
+	summary, _, err := scanDedupVault(ctx, store, wsPrefix, vault)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,10 +45,7 @@ func TestOrient_WithEngrams(t *testing.T) {
 		Stability: 10, Embedding: embed,
 	})
 
-	mock := &mockEngineInterface{store: store}
-	w := &Worker{Engine: mock}
-
-	summary, err := w.runPhase0Orient(ctx, store, wsPrefix, vault)
+	summary, _, err := scanDedupVault(ctx, store, wsPrefix, vault)
 	if err != nil {
 		t.Fatal(err)
 	}

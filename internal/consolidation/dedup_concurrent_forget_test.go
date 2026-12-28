@@ -3,19 +3,11 @@ package consolidation
 import (
 	"context"
 	"fmt"
-	"sync/atomic"
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
-// TestDedup_ConcurrentForgetOfRepresentativeSticks: dedup reads every engram
-// at the start of the pass and, after archiving a cluster's duplicates, used
-// to write the representative's WHOLE metadata back from that early copy to
-// bump AccessCount. A forget of the representative committed in between was
-// reverted — the memory came back active. The forget is landed by the cache
-// fill seam, i.e. after dedup's read of the representative and before
-// anything is written.
 func TestDedup_ConcurrentForgetOfRepresentativeSticks(t *testing.T) {
 	store, db, cleanup := testStoreWithDB(t)
 	defer cleanup()
@@ -35,27 +27,22 @@ func TestDedup_ConcurrentForgetOfRepresentativeSticks(t *testing.T) {
 			Confidence: 0.5, Relevance: 0.5, Stability: 30, Embedding: embed,
 		})
 	}
-	// The fixture rewrote 0x01 behind the store; start from cold caches so
-	// dedup's read is a Pebble read that passes the fill seam.
-	store.InvalidateAllCaches()
 
-	var fired atomic.Bool
-	restore := storage.SetCacheFillHookForTesting(func(ws [8]byte, id storage.ULID) {
-		if ws != wsPrefix || id != repID || !fired.CompareAndSwap(false, true) {
-			return
-		}
-		if err := store.SoftDelete(ctx, wsPrefix, repID); err != nil {
-			t.Errorf("SoftDelete: %v", err)
-		}
-	})
-	w := &Worker{Engine: &mockEngineInterface{store: store}, MaxDedup: 100, MaxTransitive: 100}
-	err := w.runPhase2Dedup(ctx, store, wsPrefix, &ConsolidationReport{}, vault)
-	restore()
+	_, candidates, err := scanDedupVault(ctx, store, wsPrefix, vault)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !fired.Load() {
-		t.Fatal("fixture: dedup never read the representative through the fill seam")
+	if err := store.SoftDelete(ctx, wsPrefix, repID); err != nil {
+		t.Fatal(err)
+	}
+
+	w := NewWorker(&mockEngineInterface{store: store})
+	report := &ConsolidationReport{Vault: vault}
+	if err := w.deduplicate(ctx, store, wsPrefix, report, vault, candidates); err != nil {
+		t.Fatal(err)
+	}
+	if report.MergedEngrams != 3 {
+		t.Fatalf("merged %d, want 3", report.MergedEngrams)
 	}
 
 	rep, err := store.GetEngramUncached(ctx, wsPrefix, repID)

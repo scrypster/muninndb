@@ -22,8 +22,6 @@ type DreamReport struct {
 }
 
 // DreamOnce runs a single dream consolidation pass across vaults.
-// In dream mode, the dedup threshold is lowered to 0.85 to surface
-// near-duplicate candidates for future LLM review (Phase 2b).
 func (w *Worker) DreamOnce(ctx context.Context, opts DreamOpts) (*DreamReport, error) {
 	start := time.Now()
 	dreport := &DreamReport{}
@@ -51,18 +49,8 @@ func (w *Worker) DreamOnce(ctx context.Context, opts DreamOpts) (*DreamReport, e
 
 	store := w.Engine.Store()
 
-	// Construct a dream-specific worker to avoid mutating the caller's instance.
-	// This prevents data races if DreamOnce is called while the background
-	// consolidation scheduler is running on the same Worker.
-	dw := &Worker{
-		Engine:            w.Engine,
-		Schedule:          w.Schedule,
-		MaxDedup:          w.MaxDedup,
-		MaxTransitive:     w.MaxTransitive,
-		DryRun:            opts.DryRun,
-		DedupThreshold:    0.85,
-		MinDedupVaultSize: w.MinDedupVaultSize,
-	}
+	dw := *w
+	dw.DryRun = opts.DryRun
 
 	for _, vault := range vaults {
 		if err := ctx.Err(); err != nil {
@@ -78,15 +66,18 @@ func (w *Worker) DreamOnce(ctx context.Context, opts DreamOpts) (*DreamReport, e
 		}
 
 		// Phase 0: Orient
-		summary, err := dw.runPhase0Orient(ctx, store, wsPrefix, vault)
+		summary, candidates, err := scanDedupVault(ctx, store, wsPrefix, vault)
 		if err != nil {
 			slog.Warn("dream: phase 0 (orient) failed", "vault", vault, "error", err)
 			report.Errors = append(report.Errors, "phase0_orient: "+err.Error())
+			report.Duration = time.Since(report.StartedAt)
+			dreport.Reports = append(dreport.Reports, report)
+			continue
 		}
 		report.Orient = summary
 
 		// Skip legal vaults entirely.
-		if summary != nil && summary.IsLegal {
+		if summary.IsLegal {
 			report.LegalSkipped = summary.EngramCount
 			slog.Info("dream: skipping legal vault (protected)",
 				"vault", vault, "engrams", summary.EngramCount)
@@ -102,41 +93,17 @@ func (w *Worker) DreamOnce(ctx context.Context, opts DreamOpts) (*DreamReport, e
 			report.Errors = append(report.Errors, "phase1_replay: "+err.Error())
 		}
 
-		// Phase 2: Semantic Deduplication (threshold 0.85 in dream mode)
-		//
-		// Guard: skip dedup when the vault is too small. Removing even a single
-		// cluster from a small vault can shift the per-query normalization anchor
-		// in the ACT-R scoring path, flipping top-1 results for unrelated queries.
-		// At MinDedupVaultSize (default 20) a 3-engram cluster removal represents
-		// at most a 15% reduction; below this threshold the landscape is too
-		// sensitive to dedup mutations to guarantee retrieval recall is preserved.
-		// See: https://github.com/scrypster/muninndb/issues/311
 		minSize := dw.MinDedupVaultSize
 		if minSize <= 0 {
-			minSize = 20
+			minSize = defaultMinDedupVaultSize
 		}
-		// embedCount is the number of engrams that actually participate in
-		// dedup (Phase 2 operates only on embedding-bearing engrams). Using
-		// WithEmbed rather than EngramCount avoids counting embed-less engrams
-		// that would never affect the normalization anchor.
-		// When summary is nil (Phase 0 failed), vault size is unknown — skip
-		// dedup defensively rather than proceeding blind.
-		embedCount := 0
-		if summary != nil {
-			embedCount = summary.WithEmbed
-		}
-		if summary == nil || embedCount < minSize {
+		if len(candidates) < minSize {
 			slog.Info("dream: skipping phase 2 dedup — vault below minimum size",
-				"vault", vault, "engrams_with_embed", embedCount, "min", minSize)
-		} else if err := dw.runPhase2Dedup(ctx, store, wsPrefix, report, vault); err != nil {
+				"vault", vault, "engrams_with_embed", len(candidates), "min", minSize)
+		} else if err := dw.deduplicate(ctx, store, wsPrefix, report, vault, candidates); err != nil {
 			slog.Warn("dream: phase 2 (dedup) failed", "vault", vault, "error", err)
 			report.Errors = append(report.Errors, "phase2_dedup: "+err.Error())
 		}
-
-		// Phase 2b: LLM Consolidation (future PR)
-		// Phase 3: Schema Promotion (future PR)
-		// Phase 4: Bidirectional Stability (future PR)
-		// Phase 5: Transitive Inference (future PR)
 
 		report.Duration = time.Since(report.StartedAt)
 		dreport.Reports = append(dreport.Reports, report)
