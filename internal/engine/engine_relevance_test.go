@@ -101,6 +101,28 @@ func dumpRows(t *testing.T, resp *mbp.ActivateResponse) {
 	}
 }
 
+func TestRelevanceBand_StrongPredecessorKeepsWeaklyMatchingHead(t *testing.T) {
+	h, cleanup := newRealEmbedHarness(t)
+	defer cleanup()
+
+	const query = "marigold basin irrigation quota"
+	old := h.writeEmbedded(query, "The marigold basin irrigation quota is 70 litres per hectare each morning.")
+	head := h.evolveEmbedded(old, "rosewater metering variance", "Rosewater metering variance is capped at ninety litres per district.")
+	h.eng.waitWriteTimeIdle()
+
+	resp := recallFor(t, h, query)
+	if len(resp.Activations) != 1 || resp.Activations[0].ID != head {
+		t.Fatalf("got %v (abstention %q), want only the current version %s", ids(resp), resp.AbstainedReason, head)
+	}
+	row := resp.Activations[0]
+	if row.SubstitutedFor != old || row.SubstitutionBasis == nil || row.RelevanceBand != activation.RelevanceStrong {
+		t.Fatalf("want strong evidence attributed to %s, got %+v", old, row)
+	}
+	if row.ScoreComponents.AbsoluteScore <= 0 || row.ScoreComponents.AbsoluteScore >= row.SubstitutionBasis.AbsoluteScore {
+		t.Fatalf("the head's own match must remain distinct from its predecessor's evidence, got %+v", row)
+	}
+}
+
 // GATE — the round-8 "weak neighbour dressed as a certainty" shape.
 //
 // The PREMISE is asserted first, because a fixture that cannot reach the

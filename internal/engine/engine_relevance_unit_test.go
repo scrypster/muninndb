@@ -163,20 +163,6 @@ func TestRelevanceBands_D5ExclusionTable(t *testing.T) {
 	}
 }
 
-// COG-28 x COG-30: how substituted rows band. TWO shapes, deliberately
-// different, both documented at the substitution site (engine_version_head.go):
-//
-//   - An INJECTED head (the head was not in the pool; the query's evidence
-//     reached its predecessor): Run never scored it, but the substitution
-//     copies the PREDECESSOR's measured Components onto the row and marks it
-//     AdmissionScored — so it bands on that real predecessor evidence, which
-//     substitution_basis already attributes. It must NOT fall into the
-//     not_scored bucket reserved for zero-value injections.
-//   - An IN-POOL RAISE (the head matched on its own but the predecessor
-//     matched harder): only Score is raised to the predecessor's Final;
-//     Components remain the row's OWN measurements, so it bands on its own
-//     evidence — the raise moves the DISPLAYED score, never the band, exactly
-//     as the COG-29 demote doesn't (bands read AbsoluteScore, not Score).
 func TestRelevanceBand_SubstitutedRowBandsOnPredecessorEvidence(t *testing.T) {
 	pred := storage.ULID{0x01}
 	predComponents := activation.ScoreComponents{AbsoluteScore: 0.6} // strong predecessor evidence
@@ -197,17 +183,21 @@ func TestRelevanceBand_SubstitutedRowBandsOnPredecessorEvidence(t *testing.T) {
 		SubstitutionBasis: &predComponents,
 		Admission:         activation.AdmissionScored,
 	}
+	weak := raised
+	weak.SubstitutionBasis = &activation.ScoreComponents{AbsoluteScore: 0.16}
 
 	bands, bases := applyRelevanceBands(
-		[]activation.ScoredEngram{injected, raised}, defaultCal, defaultGate, false)
+		[]activation.ScoredEngram{injected, raised, weak}, defaultCal, defaultGate, false)
 
 	if bands[0] != activation.RelevanceStrong || bases[0] != "" {
 		t.Errorf("injected head = (%q, %q), want (strong, \"\") — it carries the predecessor's "+
 			"REAL measurements and must band on them, not fall into not_scored", bands[0], bases[0])
 	}
-	if bands[1] != activation.RelevanceWeak || bases[1] != "" {
-		t.Errorf("raised head = (%q, %q), want (weak, \"\") — the raise moves Score only; the band "+
-			"reads the row's OWN AbsoluteScore", bands[1], bases[1])
+	if bands[1] != activation.RelevanceStrong || bases[1] != "" {
+		t.Errorf("raised head = (%q, %q), want the predecessor's strong band with no qualification", bands[1], bases[1])
+	}
+	if bands[2] != activation.RelevanceWeak || bases[2] != "" {
+		t.Errorf("weak predecessor = (%q, %q), want the predecessor's weak band with no qualification", bands[2], bases[2])
 	}
 }
 

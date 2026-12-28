@@ -165,6 +165,9 @@ func applyRelevanceBands(
 		switch {
 		case responseBasis != "":
 			bands[i], bases[i] = activation.RelevanceUncalibrated, responseBasis
+		case row.SubstitutionBasis != nil:
+			bands[i], bases[i] = activation.RelevanceBand(
+				row.SubstitutionBasis.AbsoluteScore, calibrationGate, cal.ContentCeiling)
 		case row.Admission == activation.AdmissionTagFilter:
 			// COG-5 S1: an explicit tag filter admitted this row BELOW the
 			// relevance bar (a due:<=today reminder whose content is unrelated
