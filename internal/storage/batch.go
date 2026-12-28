@@ -499,7 +499,10 @@ func (b *pebbleStoreBatch) Commit() error {
 	for _, item := range b.pendingItems {
 		countWS = append(countWS, item.wsPrefix)
 	}
-	hold := b.ps.holdCounts(context.Background(), countWS...)
+	hold, err := b.ps.holdCounts(context.Background(), countWS...)
+	if err != nil {
+		return err
+	}
 	defer hold.release()
 	// Queued read-modify-writes are applied now, under their stripe locks,
 	// to the records as committed — and the locks are held through the

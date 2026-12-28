@@ -61,7 +61,7 @@ type PebbleStore struct {
 	readOnly bool
 	// countKeysUntrusted means every count is seeded from a scan, never from
 	// the saved key, for the rest of the process: set at a read-only open
-	// without a valid marker, and by ResetAllVaultCounts at promotion. In
+	// without a valid marker, a failed recount, or promotion. In
 	// that mode a foreign commit also drops the counter of every vault it
 	// touches (vault_count.go).
 	countKeysUntrusted atomic.Bool
@@ -300,69 +300,64 @@ type recentActiveCacheEntry struct {
 }
 
 // vaultCounter tracks the engram count for a vault.
-// sync.Once ensures the counter is seeded from Pebble exactly once per vault per process lifetime.
 type vaultCounter struct {
-	once  sync.Once
 	count atomic.Int64
-	ready atomic.Bool // set once the seed has finished; the sweep saves only ready counters
+	ready atomic.Bool
+	seed  chan struct{}
 }
 
-// getOrInitCounter returns the vault counter, initializing it from Pebble on first access.
-//
-// Every caller waits for the initialization, including one that finds the
-// counter already in the map. The fast path used to return it straight away,
-// so a second writer could commit while the first writer's seed scan was still
-// running: the scan counted that engram and the writer's own Add counted it
-// again.
-func (ps *PebbleStore) getOrInitCounter(ctx context.Context, wsPrefix [8]byte) *vaultCounter {
-	var loaded *vaultCounter
-	if v, ok := ps.vaultCounters.Load(wsPrefix); ok {
-		loaded = v.(*vaultCounter)
-	} else {
-		actual, _ := ps.vaultCounters.LoadOrStore(wsPrefix, &vaultCounter{})
-		loaded = actual.(*vaultCounter)
+func (ps *PebbleStore) getOrInitCounter(ctx context.Context, ws [8]byte) (*vaultCounter, error) {
+	v, ok := ps.vaultCounters.Load(ws)
+	if !ok {
+		v, _ = ps.vaultCounters.LoadOrStore(ws, &vaultCounter{seed: make(chan struct{}, 1)})
 	}
-	loaded.once.Do(func() {
-		// Try to read persisted count from Pebble
-		countKey := keys.VaultCountKey(wsPrefix)
-		val, err := Get(ps.db, countKey)
-		if err == nil && len(val) == 8 && !ps.countKeysUntrusted.Load() {
-			n := int64(binary.BigEndian.Uint64(val))
-			loaded.count.Store(n)
-			return
+	counter := v.(*vaultCounter)
+	if counter.ready.Load() {
+		return counter, nil
+	}
+
+	select {
+	case counter.seed <- struct{}{}:
+		defer func() { <-counter.seed }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !counter.ready.Load() {
+		n, err := ps.initialVaultCount(ctx, ws)
+		if err != nil {
+			return nil, err
 		}
-		// No persisted count: scan. The result is NOT written back. Seeding
-		// runs before the commit it counts (holdCounts), so persisting
-		// here saved the count from before that write, and a crash before the
-		// next sweep left it trusted forever. The key is written only by the
-		// coalescer from post-commit counts. Until then a restart scans again.
-		n, _ := ps.countEngramsForVault(ctx, wsPrefix)
-		loaded.count.Store(n)
-	})
-	loaded.ready.Store(true)
-	return loaded
+		counter.count.Store(n)
+		counter.ready.Store(true)
+	}
+	return counter, nil
+}
+
+func (ps *PebbleStore) initialVaultCount(ctx context.Context, ws [8]byte) (int64, error) {
+	if !ps.countKeysUntrusted.Load() {
+		val, err := Get(ps.db, keys.VaultCountKey(ws))
+		if err == nil && len(val) == 8 {
+			return int64(binary.BigEndian.Uint64(val)), nil
+		}
+	}
+	return ps.countEngramsForVault(ctx, ws)
 }
 
 // countEngramsForVault scans the 0x01 prefix for a single vault.
 func (ps *PebbleStore) countEngramsForVault(ctx context.Context, wsPrefix [8]byte) (int64, error) {
-	lower := keys.EngramKey(wsPrefix, [16]byte{})
-	upperWS := wsPrefix
-	for i := 7; i >= 0; i-- {
-		upperWS[i]++
-		if upperWS[i] != 0 {
-			break
-		}
-	}
-	upper := make([]byte, 1+8)
-	upper[0] = prefix.Engram
-	copy(upper[1:9], upperWS[:])
-	iter, err := ps.db.NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: upper})
+	iter, err := PrefixIterator(ps.db, keys.EngramKey(wsPrefix, ULID{})[:9])
 	if err != nil {
 		return 0, err
 	}
 	defer iter.Close()
 	var count int64
 	for valid := iter.First(); valid; valid = iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		if len(iter.Key()) >= 25 {
 			count++
 		}
@@ -370,12 +365,24 @@ func (ps *PebbleStore) countEngramsForVault(ctx context.Context, wsPrefix [8]byt
 	if err := iter.Error(); err != nil {
 		return 0, fmt.Errorf("count engrams scan: %w", err)
 	}
-	return count, nil
+	return count, ctx.Err()
+}
+
+func (ps *PebbleStore) vaultCount(ctx context.Context, ws [8]byte) (int64, error) {
+	counter, err := ps.getOrInitCounter(ctx, ws)
+	if err != nil {
+		return 0, err
+	}
+	return max(0, counter.count.Load()), nil
 }
 
 // GetVaultCount returns the current engram count for a vault.
 func (ps *PebbleStore) GetVaultCount(ctx context.Context, wsPrefix [8]byte) int64 {
-	return ps.getOrInitCounter(ctx, wsPrefix).count.Load()
+	n, err := ps.vaultCount(ctx, wsPrefix)
+	if err != nil && ctx.Err() == nil {
+		slog.Warn("storage: could not read vault count", "err", err)
+	}
+	return n
 }
 
 // NewPebbleStore creates a new PebbleStore wrapping a Pebble database and L1 cache.
@@ -495,7 +502,13 @@ func (ps *PebbleStore) writeEngrams(ctx context.Context, items []EngramBatchItem
 	for i, item := range items {
 		vaults[i] = item.WSPrefix
 	}
-	hold := ps.holdCounts(ctx, vaults...)
+	hold, err := ps.holdCounts(ctx, vaults...)
+	if err != nil {
+		for i := range errs {
+			errs[i] = err
+		}
+		return
+	}
 	defer hold.release()
 
 	ps.commitEngrams(items, ids, errs)
@@ -793,7 +806,7 @@ func (ps *PebbleStore) Close() error {
 			// and the next start recounts. Never after a foreign commit: the
 			// saved counts are this process's counts, and records it applied
 			// from elsewhere never moved them.
-			if !ps.readOnly && !ps.foreignCommits.Load() && ps.counterFlush.clean() {
+			if !ps.readOnly && !ps.foreignCommits.Load() && !ps.countKeysUntrusted.Load() && ps.counterFlush.clean() {
 				ps.writeCleanShutdownMarker()
 			}
 		}

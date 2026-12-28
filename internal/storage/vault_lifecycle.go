@@ -98,7 +98,10 @@ func (ps *PebbleStore) clearVault(ctx context.Context, ws [8]byte, batch *pebble
 		}
 	}()
 	// Capture count before anything is deleted.
-	vaultCount := ps.GetVaultCount(ctx, ws)
+	vaultCount, err := ps.vaultCount(ctx, ws)
+	if err != nil {
+		return 0, fmt.Errorf("clear vault: %w", err)
+	}
 
 	// Drain any in-flight provenance writes (0x16 keys) so they land
 	// BEFORE the range tombstones, not after. If they landed after the tombstones

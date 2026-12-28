@@ -86,7 +86,7 @@ func TestVaultCount_FirstStoreBatchNotInflated(t *testing.T) {
 func TestVaultCount_FirstTouchIsDeleteNotDeflated(t *testing.T) {
 	ps := openTestStore(t)
 	ctx := context.Background()
-	ws := vcWS("vc-delete")
+	ws := [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 	var ids []ULID
 	for i := 0; i < 3; i++ {
 		id, err := ps.WriteEngram(ctx, ws, vcEngram(i))
@@ -112,7 +112,7 @@ func TestVaultCount_FirstTouchIsDeleteNotDeflated(t *testing.T) {
 
 // Concurrent first writes to one fresh vault, single and batched, must count
 // each engram exactly once. Seeding before the commit is what makes this hold:
-// sync.Once runs one scan, and no writer can commit until its own seed call
+// only one scan runs at a time, and no writer commits until its seed call
 // has returned, so the scan never sees an engram that will be added again.
 func TestVaultCount_ConcurrentFirstWritesCountEachOnce(t *testing.T) {
 	ps := openTestStore(t)

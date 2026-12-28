@@ -601,7 +601,10 @@ func (ps *PebbleStore) StampValidUntilLocked(ctx context.Context, wsPrefix [8]by
 // DeleteEngram performs a hard delete: removes the engram, all association keys,
 // and all secondary indexes. Reads the engram first to gather index data.
 func (ps *PebbleStore) DeleteEngram(ctx context.Context, ws [8]byte, id ULID) error {
-	hold := ps.holdCounts(ctx, ws)
+	hold, err := ps.holdCounts(ctx, ws)
+	if err != nil {
+		return err
+	}
 	defer hold.release()
 
 	unlock := ps.LockEngram(id)

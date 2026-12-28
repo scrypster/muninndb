@@ -58,7 +58,7 @@ type countHold struct {
 // and seeds each counter. It must be called before the writer commits and
 // before it takes any other lock. Seeding before the commit is what keeps
 // the seed scan from seeing, and so double-counting, the writer's own records.
-func (ps *PebbleStore) holdCounts(ctx context.Context, wss ...[8]byte) *countHold {
+func (ps *PebbleStore) holdCounts(ctx context.Context, wss ...[8]byte) (*countHold, error) {
 	uniq := make([][8]byte, 0, len(wss))
 	seen := make(map[[8]byte]struct{}, len(wss))
 	for _, ws := range wss {
@@ -73,22 +73,25 @@ func (ps *PebbleStore) holdCounts(ctx context.Context, wss ...[8]byte) *countHol
 		l := ps.countLock(ws)
 		l.RLock()
 		h.locks = append(h.locks, l)
-		h.counters[ws] = ps.getOrInitCounter(ctx, ws)
+		counter, err := ps.getOrInitCounter(ctx, ws)
+		if err != nil {
+			h.release()
+			return nil, err
+		}
+		h.counters[ws] = counter
 	}
-	return h
+	if err := ctx.Err(); err != nil {
+		h.release()
+		return nil, err
+	}
+	return h, nil
 }
 
 // add applies a committed change to ws's counter and marks the vault dirty.
 // Called only after the commit and while the hold is in place, so the counter
 // is still the live one.
 func (h *countHold) add(ws [8]byte, delta int64) {
-	vc := h.counters[ws]
-	if vc == nil {
-		return
-	}
-	if n := vc.count.Add(delta); n < 0 {
-		vc.count.Store(0)
-	}
+	h.counters[ws].count.Add(delta)
 	if h.ps.counterFlush != nil {
 		h.ps.counterFlush.Submit(ws)
 	}
@@ -102,7 +105,7 @@ func (h *countHold) release() {
 }
 
 // liveVaultCount is the sweep's view of ws: the counter's current value, or
-// false when there is no counter or its seed has not finished.
+// false until the seed and any outstanding increments cover the deletes.
 func (ps *PebbleStore) liveVaultCount(ws [8]byte) (int64, bool) {
 	v, ok := ps.vaultCounters.Load(ws)
 	if !ok {
@@ -112,7 +115,8 @@ func (ps *PebbleStore) liveVaultCount(ws [8]byte) (int64, bool) {
 	if !vc.ready.Load() {
 		return 0, false
 	}
-	return vc.count.Load(), true
+	n := vc.count.Load()
+	return n, n >= 0
 }
 
 // resetVaultCount forgets everything known about ws's count once a bulk
@@ -152,8 +156,8 @@ func (ps *PebbleStore) resetVaultCount(ws [8]byte) error {
 // it used to delete every saved count with a synced write: 5.6 s at 1,000
 // vaults. Durable deletes are not needed. The saved keys are ignored for the
 // rest of the process (countKeysUntrusted), and they are trusted again only
-// after a clean Close writes the marker, which a store that applied foreign
-// commits never does (STO-30). A crash recounts regardless.
+// after the next start recounts. Close skips the marker while the saved
+// keys are untrusted (STO-30).
 //
 // The mode is set BEFORE the counters are dropped, so a reader that seeds a
 // new counter after the drop scans. Each counter is dropped under its vault's
@@ -265,8 +269,7 @@ func (ps *PebbleStore) writeCleanShutdownMarker() {
 func (ps *PebbleStore) reconcileCountsAtOpen() bool {
 	val, closer, err := ps.db.Get(cleanShutdownKey)
 	trusted := false
-	present := err == nil
-	if present {
+	if err == nil {
 		if len(val) == 8 {
 			fp, ferr := countKeysFingerprint(ps.db)
 			trusted = ferr == nil && fp == binary.BigEndian.Uint64(val)
@@ -284,7 +287,7 @@ func (ps *PebbleStore) reconcileCountsAtOpen() bool {
 		}
 		return false
 	}
-	if present {
+	if !errors.Is(err, pebble.ErrNotFound) {
 		if derr := ps.db.Delete(cleanShutdownKey, pebble.Sync); derr != nil {
 			slog.Warn("storage: could not clear the vault count marker", "err", derr)
 		}
@@ -293,7 +296,9 @@ func (ps *PebbleStore) reconcileCountsAtOpen() bool {
 		return false
 	}
 	if err := ps.recountAllVaults(); err != nil {
-		slog.Error("storage: vault count recount failed, saved counts may be wrong", "err", err)
+		ps.countKeysUntrusted.Store(true)
+		slog.Error("storage: vault count recount failed, ignoring saved counts", "err", err)
+		return false
 	}
 	return true
 }
