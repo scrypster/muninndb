@@ -229,7 +229,7 @@ func TestWrite_UpsertMode_StalePointerHardDeleted_Recreates(t *testing.T) {
 
 	// Hard-delete the pinned engram. DeleteEngram does NOT sweep 0x2F, so the
 	// forward-index entry → id1 now dangles.
-	if err := store.DeleteEngram(ctx, ws, id1); err != nil {
+	if _, err := store.DeleteEngram(ctx, ws, id1); err != nil {
 		t.Fatalf("DeleteEngram head: %v", err)
 	}
 	if _, gErr := store.GetEngram(ctx, ws, id1); !errors.Is(gErr, storage.ErrNotFound) {

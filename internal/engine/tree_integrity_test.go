@@ -614,7 +614,7 @@ func TestRememberTree_DeleteChild_OrdinalClean(t *testing.T) {
 	ws := eng.store.ResolveVaultPrefix(vault)
 
 	// Delete the child engram — ordinal must be auto-cleaned atomically.
-	if err := eng.store.DeleteEngram(ctx, ws, childID); err != nil {
+	if _, err := eng.store.DeleteEngram(ctx, ws, childID); err != nil {
 		t.Fatalf("DeleteEngram: %v", err)
 	}
 
@@ -667,7 +667,7 @@ func TestRecallTree_MissingChildEngram(t *testing.T) {
 
 	// Directly delete the child engram record (NOT the ordinal key).
 	// The ordinal key remains, so ListChildOrdinals will still return this child.
-	if err := eng.store.DeleteEngram(ctx, ws, childID); err != nil {
+	if _, err := eng.store.DeleteEngram(ctx, ws, childID); err != nil {
 		t.Fatalf("DeleteEngram: %v", err)
 	}
 

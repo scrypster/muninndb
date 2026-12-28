@@ -138,7 +138,7 @@ type EngineStore interface {
 	UpdateRelevance(ctx context.Context, wsPrefix [8]byte, id ULID, relevance, stability float32) error
 
 	// DeleteEngram performs a hard delete: removes 0x01, 0x02, and all association keys.
-	DeleteEngram(ctx context.Context, wsPrefix [8]byte, id ULID) error
+	DeleteEngram(ctx context.Context, wsPrefix [8]byte, id ULID) (*Engram, error)
 
 	// SoftDelete sets state to StateSoftDeleted and FlagSoftDeleted in the record.
 	SoftDelete(ctx context.Context, wsPrefix [8]byte, id ULID) error

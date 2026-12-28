@@ -133,7 +133,7 @@ func TestUpdateConfidenceWithContradiction_NoResurrectionUnderConcurrentDelete(t
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_ = store.DeleteEngram(ctx, ws, id)
+			_, _ = store.DeleteEngram(ctx, ws, id)
 		}()
 		go func() {
 			defer wg.Done()
@@ -178,7 +178,7 @@ func TestUpdateConfidence_NoResurrectionUnderConcurrentDelete(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_ = store.DeleteEngram(ctx, ws, id)
+			_, _ = store.DeleteEngram(ctx, ws, id)
 		}()
 		go func() {
 			defer wg.Done()

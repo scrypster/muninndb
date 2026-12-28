@@ -102,7 +102,7 @@ func TestVaultCount_FirstTouchIsDeleteNotDeflated(t *testing.T) {
 	if err := ps.db.Delete(keys.VaultCountKey(ws), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := ps.DeleteEngram(ctx, ws, ids[0]); err != nil {
+	if _, err := ps.DeleteEngram(ctx, ws, ids[0]); err != nil {
 		t.Fatal(err)
 	}
 	if got := ps.GetVaultCount(ctx, ws); got != 2 {

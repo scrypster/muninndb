@@ -37,7 +37,7 @@ func TestDeleteEngram_ReverseCacheInvalidated(t *testing.T) {
 		t.Fatalf("fixture broken: reverse edge a->b not visible from b: %v", targetsOf(warm[b]))
 	}
 
-	if err := store.DeleteEngram(ctx, ws, a); err != nil {
+	if _, err := store.DeleteEngram(ctx, ws, a); err != nil {
 		t.Fatalf("DeleteEngram: %v", err)
 	}
 

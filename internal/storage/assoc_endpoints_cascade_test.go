@@ -79,7 +79,7 @@ func TestSTO12_DeleteEngramCascadeReachesEveryWeightPosition(t *testing.T) {
 			if got := assocRowsFor(t, ps, ps.VaultPrefix("sto12-cascade-dst"), src, dst, tc.w); len(got) != 3 {
 				t.Fatalf("precondition: expected 3 rows, got %v", got)
 			}
-			if err := ps.DeleteEngram(ctx, ws, dst); err != nil {
+			if _, err := ps.DeleteEngram(ctx, ws, dst); err != nil {
 				t.Fatalf("DeleteEngram: %v", err)
 			}
 			if got := assocRowsFor(t, ps, ws, src, dst, tc.w); len(got) > 0 {
@@ -98,7 +98,7 @@ func TestSTO12_DeleteEngramCascadeReachesEveryWeightPosition(t *testing.T) {
 			if err := ps.WriteAssociation(ctx, ws, src, dst, a); err != nil {
 				t.Fatalf("WriteAssociation: %v", err)
 			}
-			if err := ps.DeleteEngram(ctx, ws, src); err != nil {
+			if _, err := ps.DeleteEngram(ctx, ws, src); err != nil {
 				t.Fatalf("DeleteEngram: %v", err)
 			}
 			if got := assocRowsFor(t, ps, ws, src, dst, tc.w); len(got) > 0 {
@@ -145,7 +145,7 @@ func TestSTO12_LegacyFullWeightRepairNeverCreatesADanglingEdge(t *testing.T) {
 		seedEndpoints(t, ps, ws, src, dst)
 		seedLegacyFullWeightPair(t, ps, ws, src, dst)
 
-		if err := ps.DeleteEngram(ctx, ws, dst); err != nil {
+		if _, err := ps.DeleteEngram(ctx, ws, dst); err != nil {
 			t.Fatalf("DeleteEngram: %v", err)
 		}
 		if _, closer, err := ps.db.Get(legacyFullWeightFwdKey(ws, [16]byte(src), [16]byte(dst))); err == nil {
@@ -257,7 +257,7 @@ func TestSTO12_DeleteEngramCascadeStaysInsideItsOwnPrefix(t *testing.T) {
 		}
 	}
 
-	if err := ps.DeleteEngram(ctx, ws, victim); err != nil {
+	if _, err := ps.DeleteEngram(ctx, ws, victim); err != nil {
 		t.Fatalf("DeleteEngram: %v", err)
 	}
 

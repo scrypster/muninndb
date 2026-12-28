@@ -152,7 +152,7 @@ func TestVaultCount_FormerFollowerStandaloneKeepsItsMemories(t *testing.T) {
 
 	// The leader forgets 3. The follower applies the deletes and stops cleanly.
 	for _, id := range ids[:3] {
-		if err := L.store.DeleteEngram(ctx, ws, id); err != nil {
+		if _, err := L.store.DeleteEngram(ctx, ws, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -218,7 +218,7 @@ func TestVaultCount_LateDeleteAfterPromotionKeepsRealMemories(t *testing.T) {
 			L.ship(t, F)
 			// The old leader forgets 2 just before it hears the claim. Not shipped yet.
 			for _, id := range ids[:2] {
-				if err := L.store.DeleteEngram(ctx, ws, id); err != nil {
+				if _, err := L.store.DeleteEngram(ctx, ws, id); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -53,7 +53,7 @@ func TestListDeletedMixedIndexVersions(t *testing.T) {
 	write(store.VaultPrefix("other"), deletedAt, deletedAt.Add(time.Hour))
 	pinned, snap := store.NewSnapshotContext(ctx)
 	defer snap.Close()
-	if err := store.DeleteEngram(ctx, ws, newer); err != nil {
+	if _, err := store.DeleteEngram(ctx, ws, newer); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := store.ListDeleted(pinned, ws, 3)

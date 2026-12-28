@@ -3395,11 +3395,8 @@ func (e *Engine) Forget(ctx context.Context, req *mbp.ForgetRequest) (*mbp.Forge
 	}
 
 	if req.Hard {
-		// Read the engram before hard-deleting so we can clean up the
-		// content-hash mapping (the record is gone after DeleteEngram).
-		eng, _ := e.store.GetEngram(ctx, wsPrefix, id)
-
-		if err := e.store.DeleteEngram(ctx, wsPrefix, id); err != nil {
+		eng, err := e.hardDelete(ctx, wsPrefix, id)
+		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) {
 				return nil, ErrEngramNotFound
 			}
@@ -3414,13 +3411,6 @@ func (e *Engine) Forget(ctx context.Context, req *mbp.ForgetRequest) (*mbp.Forge
 				slog.Warn("engine: failed to delete content hash after hard delete", "id", req.ID, "err", err)
 			}
 		}
-
-		// Remove the engram from the search indexes. Until #803 this branch
-		// tombstoned HNSW but never touched FTS — only the SOFT branch below
-		// called fts.DeleteEngram — so a hard-deleted engram's tag postings
-		// survived, and autoassoc's tag search kept handing its ID to
-		// WriteAssociation on every later write sharing a tag. See STO-12.
-		e.cleanSearchIndexesAfterHardDelete(wsPrefix, [16]byte(id), eng)
 	} else if err := e.softForget(ctx, wsPrefix, id); err != nil {
 		return nil, err
 	}
@@ -3453,29 +3443,20 @@ func (e *Engine) softForget(ctx context.Context, wsPrefix [8]byte, id storage.UL
 	return nil
 }
 
-// cleanSearchIndexesAfterHardDelete removes a hard-deleted engram from the FTS
-// posting lists and tombstones it in the HNSW vector index.
-//
-// STO-12. storage.DeleteEngram's own cascade (0x01/0x02/0x03/0x04/0x14/0x25 and
-// the secondary indexes) is complete, but the FTS and HNSW indexes live outside
-// the store and every hard-delete caller must clean them itself. The two
-// callers that did not — Forget(hard=true) and PruneVault — left the dead ID
-// reachable from a tag search and a vector search, which the autoassoc and
-// neighbor workers then turned back into association edges. `eng` may be nil
-// (the record was unreadable before the delete); FTS cleanup needs its fields,
-// the HNSW tombstone does not, so they are gated separately.
-func (e *Engine) cleanSearchIndexesAfterHardDelete(wsPrefix [8]byte, id [16]byte, eng *storage.Engram) {
+func (e *Engine) hardDelete(ctx context.Context, ws [8]byte, id storage.ULID) (*storage.Engram, error) {
+	eng, err := e.store.DeleteEngram(ctx, ws, id)
+	if err != nil {
+		return nil, err
+	}
 	if e.fts != nil && eng != nil {
-		if err := e.fts.DeleteEngram(wsPrefix, id, eng.Concept, eng.CreatedBy, eng.Content, eng.Tags); err != nil {
-			slog.Warn("engine: fts cleanup failed after hard delete",
-				"id", storage.ULID(id).String(), "error", err)
+		if err := e.fts.DeleteEngram(ws, id, eng.Concept, eng.CreatedBy, eng.Content, eng.Tags); err != nil {
+			slog.Warn("engine: fts cleanup failed after hard delete", "id", id.String(), "error", err)
 		}
 	}
-	// Mark the node as deleted in the HNSW index so it is skipped in future
-	// Search results. Memory is reclaimed on the next rebuild.
 	if e.hnswRegistry != nil {
-		e.hnswRegistry.TombstoneNode(wsPrefix, id)
+		e.hnswRegistry.TombstoneNode(ws, id)
 	}
+	return eng, nil
 }
 
 // Stat implements mbp.EngineAPI.Stat.
@@ -4871,6 +4852,14 @@ func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Ti
 	resolved := e.ResolveVaultPlasticity(vaultName)
 
 	var pruned int64
+	prune := func(id storage.ULID) {
+		removed, err := e.hardDelete(opCtx, ws, id)
+		if err != nil {
+			slog.Debug("prune vault: hard-delete failed", "vault", vaultName, "id", id, "err", err)
+		} else if removed != nil {
+			pruned++
+		}
+	}
 
 	// MaxEngrams: two-phase prune — use stale relevance index as pre-filter, then
 	// re-rank candidates by real ACT-R base-level score to delete the worst engrams.
@@ -4951,24 +4940,8 @@ func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Ti
 			}
 
 			// Delete the bottom `excess` by ACT-R base-level score (or all available if fewer).
-			toDelete := int(excess)
-			if toDelete > len(scored) {
-				toDelete = len(scored)
-			}
-			for i := 0; i < toDelete; i++ {
-				id := scored[i].id
-				// Read before deleting: FTS cleanup needs the indexed fields,
-				// which are gone once the 0x01 record is.
-				victim, _ := e.store.GetEngram(opCtx, ws, id)
-				if err := e.store.DeleteEngram(opCtx, ws, id); err != nil {
-					slog.Debug("prune vault: hard-delete failed", "vault", vaultName, "id", id, "err", err)
-					continue
-				}
-				// STO-12: the pruner reaches DeleteEngram directly and cleaned
-				// neither FTS nor HNSW, so it leaked dangling edges through
-				// BOTH amplifiers with no operator action at all.
-				e.cleanSearchIndexesAfterHardDelete(ws, [16]byte(id), victim)
-				pruned++
+			for _, candidate := range scored[:min(int(excess), len(scored))] {
+				prune(candidate.id)
 			}
 
 			// Degrade loudly, no loop (COG-15/COG-20): if importance exemptions
@@ -4994,14 +4967,7 @@ func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Ti
 			return pruned, fmt.Errorf("prune vault %s (retention scan): %w", vaultName, err)
 		}
 		for _, id := range ids {
-			victim, _ := e.store.GetEngram(opCtx, ws, id)
-			if err := e.store.DeleteEngram(opCtx, ws, id); err != nil {
-				slog.Debug("prune vault: retention hard-delete failed", "vault", vaultName, "id", id, "err", err)
-				continue
-			}
-			// STO-12: same leak as the MaxEngrams path above.
-			e.cleanSearchIndexesAfterHardDelete(ws, [16]byte(id), victim)
-			pruned++
+			prune(id)
 		}
 	}
 

@@ -77,7 +77,7 @@ func TestVaultCountModel_WriteInsideDeleteSurvivesRestart(t *testing.T) {
 		ps.deleteBeforeCountForTest = nil
 		vmWrite(t, ps, ws, "b", 0)
 	}
-	if err := ps.DeleteEngram(ctx, ws, ids[0]); err != nil {
+	if _, err := ps.DeleteEngram(ctx, ws, ids[0]); err != nil {
 		t.Fatal(err)
 	}
 	ps.Close()

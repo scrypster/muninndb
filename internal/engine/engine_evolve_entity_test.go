@@ -143,7 +143,8 @@ func TestEvolve_MentionCountConservation(t *testing.T) {
 
 	// Hard-delete the predecessor — what retention pruning does to evolve
 	// predecessors. Its decrement must be matched by the carry's increment.
-	require.NoError(t, eng.store.DeleteEngram(ctx, ws, oldULID))
+	_, err = eng.store.DeleteEngram(ctx, ws, oldULID)
+	require.NoError(t, err)
 
 	rec, err = eng.store.GetEntityRecord(ctx, ws, "ada")
 	require.NoError(t, err)

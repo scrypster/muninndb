@@ -206,7 +206,8 @@ func TestDeleteEngram_CleansEntityLinks(t *testing.T) {
 	require.Len(t, before, 1)
 
 	// Hard delete.
-	require.NoError(t, store.DeleteEngram(ctx, ws, eng.ID))
+	_, err = store.DeleteEngram(ctx, ws, eng.ID)
+	require.NoError(t, err)
 
 	// 0x23 reverse link must be gone.
 	var after []ULID
@@ -239,7 +240,8 @@ func TestDeleteEngram_DecrementsAndDeletesOrphanedEntity(t *testing.T) {
 	}, "test"))
 	require.NoError(t, store.WriteEntityEngramLink(ctx, ws, eng.ID, "Orphan"))
 
-	require.NoError(t, store.DeleteEngram(ctx, ws, eng.ID))
+	_, err = store.DeleteEngram(ctx, ws, eng.ID)
+	require.NoError(t, err)
 
 	got, err := store.GetEntityRecord(ctx, ws, "Orphan")
 	require.NoError(t, err)
@@ -268,7 +270,8 @@ func TestDeleteEngram_PreservesEntityReferencedByOtherEngram(t *testing.T) {
 	require.NoError(t, store.WriteEntityEngramLink(ctx, ws, eng2.ID, "Shared"))
 
 	// Delete only the first engram.
-	require.NoError(t, store.DeleteEngram(ctx, ws, eng1.ID))
+	_, err = store.DeleteEngram(ctx, ws, eng1.ID)
+	require.NoError(t, err)
 
 	got, err := store.GetEntityRecord(ctx, ws, "Shared")
 	require.NoError(t, err)
@@ -300,7 +303,8 @@ func TestDeleteEngram_CleansRelationshipRecords(t *testing.T) {
 	}))
 	require.Len(t, before, 1)
 
-	require.NoError(t, store.DeleteEngram(ctx, ws, eng.ID))
+	_, err = store.DeleteEngram(ctx, ws, eng.ID)
+	require.NoError(t, err)
 
 	// 0x21 relationship record must be gone.
 	var after []RelationshipRecord
@@ -329,7 +333,8 @@ func TestDeleteEngram_CleansCoOccurrence(t *testing.T) {
 	}
 	require.NoError(t, store.IncrementEntityCoOccurrence(ctx, ws, "Go", "PostgreSQL"))
 
-	require.NoError(t, store.DeleteEngram(ctx, ws, eng.ID))
+	_, err = store.DeleteEngram(ctx, ws, eng.ID)
+	require.NoError(t, err)
 
 	// Co-occurrence pair must be gone.
 	var pairs []struct{ a, b string }

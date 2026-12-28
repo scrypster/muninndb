@@ -698,7 +698,7 @@ func TestDeleteEngram_RemovesRecord(t *testing.T) {
 		t.Fatalf("GetEngram before delete: %v", err)
 	}
 
-	if err := store.DeleteEngram(ctx, ws, id); err != nil {
+	if _, err := store.DeleteEngram(ctx, ws, id); err != nil {
 		t.Fatalf("DeleteEngram: %v", err)
 	}
 
@@ -724,7 +724,7 @@ func TestDeleteEngram_RemovesLeaseSidecar(t *testing.T) {
 		t.Fatalf("CompareAndSet put lease: %v", err)
 	}
 
-	if err := store.DeleteEngram(ctx, ws, id); err != nil {
+	if _, err := store.DeleteEngram(ctx, ws, id); err != nil {
 		t.Fatalf("DeleteEngram: %v", err)
 	}
 
@@ -768,7 +768,7 @@ func TestDeleteEngram_AutoCleansOrdinalKey(t *testing.T) {
 	}
 
 	// Hard-delete the child engram.
-	if err := store.DeleteEngram(ctx, ws, childID); err != nil {
+	if _, err := store.DeleteEngram(ctx, ws, childID); err != nil {
 		t.Fatalf("DeleteEngram: %v", err)
 	}
 
@@ -822,7 +822,7 @@ func TestDeleteEngram_AutoCleansParentOrdinalKeys(t *testing.T) {
 	}
 
 	// Hard-delete the parent engram P.
-	if err := store.DeleteEngram(ctx, ws, parentID); err != nil {
+	if _, err := store.DeleteEngram(ctx, ws, parentID); err != nil {
 		t.Fatalf("DeleteEngram(parent): %v", err)
 	}
 
@@ -866,7 +866,7 @@ func TestDeleteEngram_WithAssociations(t *testing.T) {
 	}
 
 	// Hard-delete A. This must cascade and remove association keys.
-	if err := store.DeleteEngram(ctx, ws, idA); err != nil {
+	if _, err := store.DeleteEngram(ctx, ws, idA); err != nil {
 		t.Fatalf("DeleteEngram(A): %v", err)
 	}
 

@@ -263,7 +263,7 @@ func TestBatchStampValidUntil_IsAtomicWithTheEngramAndItsEdge(t *testing.T) {
 		target := writeStampFixture(t, ps, ws, "plum row netted")
 		b, succ := supersedeBatch(t, ps, ws, target, until)
 		defer b.Discard()
-		if err := ps.DeleteEngram(ctx, ws, target); err != nil {
+		if _, err := ps.DeleteEngram(ctx, ws, target); err != nil {
 			t.Fatal(err)
 		}
 		if err := b.Commit(); err == nil {

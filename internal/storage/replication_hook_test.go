@@ -195,7 +195,7 @@ func TestRepLogHook_DeleteEngram(t *testing.T) {
 	id, _ := store.WriteEngram(ctx, ws, &storage.Engram{Concept: "del", Content: "body"})
 	before := batchCount.Load()
 
-	if err := store.DeleteEngram(ctx, ws, id); err != nil {
+	if _, err := store.DeleteEngram(ctx, ws, id); err != nil {
 		t.Fatalf("DeleteEngram: %v", err)
 	}
 	if batchCount.Load() <= before {

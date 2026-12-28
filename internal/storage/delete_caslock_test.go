@@ -25,7 +25,8 @@ func TestDeleteEngramSerializesWithCompareAndSet(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- store.DeleteEngram(ctx, ws, id)
+		_, err := store.DeleteEngram(ctx, ws, id)
+		done <- err
 	}()
 
 	select {
@@ -82,7 +83,7 @@ func TestDeleteEngramNoResurrectionUnderConcurrentCAS(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_ = store.DeleteEngram(ctx, ws, id)
+			_, _ = store.DeleteEngram(ctx, ws, id)
 		}()
 		go func() {
 			defer wg.Done()

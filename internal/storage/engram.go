@@ -571,34 +571,34 @@ func (ps *PebbleStore) StampValidUntilLocked(ctx context.Context, wsPrefix [8]by
 
 // DeleteEngram performs a hard delete: removes the engram, all association keys,
 // and all secondary indexes. Reads the engram first to gather index data.
-func (ps *PebbleStore) DeleteEngram(ctx context.Context, ws [8]byte, id ULID) error {
+func (ps *PebbleStore) DeleteEngram(ctx context.Context, ws [8]byte, id ULID) (*Engram, error) {
 	hold, err := ps.holdCounts(ctx, ws)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer hold.release()
 
 	unlock := ps.LockEngram(id)
-	entityNames, removed, err := ps.deleteEngramLocked(ctx, ws, id)
+	removed, entityNames, err := ps.deleteEngramLocked(ctx, ws, id)
 	unlock()
 	if err != nil {
-		return fmt.Errorf("delete engram: %w", err)
+		return nil, fmt.Errorf("delete engram: %w", err)
 	}
 
 	ps.decrementEntityCounts(ctx, ws, id, entityNames)
-	if removed {
+	if removed != nil {
 		if h := ps.deleteBeforeCountForTest; h != nil {
 			h()
 		}
 		hold.add(ws, -1)
 	}
-	return nil
+	return removed, nil
 }
 
-func (ps *PebbleStore) deleteEngramLocked(ctx context.Context, ws [8]byte, id ULID) ([]string, bool, error) {
+func (ps *PebbleStore) deleteEngramLocked(ctx context.Context, ws [8]byte, id ULID) (*Engram, []string, error) {
 	eng, err := ps.GetEngramUncached(ctx, ws, id)
 	if err != nil && !errors.Is(err, ErrNotFound) {
-		return nil, false, err
+		return nil, nil, err
 	}
 
 	batch := ps.db.NewBatch()
@@ -609,7 +609,7 @@ func (ps *PebbleStore) deleteEngramLocked(ctx context.Context, ws [8]byte, id UL
 	batch.Delete(keys.EmbeddingKey(ws, id), nil)
 	entityNames, err := ps.deleteEntityLinks(ws, id, batch)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 
 	if eng != nil {
@@ -628,16 +628,16 @@ func (ps *PebbleStore) deleteEngramLocked(ctx context.Context, ws [8]byte, id UL
 			keys.OrdinalWorkspacePrefix(ws),
 		} {
 			if err := ps.deleteEngramEdges(batch, ws, id, lower); err != nil {
-				return nil, false, fmt.Errorf("scan 0x%02x: %w", lower[0], err)
+				return nil, nil, fmt.Errorf("scan 0x%02x: %w", lower[0], err)
 			}
 		}
 	}
 
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	ps.replicateBatch(batch)
-	return entityNames, eng != nil, nil
+	return eng, entityNames, nil
 }
 
 func (ps *PebbleStore) deleteEngramEdges(batch *pebble.Batch, ws [8]byte, id ULID, lower []byte) error {

@@ -151,7 +151,7 @@ func TestDedupArchiveRequiresCompleteClusterWrite(t *testing.T) {
 				t.Fatalf("scan returned %d candidates: %v", len(candidates), err)
 			}
 			if failure == "missing survivor" {
-				err = store.DeleteEngram(ctx, ws, candidates[0].ID)
+				_, err = store.DeleteEngram(ctx, ws, candidates[0].ID)
 			} else {
 				err = db.Set(keys.EngramKey(ws, candidates[2].ID), []byte("truncated"), pebble.Sync)
 			}

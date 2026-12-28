@@ -53,14 +53,15 @@ func TestVaultCount_RetryAfterFailedScan(t *testing.T) {
 
 	ps.ResetAllVaultCounts()
 	failReads.Store(true)
-	err := ps.DeleteEngram(ctx, ws, id)
+	_, err := ps.DeleteEngram(ctx, ws, id)
 	failReads.Store(false)
 	require.ErrorIs(t, err, errorfs.ErrInjected)
 	ps.FlushCounters()
 	_, saved := mustGet(t, ps, keys.VaultCountKey(ws))
 	require.False(t, saved)
 	require.EqualValues(t, 3, vmStored(t, ps, ws))
-	require.NoError(t, ps.DeleteEngram(ctx, ws, id))
+	_, err = ps.DeleteEngram(ctx, ws, id)
+	require.NoError(t, err)
 	require.EqualValues(t, 2, ps.GetVaultCount(ctx, ws))
 	ps.FlushCounters()
 	require.EqualValues(t, 2, savedCount(t, ps.db, ws))
@@ -72,7 +73,8 @@ func TestVaultCount_DeleteDuringFirstWrite(t *testing.T) {
 	id := ULID{15: 1}
 	ps.repLogAppend = func(uint8, []byte, []byte) error {
 		ps.repLogAppend = nil
-		require.NoError(t, ps.DeleteEngram(t.Context(), ws, id))
+		_, err := ps.DeleteEngram(t.Context(), ws, id)
+		require.NoError(t, err)
 		ps.FlushCounters()
 		require.Zero(t, ps.GetVaultCount(t.Context(), ws))
 		if raw, ok := mustGet(t, ps, keys.VaultCountKey(ws)); ok {

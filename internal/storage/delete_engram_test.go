@@ -37,7 +37,7 @@ func TestDeleteEngram_UnreadableRecordPreservesGraph(t *testing.T) {
 		return nil
 	}
 
-	err = store.DeleteEngram(ctx, ws, id)
+	_, err = store.DeleteEngram(ctx, ws, id)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrNotFound)
 	require.Zero(t, batches)
@@ -49,7 +49,10 @@ func TestDeleteEngram_UnreadableRecordPreservesGraph(t *testing.T) {
 	require.EqualValues(t, 1, entity.MentionCount)
 
 	require.NoError(t, store.db.Set(key, record, nil))
-	require.NoError(t, store.DeleteEngram(ctx, ws, id))
+	removed, err := store.DeleteEngram(ctx, ws, id)
+	require.NoError(t, err)
+	require.NotNil(t, removed)
+	require.Equal(t, "uses a database", removed.Content)
 	require.Equal(t, 1, batches)
 	require.Zero(t, store.GetVaultCount(ctx, ws))
 	for _, kind := range []byte{prefix.Engram, prefix.Embedding, prefix.LastAccess, prefix.Relationship, prefix.RelEntityIndex} {
@@ -81,13 +84,19 @@ func TestDeleteEngram_PartialScanAbortsBatch(t *testing.T) {
 			}
 			return nil
 		}
-		require.ErrorIs(t, store.DeleteEngram(ctx, ws, id), errInjectedScan, "scan 0x%02x", kind)
+		_, err := store.DeleteEngram(ctx, ws, id)
+		require.ErrorIs(t, err, errInjectedScan, "scan 0x%02x", kind)
 		require.Equal(t, before, allKeys(t, store))
 		require.EqualValues(t, 3, store.GetVaultCount(ctx, ws))
 	}
 	store.iterFault = nil
-	require.NoError(t, store.DeleteEngram(ctx, ws, id))
-	require.NoError(t, store.DeleteEngram(ctx, ws, id))
+	removed, err := store.DeleteEngram(ctx, ws, id)
+	require.NoError(t, err)
+	require.NotNil(t, removed)
+	require.Equal(t, id, removed.ID)
+	removed, err = store.DeleteEngram(ctx, ws, id)
+	require.NoError(t, err)
+	require.Nil(t, removed)
 	require.EqualValues(t, 2, store.GetVaultCount(ctx, ws))
 	for _, kind := range []byte{prefix.AssocFwd, prefix.AssocRev, prefix.AssocWeightIndex, prefix.ArchiveAssoc, prefix.Ordinal} {
 		require.Zero(t, vaultKeysUnder(t, store, kind, ws), "remaining rows under 0x%02x", kind)
@@ -104,7 +113,8 @@ func TestDeleteEngram_UsesStoredWeightForMirror(t *testing.T) {
 	reverse := rawAssocKey(prefix.AssocRev, ws, dst, weight, src)
 	require.NoError(t, store.db.Set(forward, nil, nil))
 	require.NoError(t, store.db.Set(reverse, nil, nil))
-	require.NoError(t, store.DeleteEngram(t.Context(), ws, src))
+	_, err := store.DeleteEngram(t.Context(), ws, src)
+	require.NoError(t, err)
 	_, found := mustGet(t, store, reverse)
 	require.False(t, found)
 }

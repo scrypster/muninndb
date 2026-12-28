@@ -86,7 +86,8 @@ func TestEvolveEntityLinkRepair_HealsStrippedSuccessor(t *testing.T) {
 	require.Equal(t, int32(2), rec.MentionCount, "repair must fund the carried link")
 	require.Equal(t, 2, coOccurrenceCount(t, eng, ws, "Carl", "rosemary"))
 
-	require.NoError(t, eng.store.DeleteEngram(ctx, ws, oldULID))
+	_, err = eng.store.DeleteEngram(ctx, ws, oldULID)
+	require.NoError(t, err)
 	rec, err = eng.store.GetEntityRecord(ctx, ws, "carl")
 	require.NoError(t, err)
 	require.NotNil(t, rec)

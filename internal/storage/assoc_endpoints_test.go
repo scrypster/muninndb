@@ -200,7 +200,7 @@ func TestSTO12_DeleteEngramCascadesArchivedEdges(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := ps.DeleteEngram(ctx, ws, victim); err != nil {
+	if _, err := ps.DeleteEngram(ctx, ws, victim); err != nil {
 		t.Fatalf("DeleteEngram: %v", err)
 	}
 
@@ -251,7 +251,7 @@ func TestSTO12_DeleteEngramInvalidatesTheAssocCacheOfItsSources(t *testing.T) {
 		t.Fatalf("precondition: src should have 1 association, got %d", len(got[src]))
 	}
 
-	if err := ps.DeleteEngram(ctx, ws, victim); err != nil {
+	if _, err := ps.DeleteEngram(ctx, ws, victim); err != nil {
 		t.Fatalf("DeleteEngram: %v", err)
 	}
 
