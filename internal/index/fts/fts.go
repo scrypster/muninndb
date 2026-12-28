@@ -292,23 +292,55 @@ func removeTerms(batch *pebble.Batch, ws [8]byte, id [16]byte, old map[string]ui
 	}
 }
 
+type BatchEntry struct {
+	ID        [16]byte
+	Doc       Document
+	CountOnly bool
+}
+
+func (doc Document) TextBytes() int {
+	size := len(doc.Concept) + len(doc.CreatedBy) + len(doc.Content)
+	for _, tag := range doc.Tags {
+		size += len(tag)
+	}
+	return size
+}
+
+func (idx *Index) InvalidateVault(ws [8]byte) {
+	idx.versionCache.Delete(ws)
+	idx.unindexedEdit.Delete(ws)
+	idx.statsBehindWarned.Delete(ws)
+}
+
 // IndexEngram writes FTS posting list entries for an engram.
 // ws is the 8-byte workspace prefix. id is the ULID.
 func (idx *Index) IndexEngram(ws [8]byte, id [16]byte, concept, createdBy, content string, tags []string) error {
 	doc := Document{Concept: concept, CreatedBy: createdBy, Content: content, Tags: tags}
-	return idx.indexDocuments([]*IndexJob{{key: documentKey{ws, id}, doc: doc}})
+	return idx.IndexBatch(ws, []BatchEntry{{ID: id, Doc: doc}}, true)
 }
 
 func (idx *Index) indexDocuments(jobs []*IndexJob) error {
-	ws := jobs[0].key.ws
+	entries := make([]BatchEntry, len(jobs))
+	for i, job := range jobs {
+		entries[i] = BatchEntry{ID: job.key.id, Doc: job.doc}
+	}
+	return idx.IndexBatch(jobs[0].key.ws, entries, true)
+}
+
+func (idx *Index) IndexBatch(ws [8]byte, entries []BatchEntry, sync bool) error {
+	if len(entries) == 0 {
+		return nil
+	}
 	batch := idx.db.NewBatch()
 	defer batch.Close()
 	frequencies := make(map[string]int)
-	lengths := make([]int, len(jobs))
-	for i, job := range jobs {
-		terms, docLen := job.doc.termCounts()
+	lengths := make([]int, len(entries))
+	for i, entry := range entries {
+		terms, docLen := entry.Doc.termCounts()
 		for term, fields := range terms {
-			putTerm(batch, ws, job.key.id, term, fields, docLen)
+			if !entry.CountOnly {
+				putTerm(batch, ws, entry.ID, term, fields, docLen)
+			}
 			frequencies[term]++
 		}
 		lengths[i] = int(docLen)
@@ -326,7 +358,11 @@ func (idx *Index) indexDocuments(jobs []*IndexJob) error {
 		return err
 	}
 	batch.Set(keys.FTSStatsKey(ws), encodeStats(st), nil)
-	return batch.Commit(pebble.Sync)
+	opts := pebble.NoSync
+	if sync {
+		opts = pebble.Sync
+	}
+	return batch.Commit(opts)
 }
 
 // DeleteEngram removes FTS posting-list and trigram entries for an engram.

@@ -43,6 +43,10 @@ type EngramScan struct {
 }
 
 func (ps *PebbleStore) NewEngramScan(ctx context.Context, ws [8]byte) (*EngramScan, error) {
+	return ps.newEngramScan(ctx, ws, true)
+}
+
+func (ps *PebbleStore) newEngramScan(ctx context.Context, ws [8]byte, withEmbeddings bool) (*EngramScan, error) {
 	s := &EngramScan{ctx: ctx, ws: ws}
 	reader := ps.pebbleReader(ctx)
 	if snapshotFromContext(ctx) == nil {
@@ -58,7 +62,7 @@ func (ps *PebbleStore) NewEngramScan(ctx context.Context, ws [8]byte) (*EngramSc
 	}
 	var err error
 	s.records, err = open(keys.EngramKey(ws, ULID{})[:9])
-	if err == nil {
+	if err == nil && withEmbeddings {
 		s.embeddings, err = open(keys.EmbeddingKey(ws, ULID{})[:9])
 	}
 	if err != nil {
@@ -66,6 +70,22 @@ func (ps *PebbleStore) NewEngramScan(ctx context.Context, ws [8]byte) (*EngramSc
 		return nil, fmt.Errorf("scan engrams: %w", err)
 	}
 	return s, nil
+}
+
+func (ps *PebbleStore) ScanEngramRecords(ctx context.Context, ws [8]byte, fn func(*Engram) error) error {
+	scan, err := ps.newEngramScan(ctx, ws, false)
+	if err != nil {
+		return err
+	}
+	defer scan.Close()
+	return scan.forEachRecord(func(id ULID, raw []byte) error {
+		record, err := erf.DecodeAt(id, raw)
+		if err != nil {
+			scan.warnCorrupt(id, err)
+			return nil
+		}
+		return fn(fromERFEngram(record))
+	})
 }
 
 func (s *EngramScan) Close() {

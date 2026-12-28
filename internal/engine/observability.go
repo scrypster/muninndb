@@ -318,7 +318,7 @@ func (e *Engine) keywordUnindexedLive(ctx context.Context, ws [8]byte) (int64, e
 	e.kwCoverageMu.Unlock()
 
 	var n int64
-	err := e.store.ScanEngrams(ctx, ws, func(eng *storage.Engram) error {
+	err := e.store.ScanEngramRecords(ctx, ws, func(eng *storage.Engram) error {
 		if eng.State == storage.StateSoftDeleted {
 			return nil // no postings by design (Forget), or a superseded version
 		}

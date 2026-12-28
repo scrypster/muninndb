@@ -6,9 +6,9 @@ import (
 	"log/slog"
 
 	"github.com/scrypster/muninndb/internal/engine/activation"
+	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/metrics"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/keys"
 )
 
 // ReindexFTSVault clears all FTS posting lists for the named vault and rebuilds
@@ -54,50 +54,65 @@ func (e *Engine) ReindexFTSVault(ctx context.Context, vaultName string) (int64, 
 		}
 	}
 
-	// Step 1: Delete existing FTS keys for this vault via range tombstones.
-	// Prefixes cleared: 0x05 (posting lists), 0x06 (trigrams),
-	//                   0x08 (FTS global stats), 0x09 (per-term stats).
-	wsPlus, err := keys.IncrementWSPrefix(ws)
-	if err != nil {
-		return 0, fmt.Errorf("reindex-fts: increment ws: %w", err)
+	defer e.invalidateKeywordCoverage(ws)
+	if e.fts != nil {
+		defer e.fts.InvalidateVault(ws)
 	}
 
-	if err := e.store.ClearFTSKeys(ws, wsPlus); err != nil {
+	if err := e.store.ClearFTSKeys(ws); err != nil {
 		return 0, fmt.Errorf("reindex-fts: clear keys: %w", err)
 	}
 
-	// Step 2: Re-index all engrams using the current stemmed tokenizer.
 	var indexed int64
-	scanErr := e.store.ScanEngrams(opCtx, ws, func(eng *storage.Engram) error {
-		if e.fts != nil {
-			if err := e.fts.IndexEngram(ws, [16]byte(eng.ID), eng.Concept, eng.CreatedBy, eng.Content, eng.Tags); err != nil {
-				slog.Warn("reindex-fts: IndexEngram failed", "vault", vaultName, "id", eng.ID, "err", err)
-				metrics.FTSIndexFailures.WithLabelValues(vaultName).Inc()
-			} else if eng.State == storage.StateSoftDeleted && !activation.CarriesSupersessionSignature(eng) {
-				// A forgotten (trash) memory ends as Forget leaves it: no
-				// postings, its term frequencies still counted, so Restore
-				// stays the exact inverse. Indexing it and leaving it made a
-				// rebuild resurrect it into keyword search. Superseded
-				// versions keep their postings on purpose (COG-28); archived
-				// memories keep theirs too.
-				if err := e.fts.DeleteEngram(ws, [16]byte(eng.ID), eng.Concept, eng.CreatedBy, eng.Content, eng.Tags); err != nil {
-					slog.Warn("reindex-fts: dropping a forgotten memory's postings failed", "vault", vaultName, "id", eng.ID, "err", err)
-				}
+	batch := make([]fts.BatchEntry, 0, fts.MaxBatchDocs)
+	batchBytes := 0
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := e.fts.IndexBatch(ws, batch, false); err != nil {
+			slog.Warn("reindex-fts: IndexBatch failed", "vault", vaultName, "count", len(batch), "err", err)
+			metrics.FTSIndexFailures.WithLabelValues(vaultName).Add(float64(len(batch)))
+			return err
+		}
+		indexed += int64(len(batch))
+		clear(batch)
+		batch = batch[:0]
+		batchBytes = 0
+		return nil
+	}
+
+	scanErr := e.store.ScanEngramRecords(opCtx, ws, func(eng *storage.Engram) error {
+		if e.fts == nil {
+			indexed++
+			return nil
+		}
+		doc := fts.Document{Concept: eng.Concept, CreatedBy: eng.CreatedBy, Content: eng.Content, Tags: eng.Tags}
+		docBytes := doc.TextBytes()
+		if len(batch) > 0 && (len(batch) >= fts.MaxBatchDocs || batchBytes+docBytes > fts.MaxBatchBytes) {
+			if err := flush(); err != nil {
+				return err
 			}
 		}
-		indexed++
+		batch = append(batch, fts.BatchEntry{
+			ID:        [16]byte(eng.ID),
+			Doc:       doc,
+			CountOnly: eng.State == storage.StateSoftDeleted && !activation.CarriesSupersessionSignature(eng),
+		})
+		batchBytes += docBytes
 		return nil
 	})
 	if scanErr != nil {
 		return indexed, fmt.Errorf("reindex-fts: scan engrams: %w", scanErr)
 	}
+	if err := flush(); err != nil {
+		return indexed, fmt.Errorf("reindex-fts: index batch: %w", err)
+	}
 
-	// Step 3: Set the FTS version marker to 1 (fully re-indexed with stemming).
 	if err := e.store.SetFTSVersionMarker(ws, 0x01); err != nil {
 		return indexed, fmt.Errorf("reindex-fts: set version marker: %w", err)
 	}
 
-	e.invalidateKeywordCoverage(ws)
 	slog.Info("reindex-fts: complete", "vault", vaultName, "engrams", indexed)
 	return indexed, nil
 }

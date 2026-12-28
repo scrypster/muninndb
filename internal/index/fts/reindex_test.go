@@ -341,3 +341,79 @@ func TestReindexMovesAWordBetweenFieldsAndPreservesSharedTrigrams(t *testing.T) 
 	}
 	closer.Close()
 }
+
+func TestIndexBatch_MatchesSequentialWithCountOnly(t *testing.T) {
+	dbSeq, cleanupSeq := openTestDB(t)
+	defer cleanupSeq()
+	dbBat, cleanupBat := openTestDB(t)
+	defer cleanupBat()
+
+	seq := New(dbSeq)
+	bat := New(dbBat)
+	ws := keys.VaultPrefix("batch-equiv")
+	ctx := context.Background()
+
+	docs := []BatchEntry{
+		{ID: [16]byte{1}, Doc: Document{Concept: "deployment guide", Content: "routing metrics caching", Tags: []string{"ops"}}},
+		{ID: [16]byte{2}, Doc: Document{Concept: "retired note", Content: "routing obsolete shard", Tags: []string{"ops"}}, CountOnly: true},
+		{ID: [16]byte{3}, Doc: Document{Concept: "", Content: "", Tags: nil}},
+		{ID: [16]byte{4}, Doc: Document{Concept: "canary rollout", Content: "metrics shard balancing", Tags: []string{"release"}}},
+	}
+
+	for _, e := range docs {
+		if err := seq.IndexEngram(ws, e.ID, e.Doc.Concept, e.Doc.CreatedBy, e.Doc.Content, e.Doc.Tags); err != nil {
+			t.Fatalf("seq IndexEngram: %v", err)
+		}
+		if e.CountOnly {
+			if err := seq.DeleteEngram(ws, e.ID, e.Doc.Concept, e.Doc.CreatedBy, e.Doc.Content, e.Doc.Tags); err != nil {
+				t.Fatalf("seq DeleteEngram: %v", err)
+			}
+		}
+	}
+	if err := bat.IndexBatch(ws, docs, true); err != nil {
+		t.Fatalf("IndexBatch: %v", err)
+	}
+
+	if gotSeq, gotBat := mustStats(t, seq, ws), mustStats(t, bat, ws); gotSeq != gotBat {
+		t.Fatalf("stats differ: seq=%+v bat=%+v", gotSeq, gotBat)
+	}
+	for _, p := range []byte{0x05, 0x06, 0x08, 0x09} {
+		lo := append([]byte{p}, ws[:]...)
+		hi := keys.PrefixUpperBound(lo)
+		itSeq, err := dbSeq.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: hi})
+		if err != nil {
+			t.Fatal(err)
+		}
+		itBat, err := dbBat.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: hi})
+		if err != nil {
+			itSeq.Close()
+			t.Fatal(err)
+		}
+		for sValid, bValid := itSeq.First(), itBat.First(); sValid || bValid; sValid, bValid = itSeq.Next(), itBat.Next() {
+			if sValid != bValid || string(itSeq.Key()) != string(itBat.Key()) || string(itSeq.Value()) != string(itBat.Value()) {
+				itSeq.Close()
+				itBat.Close()
+				t.Fatalf("prefix 0x%02X mismatch between sequential and IndexBatch", p)
+			}
+		}
+		itSeq.Close()
+		itBat.Close()
+	}
+
+	hitsSeq, err := seq.Search(ctx, ws, "routing metrics shard", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hitsBat, err := bat.Search(ctx, ws, "routing metrics shard", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hitsSeq) != len(hitsBat) || len(hitsBat) != 2 {
+		t.Fatalf("hits differ: seq=%+v bat=%+v", hitsSeq, hitsBat)
+	}
+	for i := range hitsSeq {
+		if hitsSeq[i] != hitsBat[i] {
+			t.Fatalf("hit[%d]: seq=%+v bat=%+v", i, hitsSeq[i], hitsBat[i])
+		}
+	}
+}

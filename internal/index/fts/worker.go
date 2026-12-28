@@ -9,9 +9,9 @@ import (
 )
 
 const (
-	workerBufSize    = 32768
-	workerBatchSize  = 64
-	workerBatchBytes = 64 << 10
+	workerBufSize = 32768
+	MaxBatchDocs  = 64
+	MaxBatchBytes = 64 << 10
 )
 
 type IndexJob struct {
@@ -148,7 +148,7 @@ func (p *indexWrites) finish(key documentKey) {
 }
 
 func (w *Worker) run() {
-	jobs := make([]*IndexJob, 0, workerBatchSize)
+	jobs := make([]*IndexJob, 0, MaxBatchDocs)
 	for first := range w.input {
 		jobs = append(jobs[:0], first)
 		for len(jobs) < cap(jobs) {
@@ -178,25 +178,17 @@ func (w *Worker) takeReady() *IndexJob {
 
 func batchSize(jobs []*IndexJob) int {
 	ws := jobs[0].key.ws
-	size := jobs[0].doc.textBytes()
+	size := jobs[0].doc.TextBytes()
 	for i := 1; i < len(jobs); i++ {
 		if jobs[i].key.ws != ws {
 			return i
 		}
-		size += jobs[i].doc.textBytes()
-		if size > workerBatchBytes {
+		size += jobs[i].doc.TextBytes()
+		if size > MaxBatchBytes {
 			return i
 		}
 	}
 	return len(jobs)
-}
-
-func (doc Document) textBytes() int {
-	size := len(doc.Concept) + len(doc.CreatedBy) + len(doc.Content)
-	for _, tag := range doc.Tags {
-		size += len(tag)
-	}
-	return size
 }
 
 func (w *Worker) index(jobs []*IndexJob) {

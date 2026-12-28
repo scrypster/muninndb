@@ -177,6 +177,9 @@ func (e *Engine) reindexVault(ctx context.Context, ws [8]byte, job *vaultjob.Job
 	job.SetTotals(copied, e.store.GetVaultCount(ctx, ws))
 	job.SetPhase(vaultjob.PhaseIndexing)
 	defer e.invalidateKeywordCoverage(ws)
+	if e.fts != nil {
+		defer e.fts.InvalidateVault(ws)
+	}
 	ctx, snapshot := e.store.NewSnapshotContext(ctx)
 	defer snapshot.Close()
 	if e.ftsWorker != nil {
@@ -187,6 +190,20 @@ func (e *Engine) reindexVault(ctx context.Context, ws [8]byte, job *vaultjob.Job
 		}
 	}
 	var indexed int64
+	var ftsBatch []fts.BatchEntry
+	ftsBatchBytes := 0
+	flushFTS := func() error {
+		if len(ftsBatch) == 0 {
+			return nil
+		}
+		if err := e.fts.IndexBatch(ws, ftsBatch, true); err != nil {
+			return fmt.Errorf("index text batch: %w", err)
+		}
+		clear(ftsBatch)
+		ftsBatch = ftsBatch[:0]
+		ftsBatchBytes = 0
+		return nil
+	}
 	err := e.store.ScanEngrams(ctx, ws, func(eng *storage.Engram) error {
 		if e.fts != nil && (eng.State != storage.StateSoftDeleted || activation.CarriesSupersessionSignature(eng)) {
 			doc := fts.Document{Concept: eng.Concept, CreatedBy: eng.CreatedBy, Content: eng.Content, Tags: eng.Tags}
@@ -195,9 +212,14 @@ func (e *Engine) reindexVault(ctx context.Context, ws [8]byte, job *vaultjob.Job
 				return fmt.Errorf("check postings for %s: %w", eng.ID, err)
 			}
 			if !found {
-				if err := e.fts.IndexEngram(ws, eng.ID, eng.Concept, eng.CreatedBy, eng.Content, eng.Tags); err != nil {
-					return fmt.Errorf("index text for %s: %w", eng.ID, err)
+				docBytes := doc.TextBytes()
+				if len(ftsBatch) > 0 && (len(ftsBatch) >= fts.MaxBatchDocs || ftsBatchBytes+docBytes > fts.MaxBatchBytes) {
+					if err := flushFTS(); err != nil {
+						return err
+					}
 				}
+				ftsBatch = append(ftsBatch, fts.BatchEntry{ID: eng.ID, Doc: doc})
+				ftsBatchBytes += docBytes
 			}
 		}
 		if e.hnswRegistry != nil && len(eng.Embedding) > 0 {
@@ -210,6 +232,9 @@ func (e *Engine) reindexVault(ctx context.Context, ws [8]byte, job *vaultjob.Job
 		job.IndexCurrent.Store(indexed)
 		return nil
 	})
+	if err == nil {
+		err = flushFTS()
+	}
 	if err == nil {
 		job.SetTotals(copied, indexed)
 	}

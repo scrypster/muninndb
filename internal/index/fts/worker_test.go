@@ -271,7 +271,7 @@ func TestWorkerDrainsCommittedWritesAfterQueueFills(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		index := &gatedIndex{release: make(chan struct{})}
 		w := newWorkerWithIndex(index, new(indexWrites))
-		total := cap(w.input) + 2*workerBatchSize + 1
+		total := cap(w.input) + 2*MaxBatchDocs + 1
 		submitted := make(chan struct{})
 		go func() {
 			defer close(submitted)

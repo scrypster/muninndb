@@ -736,26 +736,18 @@ var clearFTSKeysPrefixes = []byte{
 // ClearFTSKeys deletes all FTS index keys for the given vault workspace prefix via
 // range tombstones. Prefixes cleared: 0x05 (posting lists), 0x06 (trigrams),
 // 0x08 (FTS global stats), 0x09 (per-term stats).
-func (ps *PebbleStore) ClearFTSKeys(ws, wsPlus [8]byte) error {
-	ftsPrefixes := clearFTSKeysPrefixes
+func (ps *PebbleStore) ClearFTSKeys(ws [8]byte) error {
 	batch := ps.db.NewBatch()
-	for _, p := range ftsPrefixes {
-		lo := make([]byte, 9)
-		lo[0] = p
-		copy(lo[1:], ws[:])
-		hi := make([]byte, 9)
-		hi[0] = p
-		copy(hi[1:], wsPlus[:])
-		if err := batch.DeleteRange(lo, hi, nil); err != nil {
-			batch.Close()
+	defer batch.Close()
+	for _, p := range clearFTSKeysPrefixes {
+		lo := append([]byte{p}, ws[:]...)
+		if err := batch.DeleteRange(lo, keys.PrefixUpperBound(lo), nil); err != nil {
 			return fmt.Errorf("storage: clear FTS keys 0x%02X: %w", p, err)
 		}
 	}
 	if err := ps.commitBatch(batch, pebble.Sync); err != nil {
-		batch.Close()
 		return fmt.Errorf("storage: commit FTS clear batch: %w", err)
 	}
-	batch.Close()
 	return nil
 }
 

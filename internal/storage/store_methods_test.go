@@ -101,52 +101,47 @@ func TestPebbleStore_ProvenanceStore_SameAsInternal(t *testing.T) {
 // TestPebbleStore_ClearFTSKeys verifies that ClearFTSKeys deletes all keys
 // under the four FTS prefixes for the given vault workspace.
 func TestPebbleStore_ClearFTSKeys(t *testing.T) {
-	store := openTestStore(t)
+	for _, ws := range [][8]byte{
+		{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08},
+		{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF},
+	} {
+		store := openTestStore(t)
 
-	ws := [8]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
-	wsPlus := [8]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x09}
-
-	// Write one key under each FTS prefix.
-	ftsPrefixes := []byte{0x05, 0x06, 0x08, 0x09}
-	for _, p := range ftsPrefixes {
-		k := make([]byte, 9)
-		k[0] = p
-		copy(k[1:], ws[:])
-		if err := store.db.Set(k, []byte{p}, pebble.Sync); err != nil {
-			t.Fatalf("setup key 0x%02X: %v", p, err)
+		ftsPrefixes := []byte{0x05, 0x06, 0x08, 0x09}
+		for _, p := range ftsPrefixes {
+			k := append([]byte{p}, ws[:]...)
+			if err := store.db.Set(k, []byte{p}, pebble.Sync); err != nil {
+				t.Fatalf("setup key 0x%02X: %v", p, err)
+			}
 		}
-	}
 
-	// Also write a key with a different prefix that must NOT be deleted.
-	safeKey := []byte{0x01, 0x01, 0x02, 0x03}
-	if err := store.db.Set(safeKey, []byte("keep"), pebble.Sync); err != nil {
-		t.Fatalf("setup safe key: %v", err)
-	}
+		safeKey := []byte{0x01, 0x01, 0x02, 0x03}
+		if err := store.db.Set(safeKey, []byte("keep"), pebble.Sync); err != nil {
+			t.Fatalf("setup safe key: %v", err)
+		}
 
-	if err := store.ClearFTSKeys(ws, wsPlus); err != nil {
-		t.Fatalf("ClearFTSKeys: %v", err)
-	}
+		if err := store.ClearFTSKeys(ws); err != nil {
+			t.Fatalf("ClearFTSKeys(%x): %v", ws, err)
+		}
 
-	// All FTS keys must be gone.
-	for _, p := range ftsPrefixes {
-		k := make([]byte, 9)
-		k[0] = p
-		copy(k[1:], ws[:])
-		_, closer, err := store.db.Get(k)
-		if err == nil {
+		for _, p := range ftsPrefixes {
+			k := append([]byte{p}, ws[:]...)
+			_, closer, err := store.db.Get(k)
+			if err == nil {
+				closer.Close()
+				t.Errorf("FTS key 0x%02X still present after ClearFTSKeys(%x)", p, ws)
+			}
+		}
+
+		val, closer, err := store.db.Get(safeKey)
+		if err != nil {
+			t.Fatalf("safe key missing after ClearFTSKeys(%x): %v", ws, err)
+		}
+		if string(val) != "keep" {
 			closer.Close()
-			t.Errorf("FTS key 0x%02X still present after ClearFTSKeys", p)
+			t.Errorf("safe key value corrupted: got %q", val)
 		}
-	}
-
-	// Non-FTS key must still exist.
-	val, closer, err := store.db.Get(safeKey)
-	if err != nil {
-		t.Fatalf("safe key missing after ClearFTSKeys: %v", err)
-	}
-	defer closer.Close()
-	if string(val) != "keep" {
-		t.Errorf("safe key value corrupted: got %q", val)
+		closer.Close()
 	}
 }
 
