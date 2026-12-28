@@ -76,11 +76,15 @@ func queueAssociation(batch *pebble.Batch, ws [8]byte, src, dst ULID, assoc *Ass
 		peak = assoc.Weight
 	}
 	value := encodeAssocValue(assoc.RelType, assoc.Confidence, assoc.CreatedAt, assoc.LastActivated, peak, assoc.CoActivationCount)
-	batch.Set(keys.AssocFwdKey(ws, src, assoc.Weight, dst), value[:], nil)
-	batch.Set(keys.AssocRevKey(ws, dst, assoc.Weight, src), value[:], nil)
-	var weight [4]byte
-	binary.BigEndian.PutUint32(weight[:], math.Float32bits(assoc.Weight))
-	batch.Set(keys.AssocWeightIndexKey(ws, src, dst), weight[:], nil)
+	queueAssociationValue(batch, ws, src, dst, assoc.Weight, value[:])
+}
+
+func queueAssociationValue(batch *pebble.Batch, ws [8]byte, src, dst ULID, weight float32, value []byte) {
+	batch.Set(keys.AssocFwdKey(ws, src, weight, dst), value, nil)
+	batch.Set(keys.AssocRevKey(ws, dst, weight, src), value, nil)
+	var index [4]byte
+	binary.BigEndian.PutUint32(index[:], math.Float32bits(weight))
+	batch.Set(keys.AssocWeightIndexKey(ws, src, dst), index[:], nil)
 }
 
 func (ps *PebbleStore) finishEngramWrite(hold *countHold, ws [8]byte, eng *Engram, operation string, details *provenance.Details) {

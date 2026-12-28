@@ -149,7 +149,7 @@ var absenceVsFailureCases = []absenceVsFailureCase{
 		},
 	},
 	{
-		method:         "GetAssocWeight",
+		method:         "lookupAssocWeight",
 		routesPointGet: true,
 		faultPrefix:    prefix.AssocWeightIndex,
 		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {
@@ -175,11 +175,11 @@ var absenceVsFailureCases = []absenceVsFailureCase{
 			return keys.AssocFwdKey(ws, [16]byte(src), 0.6, [16]byte(dst))
 		},
 		absent: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
-			_, _, _, _, _, _, _, err := s.getAssocValueFull(context.Background(), ws, src, dst)
+			_, _, err := s.getAssocValueFull(ws, src, dst)
 			return err
 		},
 		call: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
-			_, _, _, _, _, _, _, err := s.getAssocValueFull(context.Background(), ws, src, dst)
+			_, _, err := s.getAssocValueFull(ws, src, dst)
 			return err
 		},
 		corrupt: truncateWeightIndex,
@@ -477,8 +477,8 @@ func TestPointGetSeamIsNilInProductionConstructors(t *testing.T) {
 	if w, err := store.GetAssocWeight(context.Background(), ws, src, dst); err != nil || w < 0.499 || w > 0.501 {
 		t.Errorf("GetAssocWeight (present): got %v, %v; want 0.5, nil", w, err)
 	}
-	if rt, _, _, _, _, _, _, err := store.getAssocValueFull(context.Background(), ws, src, dst); err != nil || rt != RelSupersedes {
-		t.Errorf("getAssocValueFull (present): got relType %v, err %v; want RelSupersedes, nil", rt, err)
+	if edge, found, err := store.getAssocValueFull(ws, src, dst); err != nil || !found || edge.RelType != RelSupersedes {
+		t.Errorf("getAssocValueFull (present): got relType %v, err %v; want RelSupersedes, nil", edge.RelType, err)
 	}
 	if ord, found, err := store.ReadOrdinal(context.Background(), ws, src, dst); err != nil || !found || ord != 3 {
 		t.Errorf("ReadOrdinal (present): got %v, %v, %v; want 3, true, nil", ord, found, err)
@@ -488,7 +488,7 @@ func TestPointGetSeamIsNilInProductionConstructors(t *testing.T) {
 	if w, err := store.GetAssocWeight(context.Background(), ws, src, absent); err != nil || w != 0 {
 		t.Errorf("GetAssocWeight (absent): got %v, %v; want 0, nil", w, err)
 	}
-	if _, _, _, _, _, _, _, err := store.getAssocValueFull(context.Background(), ws, src, absent); err != nil {
+	if _, found, err := store.getAssocValueFull(ws, src, absent); found || err != nil {
 		t.Errorf("getAssocValueFull (absent): got err %v, want nil", err)
 	}
 	if _, found, err := store.ReadOrdinal(context.Background(), ws, src, absent); err != nil || found {

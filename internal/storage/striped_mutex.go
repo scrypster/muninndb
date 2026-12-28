@@ -47,12 +47,14 @@ type stripeSet struct {
 	indices []uint32
 }
 
-func (s *stripeSet) add(key []byte) {
+func (s *stripeSet) add(key []byte) bool {
 	index := stripeIndex(key)
-	if !s.seen[index] {
-		s.seen[index] = true
-		s.indices = append(s.indices, index)
+	if s.seen[index] {
+		return false
 	}
+	s.seen[index] = true
+	s.indices = append(s.indices, index)
+	return true
 }
 
 func (s *stripeSet) lock(m *stripedMutex) func() {

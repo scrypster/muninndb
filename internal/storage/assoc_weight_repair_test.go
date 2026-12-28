@@ -636,3 +636,26 @@ func TestRepairLegacyFullWeightAssocKeys_CarriesFreshlyReadValueBytes(t *testing
 		t.Error("repair carried the captured snapshot value, clobbering the in-window rewrite")
 	}
 }
+
+func TestAssocWeightUpdatePreservesLegacyFullWeightMetadata(t *testing.T) {
+	store := newTestStore(t)
+	ws := store.VaultPrefix("legacy")
+	src, dst := NewULID(), NewULID()
+	created := time.Unix(1700000000, 0)
+	value := encodeAssocValue(RelSupersedes, .85, created, 12345, 1, 7)
+	seedLegacyEdge(t, store, ws, src, dst, value[:], 1)
+	if err := store.UpdateAssocWeight(t.Context(), ws, src, dst, .6, 1); err != nil {
+		t.Fatal(err)
+	}
+	edges, err := store.GetAssociations(t.Context(), ws, []ULID{src}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(edges[src]) != 1 {
+		t.Fatalf("got %d forward edges, want one", len(edges[src]))
+	}
+	got := edges[src][0]
+	if got.RelType != RelSupersedes || got.Weight != .6 || got.PeakWeight != 1 || got.CoActivationCount != 8 || !got.CreatedAt.Equal(created) || got.Confidence != .85 {
+		t.Fatalf("legacy metadata replaced during relocation: %+v", got)
+	}
+}

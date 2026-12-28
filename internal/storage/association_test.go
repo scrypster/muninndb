@@ -3,7 +3,9 @@ package storage
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -705,12 +707,12 @@ func TestRestoredAt_ClearedAfterReestablishment(t *testing.T) {
 	}
 
 	// Read back and verify restoredAt is cleared.
-	_, _, _, _, _, _, restoredAt, err := store.getAssocValueFull(ctx, ws, src, dst)
-	if err != nil {
-		t.Fatalf("getAssocValueFull: %v", err)
+	edge, found, err := store.getAssocValueFull(ws, src, dst)
+	if err != nil || !found {
+		t.Fatalf("getAssocValueFull: found=%t, err=%v", found, err)
 	}
-	if restoredAt != 0 {
-		t.Errorf("restoredAt should be cleared after 3 co-activations, got %v", restoredAt)
+	if edge.RestoredAt != 0 {
+		t.Errorf("restoredAt should be cleared after 3 co-activations, got %v", edge.RestoredAt)
 	}
 }
 
@@ -830,5 +832,84 @@ func TestGetReverseAssociations(t *testing.T) {
 	}
 	if len(resultsA) != 0 {
 		t.Errorf("expected 0 reverse associations on A (it's the source), got %d", len(resultsA))
+	}
+}
+
+func TestAssocWeightRelocationPreservesZeroWeightLinks(t *testing.T) {
+	for _, mode := range []string{"single", "batch", "repeated-pair"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			store := newTestStore(t)
+			ws := store.VaultPrefix("weights")
+			src, dst := NewULID(), NewULID()
+			seedEdge(t, store, ws, src, dst, 0)
+			changes := []AssocWeightUpdate{
+				{WS: ws, Src: src, Dst: dst, Weight: .9, CountDelta: 2},
+				{WS: ws, Src: src, Dst: dst, Weight: 0, CountDelta: 3},
+				{WS: ws, Src: src, Dst: dst, Weight: .5, CountDelta: 4},
+			}
+			switch mode {
+			case "single":
+				for _, change := range changes {
+					if err := store.UpdateAssocWeight(ctx, ws, src, dst, change.Weight, change.CountDelta); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "batch":
+				for i := range changes {
+					if err := store.UpdateAssocWeightBatch(ctx, changes[i:i+1]); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "repeated-pair":
+				if err := store.UpdateAssocWeightBatch(ctx, changes); err != nil {
+					t.Fatal(err)
+				}
+			}
+			forward, err := store.GetAssociations(ctx, ws, []ULID{src}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reverse, err := store.GetReverseAssociations(ctx, ws, dst, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(forward[src]) != 1 || len(reverse) != 1 {
+				t.Fatalf("got %d forward and %d reverse links, want one each", len(forward[src]), len(reverse))
+			}
+			for _, edge := range []Association{forward[src][0], reverse[0]} {
+				if edge.Weight != .5 || edge.RelType != RelSupersedes || edge.Confidence != .9 || edge.PeakWeight != .9 || edge.CoActivationCount != 10 || edge.CreatedAt.IsZero() {
+					t.Errorf("lost metadata moving a link through weight zero: %+v", edge)
+				}
+			}
+		})
+	}
+}
+
+func TestAssocWeightBatchContinuesFromLastAcceptedChange(t *testing.T) {
+	ctx := t.Context()
+	store := newTestStore(t)
+	ws := store.VaultPrefix("weights")
+	src, dst := NewULID(), NewULID()
+	seedEdge(t, store, ws, src, dst, .8)
+	if err := store.WriteAssociation(ctx, ws, src, dst, &Association{TargetID: dst, RelType: RelSupports, Weight: .3}); err != nil {
+		t.Fatal(err)
+	}
+	err := store.UpdateAssocWeightBatch(ctx, []AssocWeightUpdate{
+		{WS: ws, Src: src, Dst: dst, Weight: .7, CountDelta: 2},
+		{WS: ws, Src: src, Dst: dst, Weight: .8, CountDelta: 30},
+		{WS: ws, Src: src, Dst: dst, Weight: .5, CountDelta: 4},
+	})
+	var skipped *AssocBatchSkipError
+	if !errors.As(err, &skipped) || skipped.Applied != 2 || !slices.Equal(skipped.CollisionSkips(), []int{1}) {
+		t.Fatalf("want two applied changes and a collision at index 1, got %v", err)
+	}
+	edges, err := store.GetAssociations(ctx, ws, []ULID{src}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := edges[src]
+	if len(got) != 2 || got[0].RelType != RelSupersedes || got[0].Weight != .8 || got[1].RelType != RelSupports || got[1].Weight != .5 || got[1].PeakWeight != .7 || got[1].CoActivationCount != 7 {
+		t.Fatalf("want original supersedes link and one moved supports link with seven activations: %+v", got)
 	}
 }

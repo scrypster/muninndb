@@ -647,89 +647,46 @@ func (ps *PebbleStore) associationsForOne(wsPrefix [8]byte, id ULID, maxPerNode 
 	return assocs, nil
 }
 
-// GetAssocWeight reads the weight of a forward association for pair (a,b).
-// Uses the 0x14 weight index for O(1) lookup.
-//
-// Returns (0, nil) when no association exists — and (0, err) when the read
-// FAILED. The two are not the same fact and must not be conflated: weight 0
-// means "no such edge" to every caller, so a swallowed read error makes the
-// Hebbian worker re-seed a strong edge at the 0.01 cold-start weight and makes
-// dream consolidation infer a fresh A→C over one that already exists.
-//
-// Three outcomes, not two. A MISSING key is absence. A key holding fewer than
-// 4 bytes is neither absence nor a disk fault but a corrupt record: every
-// writer of the 0x14 index in this package writes exactly 4 bytes
-// (binary.BigEndian.PutUint32 of the float bits), so a shorter one cannot be
-// something this code wrote. Reporting it as absence is the same laundering
-// one layer down — UpdateAssocWeight then reads oldWeight 0, skips the delete
-// of the live forward/reverse keys, and writes a SECOND edge for the pair with
-// a reset relType and peakWeight, which GetAssociations, BFS traversal and
-// DecayAssocWeights all treat as an independent relation.
-//
-// rawAssocWeightIndex (assoc_weight_repair.go) deliberately keeps the LENIENT
-// policy for the same record: it is a whole-vault repair scan whose job is to
-// make progress across damage, not a read-modify-write on one pair.
-func (ps *PebbleStore) GetAssocWeight(ctx context.Context, wsPrefix [8]byte, a, b ULID) (float32, error) {
-	key := keys.AssocWeightIndexKey(wsPrefix, [16]byte(a), [16]byte(b))
-	val, err := ps.pointGet(key)
+func (ps *PebbleStore) GetAssocWeight(ctx context.Context, ws [8]byte, src, dst ULID) (float32, error) {
+	weight, _, err := ps.lookupAssocWeight(ws, src, dst)
+	return weight, err
+}
+
+func (ps *PebbleStore) lookupAssocWeight(ws [8]byte, src, dst ULID) (float32, bool, error) {
+	val, err := ps.pointGet(keys.AssocWeightIndexKey(ws, src, dst))
 	if err != nil {
-		return 0.0, fmt.Errorf("read assoc weight index: %w", err)
+		return 0, false, fmt.Errorf("read assoc weight index: %w", err)
 	}
 	if val == nil {
-		return 0.0, nil // absent
+		return 0, false, nil
 	}
 	if len(val) < 4 {
-		return 0.0, fmt.Errorf("read assoc weight index: corrupt record for pair %s->%s: %d bytes, want 4",
-			a.String(), b.String(), len(val))
+		return 0, false, fmt.Errorf("read assoc weight index: corrupt record for pair %s->%s: %d bytes, want 4",
+			src.String(), dst.String(), len(val))
 	}
-	return math.Float32frombits(binary.BigEndian.Uint32(val[:4])), nil
+	return math.Float32frombits(binary.BigEndian.Uint32(val)), true, nil
 }
 
-// getAssocValueFull reads all 7 decoded fields for pair (a→b), including restoredAt.
-// Uses GetAssocWeight to determine the current weight, then reads the forward key.
-//
-// Absence and failure are distinct returns. Absence is (zero fields with
-// confidence=1.0, nil) — the caller may safely treat the pair as new. Failure
-// is (zero fields, err) and the caller MUST NOT write those zero fields back:
-// re-encoding them overwrites a live edge's relType (reclassifying a
-// directional relation as RelType 0, the Hebbian co-activation type),
-// createdAt, and peakWeight — which anchors the COG-27 decay ceiling
-// (ceiling = peakWeight * 2^(-dt/halfLife)), so a reset peak collapses that
-// edge's ceiling on the next decay pass.
-func (ps *PebbleStore) getAssocValueFull(ctx context.Context, wsPrefix [8]byte, a, b ULID) (RelType, float32, time.Time, int32, float32, uint32, int32, error) {
-	w, err := ps.GetAssocWeight(ctx, wsPrefix, a, b)
+func (ps *PebbleStore) getAssocValueFull(ws [8]byte, src, dst ULID) (Association, bool, error) {
+	weight, found, err := ps.lookupAssocWeight(ws, src, dst)
 	if err != nil {
-		return 0, 1.0, time.Time{}, 0, 0, 0, 0, err
+		return Association{}, false, err
 	}
-	if w <= 0 {
-		return 0, 1.0, time.Time{}, 0, 0, 0, 0, nil
+	edge := Association{TargetID: dst, Weight: weight, Confidence: 1}
+	if !found {
+		return edge, false, nil
 	}
-	fwdKey := keys.AssocFwdKey(wsPrefix, [16]byte(a), w, [16]byte(b))
-	val, err := ps.pointGet(fwdKey)
+	val, err := ps.pointGet(keys.AssocFwdKey(ws, src, weight, dst))
+	if err == nil && val == nil && weight == 1 {
+		val, err = ps.pointGet(keys.AssocFwdKey(ws, src, 0, dst))
+	}
 	if err != nil {
-		return 0, 1.0, time.Time{}, 0, 0, 0, 0, fmt.Errorf("read assoc metadata: %w", err)
+		return Association{}, false, fmt.Errorf("read assoc metadata: %w", err)
 	}
-	// The 0x14 index says w > 0 but the 0x03 key at w is MISSING: an orphaned
-	// index entry. Absence, deliberately, and not a fourth outcome — every
-	// reader of associations scans the 0x03 namespace, so an index entry with no
-	// 0x03 key behind it is invisible to all of them. Re-creating the edge from
-	// this write is repair, not damage: there is no live metadata to overwrite.
-	if val == nil {
-		return 0, 1.0, time.Time{}, 0, 0, 0, 0, nil
-	}
-	relType, confidence, createdAt, lastActivated, peakWeight, coActivationCount, restoredAt := decodeAssocValue(val)
-	return relType, confidence, createdAt, lastActivated, peakWeight, coActivationCount, restoredAt, nil
+	edge.RelType, edge.Confidence, edge.CreatedAt, edge.LastActivated,
+		edge.PeakWeight, edge.CoActivationCount, edge.RestoredAt = decodeAssocValue(val)
+	return edge, true, nil
 }
-
-// UpdateAssocWeight writes/updates the 0x03 and 0x04 association keys for pair (a,b).
-// It reads the current weight first and deletes the old keys before writing new
-// ones, preventing stale duplicate entries from accumulating in the key space.
-// Existing metadata (relType, confidence, createdAt) is preserved; lastActivated
-// is set to now (Hebbian update = activation).
-// countDelta is added to the existing CoActivationCount (saturating at MaxUint32).
-// If the edge was previously restored (restoredAt != 0), restoredAt is cleared once
-// the edge re-establishes itself: 3+ co-activations post-restore OR weight exceeds
-// restoreWeight * 1.5 (where restoreWeight = existingPeak * 0.25).
 
 // deleteLegacyFullWeightKeys removes the PRE-FIX key locations for a
 // full-weight edge. The old WeightComplement overflowed for weight exactly 1.0
@@ -782,18 +739,73 @@ func assocMonotonicAnchor(stored, incoming int32) int32 {
 	return incoming
 }
 
+type associationPair struct {
+	ws       [8]byte
+	src, dst ULID
+}
+
+type pendingWeight struct {
+	edge    Association
+	applied bool
+}
+
+func (u AssocWeightUpdate) pair() associationPair {
+	return associationPair{u.WS, u.Src, u.Dst}
+}
+
+func (u AssocWeightUpdate) applyTo(edge Association, now int32) Association {
+	if u.LastActivatedAt != 0 {
+		now = u.LastActivatedAt
+	}
+	edge.LastActivated = assocMonotonicAnchor(edge.LastActivated, now)
+	edge.Weight = u.Weight
+	edge.CoActivationCount += min(u.CountDelta, math.MaxUint32-edge.CoActivationCount)
+	if edge.RestoredAt != 0 && (edge.CoActivationCount >= 3 || u.Weight > edge.PeakWeight*0.25*1.5) {
+		edge.RestoredAt = 0
+	}
+	if u.Weight > edge.PeakWeight {
+		edge.PeakWeight = u.Weight
+	}
+	return edge
+}
+
+func (ps *PebbleStore) queueWeightUpdate(batch *pebble.Batch, update AssocWeightUpdate, now int32, pending map[associationPair]pendingWeight) error {
+	ws, src, dst := update.WS, update.Src, update.Dst
+	pair := update.pair()
+	previous, tracked := pending[pair]
+	old, found := previous.edge, previous.applied
+	if !found {
+		var err error
+		old, found, err = ps.getAssocValueFull(ws, src, dst)
+		if err != nil {
+			return err
+		}
+	}
+	if err := checkRelTypeCollision(ps.db, ws, src, update.Weight, dst, old.RelType); err != nil {
+		return err
+	}
+	testAssocGuardPoint("weight-update", ws, src, dst)
+	if found {
+		batch.Delete(keys.AssocFwdKey(ws, src, old.Weight, dst), nil)
+		batch.Delete(keys.AssocRevKey(ws, dst, old.Weight, src), nil)
+		deleteLegacyFullWeightKeys(batch, ws, src, dst, old.Weight)
+	}
+
+	next := update.applyTo(old, now)
+	if old.RestoredAt != 0 {
+		value := encodeArchiveValue(next.RelType, next.Confidence, next.CreatedAt, next.LastActivated, next.PeakWeight, next.CoActivationCount, next.RestoredAt)
+		queueAssociationValue(batch, ws, src, dst, next.Weight, value[:])
+	} else {
+		queueAssociation(batch, ws, src, dst, &next)
+	}
+	if tracked {
+		pending[pair] = pendingWeight{edge: next, applied: true}
+	}
+	return nil
+}
+
 // UpdateAssocWeight updates one association's weight, preserving the edge's
 // existing metadata.
-//
-// STO-12: this is a CREATOR, not only an updater — exactly the same shape as
-// UpdateAssocWeightBatch. A read ABSENCE is a normal fact that returns a nil
-// error and a zero tuple, so a pair naming two ULIDs with no engram and no edge
-// falls straight through both reads below and Sets a brand-new 0x03/0x04/0x14
-// row, returning nil. Its live callers are consolidation's transitive-inference
-// phase and the Hebbian store adapter, neither of which re-checks its endpoints.
-// Unlike the batch form there is no per-pair skip channel to report through:
-// one call, one pair, so a dead endpoint is simply the call's error, and both
-// callers already log-and-continue on one.
 //
 // STO-15: moving an edge to a new weight is a write at a new key, and the key
 // does not carry the relation. A move onto a key another relation holds is
@@ -811,79 +823,10 @@ func (ps *PebbleStore) UpdateAssocWeight(ctx context.Context, wsPrefix [8]byte, 
 	batch := ps.db.NewBatch()
 	defer batch.Close()
 
-	// Read existing metadata (all 7 fields) before deleting old keys.
-	// getAssocValueFull does its own GetAssocWeight internally; capture oldWeight
-	// separately so we can delete the old fwd/rev keys.
-	// A failed read is NOT an empty edge: refuse the update rather than
-	// re-encoding fabricated defaults over live metadata (see getAssocValueFull).
-	oldWeight, err := ps.GetAssocWeight(ctx, wsPrefix, a, b)
-	if err != nil {
+	update := AssocWeightUpdate{WS: wsPrefix, Src: a, Dst: b, Weight: weight, CountDelta: countDelta}
+	if err := ps.queueWeightUpdate(batch, update, int32(ps.now().Unix()), nil); err != nil {
 		return fmt.Errorf("update assoc weight: %w", err)
 	}
-	relType, confidence, createdAt, existingLastActivated, existingPeak, existingCoAct, existingRestoredAt, err := ps.getAssocValueFull(ctx, wsPrefix, a, b)
-	if err != nil {
-		return fmt.Errorf("update assoc weight: %w", err)
-	}
-	if err := checkRelTypeCollision(ps.db, wsPrefix, [16]byte(a), weight, [16]byte(b), relType); err != nil {
-		return fmt.Errorf("update assoc weight: %w", err)
-	}
-	testAssocGuardPoint("weight-update", wsPrefix, a, b)
-
-	if oldWeight > 0 {
-		batch.Delete(keys.AssocFwdKey(wsPrefix, [16]byte(a), oldWeight, [16]byte(b)), nil)
-		batch.Delete(keys.AssocRevKey(wsPrefix, [16]byte(b), oldWeight, [16]byte(a)), nil)
-		deleteLegacyFullWeightKeys(batch, wsPrefix, [16]byte(a), [16]byte(b), oldWeight)
-	}
-
-	// Preserve existing metadata; set lastActivated = now (Hebbian update = activation).
-	// PeakWeight is monotonically non-decreasing: max(existingPeak, newWeight).
-	// So is lastActivated, and for the same reason — see assocMonotonicAnchor.
-	now := assocMonotonicAnchor(existingLastActivated, int32(time.Now().Unix()))
-	newPeak := existingPeak
-	if weight > newPeak {
-		newPeak = weight
-	}
-	// Accumulate CoActivationCount with saturation at MaxUint32.
-	newCoAct := existingCoAct
-	if countDelta > 0 {
-		if newCoAct+countDelta < newCoAct {
-			newCoAct = ^uint32(0) // saturate at MaxUint32
-		} else {
-			newCoAct += countDelta
-		}
-	}
-
-	// Clear restoredAt if the edge has re-established itself post-restore.
-	// Clearing conditions (either is sufficient):
-	//   - coActivationCount has reached 3+ (incremental activations accumulate across calls), OR
-	//   - weight exceeds restoreWeight * 1.5 (restoreWeight ≈ existingPeak * 0.25).
-	// We use an absolute coActivationCount threshold of 3 because the count at restore time
-	// is not separately tracked; newly restored edges start at the archive's count value and
-	// each UpdateAssocWeight call increments it, so the threshold is met after enough calls.
-	outRestoredAt := existingRestoredAt
-	if outRestoredAt != 0 {
-		restoreWeight := existingPeak * 0.25
-		if newCoAct >= existingCoAct+3 || newCoAct >= 3 || weight > restoreWeight*1.5 {
-			outRestoredAt = 0
-		}
-	}
-
-	// Encode: use 30-byte archive format when the edge has (or had) a restoredAt,
-	// to avoid silently dropping that field. Use compact 26-byte format otherwise.
-	if existingRestoredAt != 0 || outRestoredAt != 0 {
-		v := encodeArchiveValue(relType, confidence, createdAt, now, newPeak, newCoAct, outRestoredAt)
-		batch.Set(keys.AssocFwdKey(wsPrefix, [16]byte(a), weight, [16]byte(b)), v[:], nil)
-		batch.Set(keys.AssocRevKey(wsPrefix, [16]byte(b), weight, [16]byte(a)), v[:], nil)
-	} else {
-		v := encodeAssocValue(relType, confidence, createdAt, now, newPeak, newCoAct)
-		batch.Set(keys.AssocFwdKey(wsPrefix, [16]byte(a), weight, [16]byte(b)), v[:], nil)
-		batch.Set(keys.AssocRevKey(wsPrefix, [16]byte(b), weight, [16]byte(a)), v[:], nil)
-	}
-
-	// Update weight index.
-	var wiBuf [4]byte
-	binary.BigEndian.PutUint32(wiBuf[:], math.Float32bits(weight))
-	batch.Set(keys.AssocWeightIndexKey(wsPrefix, [16]byte(a), [16]byte(b)), wiBuf[:], nil)
 
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
 		return fmt.Errorf("commit batch: %w", err)
@@ -1004,124 +947,32 @@ func (e *AssocBatchSkipError) CollisionSkips() []int {
 // commit, as WriteAssociation and a batch commit hold theirs, so a Link cannot
 // land on the destination between the check and the write, and a decay chunk
 // cannot commit inside this read-to-commit window (nor this one inside
-// decay's). Edges this batch itself moves are not visible to the check: the
-// in-tree callers send at most one update per pair.
+// decay's).
 func (ps *PebbleStore) UpdateAssocWeightBatch(ctx context.Context, updates []AssocWeightUpdate) error {
-	lockKeys := make([][]byte, 0, len(updates))
+	var stripes stripeSet
+	pending := make(map[associationPair]pendingWeight)
 	for _, u := range updates {
-		lockKeys = append(lockKeys, assocPairLockKey(u.WS, ULID(u.Src), ULID(u.Dst)))
+		if !stripes.add(assocPairLockKey(u.WS, u.Src, u.Dst)) {
+			pending[u.pair()] = pendingWeight{}
+		}
 	}
-	unlock := ps.assocGuardLocks.lockMany(lockKeys)
+	unlock := stripes.lock(&ps.assocGuardLocks)
 	defer unlock()
 
 	batch := ps.db.NewBatch()
 	defer batch.Close()
-
-	wallNow := int32(time.Now().Unix())
+	now := int32(ps.now().Unix())
 	var skipped []int
 	var skipErrs []error
-	applied := 0
-
 	for i, update := range updates {
-		// STO-12. This method DOES create edges out of nothing, which is not
-		// obvious and was measured rather than assumed: #809 made a read
-		// FAILURE skip the pair, but read ABSENCE is a normal fact that
-		// returns a nil error and a zero tuple, so a pair naming two ULIDs
-		// with no engram and no edge falls straight through both reads and
-		// Sets a brand-new 0x03/0x04/0x14 row (probe: weight 0.42 written,
-		// UpdateAssocWeightBatch returned nil). That is also the shape of the
-		// DeleteEngram-vs-Hebbian-flush race: the cascade removes the edge,
-		// this batch re-Sets it.
-		//
-		// Reported through the same skip channel as an unreadable pair —
-		// silence would be the silently-wrong class one layer up.
-		if err := ps.checkEndpointsLive(update.WS, update.Src, update.Dst); err != nil {
-			skipped = append(skipped, i)
-			skipErrs = append(skipErrs, fmt.Errorf("pair %s->%s: %w",
-				ULID(update.Src).String(), ULID(update.Dst).String(), err))
-			continue
+		err := ps.checkEndpointsLive(update.WS, update.Src, update.Dst)
+		if err == nil {
+			err = ps.queueWeightUpdate(batch, update, now, pending)
 		}
-
-		// A caller may carry its own activation timestamp (the replay driver
-		// does); zero means "use the wall clock", the pre-#779 behaviour.
-		now := wallNow
-		if update.LastActivatedAt != 0 {
-			now = update.LastActivatedAt
-		}
-		oldWeight, err := ps.GetAssocWeight(ctx, update.WS, update.Src, update.Dst)
 		if err != nil {
 			skipped = append(skipped, i)
-			skipErrs = append(skipErrs, fmt.Errorf("pair %s->%s: %w",
-				ULID(update.Src).String(), ULID(update.Dst).String(), err))
-			continue
+			skipErrs = append(skipErrs, fmt.Errorf("pair %s->%s: %w", update.Src, update.Dst, err))
 		}
-		relType, confidence, createdAt, existingLastActivated, existingPeak, existingCoAct, existingRestoredAt, err := ps.getAssocValueFull(ctx, update.WS, ULID(update.Src), ULID(update.Dst))
-		if err != nil {
-			skipped = append(skipped, i)
-			skipErrs = append(skipErrs, fmt.Errorf("pair %s->%s: %w",
-				ULID(update.Src).String(), ULID(update.Dst).String(), err))
-			continue
-		}
-		if err := checkRelTypeCollision(ps.db, update.WS, update.Src, update.Weight, update.Dst, relType); err != nil {
-			skipped = append(skipped, i)
-			skipErrs = append(skipErrs, fmt.Errorf("pair %s->%s: %w",
-				ULID(update.Src).String(), ULID(update.Dst).String(), err))
-			continue
-		}
-		testAssocGuardPoint("weight-update", update.WS, ULID(update.Src), ULID(update.Dst))
-		applied++
-
-		// The decay anchor is monotonic: a late-arriving or remotely-produced
-		// stamp may not move it back. See assocMonotonicAnchor.
-		now = assocMonotonicAnchor(existingLastActivated, now)
-
-		if oldWeight > 0 {
-			batch.Delete(keys.AssocFwdKey(update.WS, update.Src, oldWeight, update.Dst), nil)
-			batch.Delete(keys.AssocRevKey(update.WS, update.Dst, oldWeight, update.Src), nil)
-			deleteLegacyFullWeightKeys(batch, update.WS, update.Src, update.Dst, oldWeight)
-		}
-
-		// PeakWeight is monotonically non-decreasing: max(existingPeak, newWeight).
-		newPeak := existingPeak
-		if update.Weight > newPeak {
-			newPeak = update.Weight
-		}
-		// Accumulate CoActivationCount with saturation at MaxUint32.
-		newCoAct := existingCoAct
-		if update.CountDelta > 0 {
-			if newCoAct+update.CountDelta < newCoAct {
-				newCoAct = ^uint32(0) // saturate at MaxUint32
-			} else {
-				newCoAct += update.CountDelta
-			}
-		}
-
-		// Clear restoredAt if the edge has re-established itself post-restore.
-		// Same conditions as UpdateAssocWeight: absolute coActivationCount >= 3
-		// OR newCoAct increased by 3+ in this call OR weight > restoreWeight*1.5.
-		outRestoredAt := existingRestoredAt
-		if outRestoredAt != 0 {
-			restoreWeight := existingPeak * 0.25
-			if newCoAct >= existingCoAct+3 || newCoAct >= 3 || update.Weight > restoreWeight*1.5 {
-				outRestoredAt = 0
-			}
-		}
-
-		// Encode: use 30-byte archive format when the edge has (or had) a restoredAt.
-		if existingRestoredAt != 0 || outRestoredAt != 0 {
-			v := encodeArchiveValue(relType, confidence, createdAt, now, newPeak, newCoAct, outRestoredAt)
-			batch.Set(keys.AssocFwdKey(update.WS, update.Src, update.Weight, update.Dst), v[:], nil)
-			batch.Set(keys.AssocRevKey(update.WS, update.Dst, update.Weight, update.Src), v[:], nil)
-		} else {
-			v := encodeAssocValue(relType, confidence, createdAt, now, newPeak, newCoAct)
-			batch.Set(keys.AssocFwdKey(update.WS, update.Src, update.Weight, update.Dst), v[:], nil)
-			batch.Set(keys.AssocRevKey(update.WS, update.Dst, update.Weight, update.Src), v[:], nil)
-		}
-
-		// Update weight index.
-		var wiBuf [4]byte
-		binary.BigEndian.PutUint32(wiBuf[:], math.Float32bits(update.Weight))
-		batch.Set(keys.AssocWeightIndexKey(update.WS, update.Src, update.Dst), wiBuf[:], nil)
 	}
 
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
@@ -1161,7 +1012,7 @@ func (ps *PebbleStore) UpdateAssocWeightBatch(ctx context.Context, updates []Ass
 		}
 	}
 	if len(skipped) > 0 {
-		return &AssocBatchSkipError{Skipped: skipped, Errs: skipErrs, Applied: applied}
+		return &AssocBatchSkipError{Skipped: skipped, Errs: skipErrs, Applied: len(updates) - len(skipped)}
 	}
 	return nil
 }
