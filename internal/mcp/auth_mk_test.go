@@ -511,7 +511,7 @@ func TestEndpoint_Returns401_MissingToken(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
 	// No Authorization header
 	w := httptest.NewRecorder()
-	srv.handleStreamablePost(w, r)
+	srv.srv.Handler.ServeHTTP(w, r)
 
 	if w.Code != http.StatusUnauthorized {
 		t.Errorf("expected 401, got %d", w.Code)
@@ -525,49 +525,23 @@ func TestEndpoint_Returns401_WrongToken(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
 	r.Header.Set("Authorization", "Bearer wrong_token")
 	w := httptest.NewRecorder()
-	srv.handleStreamablePost(w, r)
+	srv.srv.Handler.ServeHTTP(w, r)
 
 	if w.Code != http.StatusUnauthorized {
 		t.Errorf("expected 401, got %d", w.Code)
 	}
 }
 
-// TestSSESession_StoresFullAuthContext verifies that the SSE session stores the
-// full AuthContext (including vault and mode) when established via an mk_ key.
-func TestSSESession_StoresFullAuthContext(t *testing.T) {
-	store := newMockKeyStore(auth.APIKey{
-		ID:    "sse001",
-		Vault: "sse-vault",
-		Mode:  auth.ModeObserve,
-	})
-	srv := New(":0", &fakeEngine{}, "mdb_static", store, nil, nil)
-
-	// Manually insert a session as handleSSE would after auth
-	a := authFromRequest(func() *http.Request {
-		r := httptest.NewRequest(http.MethodGet, "/mcp", nil)
-		r.Header.Set("Authorization", "Bearer mk_sse001")
-		return r
-	}(), "mdb_static", store, nil)
-
-	srv.sseSessionsMu.Lock()
-	srv.sseSessions["test-session"] = &sseSession{
-		ch:   make(chan []byte, 4),
-		auth: a,
-	}
-	srv.sseSessionsMu.Unlock()
-
-	srv.sseSessionsMu.RLock()
-	sess := srv.sseSessions["test-session"]
-	srv.sseSessionsMu.RUnlock()
-
-	if sess.auth.Vault != "sse-vault" {
-		t.Errorf("expected Vault=sse-vault in stored session, got %q", sess.auth.Vault)
-	}
-	if sess.auth.Mode != auth.ModeObserve {
-		t.Errorf("expected Mode=observe in stored session, got %q", sess.auth.Mode)
-	}
-	if !sess.auth.IsAPIKey {
-		t.Error("expected IsAPIKey=true in stored session")
+func TestSSESessionRetainsVaultPinWithoutBearer(t *testing.T) {
+	store := newMockKeyStore(auth.APIKey{ID: "sse001", Vault: "pinned", Mode: auth.ModeObserve})
+	srv := New(":0", &fakeEngine{}, "", store, nil, nil)
+	endpoint, _ := openSSE(t, srv, "mk_sse001", "")
+	body := mkToolCallBody("muninn_recall", map[string]any{"vault": "other", "context": "test"})
+	w := httptest.NewRecorder()
+	srv.srv.Handler.ServeHTTP(w, httptest.NewRequest("POST", endpoint, bytes.NewReader(body)))
+	resp := decodeResp(t, w.Body.String())
+	if resp.Error == nil || !strings.Contains(resp.Error.Message, "vault mismatch") {
+		t.Fatalf("expected vault pin, got %s", w.Body)
 	}
 }
 
@@ -980,39 +954,17 @@ func TestDispatch_UnknownMode_Rejected(t *testing.T) {
 func TestSSEMessage_RequiresAuth_WhenServerHasToken(t *testing.T) {
 	srv := New(":0", &fakeEngine{}, "mdb_secret", nil, nil, nil)
 
-	// Insert a fake SSE session
-	srv.sseSessionsMu.Lock()
-	srv.sseSessions["sess123"] = &sseSession{
-		ch:   make(chan []byte, 4),
-		auth: AuthContext{Token: "mdb_secret", Authorized: true},
-	}
-	srv.sseSessionsMu.Unlock()
+	endpoint, _ := openSSE(t, srv, "mdb_secret", "")
 
 	// POST to /mcp/message WITHOUT auth header
 	body := mkToolCallBody("muninn_recall", map[string]any{"context": "x"})
-	r := httptest.NewRequest(http.MethodPost, "/mcp/message?sessionId=sess123", bytes.NewReader(body))
+	r := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
-	srv.handleSSEMessage(w, r)
+	srv.srv.Handler.ServeHTTP(w, r)
 
 	if w.Code != http.StatusUnauthorized {
 		t.Errorf("expected 401 for SSE message without auth, got %d", w.Code)
-	}
-}
-
-// --- findSSEChannelsByToken with empty token ---
-
-func TestFindSSEChannelsByToken_EmptyToken_ReturnsNil(t *testing.T) {
-	srv := New(":0", &fakeEngine{}, "", nil, nil, nil)
-
-	srv.sseSessionsMu.Lock()
-	srv.sseSessions["s1"] = &sseSession{ch: make(chan []byte, 4), auth: AuthContext{Token: ""}}
-	srv.sseSessions["s2"] = &sseSession{ch: make(chan []byte, 4), auth: AuthContext{Token: ""}}
-	srv.sseSessionsMu.Unlock()
-
-	channels := srv.findSSEChannelsByToken("")
-	if len(channels) != 0 {
-		t.Errorf("empty token should return no channels (prevents cross-session contamination), got %d", len(channels))
 	}
 }
 

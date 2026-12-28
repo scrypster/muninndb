@@ -271,13 +271,6 @@ func TestCreateWorkflowVault_Namespace_RejectsOperatorVault(t *testing.T) {
 	}
 }
 
-// TestCreateWorkflowVault_RecursionGuard_ViaSSEPost (RedTeam NOTABLE #5):
-// exercises the recursion guard through the SSE message path
-// (handleSSEMessage → processAndPushSSE → dispatchToolCall), a different
-// production dispatch route than doAuthenticatedPost (which hits handleRPC).
-// A cap_ bearer opening an SSE session and then POSTing
-// muninn_create_workflow_vault must be rejected by the IsAPIKey guard inside
-// dispatchToolCall — proving the guard fires in real SSE routing.
 func TestCreateWorkflowVault_RecursionGuard_ViaSSEPost(t *testing.T) {
 	store := newWorkflowTestStore(t)
 	exp := time.Now().Add(time.Hour)
@@ -289,21 +282,14 @@ func TestCreateWorkflowVault_RecursionGuard_ViaSSEPost(t *testing.T) {
 	srv := New(":0", &fakeEngine{}, "", store, store, nil)
 	srv.agentVaultCreate = true
 
-	// Simulate an SSE session opened with the cap_ token: register the session
-	// the way handleSSE does, caching the cap_ auth context.
-	srv.sseSessionsMu.Lock()
-	srv.sseSessions["sess-cap"] = &sseSession{
-		ch:   make(chan []byte, 4),
-		auth: AuthContext{Token: capToken, Authorized: true, Vault: "wf-existing", Mode: auth.ModeFull, IsCapability: true},
-	}
-	srv.sseSessionsMu.Unlock()
+	endpoint, _ := openSSE(t, srv, capToken, "")
 
 	body := mkToolCallBody("muninn_create_workflow_vault", map[string]any{})
-	r := httptest.NewRequest(http.MethodPost, "/mcp/message?sessionId=sess-cap", bytes.NewReader(body))
+	r := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
 	r.Header.Set("Authorization", "Bearer "+capToken)
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
-	srv.handleSSEMessage(w, r)
+	srv.srv.Handler.ServeHTTP(w, r)
 
 	// The SSE POST writes the JSON-RPC response into both the POST body and the
 	// SSE channel. The POST body carries the dispatch result — assert the
@@ -323,16 +309,6 @@ func TestCreateWorkflowVault_RecursionGuard_ViaSSEPost(t *testing.T) {
 	}
 }
 
-// TestSSEMessage_CapRevokedMidSession_RejectedOnPost (RedTeam CRITICAL #2 + #5):
-// proves the per-POST re-validation of cached SSE credentials. Opens an SSE
-// session with a valid cap_, then revokes the cap_ mid-session, then POSTs
-// WITHOUT re-sending the bearer token — simulating the MCP SSE client pattern
-// where the bearer is sent only on the GET (SSE open) and subsequent POSTs
-// rely on the session ID. Without Fix 2 the POST passes (authFromRequest
-// falls through to open-server mode because there's no static token and no
-// bearer on the POST) and dispatches on the cached, now-revoked sess.auth;
-// with Fix 2 the POST is rejected because ValidateCapability(sess.auth.Token)
-// catches the revocation. This is the RED-sanity test for Fix 2.
 func TestSSEMessage_CapRevokedMidSession_RejectedOnPost(t *testing.T) {
 	store := newWorkflowTestStore(t)
 	exp := time.Now().Add(time.Hour)
@@ -347,28 +323,18 @@ func TestSSEMessage_CapRevokedMidSession_RejectedOnPost(t *testing.T) {
 	srv := New(":0", &fakeEngine{}, "", store, store, nil)
 	srv.agentVaultCreate = true
 
-	// Open SSE session with the cap_ token (valid at open time).
-	srv.sseSessionsMu.Lock()
-	srv.sseSessions["sess-revoke"] = &sseSession{
-		ch:   make(chan []byte, 4),
-		auth: AuthContext{Token: capToken, Authorized: true, Vault: "wf-session", Mode: auth.ModeFull, IsCapability: true},
-	}
-	srv.sseSessionsMu.Unlock()
+	endpoint, _ := openSSE(t, srv, capToken, "")
 
 	// Revoke the capability mid-session.
 	if err := store.RevokeCapability("wf-session", cap.ID); err != nil {
 		t.Fatalf("revoke capability: %v", err)
 	}
 
-	// POST WITHOUT Authorization header — simulates the client pattern where
-	// the bearer is sent only on the GET. The POST auth check falls through to
-	// open-server mode (no static token, no bearer), so only Fix 2's
-	// sess.auth re-validation catches the revoked cap_.
 	body := mkToolCallBody("muninn_recall", map[string]any{"context": []string{"x"}})
-	r := httptest.NewRequest(http.MethodPost, "/mcp/message?sessionId=sess-revoke", bytes.NewReader(body))
+	r := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
-	srv.handleSSEMessage(w, r)
+	srv.srv.Handler.ServeHTTP(w, r)
 
 	if w.Code != http.StatusUnauthorized {
 		t.Errorf("expected 401 after cap_ revoked mid-session (POST without bearer), got %d (body: %s)", w.Code, w.Body.String())
@@ -393,13 +359,6 @@ func TestCreateWorkflowVault_RejectsExistingVault(t *testing.T) {
 	assertRPCError(t, w, -32602, "vault already exists: wf-taken")
 }
 
-// TestSSEMessage_APIKeyRevokedMidSession_RejectedOnPost (issue #615): the mk_
-// analogue of TestSSEMessage_CapRevokedMidSession_RejectedOnPost. Opens an SSE
-// session with a valid full-mode mk_ key, revokes it mid-session, then POSTs
-// WITHOUT re-sending the bearer. On a server with no static token, the POST
-// falls through authFromRequest to open-server mode; without Fix #615 the cached
-// sess.auth (IsAPIKey) keeps dispatching on the revoked key. With the IsAPIKey
-// re-validation block, ValidateAPIKey catches the revocation → 401.
 func TestSSEMessage_APIKeyRevokedMidSession_RejectedOnPost(t *testing.T) {
 	store := newWorkflowTestStore(t)
 	mkToken, key, err := store.GenerateAPIKey("wf-mk", "worker", auth.ModeFull, nil)
@@ -411,13 +370,7 @@ func TestSSEMessage_APIKeyRevokedMidSession_RejectedOnPost(t *testing.T) {
 	srv := New(":0", &fakeEngine{}, "", store, store, nil)
 	srv.agentVaultCreate = true
 
-	// Open SSE session with the mk_ token (valid at open time).
-	srv.sseSessionsMu.Lock()
-	srv.sseSessions["sess-mk-revoke"] = &sseSession{
-		ch:   make(chan []byte, 4),
-		auth: AuthContext{Token: mkToken, Authorized: true, Vault: "wf-mk", Mode: auth.ModeFull, IsAPIKey: true},
-	}
-	srv.sseSessionsMu.Unlock()
+	endpoint, _ := openSSE(t, srv, mkToken, "")
 
 	// Revoke the mk_ key mid-session. RevokeAPIKey deletes the record, so
 	// ValidateAPIKey then returns an error for the token.
@@ -427,10 +380,10 @@ func TestSSEMessage_APIKeyRevokedMidSession_RejectedOnPost(t *testing.T) {
 
 	// POST without Authorization header — bearer sent only on the GET.
 	body := mkToolCallBody("muninn_recall", map[string]any{"context": []string{"x"}})
-	r := httptest.NewRequest(http.MethodPost, "/mcp/message?sessionId=sess-mk-revoke", bytes.NewReader(body))
+	r := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
-	srv.handleSSEMessage(w, r)
+	srv.srv.Handler.ServeHTTP(w, r)
 
 	if w.Code != http.StatusUnauthorized {
 		t.Errorf("expected 401 after mk_ revoked mid-session (POST without bearer), got %d (body: %s)", w.Code, w.Body.String())

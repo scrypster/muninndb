@@ -77,12 +77,16 @@ const (
 )
 
 func authFromRequest(r *http.Request, requiredToken string, apiKeyStore apiKeyValidator, capStore capabilityValidator) AuthContext {
-	token, found := auth.ParseBearerToken(r.Header.Get("Authorization"))
+	token, _ := auth.ParseBearerToken(r.Header.Get("Authorization"))
+	return authFromToken(token, requiredToken, apiKeyStore, capStore)
+}
+
+func authFromToken(token, requiredToken string, apiKeyStore apiKeyValidator, capStore capabilityValidator) AuthContext {
 
 	// 1. mk_ vault API key — always checked first, regardless of whether a static
 	// token is configured. Presenting a scoped key is an explicit opt-in to vault
 	// isolation; an invalid or revoked key must never fall through to open access.
-	if found && len(token) > 3 && token[:3] == "mk_" && apiKeyStore != nil {
+	if len(token) > 3 && token[:3] == "mk_" && apiKeyStore != nil {
 		if key, err := apiKeyStore.ValidateAPIKey(token); err == nil {
 			// #648: emit the auth SOURCE only — never the token or any prefix
 			// of it. IsAPIKey/IsCapability already distinguish credential
@@ -106,7 +110,7 @@ func authFromRequest(r *http.Request, requiredToken string, apiKeyStore apiKeyVa
 	// Checked before the open-server fallthrough: an invalid or expired cap_
 	// token must NOT drop into open-server mode. When capStore is nil, cap_
 	// auth is disabled and the branch is skipped (backward-compatible).
-	if found && len(token) > 4 && token[:4] == "cap_" && capStore != nil {
+	if len(token) > 4 && token[:4] == "cap_" && capStore != nil {
 		if cap, err := capStore.ValidateCapability(token); err == nil {
 			metrics.MCPAuthTotal.WithLabelValues(authSourceCapability).Inc()
 			return AuthContext{
@@ -128,7 +132,7 @@ func authFromRequest(r *http.Request, requiredToken string, apiKeyStore apiKeyVa
 	}
 
 	// 3. Static token validation — constant-time compare with length cap.
-	if !found {
+	if token == "" {
 		return AuthContext{Authorized: false}
 	}
 	if auth.ValidateStaticToken(token, requiredToken) {

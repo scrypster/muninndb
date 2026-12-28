@@ -1,138 +1,119 @@
 package mcp
 
-// server_sse_test.go — concurrency tests for SSE session mutex (#174).
-//
-// Root cause: sseSessionsMu was sync.Mutex; findSSEChannelsByToken and
-// handleSSEMessage held an exclusive write lock during read-only map
-// operations. Under rapid consecutive stores (e.g. Claude Code batch
-// remember calls), concurrent POST goroutines serialized at the mutex,
-// causing temporary MCP server unresponsiveness.
-//
-// Fix: sync.Mutex → sync.RWMutex; read paths use RLock/RUnlock.
-//
-// Run with -race to verify correctness under concurrent read/write access.
-
 import (
+	"bufio"
 	"context"
-	"fmt"
-	"runtime"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/auth"
 )
 
-// TestSSESessions_ConcurrentReadWrite is a race-detector test that exercises
-// concurrent reads (findSSEChannelsByToken) and writes (add/delete sessions)
-// simultaneously. Run with: go test -race ./internal/mcp/...
-func TestSSESessions_ConcurrentReadWrite(t *testing.T) {
-	srv := newTestServer()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	var wg sync.WaitGroup
-
-	// Writer: continuously add and remove sessions, simulating SSE stream
-	// connect/disconnect events.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 0; ctx.Err() == nil; i++ {
-			id := fmt.Sprintf("sess%d", i%10)
-			ch := make(chan []byte, 64)
-
-			srv.sseSessionsMu.Lock()
-			srv.sseSessions[id] = &sseSession{ch: ch, auth: AuthContext{Token: "tok"}}
-			srv.sseSessionsMu.Unlock()
-
-			runtime.Gosched()
-
-			srv.sseSessionsMu.Lock()
-			delete(srv.sseSessions, id)
-			srv.sseSessionsMu.Unlock()
-		}
-	}()
-
-	// Readers: simulate concurrent POST /mcp requests each calling
-	// findSSEChannelsByToken. With the old sync.Mutex, these serialized.
-	// With sync.RWMutex, they run concurrently.
-	for r := 0; r < 10; r++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for ctx.Err() == nil {
-				_ = srv.findSSEChannelsByToken("tok")
-				runtime.Gosched()
+func openSSE(t *testing.T, srv *MCPServer, token, session string) (string, func() string) {
+	t.Helper()
+	httpServer := httptest.NewServer(srv.srv.Handler)
+	t.Cleanup(httpServer.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, "GET", httpServer.URL+"/mcp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set(mcpSessionHeader, session)
+	resp, err := httpServer.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("open stream: %s", resp.Status)
+	}
+	scanner := bufio.NewScanner(resp.Body)
+	next := func() string {
+		t.Helper()
+		for scanner.Scan() {
+			if data, ok := strings.CutPrefix(scanner.Text(), "data: "); ok {
+				return data
 			}
-		}()
-	}
-
-	wg.Wait()
-	// If this completes without -race warnings, lock discipline is correct.
-}
-
-// TestFindSSEChannelsByToken_ReturnsCorrectChannels verifies that
-// findSSEChannelsByToken returns only channels for the matching token.
-func TestFindSSEChannelsByToken_ReturnsCorrectChannels(t *testing.T) {
-	srv := newTestServer()
-
-	ch1 := make(chan []byte, 4)
-	ch2 := make(chan []byte, 4)
-	ch3 := make(chan []byte, 4)
-
-	srv.sseSessionsMu.Lock()
-	srv.sseSessions["s1"] = &sseSession{ch: ch1, auth: AuthContext{Token: "token-a"}}
-	srv.sseSessions["s2"] = &sseSession{ch: ch2, auth: AuthContext{Token: "token-b"}}
-	srv.sseSessions["s3"] = &sseSession{ch: ch3, auth: AuthContext{Token: "token-a"}}
-	srv.sseSessionsMu.Unlock()
-
-	got := srv.findSSEChannelsByToken("token-a")
-	if len(got) != 2 {
-		t.Errorf("expected 2 channels for token-a, got %d", len(got))
-	}
-
-	got = srv.findSSEChannelsByToken("token-b")
-	if len(got) != 1 {
-		t.Errorf("expected 1 channel for token-b, got %d", len(got))
-	}
-
-	got = srv.findSSEChannelsByToken("no-such-token")
-	if len(got) != 0 {
-		t.Errorf("expected 0 channels for unknown token, got %d", len(got))
-	}
-}
-
-// TestFindSSEChannelsByToken_EmptyMap verifies correct behavior when no
-// sessions exist.
-func TestFindSSEChannelsByToken_EmptyMap(t *testing.T) {
-	srv := newTestServer()
-	got := srv.findSSEChannelsByToken("any-token")
-	if len(got) != 0 {
-		t.Errorf("expected 0 channels from empty map, got %d", len(got))
-	}
-}
-
-// BenchmarkFindSSEChannelsByToken_Parallel measures throughput of concurrent
-// readers. With sync.Mutex (bug), goroutines serialize. With sync.RWMutex
-// (fix), readers run in parallel — throughput should scale with GOMAXPROCS.
-//
-// Run: go test -bench=BenchmarkFindSSEChannelsByToken_Parallel ./internal/mcp/...
-func BenchmarkFindSSEChannelsByToken_Parallel(b *testing.B) {
-	srv := newTestServer()
-
-	// Populate with 5 sessions (typical Claude Code usage: 1-3 SSE streams).
-	for i := 0; i < 5; i++ {
-		id := fmt.Sprintf("sess%d", i)
-		srv.sseSessions[id] = &sseSession{
-			ch:   make(chan []byte, 64),
-			auth: AuthContext{Token: "bench-token"},
 		}
+		t.Fatalf("stream ended before the expected message: %v", scanner.Err())
+		return ""
 	}
+	return next(), next
+}
 
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			_ = srv.findSSEChannelsByToken("bench-token")
+func TestSSERepliesBelongToTheRequestingSession(t *testing.T) {
+	srv := New(":0", &fakeEngine{}, "shared", nil, nil, nil)
+	post := func(path, session, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), "POST", path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer shared")
+		req.Header.Set(mcpSessionHeader, session)
+		w := httptest.NewRecorder()
+		srv.srv.Handler.ServeHTTP(w, req)
+		return w
+	}
+	initialize := func() string {
+		t.Helper()
+		w := post("/mcp", "", `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
+		id := w.Header().Get(mcpSessionHeader)
+		if id == "" {
+			t.Fatal("initialize returned no session ID")
 		}
-	})
+		return id
+	}
+	first, second := initialize(), initialize()
+	endpoint, firstEvent := openSSE(t, srv, "shared", first)
+	_, secondEvent := openSSE(t, srv, "shared", second)
+	reply := post("/mcp", second, `{"jsonrpc":"2.0","id":4242,"method":"ping"}`)
+	if got := secondEvent(); got != strings.TrimSpace(reply.Body.String()) || !strings.Contains(got, `"id":4242`) {
+		t.Fatalf("requester's stream received %q, POST returned %q", got, reply.Body)
+	}
+	legacy := post(endpoint, "", `{"jsonrpc":"2.0","id":53,"method":"ping"}`)
+	if got := firstEvent(); got != strings.TrimSpace(legacy.Body.String()) || !strings.Contains(got, `"id":53`) {
+		t.Fatalf("unrelated session received %q before its own response", got)
+	}
+	bad := post("/mcp", "", "{")
+	var rpc JSONRPCResponse
+	if err := json.Unmarshal(bad.Body.Bytes(), &rpc); err != nil || rpc.Error == nil || rpc.Error.Code != -32700 {
+		t.Fatalf("unbound POST lost its parse error: HTTP %d %q", bad.Code, bad.Body)
+	}
+	var clients sync.WaitGroup
+	for range 10 {
+		clients.Go(func() {
+			for range 20 {
+				w := post("/mcp", "", `{"jsonrpc":"2.0","id":17,"method":"ping"}`)
+				if !strings.Contains(w.Body.String(), `"id":17`) {
+					t.Error(w.Body.String())
+				}
+			}
+		})
+	}
+	clients.Wait()
+	post("/mcp", first, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	post("/mcp", first, `{"jsonrpc":"2.0","id":54,"method":"ping"}`)
+	if got := firstEvent(); !strings.Contains(got, `"id":54`) {
+		t.Fatalf("unbound requests reached a stream: %q", got)
+	}
+}
+
+func TestSSEMessageCannotBorrowAnotherCredential(t *testing.T) {
+	store := newMockKeyStore(auth.APIKey{ID: "observer", Vault: "other", Mode: auth.ModeObserve})
+	srv := newAuthTestServer(store)
+	endpoint, _ := openSSE(t, srv, "mdb_static", "")
+	r := httptest.NewRequest("POST", endpoint, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	r.Header.Set("Authorization", "Bearer mk_observer")
+	w := httptest.NewRecorder()
+	srv.srv.Handler.ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("session accepted another credential: HTTP %d", w.Code)
+	}
 }

@@ -39,8 +39,9 @@ type MCPServer struct {
 	writeGate func() error
 	tlsConfig *tls.Config // nil = plain TCP
 
-	sseSessionsMu sync.RWMutex
-	sseSessions   map[string]*sseSession // sessionID → session
+	sseSessionsMu      sync.RWMutex
+	sseSessions        map[string]*sseSession
+	streamableSessions map[string]*sseSession
 
 	// THE PUSH (prospective memory) — opt-in via MUNINN_PROSPECTIVE=1.
 	// When false, the notices path on recall/remember is fully inert
@@ -69,8 +70,8 @@ func (s *MCPServer) getIdempotencyLock(opID string) *sync.Mutex {
 }
 
 type sseSession struct {
-	ch   chan []byte
-	auth AuthContext // auth context established when the SSE stream was opened
+	ch    chan []byte
+	token string
 }
 
 // New creates an MCPServer. addr is the listen address (e.g., ":8750").
@@ -82,15 +83,16 @@ func New(addr string, eng EngineInterface, token string, keyAuth apiKeyValidator
 	// muninn_create_workflow_vault opt-in: default off (secure-by-default).
 	agentVaultCreate := os.Getenv("MUNINN_AGENT_VAULT_CREATE") == "1"
 	s := &MCPServer{
-		engine:           eng,
-		token:            token,
-		authKeys:         keyAuth,
-		capKeys:          capAuth,
-		agentVaultCreate: agentVaultCreate,
-		sseSessions:      make(map[string]*sseSession),
-		prospective:      os.Getenv("MUNINN_PROSPECTIVE") == "1",
-		noticeSeen:       make(map[string]map[string]struct{}),
-		tlsConfig:        tlsConfig,
+		engine:             eng,
+		token:              token,
+		authKeys:           keyAuth,
+		capKeys:            capAuth,
+		agentVaultCreate:   agentVaultCreate,
+		sseSessions:        make(map[string]*sseSession),
+		streamableSessions: make(map[string]*sseSession),
+		prospective:        os.Getenv("MUNINN_PROSPECTIVE") == "1",
+		noticeSeen:         make(map[string]map[string]struct{}),
+		tlsConfig:          tlsConfig,
 	}
 	// The create-workflow-vault handler needs the concrete *auth.Store for
 	// SetVaultConfig + GenerateCapability. capAuth is typed capabilityValidator
@@ -102,11 +104,13 @@ func New(addr string, eng EngineInterface, token string, keyAuth apiKeyValidator
 		s.authStore = as
 	}
 	mux := http.NewServeMux()
+	post := s.withMiddleware(s.handleStreamablePost)
+	message := s.withMiddleware(s.handleSSEMessage)
 	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
-		slog.Info("mcp: request", "method", r.Method, "path", r.URL.String(), "auth", r.Header.Get("Authorization") != "")
+		slog.Info("mcp: request", "method", r.Method, "path", r.URL.Path, "auth", r.Header.Get("Authorization") != "")
 		switch r.Method {
 		case http.MethodPost:
-			s.handleStreamablePost(w, r)
+			post(w, r)
 		case http.MethodGet:
 			s.handleSSE(w, r)
 		default:
@@ -114,12 +118,12 @@ func New(addr string, eng EngineInterface, token string, keyAuth apiKeyValidator
 		}
 	})
 	mux.HandleFunc("/mcp/message", func(w http.ResponseWriter, r *http.Request) {
-		slog.Info("mcp: SSE message", "method", r.Method, "path", r.URL.String(), "auth", r.Header.Get("Authorization") != "")
+		slog.Info("mcp: SSE message", "method", r.Method, "path", r.URL.Path, "auth", r.Header.Get("Authorization") != "")
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		s.handleSSEMessage(w, r)
+		message(w, r)
 	})
 	mux.HandleFunc("/mcp/tools", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -164,13 +168,17 @@ func (s *MCPServer) withMiddleware(next http.HandlerFunc) http.HandlerFunc {
 
 		a := authFromRequest(r, s.token, s.authKeys, s.capKeys)
 		if !a.Authorized {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			w.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32001,"message":"unauthorized"}}`))
+			unauthorized(w)
 			return
 		}
 		next(w, r.WithContext(contextWithAuth(r.Context(), a)))
 	}
+}
+
+func unauthorized(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUnauthorized)
+	sendError(w, nil, -32001, "unauthorized")
 }
 
 func (s *MCPServer) handleRPC(w http.ResponseWriter, r *http.Request) {
@@ -505,19 +513,29 @@ func (s *MCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Generate session
-	idBytes := make([]byte, 16)
-	rand.Read(idBytes)
-	sessionID := hex.EncodeToString(idBytes)
-	ch := make(chan []byte, 64)
+	sessionID := newSessionID()
+	var streamID string
+	if a.Token != "" {
+		streamID = r.Header.Get(mcpSessionHeader)
+	}
+	sess := &sseSession{ch: make(chan []byte, 64), token: a.Token}
 
 	s.sseSessionsMu.Lock()
-	s.sseSessions[sessionID] = &sseSession{ch: ch, auth: a}
+	if streamID != "" {
+		if s.streamableSessions[streamID] != nil {
+			s.sseSessionsMu.Unlock()
+			http.Error(w, "session already streaming", http.StatusConflict)
+			return
+		}
+		s.streamableSessions[streamID] = sess
+	}
+	s.sseSessions[sessionID] = sess
 	s.sseSessionsMu.Unlock()
 
 	defer func() {
 		s.sseSessionsMu.Lock()
 		delete(s.sseSessions, sessionID)
+		delete(s.streamableSessions, streamID)
 		s.sseSessionsMu.Unlock()
 	}()
 
@@ -543,7 +561,7 @@ func (s *MCPServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		case <-keepalive.C:
 			fmt.Fprintf(w, ": keepalive\n\n")
 			flusher.Flush()
-		case data, ok := <-ch:
+		case data, ok := <-sess.ch:
 			if !ok {
 				slog.Info("mcp: SSE channel closed", "session", sessionID[:8])
 				return
@@ -564,19 +582,6 @@ func (s *MCPServer) handleSSEMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Re-validate auth on every POST — defense in depth against session ID leakage.
-	// Run whenever any auth mechanism is active (static token, mk_ key store, or
-	// cap_ capability store), not just when a static token is configured.
-	if s.token != "" || s.authKeys != nil || s.capKeys != nil {
-		a := authFromRequest(r, s.token, s.authKeys, s.capKeys)
-		if !a.Authorized {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			w.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32001,"message":"unauthorized"}}`))
-			return
-		}
-	}
-
 	s.sseSessionsMu.RLock()
 	sess, exists := s.sseSessions[sessionID]
 	s.sseSessionsMu.RUnlock()
@@ -585,220 +590,75 @@ func (s *MCPServer) handleSSEMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Re-validate the cached session credential before dispatch (RedTeam finding
-	// CRITICAL #2). The POST's authFromRequest above only checks .Authorized; the
-	// dispatch context below is set to sess.auth (cached at SSE-open). Without
-	// this re-validation, a cap_ token's TTL expiry or revocation is NEVER
-	// re-checked for an active SSE session — the TTL/revocation mitigation is
-	// defeated on /mcp/message. We keep dispatching on sess.auth (the SSE session
-	// model depends on it for vault pinning) — we just refuse to dispatch if the
-	// cached credential is no longer valid.
-	if sess.auth.IsCapability && s.capKeys != nil {
-		if _, err := s.capKeys.ValidateCapability(sess.auth.Token); err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			w.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32001,"message":"session credential no longer valid (expired or revoked)"}}`))
-			return
-		}
+	caller := authFromContext(r.Context())
+	if r.Header.Get("Authorization") == "" && sess.token != "" {
+		caller = authFromToken(sess.token, s.token, s.authKeys, s.capKeys)
 	}
-
-	// Re-validate mk_ API keys too (issue #615): same confused-deputy shape as
-	// the cap_ branch above. A revoked mk_ key whose AuthContext was cached at
-	// SSE-open would otherwise keep dispatching on sess.auth until the session
-	// times out. auth.Store.ValidateAPIKey fails-closed on a revoked (deleted)
-	// key, so this is the mk_ analogue of the cap_ re-validation added for #612.
-	if sess.auth.IsAPIKey && s.authKeys != nil {
-		if _, err := s.authKeys.ValidateAPIKey(sess.auth.Token); err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			w.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32001,"message":"session credential no longer valid (expired or revoked)"}}`))
-			return
-		}
+	if !caller.Authorized || !sess.matches(caller.Token) {
+		unauthorized(w)
+		return
 	}
-
-	// Thread the auth context established at SSE stream open time into the request.
-	// The session auth is authoritative for vault pinning and mode enforcement;
-	// the POST auth check above ensures the caller is still authenticated.
-	r = r.WithContext(contextWithAuth(r.Context(), sess.auth))
-	// SSE transport: the SSE session ID is the notice-session identity.
-	r = r.WithContext(withNoticeSession(r.Context(), sessionID))
-	s.processAndPushSSE(w, r, []chan []byte{sess.ch}, sessionID)
+	ctx := contextWithAuth(r.Context(), caller)
+	s.processAndPushSSE(w, r.WithContext(withNoticeSession(ctx, sessionID)), sess)
 }
 
-// handleStreamablePost handles POST /mcp requests. Supports both standalone
-// JSON-RPC (response in POST body) and the Streamable HTTP pattern where the
-// client also has an SSE connection open and expects responses on that stream.
+func (sess *sseSession) matches(token string) bool {
+	if sess.token == "" {
+		return token == ""
+	}
+	return auth.ValidateStaticToken(token, sess.token)
+}
+
 func (s *MCPServer) handleStreamablePost(w http.ResponseWriter, r *http.Request) {
-	if r.ContentLength > 1<<20 {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusRequestEntityTooLarge)
-		w.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32700,"message":"request body too large"}}`))
-		return
+	id := r.Header.Get(mcpSessionHeader)
+	if id != "" {
+		r = r.WithContext(withNoticeSession(r.Context(), id))
+		s.sseSessionsMu.RLock()
+		sess := s.streamableSessions[id]
+		s.sseSessionsMu.RUnlock()
+		if sess != nil && sess.matches(authFromContext(r.Context()).Token) {
+			s.processAndPushSSE(w, r, sess)
+			return
+		}
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-
-	a := authFromRequest(r, s.token, s.authKeys, s.capKeys)
-	if !a.Authorized {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusUnauthorized)
-		w.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32001,"message":"unauthorized"}}`))
-		return
-	}
-	r = r.WithContext(contextWithAuth(r.Context(), a))
-	// Notice-session identity for prospective-memory dedup: Streamable HTTP
-	// clients echo the Mcp-Session-Id header minted at initialize.
-	r = r.WithContext(withNoticeSession(r.Context(), r.Header.Get(mcpSessionHeader)))
-
-	// If the client also has SSE streams open, route through the async
-	// SSE handler so the response is pushed to ALL matching event streams
-	// (some clients read from SSE even when they POST to the base URL).
-	sseChannels := s.findSSEChannelsByToken(a.Token)
-	if len(sseChannels) > 0 {
-		s.processAndPushSSE(w, r, sseChannels, "streamable")
-		return
-	}
-
-	// No SSE stream — pure POST, return response in body.
 	s.handleRPC(w, r)
 }
 
-// findSSEChannelsByToken returns all SSE channels matching the given auth token.
-// Returns nil for empty tokens to prevent cross-session contamination on open
-// (no-auth) servers where every session has Token == "".
-func (s *MCPServer) findSSEChannelsByToken(token string) []chan []byte {
-	if token == "" {
-		return nil
-	}
-	s.sseSessionsMu.RLock()
-	defer s.sseSessionsMu.RUnlock()
-	var channels []chan []byte
-	for _, sess := range s.sseSessions {
-		if sess.auth.Token == token {
-			channels = append(channels, sess.ch)
-		}
-	}
-	return channels
+type sseResponse struct {
+	http.ResponseWriter
+	body bytes.Buffer
 }
 
-// processAndPushSSE processes a JSON-RPC request, writes the response to the
-// POST body (primary delivery) AND broadcasts it to SSE channels (secondary).
-// Uses a detached context for tool calls so POST connection close cannot cancel
-// the operation.
-func (s *MCPServer) processAndPushSSE(w http.ResponseWriter, r *http.Request, channels []chan []byte, label string) {
-	var req JSONRPCRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		broadcastSSE(channels, nil, -32700, "parse error")
-		w.WriteHeader(http.StatusAccepted)
-		return
-	}
-	if req.JSONRPC != "2.0" {
-		broadcastSSE(channels, req.ID, -32600, "invalid request: jsonrpc must be '2.0'")
-		w.WriteHeader(http.StatusAccepted)
+func (w *sseResponse) Write(data []byte) (int, error) {
+	return w.body.Write(data)
+}
+
+func (s *MCPServer) processAndPushSSE(w http.ResponseWriter, r *http.Request, sess *sseSession) {
+	response := &sseResponse{ResponseWriter: w}
+	s.handleRPC(response, r.WithContext(context.WithoutCancel(r.Context())))
+	if response.body.Len() == 0 {
 		return
 	}
 
-	slog.Info("mcp: dispatch", "via", label, "method", req.Method, "id", string(req.ID))
-
-	if strings.HasPrefix(req.Method, "notifications/") {
-		w.WriteHeader(http.StatusAccepted)
-		return
-	}
-
-	// Use a detached context so the POST connection closing won't cancel
-	// the tool call. This is critical — Claude Code may close the POST
-	// before a slow tool call completes.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	// The detached context loses request values — re-carry the notice-session
-	// identity so prospective-memory dedup survives the detach.
-	if key, ok := r.Context().Value(noticeSessionCtxKey{}).(string); ok {
-		ctx = withNoticeSession(ctx, key)
-	}
-
-	var buf bytes.Buffer
-	recorder := &responseCapture{header: http.Header{}, buf: &buf}
-
-	switch {
-	case req.Method == "initialize":
-		s.handleInitialize(recorder, &req)
-	case req.Method == "ping":
-		sendResult(recorder, req.ID, map[string]any{})
-	case req.Method == "tools/list":
-		sendResult(recorder, req.ID, map[string]any{"tools": exposedToolDefinitions(r)})
-	case req.Method == "tools/call":
-		s.dispatchToolCall(ctx, recorder, &req, authFromContext(r.Context()))
-	case req.Method == "":
-		sendError(recorder, req.ID, -32601, "method not found: method is required")
+	data := response.body.Bytes()
+	select {
+	case sess.ch <- data:
 	default:
-		sendError(recorder, req.ID, -32601, "method not found: "+req.Method)
+		slog.Warn("mcp: SSE channel full, dropping response")
 	}
-
-	if buf.Len() > 0 {
-		responseBytes := make([]byte, buf.Len())
-		copy(responseBytes, buf.Bytes())
-
-		slog.Info("mcp: response ready", "via", label, "method", req.Method, "bytes", len(responseBytes), "streams", len(channels))
-
-		// Primary delivery: write response in POST body.
-		copyResponseHeaders(w.Header(), recorder.header)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		if _, err := w.Write(responseBytes); err != nil {
-			slog.Warn("mcp: POST body write failed", "via", label, "err", err)
-		}
-
-		// Secondary delivery: push to all SSE streams.
-		pushToAll(channels, responseBytes, label)
-	} else {
-		w.WriteHeader(http.StatusAccepted)
+	if _, err := w.Write(data); err != nil {
+		slog.Warn("mcp: POST body write failed", "err", err)
 	}
 }
 
-// pushToAll sends data to all SSE channels without blocking.
-func pushToAll(channels []chan []byte, data []byte, label string) {
-	for _, ch := range channels {
-		select {
-		case ch <- data:
-		default:
-			slog.Warn("mcp: SSE channel full, dropping", "via", label)
-		}
-	}
+func newSessionID() string {
+	var id [16]byte
+	rand.Read(id[:])
+	return hex.EncodeToString(id[:])
 }
-
-// broadcastSSE sends an error response to all SSE channels.
-func broadcastSSE(channels []chan []byte, id json.RawMessage, code int, message string) {
-	resp := JSONRPCResponse{
-		JSONRPC: "2.0",
-		ID:      id,
-		Error:   &JSONRPCError{Code: code, Message: message},
-	}
-	b, _ := json.Marshal(resp)
-	for _, ch := range channels {
-		select {
-		case ch <- b:
-		default:
-		}
-	}
-}
-
-// responseCapture captures HTTP response body without writing to a real connection.
-type responseCapture struct {
-	header http.Header
-	buf    *bytes.Buffer
-	code   int
-}
-
-func (r *responseCapture) Header() http.Header         { return r.header }
-func (r *responseCapture) WriteHeader(code int)        { r.code = code }
-func (r *responseCapture) Write(b []byte) (int, error) { return r.buf.Write(b) }
 
 func (s *MCPServer) handleInitialize(w http.ResponseWriter, req *JSONRPCRequest) {
-	// Streamable HTTP clients may require a session ID from initialize even if the
-	// server does not enforce session state on subsequent unary POST requests.
-	idBytes := make([]byte, 16)
-	if _, err := rand.Read(idBytes); err == nil {
-		w.Header().Set(mcpSessionHeader, hex.EncodeToString(idBytes))
-	}
+	w.Header().Set(mcpSessionHeader, newSessionID())
 	sendResult(w, req.ID, map[string]any{
 		"protocolVersion": "2024-11-05",
 		"capabilities": map[string]any{
@@ -854,14 +714,6 @@ func sendError(w http.ResponseWriter, id json.RawMessage, code int, message stri
 		ID:      id,
 		Error:   &JSONRPCError{Code: code, Message: message},
 	})
-}
-
-func copyResponseHeaders(dst, src http.Header) {
-	for k, values := range src {
-		for _, v := range values {
-			dst.Add(k, v)
-		}
-	}
 }
 
 // mustJSON marshals v to JSON.
