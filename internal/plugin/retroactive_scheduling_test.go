@@ -188,3 +188,25 @@ func TestRetroactiveInvalidRowsBackOffWhileIdle(t *testing.T) {
 		}
 	})
 }
+
+func TestRetroactiveCancellationBetweenEmbeddingWrites(t *testing.T) {
+	first := &Engram{ID: ULID{1}}
+	second := &Engram{ID: ULID{2}}
+	store := newFlagAwareStore(first, second)
+	rp := NewRetroactiveProcessor(store, &mockEmbedPlugin{}, DigestEmbed)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var callbacks []ULID
+	rp.SetOnEmbed(func(_ [8]byte, record *Engram, _ []float32) {
+		callbacks = append(callbacks, record.ID)
+		cancel()
+	})
+	rp.processBatch(ctx)
+	if len(callbacks) != 1 || callbacks[0] != first.ID || store.flags[first.ID] != DigestEmbed || store.flags[second.ID] != 0 {
+		t.Fatalf("after cancellation: callbacks=%v flags=%v", callbacks, store.flags)
+	}
+	rp.processBatch(t.Context())
+	if len(callbacks) != 2 || callbacks[1] != second.ID || store.flags[second.ID] != DigestEmbed || rp.Stats().Errors != 0 {
+		t.Fatalf("after retry: callbacks=%v flags=%v stats=%+v", callbacks, store.flags, rp.Stats())
+	}
+}

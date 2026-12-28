@@ -36,6 +36,10 @@ func (rp *RetroactiveProcessor) embedBatch(ctx context.Context, embedder EmbedPl
 		return progress
 	}
 	if err := rp.embedTexts(ctx, embedder, live, texts, &progress); err != nil {
+		if ctx.Err() != nil {
+			progress.state = passInvalidated
+			return progress
+		}
 		slog.Warn("retroactive processor: embedding batch left pending", "provider", embedder.Name(), "count", len(live), "error", err)
 		progress.failed = len(live) - progress.completed
 		progress.state = passFailed
@@ -49,6 +53,9 @@ func (rp *RetroactiveProcessor) embedTexts(ctx context.Context, embedder EmbedPl
 	}
 	vectors, err := embedder.Embed(ctx, texts)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		providerErr, ok := errors.AsType[*ProviderError](err)
 		if !ok || !providerErr.IsPermanentContent() {
 			return err
@@ -80,6 +87,9 @@ func (rp *RetroactiveProcessor) embedTexts(ctx context.Context, embedder EmbedPl
 		return fmt.Errorf("invalid embedding batch: %d values for %d inputs of dimension %d", len(vectors), len(items), dim)
 	}
 	for i, item := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		vec := vectors[i*dim : (i+1)*dim]
 		if err := rp.storeEmbedding(ctx, item, vec); err != nil {
 			slog.Warn("retroactive processor: embedding left pending", "engram_id", item.ref.ID.String(), "error", err)
