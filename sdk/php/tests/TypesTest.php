@@ -351,7 +351,6 @@ class TypesTest extends TestCase
     {
         $client = new MuninnClient('http://localhost:8476', 'tok');
         $method = new \ReflectionMethod($client, 'handleResponse');
-        $method->setAccessible(true);
 
         $this->expectException(AuthException::class);
         $method->invoke($client, 401, '{"error":"unauthorized"}');
@@ -361,7 +360,6 @@ class TypesTest extends TestCase
     {
         $client = new MuninnClient('http://localhost:8476', 'tok');
         $method = new \ReflectionMethod($client, 'handleResponse');
-        $method->setAccessible(true);
 
         $this->expectException(NotFoundException::class);
         $method->invoke($client, 404, '{"error":"not found"}');
@@ -371,7 +369,6 @@ class TypesTest extends TestCase
     {
         $client = new MuninnClient('http://localhost:8476', 'tok');
         $method = new \ReflectionMethod($client, 'handleResponse');
-        $method->setAccessible(true);
 
         $this->expectException(ConflictException::class);
         $method->invoke($client, 409, '{"error":"conflict"}');
@@ -381,7 +378,6 @@ class TypesTest extends TestCase
     {
         $client = new MuninnClient('http://localhost:8476', 'tok');
         $method = new \ReflectionMethod($client, 'handleResponse');
-        $method->setAccessible(true);
 
         $this->expectException(ValidationException::class);
         $method->invoke($client, 422, '{"error":"bad input"}');
@@ -391,7 +387,6 @@ class TypesTest extends TestCase
     {
         $client = new MuninnClient('http://localhost:8476', 'tok');
         $method = new \ReflectionMethod($client, 'handleResponse');
-        $method->setAccessible(true);
 
         $this->expectException(ServerException::class);
         $method->invoke($client, 500, '{"error":"internal error"}');
@@ -401,7 +396,6 @@ class TypesTest extends TestCase
     {
         $client = new MuninnClient('http://localhost:8476', 'tok');
         $method = new \ReflectionMethod($client, 'handleResponse');
-        $method->setAccessible(true);
 
         $result = $method->invoke($client, 200, '{"id":"abc","created_at":1700000000}');
         self::assertSame('abc', $result['id']);

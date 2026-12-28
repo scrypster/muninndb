@@ -6,7 +6,7 @@ _Provisional patent filed Feb 26, 2026 on the core cognitive primitives (engine-
 
 [![CI](https://github.com/scrypster/muninndb/actions/workflows/ci.yml/badge.svg)](https://github.com/scrypster/muninndb/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-BSL%201.1-blue)](LICENSE)
-[![Go](https://img.shields.io/badge/go-1.26.12%2B-00ADD8)](https://go.dev)
+[![Go](https://img.shields.io/badge/go-1.27.5%2B-00ADD8)](https://go.dev)
 [![Status](https://img.shields.io/badge/status-alpha-orange)](https://github.com/scrypster/muninndb/releases)
 
 > **Prerequisites:** None. Single binary, zero dependencies, zero configuration required.
@@ -325,7 +325,7 @@ pip install muninn-python
 
 ```python
 from muninn.langchain import MuninnDBMemory
-from langchain.chains import ConversationChain
+from langchain_classic.chains import ConversationChain
 
 memory = MuninnDBMemory(vault="my-agent")
 chain = ConversationChain(llm=your_llm, memory=memory)

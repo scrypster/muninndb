@@ -24,6 +24,7 @@ The project is under the [Business Source License 1.1](LICENSE) and has a provis
 ```bash
 git clone https://github.com/scrypster/muninndb
 cd muninndb
+make web
 go run ./cmd/muninn/... start
 ```
 
@@ -48,11 +49,11 @@ go test -tags localassets ./...
 
 ## Keeping real names out of a public repo
 
-MuninnDB is public. Vault, client, and host names may be *measured against* — the numbers
-are the point — but never *named* in what ships (see `CLAUDE.md`). `scripts/check-leak-tells.sh`
+MuninnDB is public. Vault, client, and host names may be _measured against_ — the numbers
+are the point — but never _named_ in what ships (see `CLAUDE.md`). `scripts/check-leak-tells.sh`
 is a public, structural check for the decidable shapes a leaked identifier tends to take (an
 `.internal` hostname, an AWS instance id, an "our/on the &lt;Name&gt; ..." phrase) in lines
-*added* by your change. It runs in CI automatically (part of the Shellcheck job) and you can
+_added_ by your change. It runs in CI automatically (part of the Shellcheck job) and you can
 install it as a local pre-commit hook:
 
 ```bash
@@ -70,10 +71,10 @@ your own diff before committing is still the actual check. If it flags a false p
 
 We use a **develop → main** flow:
 
-| Branch    | Purpose |
-|----------|---------|
-| `main`   | Production-ready code. Only updated when we release. |
-| `develop`| Integration branch. All feature/fix work is merged here first. |
+| Branch                        | Purpose                                                          |
+| ----------------------------- | ---------------------------------------------------------------- |
+| `main`                        | Production-ready code. Only updated when we release.             |
+| `develop`                     | Integration branch. All feature/fix work is merged here first.   |
 | `feature/*`, `fix/*`, `bug/*` | Short-lived branches for your work. Merge into `develop` via PR. |
 
 **Flow:**

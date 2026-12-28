@@ -454,7 +454,7 @@ class ClientTest {
     // ── Error mapping ────────────────────────────────────────────────
 
     @Test
-    fun testError401() = runBlocking {
+    fun testError401(): Unit = runBlocking {
         server.enqueue(MockResponse().setResponseCode(401).setBody("unauthorized"))
 
         assertFailsWith<MuninnException.Unauthorized> {
@@ -463,7 +463,7 @@ class ClientTest {
     }
 
     @Test
-    fun testError404() = runBlocking {
+    fun testError404(): Unit = runBlocking {
         server.enqueue(MockResponse().setResponseCode(404).setBody("not found"))
 
         assertFailsWith<MuninnException.NotFound> {
@@ -472,7 +472,7 @@ class ClientTest {
     }
 
     @Test
-    fun testError409() = runBlocking {
+    fun testError409(): Unit = runBlocking {
         server.enqueue(MockResponse().setResponseCode(409).setBody("conflict"))
 
         assertFailsWith<MuninnException.Conflict> {
@@ -481,7 +481,7 @@ class ClientTest {
     }
 
     @Test
-    fun testError400() = runBlocking {
+    fun testError400(): Unit = runBlocking {
         server.enqueue(MockResponse().setResponseCode(400).setBody("bad request"))
 
         assertFailsWith<MuninnException.Validation> {
@@ -490,7 +490,7 @@ class ClientTest {
     }
 
     @Test
-    fun testError500() = runBlocking {
+    fun testError500(): Unit = runBlocking {
         // Enqueue maxRetries + 1 responses for retry exhaustion
         repeat(client.maxRetries + 1) {
             server.enqueue(MockResponse().setResponseCode(500).setBody("server error"))

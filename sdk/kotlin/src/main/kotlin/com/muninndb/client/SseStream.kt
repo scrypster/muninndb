@@ -12,10 +12,7 @@ internal fun sseFlow(client: OkHttpClient, request: Request): Flow<SseEvent> = f
         response.close()
         throw MuninnException.ServerError(response.code, "SSE subscribe failed: ${response.code}")
     }
-    val source = response.body?.source() ?: run {
-        response.close()
-        return@flow
-    }
+    val source = response.body.source()
     try {
         var eventType = "message"
         var dataBuffer = StringBuilder()

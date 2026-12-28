@@ -40,6 +40,7 @@ VAULT = "default"
 
 # ── Part 1: Seed some memories directly via the SDK ─────────────────────────
 
+
 async def seed_memories() -> list[str]:
     """Write a set of project memories that an agent might have accumulated."""
     memories = [
@@ -111,6 +112,7 @@ async def seed_memories() -> list[str]:
 
 # ── Part 2: Demonstrate memory activation without a real LLM ────────────────
 
+
 async def demo_activation_only():
     """Show how MuninnDBMemory surfaces relevant context for different queries.
 
@@ -147,18 +149,21 @@ async def demo_activation_only():
 
 # ── Part 3: Full LangChain ConversationChain with a real LLM ────────────────
 
+
 def demo_with_real_llm():
     """Run a multi-turn conversation using MuninnDB as the memory backend.
 
-    Requires: pip install langchain langchain-anthropic
+    Requires: pip install langchain-classic langchain-anthropic
     And: export ANTHROPIC_API_KEY=sk-ant-...
     """
     try:
-        from langchain.chains import ConversationChain
-        from langchain.prompts import PromptTemplate
         from langchain_anthropic import ChatAnthropic
+        from langchain_classic.chains import ConversationChain
+        from langchain_core.prompts import PromptTemplate
     except ImportError:
-        print("For the real LLM demo, install: pip install langchain langchain-anthropic")
+        print(
+            "For the real LLM demo, install: pip install langchain-classic langchain-anthropic"
+        )
         sys.exit(1)
 
     memory = MuninnDBMemory(base_url=MUNINN_URL, vault=VAULT, max_results=5)
@@ -202,6 +207,7 @@ def demo_with_real_llm():
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
+
 
 def main():
     parser = argparse.ArgumentParser(description="MuninnDB + LangChain demo")

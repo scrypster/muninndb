@@ -10,7 +10,7 @@ Install:
 
 Usage:
     from muninn.langchain import MuninnDBMemory
-    from langchain.chains import ConversationChain
+    from langchain_classic.chains import ConversationChain
     from langchain_anthropic import ChatAnthropic
 
     memory = MuninnDBMemory(vault="my-agent")
@@ -23,19 +23,17 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import textwrap
-from typing import Any, Dict, List, Optional
+from importlib.util import find_spec
+from typing import TYPE_CHECKING, Any
 
-# Import LangChain's BaseMemory only for the class hierarchy — so that
-# LangChain chains recognise MuninnDBMemory as a valid memory backend.
-# When LangChain is not installed the class still works for standalone use
-# (activation-only workflows, SDK demos); it just won't plug into chains.
-try:
-    from langchain_core.memory import BaseMemory as _Base
-except ImportError:
-    try:
-        from langchain.memory import BaseMemory as _Base  # type: ignore[no-redef]
-    except ImportError:
-        _Base = object  # type: ignore[assignment,misc]
+if TYPE_CHECKING or find_spec("langchain_classic") is not None:
+    from langchain_classic.base_memory import BaseMemory as _Base
+else:
+
+    class _Base:
+        def __init__(self, **values: Any) -> None:
+            self.__dict__.update(values)
+
 
 from .client import MuninnClient
 from .types import ActivationItem
@@ -57,7 +55,7 @@ def _run_sync(coro: Any) -> Any:
         return asyncio.run(coro)
 
 
-class MuninnDBMemory(_Base):  # type: ignore[misc]
+class MuninnDBMemory(_Base):
     """LangChain memory backend powered by MuninnDB.
 
     Each conversation turn is stored as a single engram (human input + AI output).
@@ -66,7 +64,7 @@ class MuninnDBMemory(_Base):  # type: ignore[misc]
     best matches to verify, not a raw chat buffer and not guaranteed answers.
 
     Args:
-        base_url:       MuninnDB server URL (default: http://localhost:8475)
+        base_url:       MuninnDB server URL (default: http://localhost:8476)
         token:          Optional Bearer token if vault auth is enabled
         vault:          Vault name to store memories in (default: "default")
         max_results:    Max memories to surface per activation (default: 10)
@@ -79,39 +77,59 @@ class MuninnDBMemory(_Base):  # type: ignore[misc]
                         Useful when you want to inspect scores or metadata.
     """
 
+    base_url: str
+    vault: str
+    max_results: int
+    memory_key: str
+    input_key: str | None
+    human_prefix: str
+    ai_prefix: str
+    return_docs: bool
+    _token: str | None = None
+
+    @property
+    def token(self) -> str | None:
+        return self._token
+
+    @token.setter
+    def token(self, value: str | None) -> None:
+        self._token = value
+
     def __init__(
         self,
         base_url: str = "http://localhost:8476",
-        token: Optional[str] = None,
+        token: str | None = None,
         vault: str = "default",
         max_results: int = 10,
         memory_key: str = "history",
-        input_key: Optional[str] = None,
+        input_key: str | None = None,
         human_prefix: str = "Human",
         ai_prefix: str = "AI",
         return_docs: bool = False,
     ) -> None:
-        self.base_url = base_url
-        self.token = token
-        self.vault = vault
-        self.max_results = max_results
-        self.memory_key = memory_key
-        self.input_key = input_key
-        self.human_prefix = human_prefix
-        self.ai_prefix = ai_prefix
-        self.return_docs = return_docs
+        super().__init__(
+            base_url=base_url,
+            vault=vault,
+            max_results=max_results,
+            memory_key=memory_key,
+            input_key=input_key,
+            human_prefix=human_prefix,
+            ai_prefix=ai_prefix,
+            return_docs=return_docs,
+        )
+        self._token = token
 
     # ── Public LangChain interface ───────────────────────────────────────────
 
     @property
-    def memory_variables(self) -> List[str]:
+    def memory_variables(self) -> list[str]:
         return [self.memory_key]
 
-    def load_memory_variables(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
+    def load_memory_variables(self, inputs: dict[str, Any]) -> dict[str, Any]:
         """Retrieve relevant memories for the current input (synchronous)."""
         return _run_sync(self.aload_memory_variables(inputs))
 
-    async def aload_memory_variables(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
+    async def aload_memory_variables(self, inputs: dict[str, Any]) -> dict[str, Any]:
         """Retrieve relevant memories for the current input (async)."""
         query = self._extract_input(inputs)
         if not query:
@@ -130,12 +148,12 @@ class MuninnDBMemory(_Base):  # type: ignore[misc]
 
         return {self.memory_key: self._format_activations(result.activations)}
 
-    def save_context(self, inputs: Dict[str, Any], outputs: Dict[str, Any]) -> None:
+    def save_context(self, inputs: dict[str, Any], outputs: dict[str, Any]) -> None:
         """Store the current conversation turn (synchronous)."""
         _run_sync(self.asave_context(inputs, outputs))
 
     async def asave_context(
-        self, inputs: Dict[str, Any], outputs: Dict[str, Any]
+        self, inputs: dict[str, Any], outputs: dict[str, Any]
     ) -> None:
         """Store the current conversation turn (async)."""
         human_input = self._extract_input(inputs) or ""
@@ -157,7 +175,7 @@ class MuninnDBMemory(_Base):  # type: ignore[misc]
 
     # ── Internal helpers ────────────────────────────────────────────────────
 
-    def _extract_input(self, inputs: Dict[str, Any]) -> Optional[str]:
+    def _extract_input(self, inputs: dict[str, Any]) -> str | None:
         """Extract the human message from the chain's input dict."""
         if self.input_key:
             return str(inputs.get(self.input_key, ""))
@@ -170,7 +188,7 @@ class MuninnDBMemory(_Base):  # type: ignore[misc]
                 return v
         return None
 
-    def _extract_output(self, outputs: Dict[str, Any]) -> Optional[str]:
+    def _extract_output(self, outputs: dict[str, Any]) -> str | None:
         """Extract the AI response from the chain's output dict."""
         for key in ("output", "response", "answer", "text", "result", "generation"):
             if key in outputs:
@@ -180,7 +198,7 @@ class MuninnDBMemory(_Base):  # type: ignore[misc]
                 return v
         return None
 
-    def _format_activations(self, activations: List[ActivationItem]) -> str:
+    def _format_activations(self, activations: list[ActivationItem]) -> str:
         """Format activated memories as a context string for the LLM prompt."""
         if not activations:
             return ""

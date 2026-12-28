@@ -35,7 +35,7 @@ asyncio.run(main())
 
 ```python
 from muninn.langchain import MuninnDBMemory
-from langchain.chains import ConversationChain
+from langchain_classic.chains import ConversationChain
 from langchain_anthropic import ChatAnthropic
 
 memory = MuninnDBMemory(vault="my-agent")

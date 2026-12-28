@@ -265,7 +265,7 @@ class MuninnClient(
 
             val response = http.newCall(request).execute()
             response.use { resp ->
-                val responseBody = resp.body?.string() ?: ""
+                val responseBody = resp.body.string()
                 if (!resp.isSuccessful) {
                     throw mapError(resp.code, responseBody)
                 }
