@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -34,12 +35,6 @@ const (
 	// ambiguous (multi-superseder) node is still unresolvable and refused —
 	// degrade loudly, never silently pick an arbitrary head.
 	supersessionMaxDepth = 8
-
-	// supersessionReverseScan bounds the reverse-association scan per chain hop. It
-	// must be generous enough that a heavily-referenced engram's RelSupersedes edge
-	// is not missed behind other reverse edges (a miss would silently leave recall
-	// leading with the stale fact — the exact thing this phase prevents).
-	supersessionReverseScan = 256
 
 	// supersessionMargin is added to MaxResults to decide how many top (already
 	// score-sorted) candidates to examine. Candidates below this cannot survive
@@ -328,10 +323,6 @@ func supersederRetracted(eng *storage.Engram) bool {
 // beside the head; on the substitution path the injected head is the only row
 // the caller sees, and presenting a non-terminal intermediate as "current"
 // without saying so is silently-wrong.
-//
-// GetReverseAssociations(X) returns edges pointing TO X with the association's
-// TargetID repurposed to hold the SOURCE — so for a RelSupersedes edge it is the
-// engram that supersedes X (see annotation.go / storage/association.go).
 func (e *Engine) resolveSupersessionHead(ctx context.Context, ws [8]byte, startID storage.ULID, gate *visibilityGate, nameable func(*storage.Engram) bool) supersessionWalk {
 	return e.resolveSupersessionHeadCached(ctx, ws, startID, gate, nameable, nil)
 }
@@ -345,18 +336,33 @@ func (e *Engine) resolveSupersessionHead(ctx context.Context, ws [8]byte, startI
 // wrong. nil disables memoisation.
 type chainReads struct {
 	limit int // walk limit for this vault, computed once (supersessionWalkLimit)
-	hops  map[storage.ULID]chainHop
+	hops  supersederCache
 	engs  map[storage.ULID]*storage.Engram
 }
 
-type chainHop struct {
-	found int          // distinct-superseder count, as the walk counts it
-	next  storage.ULID // the (last) superseder seen
-	err   bool         // the reverse scan failed
+func newChainReads() *chainReads {
+	return &chainReads{limit: -1, hops: make(supersederCache), engs: map[storage.ULID]*storage.Engram{}}
 }
 
-func newChainReads() *chainReads {
-	return &chainReads{limit: -1, hops: map[storage.ULID]chainHop{}, engs: map[storage.ULID]*storage.Engram{}}
+type supersederCache map[storage.ULID][]storage.ULID
+
+func (e *Engine) cachedSuperseders(ctx context.Context, ws [8]byte, id storage.ULID, cache supersederCache) []storage.ULID {
+	if ids, ok := cache[id]; ok {
+		return ids
+	}
+	ids, err := e.store.SupersedersOf(ctx, ws, id)
+	if err != nil {
+		return nil
+	}
+	if cache != nil {
+		cache[id] = ids
+	}
+	return ids
+}
+
+func (e *Engine) hasSupersessionBetween(ctx context.Context, ws [8]byte, a, b storage.ULID, cache supersederCache) bool {
+	return slices.Contains(e.cachedSuperseders(ctx, ws, a, cache), b) ||
+		slices.Contains(e.cachedSuperseders(ctx, ws, b, cache), a)
 }
 
 // supersessionWalkLimit is how many hops a chain walk may take in vault ws:
@@ -408,8 +414,10 @@ func (e *Engine) resolveSupersessionHeadCached(ctx context.Context, ws [8]byte, 
 	cur := startID
 	visited := map[storage.ULID]bool{startID: true}
 
+	var hops supersederCache
 	limit := -1
 	if memo != nil {
+		hops = memo.hops
 		if memo.limit < 0 {
 			memo.limit = e.supersessionWalkLimit(ctx, ws)
 		}
@@ -418,32 +426,6 @@ func (e *Engine) resolveSupersessionHeadCached(ctx context.Context, ws [8]byte, 
 		limit = e.supersessionWalkLimit(ctx, ws)
 	}
 
-	superseders := func(id storage.ULID) chainHop {
-		if memo != nil {
-			if h, ok := memo.hops[id]; ok {
-				return h
-			}
-		}
-		var h chainHop
-		rev, err := e.store.GetReverseAssociations(ctx, ws, id, supersessionReverseScan)
-		if err != nil {
-			h.err = true
-		} else {
-			// Collect all distinct superseders at this hop; >1 is genuine ambiguity.
-			for i := range rev {
-				if rev[i].RelType == storage.RelSupersedes {
-					if h.found == 0 || rev[i].TargetID != h.next {
-						h.found++
-						h.next = rev[i].TargetID
-					}
-				}
-			}
-		}
-		if memo != nil {
-			memo.hops[id] = h
-		}
-		return h
-	}
 	engramOf := func(id storage.ULID) *storage.Engram {
 		if memo != nil {
 			if eng, ok := memo.engs[id]; ok {
@@ -465,18 +447,15 @@ func (e *Engine) resolveSupersessionHeadCached(ctx context.Context, ws [8]byte, 
 	sawSuccessor, sawRetracted, sawHidden, truncated := false, false, false, false
 	depth := 0
 	for ; depth < limit; depth++ {
-		hop := superseders(cur)
-		if hop.err {
+		successors := e.cachedSuperseders(ctx, ws, cur, hops)
+		if len(successors) == 0 {
 			break
 		}
-		next, found := hop.next, hop.found
-		if found == 0 {
-			break // cur has no superseder → the chain ends here
-		}
-		if found > 1 {
+		if len(successors) > 1 {
 			warnChainOnce(ws, cur, "ambiguous", "recall: engram has multiple superseders, leaving un-demoted (logged once per engram per process)", "id", cur.String())
 			return supersessionWalk{Reason: supersessionBlockAmbiguous}
 		}
+		next := successors[0]
 		if visited[next] {
 			warnChainOnce(ws, next, "cycle", "recall: supersedes cycle detected, leaving un-demoted (logged once per engram per process)", "at", next.String())
 			return supersessionWalk{Reason: supersessionBlockCycle}

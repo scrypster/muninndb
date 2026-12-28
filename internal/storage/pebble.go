@@ -73,7 +73,7 @@ func BatchDelete(batch *pebble.Batch, key []byte) {
 // first sub-0xFF byte from the right, keep the trailing 0xFFs — which is why
 // the STO-12 census had to name PrefixIterator alongside the helper as carrying
 // the same over-inclusive bound. One rule, one implementation.
-func PrefixIterator(db *pebble.DB, prefix []byte) (*pebble.Iterator, error) {
+func PrefixIterator(db pebble.Reader, prefix []byte) (*pebble.Iterator, error) {
 	iter, err := db.NewIter(&pebble.IterOptions{
 		LowerBound: prefix,
 		UpperBound: keys.PrefixUpperBound(prefix),

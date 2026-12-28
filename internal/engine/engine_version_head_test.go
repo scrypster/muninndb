@@ -304,6 +304,10 @@ func TestVersionHead_ForkRefusesAndAbstainsAmbiguous(t *testing.T) {
 		t.Errorf("abstained_reason = %q, want %q — an empty response over a forked chain must say WHY",
 			resp.AbstainedReason, activation.AbstainAmbiguousVersion)
 	}
+	ann, err := h.eng.GetAnnotations(h.ctx, "default", a, &mbp.ActivateRequest{IncludeInvalid: true})
+	if err != nil || ann.SupersededBy != "" {
+		t.Errorf("annotations must not select one branch of a fork, got %+v, err %v", ann, err)
+	}
 }
 
 func TestVersionHead_RetractedSuccessorAbstainsSupersededOnly(t *testing.T) {

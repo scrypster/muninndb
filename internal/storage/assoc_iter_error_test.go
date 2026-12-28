@@ -73,9 +73,37 @@ func threeEdgeFixture(t *testing.T, store *PebbleStore, ws [8]byte) ULID {
 	return src
 }
 
+func TestInSupersessionChain_RejectsPartialScan(t *testing.T) {
+	store := newTestStore(t)
+	ws := store.VaultPrefix("supersession")
+	head := threeEdgeFixture(t, store, ws)
+	mustWriteAssoc(t, store, ws, head, NewULID(), 0.2, RelSupersedes)
+	store.iterFault = truncateForwardScansAfter(1)
+	if _, err := store.InSupersessionChain(t.Context(), ws, head); !errors.Is(err, errInjectedScan) {
+		t.Fatalf("expected an error before reaching the declaration, got %v", err)
+	}
+}
+
+func TestSupersedersOf_RejectsPartialScan(t *testing.T) {
+	store := newTestStore(t)
+	ws := store.VaultPrefix("fork")
+	old := NewULID()
+	mustWriteAssoc(t, store, ws, NewULID(), old, 1, RelSupersedes)
+	mustWriteAssoc(t, store, ws, NewULID(), old, 0.8, RelSupersedes)
+	store.iterFault = func(scanPrefix []byte, it scanIterator) scanIterator {
+		if scanPrefix[0] == prefix.AssocRev {
+			return &truncatingIter{scanIterator: it, remaining: 1}
+		}
+		return nil
+	}
+	got, err := store.SupersedersOf(t.Context(), ws, old)
+	if !errors.Is(err, errInjectedScan) || len(got) != 0 {
+		t.Fatalf("expected a failed read of a fork, got %v, err %v", got, err)
+	}
+}
+
 // TestGetAssociations_TruncatedScanIsAnErrorNotAShortList is the live path:
-// GetAssociations is what recall traversal and currencyInDeclaredChain read
-// through. A scan that dies after one edge previously returned (1 edge, nil)
+// A scan that dies after one edge previously returned (1 edge, nil)
 // and wrote that truncated list into assocCache, where every OTHER reader
 // picked it up for the 2s TTL — a fault in one call contaminating callers that
 // never saw one.

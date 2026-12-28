@@ -56,13 +56,7 @@ const (
 	// association reads for them is wasted hot-path I/O.
 	contradictionMargin = supersessionMargin
 
-	// contradictionAssocScan / contradictionReverseScan bound the forward and
-	// reverse association reads per examined row. Generous enough that a
-	// heavily-referenced engram's contradicts edge is not missed behind other
-	// edges — a miss would silently present a disputed fact as the answer,
-	// the exact failure this phase exists to prevent.
-	contradictionAssocScan   = supersessionReverseScan
-	contradictionReverseScan = supersessionReverseScan
+	recallAssociationLimit = 256
 
 	// contradictionMaxCluster caps how many mutually-conflicting rows are
 	// treated as one atomic cluster. Beyond it the members are still demoted
@@ -523,6 +517,7 @@ func (e *Engine) applyContradictionHonesty(
 		return ok && p.live
 	}
 
+	superseders := make(supersederCache)
 	live := edges[:0:0]
 	for _, ce := range edges {
 		// Clause 4 — existed at the caller's instant. A conflict declared
@@ -540,7 +535,7 @@ func (e *Engine) applyContradictionHonesty(
 		// Clause 3 — not resolved by a declared supersession. "I declared
 		// which one wins" IS a resolution; asserted beats asserted, the same
 		// doctrine COG-25 uses.
-		if e.currencyHasExplicitSupersedesEdge(ctx, ws, ce.src, ce.dst) {
+		if e.hasSupersessionBetween(ctx, ws, ce.src, ce.dst, superseders) {
 			continue
 		}
 		live = append(live, ce)
@@ -794,7 +789,7 @@ func (e *Engine) collectContradictionEdges(ctx context.Context, ws [8]byte, ids 
 		edges = append(edges, contradictionEdge{src: src, dst: dst, declared: declared, srcInSet: srcIn, dstInSet: dstIn})
 	}
 
-	fwd, err := e.store.GetAssociations(ctx, ws, ids, contradictionAssocScan)
+	fwd, err := e.store.GetAssociations(ctx, ws, ids, recallAssociationLimit)
 	if err != nil {
 		slog.Warn("recall: COG-29 forward association read failed", "err", err)
 	} else {
@@ -812,7 +807,7 @@ func (e *Engine) collectContradictionEdges(ctx context.Context, ws [8]byte, ids 
 		}
 		// GetReverseAssociations repurposes TargetID to hold the SOURCE of the
 		// edge pointing at id (see storage/association.go).
-		rev, err := e.store.GetReverseAssociations(ctx, ws, id, contradictionReverseScan)
+		rev, err := e.store.GetReverseAssociations(ctx, ws, id, recallAssociationLimit)
 		if err != nil {
 			slog.Warn("recall: COG-29 reverse association read failed", "id", id.String(), "err", err)
 			continue

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -541,6 +542,79 @@ func TestCurrencyAnnotation_TieBreak_UnrelatedTiesUnaffected(t *testing.T) {
 	if out[0].Engram.ID.String() != idsAsc[len(idsAsc)-1] {
 		t.Fatalf("expected the plain newest-first (ULID-descending) tiebreak for an untied-cluster pair; got order %s, %s",
 			out[0].Engram.ID.String(), out[1].Engram.ID.String())
+	}
+}
+
+func TestRecall_SupersessionSurvivesHeavierReferences(t *testing.T) {
+	h, cleanup := newCurrencyHarness(t)
+	defer cleanup()
+
+	const topic = "marigold basin irrigation quota"
+	write := func(year int, version, quota string) string {
+		return h.write(writeOpts{
+			concept:   topic,
+			content:   "The marigold basin irrigation quota is " + quota + " litres per hectare each morning.",
+			tags:      []string{"marigold", "irrigation", version},
+			validFrom: time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC),
+		})
+	}
+	old := write(2020, "v1", "seventy")
+	head := write(2022, "v2", "ninety")
+	peer := write(2024, "v3", "a hundred")
+	link := func(from, to string, relation storage.RelType, weight float32) {
+		t.Helper()
+		if _, err := h.eng.Link(h.ctx, &mbp.LinkRequest{
+			Vault: "default", SourceID: from, TargetID: to, RelType: uint16(relation), Weight: weight,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link(head, old, storage.RelSupersedes, 0.98)
+	for i := range 256 {
+		id := h.write(writeOpts{concept: "porcelain inventory", content: fmt.Sprintf("Crate %d holds teacups.", i)})
+		link(head, id, storage.RelReferences, 1)
+		link(id, old, storage.RelReferences, 1)
+	}
+	h.eng.waitWriteTimeIdle()
+
+	recall := func(quota string, history bool) *mbp.ActivateResponse {
+		t.Helper()
+		resp, err := h.eng.Activate(h.ctx, &mbp.ActivateRequest{
+			Vault: "default", Context: []string{topic + " " + quota}, MaxResults: 4, ReadOnly: true, IncludeInvalid: history,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range resp.Activations {
+			if row.VersionCluster != "" || row.PossiblySupersededBy != "" {
+				t.Errorf("declared chain competed with an advisory on %s, cluster %q, hint %q", row.ID, row.VersionCluster, row.PossiblySupersededBy)
+			}
+		}
+		return resp
+	}
+	current := recall("seventy", false)
+	if want := []string{head, peer}; !slices.Equal(ids(current), want) {
+		t.Errorf("ordered IDs %v, want %v", ids(current), want)
+	}
+	if row := itemByID(current, head); row == nil || row.SubstitutedFor != old {
+		t.Errorf("expected %s to carry evidence from %s, got %+v", head, old, row)
+	}
+	direct := recall("ninety", false)
+	if row := itemByID(direct, head); row == nil || row.SubstitutedFor != "" || itemByID(direct, peer) == nil {
+		t.Errorf("expected a direct match for %s alongside %s, got %v", head, peer, ids(direct))
+	}
+	history := recall("seventy", true)
+	if row := itemByID(history, old); row == nil || row.SupersededBy != head || row.CurrentVersion != head {
+		t.Errorf("expected %s to name %s as its successor, got %+v", old, head, row)
+	}
+	ann, err := h.eng.GetAnnotations(h.ctx, "default", old, nil)
+	if err != nil || ann.SupersededBy != head {
+		t.Errorf("expected annotation naming %s, got %+v, err %v", head, ann, err)
+	}
+	link(old, head, storage.RelContradicts, 1)
+	report, err := h.eng.GetContradictionReport(h.ctx, "default")
+	if err != nil || len(report.Pairs) != 1 || report.Pairs[0].ResolvedBy != ContradictionResolvedBySupersedes {
+		t.Errorf("expected resolution by supersession, got %+v, err %v", report, err)
 	}
 }
 

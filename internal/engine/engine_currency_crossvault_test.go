@@ -253,8 +253,8 @@ func TestCrossVault_AlienMarkerVocabulary_Silences(t *testing.T) {
 			// tag/marker-vocabulary mechanism specifically. (Post-R4 those
 			// paths could not produce a cluster on their own anyway, since the
 			// marker gate is universal — but the premise is still worth pinning.)
-			if h.eng.currencyHasAssocEdge(h.ctx, h.ws, c1Eng.ID, c2Eng.ID, storage.RelRefines) ||
-				h.eng.currencyHasAssocEdge(h.ctx, h.ws, c2Eng.ID, c1Eng.ID, storage.RelRefines) ||
+			if h.eng.currencyHasRefinement(h.ctx, h.ws, c1Eng.ID, c2Eng.ID) ||
+				h.eng.currencyHasRefinement(h.ctx, h.ws, c2Eng.ID, c1Eng.ID) ||
 				h.eng.currencyEntityAnchor(h.ctx, h.ws, c1Eng.ID, c2Eng.ID, n) {
 				t.Fatalf("test premise broken: a non-tag anchor (RelRefines/entity) fired for %q/%q — this test's content must stay below the novelty Jaccard threshold so it isolates the marker-vocabulary gap", tc.markerOld, tc.markerNew)
 			}

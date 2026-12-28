@@ -382,6 +382,7 @@ func (e *Engine) contradictionReportFrom(ctx context.Context, ws [8]byte, declar
 // (soft-deleted, archived, or its validity window elapsed) is kept and
 // labelled resolved, because it can still be named and the history is real.
 func (e *Engine) markResolvedContradictions(ctx context.Context, ws [8]byte, pairs []ContradictionDetail, live map[string]*storage.Engram, now time.Time) []ContradictionDetail {
+	superseders := make(supersederCache)
 	out := pairs[:0]
 	for _, p := range pairs {
 		ea, eb := live[p.IDa], live[p.IDb]
@@ -398,7 +399,7 @@ func (e *Engine) markResolvedContradictions(ctx context.Context, ws [8]byte, pai
 		// the successor to the predecessor, not between the contradicting
 		// pair, so it is correctly reported as a retirement.
 		switch {
-		case e.currencyHasExplicitSupersedesEdge(ctx, ws, ea.ID, eb.ID):
+		case e.hasSupersessionBetween(ctx, ws, ea.ID, eb.ID, superseders):
 			p.Status = ContradictionResolved
 			p.ResolvedBy = ContradictionResolvedBySupersedes
 		case retired(ea) || retired(eb):

@@ -1726,13 +1726,25 @@ func (ps *PebbleStore) GetReverseAssociations(ctx context.Context, wsPrefix [8]b
 // orders a node's incoming edges by weight, then source, with no relation in
 // the key, so any capped scan can be starved — a node with >= cap incoming
 // max-weight edges of another relation hides its supersedes edge entirely.
-// Cost is one full pass over id's incoming edges, decoding only the relation;
-// the write paths that need an exact answer (evolve's fork guard) pay it.
 func (ps *PebbleStore) SupersedersOf(ctx context.Context, wsPrefix [8]byte, id ULID) ([]ULID, error) {
-	iter, err := PrefixIterator(ps.db, keys.AssocRevPrefixForID(wsPrefix, [16]byte(id)))
-	if err != nil {
-		return nil, fmt.Errorf("SupersedersOf prefix iter: %w", err)
+	return ps.supersessionPeers(ctx, keys.AssocRevPrefixForID(wsPrefix, id), false)
+}
+
+func (ps *PebbleStore) InSupersessionChain(ctx context.Context, ws [8]byte, id ULID) (bool, error) {
+	outgoing, err := ps.supersessionPeers(ctx, keys.AssocFwdPrefixForID(ws, id), true)
+	if err != nil || len(outgoing) != 0 {
+		return len(outgoing) != 0, err
 	}
+	incoming, err := ps.supersessionPeers(ctx, keys.AssocRevPrefixForID(ws, id), true)
+	return len(incoming) != 0, err
+}
+
+func (ps *PebbleStore) supersessionPeers(ctx context.Context, prefix []byte, firstOnly bool) ([]ULID, error) {
+	raw, err := PrefixIterator(ps.pebbleReader(ctx), prefix)
+	if err != nil {
+		return nil, fmt.Errorf("supersession iterator: %w", err)
+	}
+	iter := ps.scanIter(prefix, raw)
 	defer iter.Close()
 	seen := map[ULID]bool{}
 	var out []ULID
@@ -1748,15 +1760,17 @@ func (ps *PebbleStore) SupersedersOf(ctx context.Context, wsPrefix [8]byte, id U
 		if relType != RelSupersedes {
 			continue
 		}
-		var src ULID
-		copy(src[:], k[29:45])
-		if !seen[src] {
-			seen[src] = true
-			out = append(out, src)
+		peer := ULID(k[29:45])
+		if firstOnly {
+			return []ULID{peer}, nil
+		}
+		if !seen[peer] {
+			seen[peer] = true
+			out = append(out, peer)
 		}
 	}
 	if err := iter.Error(); err != nil {
-		return nil, fmt.Errorf("SupersedersOf scan: %w", err)
+		return nil, fmt.Errorf("supersession scan: %w", err)
 	}
 	return out, nil
 }

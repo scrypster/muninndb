@@ -763,6 +763,31 @@ func TestDecayAssocWeights_ArchivesStrongEdge(t *testing.T) {
 	}
 }
 
+func TestSupersedersOf_UsesTheRecallSnapshot(t *testing.T) {
+	store := newTestStore(t)
+	ws := store.VaultPrefix("supersession")
+	head, old := NewULID(), NewULID()
+	mustWriteAssoc(t, store, ws, head, old, 1, RelReferences)
+	ctx, snapshot := store.NewSnapshotContext(t.Context())
+	defer snapshot.Close()
+
+	mustWriteAssoc(t, store, ws, head, old, 0.8, RelSupersedes)
+	if got, err := store.SupersedersOf(ctx, ws, old); err != nil || len(got) != 0 {
+		t.Errorf("pinned recall saw a later declaration %v, err %v", got, err)
+	}
+	if got, err := store.SupersedersOf(t.Context(), ws, old); err != nil || len(got) != 1 || got[0] != head {
+		t.Errorf("expected live successor %s, got %v, err %v", head, got, err)
+	}
+	for _, id := range []ULID{old, head} {
+		if ok, err := store.InSupersessionChain(ctx, ws, id); err != nil || ok {
+			t.Errorf("pinned recall saw a later declaration for %s, err %v", id, err)
+		}
+		if ok, err := store.InSupersessionChain(t.Context(), ws, id); err != nil || !ok {
+			t.Errorf("missing live declaration for %s, err %v", id, err)
+		}
+	}
+}
+
 func TestGetReverseAssociations(t *testing.T) {
 	store := newTestStore(t)
 	ctx := context.Background()

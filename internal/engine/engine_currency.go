@@ -73,10 +73,6 @@ const (
 	// is wasted work on the hot recall path.
 	currencyMargin = supersessionMargin
 
-	// currencyAssocScan bounds the association scan used to look for an
-	// explicit RelSupersedes/RelRefines edge between two specific candidates.
-	currencyAssocScan = supersessionReverseScan
-
 	// currencyTagShareMin is the minimum number of shared tags (after
 	// excluding type-label and ubiquitous tags) required for the tag anchor.
 	// Measured: shared topic tags alone (e.g. two shared topic tags) appear
@@ -238,10 +234,19 @@ func (e *Engine) applyCurrencyAnnotation(ctx context.Context, ws [8]byte, result
 		}
 	}
 
+	hasLineage := func(row *activation.ScoredEngram) bool {
+		return row.SubstitutedFor != (storage.ULID{}) || row.SupersededBy != (storage.ULID{})
+	}
 	for i := 0; i < examined; i++ {
+		if hasLineage(&results[i]) {
+			continue
+		}
 		for j := i + 1; j < examined; j++ {
 			if ctx.Err() != nil {
 				break
+			}
+			if hasLineage(&results[j]) {
+				continue
 			}
 			a, b := results[i].Engram, results[j].Engram
 
@@ -346,22 +351,6 @@ func (e *Engine) applyCurrencyAnnotation(ctx context.Context, ws [8]byte, result
 		newestFrom := newest.EffectiveValidFrom()
 		for _, m := range members {
 			if !results[m].Engram.EffectiveValidFrom().Before(newestFrom) {
-				continue
-			}
-			// COG-25: the asserted signal always wins and is NEVER duplicated or
-			// second-guessed by the heuristic. Blocking the direct pair from
-			// union-find above is not sufficient — union-find can rejoin an
-			// explicitly-superseded member into the cluster through OTHER pairs,
-			// so suppression MUST be re-checked here against the crown. Two guards:
-			//  (a) the member already carries the authoritative SupersededBy/
-			//      CurrentVersion (applySupersession ran before this phase) — the
-			//      asserted path fully covers it; and
-			//  (b) an explicit RelSupersedes edge exists between the member and the
-			//      crown (covers the unit path where (a) was not pre-populated).
-			if (results[m].SupersededBy != storage.ULID{}) || (results[m].CurrentVersion != storage.ULID{}) {
-				continue
-			}
-			if e.currencyHasExplicitSupersedesEdge(ctx, ws, results[m].Engram.ID, newest.ID) {
 				continue
 			}
 			results[m].PossiblySupersededBy = newest.ID
@@ -513,7 +502,7 @@ func cosineIfMeaningful(a, b []float32) (float64, bool) {
 // R2 TAG ANCHOR (currencyTagAnchor) — the discriminator that actually fires
 // on entity-sparse, tag-organized vaults.
 func (e *Engine) currencySharedAnchor(ctx context.Context, ws [8]byte, a, b *storage.Engram, vaultSize, ubiquityCutpoint int64, dfCache map[string]int64) bool {
-	if e.currencyHasAssocEdge(ctx, ws, a.ID, b.ID, storage.RelRefines) || e.currencyHasAssocEdge(ctx, ws, b.ID, a.ID, storage.RelRefines) {
+	if e.currencyHasRefinement(ctx, ws, a.ID, b.ID) || e.currencyHasRefinement(ctx, ws, b.ID, a.ID) {
 		return true
 	}
 	if e.currencyEntityAnchor(ctx, ws, a.ID, b.ID, vaultSize) {
@@ -644,36 +633,12 @@ func currencyVersionMarkerGate(rawTagsA, rawTagsB []string) bool {
 // unverified newer claim is the single worst output this channel can produce:
 // it contradicts an explicit assertion using a mechanical guess.
 func (e *Engine) currencyInDeclaredChain(ctx context.Context, ws [8]byte, id storage.ULID) bool {
-	m, err := e.store.GetAssociations(ctx, ws, []storage.ULID{id}, currencyAssocScan)
+	declared, err := e.store.InSupersessionChain(ctx, ws, id)
 	if err != nil {
-		// Degrade toward SILENCE (principle #2). The declared SUCCESSOR — the
-		// engram this whole mechanism exists to protect — carries its
-		// RelSupersedes edge in the FORWARD direction only, so swallowing this
-		// error and falling through to a healthy-but-empty reverse scan would
-		// re-open the exact leak: an asserted chain head advised as
-		// possibly-superseded because one read transiently failed.
-		slog.Warn("currency: forward-association lookup failed; treating engram as declared-chain-covered to fail toward silence", "err", err)
+		slog.Warn("currency: supersession lookup failed, skipping advisory", "err", err)
 		return true
 	}
-	for _, assoc := range m[id] {
-		if assoc.RelType == storage.RelSupersedes {
-			return true
-		}
-	}
-	revs, err := e.store.GetReverseAssociations(ctx, ws, id, currencyAssocScan)
-	if err != nil {
-		// Degrade toward SILENCE (principle #2): if we cannot tell whether an
-		// asserted chain covers this engram, do not manufacture an advisory
-		// that might contradict one.
-		slog.Warn("currency: reverse-association lookup failed; treating engram as declared-chain-covered to fail toward silence", "err", err)
-		return true
-	}
-	for _, assoc := range revs {
-		if assoc.RelType == storage.RelSupersedes {
-			return true
-		}
-	}
-	return false
+	return declared
 }
 
 // currencyFilterTypeLabels drops MuninnDB's own type-label tags
@@ -857,25 +822,15 @@ func currencyUbiquityCutpoint(vaultSize int64) int64 {
 	return c
 }
 
-// currencyHasAssocEdge reports whether a forward association of relType
-// exists from -> to.
-func (e *Engine) currencyHasAssocEdge(ctx context.Context, ws [8]byte, from, to storage.ULID, relType storage.RelType) bool {
-	m, err := e.store.GetAssociations(ctx, ws, []storage.ULID{from}, currencyAssocScan)
+func (e *Engine) currencyHasRefinement(ctx context.Context, ws [8]byte, from, to storage.ULID) bool {
+	m, err := e.store.GetAssociations(ctx, ws, []storage.ULID{from}, recallAssociationLimit)
 	if err != nil {
 		return false
 	}
 	for _, assoc := range m[from] {
-		if assoc.RelType == relType && assoc.TargetID == to {
+		if assoc.RelType == storage.RelRefines && assoc.TargetID == to {
 			return true
 		}
 	}
 	return false
-}
-
-// currencyHasExplicitSupersedesEdge reports whether an explicit RelSupersedes
-// edge exists between a and b in either direction. When one does, the
-// heuristic must never annotate that pair — the asserted signal always wins.
-func (e *Engine) currencyHasExplicitSupersedesEdge(ctx context.Context, ws [8]byte, a, b storage.ULID) bool {
-	return e.currencyHasAssocEdge(ctx, ws, a, b, storage.RelSupersedes) ||
-		e.currencyHasAssocEdge(ctx, ws, b, a, storage.RelSupersedes)
 }

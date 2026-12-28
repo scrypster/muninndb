@@ -149,7 +149,7 @@ func TestCurrencyPrecision_RelRefinesSideDoor_NoVersionVocabulary(t *testing.T) 
 	n := h.vaultCount()
 	dfCache := map[string]int64{}
 
-	if !h.eng.currencyHasAssocEdge(h.ctx, h.ws, bEng.ID, aEng.ID, storage.RelRefines) {
+	if !h.eng.currencyHasRefinement(h.ctx, h.ws, bEng.ID, aEng.ID) {
 		t.Fatalf("fixture precondition: expected the RelRefines edge to exist")
 	}
 	if h.eng.currencyTagAnchor(h.ctx, h.ws, aEng, bEng, currencyUbiquityCutpoint(n), dfCache) {

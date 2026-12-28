@@ -81,16 +81,13 @@ func (e *Engine) GetAnnotations(ctx context.Context, vault, id string, req *mbp.
 	}
 
 	// Reverse associations: engrams that supersede THIS one (RelSupersedes pointing TO this engram).
-	reverse, err := e.store.GetReverseAssociations(ctx, ws, rawID, 10)
+	successors, err := e.store.SupersedersOf(ctx, ws, rawID)
 	if err != nil {
-		return nil, fmt.Errorf("get reverse associations: %w", err)
+		return nil, fmt.Errorf("get superseders: %w", err)
 	}
 	var supersededBy string
-	for _, a := range reverse {
-		if a.RelType == storage.RelSupersedes && nameable(a.TargetID) {
-			supersededBy = a.TargetID.String() // TargetID = the source of the reverse edge (the superseding engram)
-			break
-		}
+	if len(successors) == 1 && nameable(successors[0]) {
+		supersededBy = successors[0].String()
 	}
 
 	// Last provenance timestamp.
