@@ -45,6 +45,10 @@ func (c *ClusterCoordinator) ServeConn(conn net.Conn) {
 			}
 			return // connection closed or error
 		}
+		if joined && (frame.Type == mbp.TypeJoinRequest || frame.Type == mbp.TypePeerHello) {
+			c.EvictConn(fromNodeID, conn)
+			return
+		}
 		if frame.Type == mbp.TypeJoinRequest {
 			nodeID, adopted, err := c.HandleIncomingJoin(conn, frame.Payload)
 			if err != nil {

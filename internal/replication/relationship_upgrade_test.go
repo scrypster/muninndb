@@ -337,9 +337,10 @@ func TestRecovery_DoesNotStreamOverDiscoveryConnection(t *testing.T) {
 }
 
 func TestSnapshot_RejectsNewerSchemaBeforeWipe(t *testing.T) {
-	db := newTestDB(t)
+	epochs := newTestEpochStore(t)
+	db := epochs.db
 	require.NoError(t, db.Set([]byte("local"), []byte("keep"), nil))
-	client := NewJoinClientWithDB("node", "", "", newTestEpochStore(t), NewApplier(db), db, NewConnManager("node"))
+	client := NewJoinClientWithDB("node", "", "", epochs, NewApplier(db), db, NewConnManager("node"))
 	src, dst := net.Pipe()
 	defer src.Close()
 	defer dst.Close()

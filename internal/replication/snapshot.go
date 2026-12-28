@@ -3,6 +3,7 @@ package replication
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -78,7 +79,7 @@ func (s *SnapshotSender) Send(ctx context.Context, conn *PeerConn) (uint64, erro
 	defer snap.Close()
 
 	// Count approximate keys for progress reporting.
-	totalKeys, err := s.countKeys(snap)
+	totalKeys, err := s.countKeys(ctx, snap)
 	if err != nil {
 		return 0, fmt.Errorf("snapshot: count keys: %w", err)
 	}
@@ -153,7 +154,7 @@ func skipFromSnapshot(k []byte) bool {
 // countKeys counts the keys the snapshot will actually ship. It iterates all
 // keys (O(n)) and applies the same filter as streamChunks so the progress
 // total matches what arrives.
-func (s *SnapshotSender) countKeys(snap *pebble.Snapshot) (uint64, error) {
+func (s *SnapshotSender) countKeys(ctx context.Context, snap *pebble.Snapshot) (uint64, error) {
 	iter, err := snap.NewIter(nil)
 	if err != nil {
 		return 0, err
@@ -162,6 +163,9 @@ func (s *SnapshotSender) countKeys(snap *pebble.Snapshot) (uint64, error) {
 
 	var count uint64
 	for valid := iter.First(); valid; valid = iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		if skipFromSnapshot(iter.Key()) {
 			continue
 		}
@@ -290,6 +294,13 @@ func (s *SnapshotSender) rateWait(ctx context.Context, chunkBytes int, chunkStar
 type SnapshotReceiver struct {
 	applier *Applier
 	epoch   []byte
+	join    *snapshotJoin
+}
+
+type snapshotJoin struct {
+	store    *EpochStore
+	expected uint64
+	leader   uint64
 }
 
 // NewSnapshotReceiver creates a SnapshotReceiver.
@@ -369,6 +380,9 @@ func (r *SnapshotReceiver) Receive(ctx context.Context, conn *PeerConn) (uint64,
 
 	if header.SchemaVersion > CurrentSchemaVersion {
 		return 0, fmt.Errorf("snapshot schema %d is newer than supported schema %d", header.SchemaVersion, CurrentSchemaVersion)
+	}
+	if r.join != nil && r.join.store.Load() != r.join.expected {
+		return 0, fmt.Errorf("snapshot recv: local epoch changed before transfer")
 	}
 	if err := r.WipeForResnapshot(); err != nil {
 		return 0, fmt.Errorf("snapshot recv: pre-wipe: %w", err)
@@ -461,6 +475,14 @@ func (r *SnapshotReceiver) applyChunk(pairs []mbp.KVPair) error {
 }
 
 func (r *SnapshotReceiver) finishSnapshot(seq uint64) error {
+	if r.epoch != nil {
+		if len(r.epoch) != 8 {
+			return fmt.Errorf("snapshot: invalid epoch length %d", len(r.epoch))
+		}
+		if epoch := binary.BigEndian.Uint64(r.epoch); r.join != nil && epoch != r.join.leader {
+			return fmt.Errorf("snapshot: epoch %d differs from join epoch %d", epoch, r.join.leader)
+		}
+	}
 	runner := migrate.NewRunner(r.applier.db)
 	migrate.RegisterMigrations(runner)
 	applied, err := runner.Run()
@@ -472,7 +494,7 @@ func (r *SnapshotReceiver) finishSnapshot(seq uint64) error {
 			return err
 		}
 	}
-	return r.applier.storeSnapshotPosition(&snapshotPosition{seq: seq, epoch: r.epoch})
+	return r.applier.storeSnapshotPosition(&snapshotPosition{seq: seq, epoch: r.epoch, join: r.join})
 }
 
 func snapshotState(db *pebble.DB) (complete bool, err error) {

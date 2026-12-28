@@ -123,37 +123,17 @@ type ClusterCoordinator struct {
 	advertiseAddr string
 	// electing single-flights the ODOWN-triggered failover election driver so
 	// concurrent ODOWN events don't spawn racing election loops (#522 Step 4c).
-	electing atomic.Bool
-	// runCtx is the lifetime context captured at Run() start, so callbacks wired
-	// before Run (e.g. OnODown) can launch ctx-aware loops (#531 PR1).
-	runCtx context.Context
+	electing  atomic.Bool
+	runCtx    context.Context
+	cancelRun context.CancelFunc
 
 	// Per-Lobe streamers (Cortex only): lobeID -> cancel func
-	streamers   map[string]context.CancelFunc
-	streamersMu sync.Mutex
-	// streamerWG counts live streamer goroutines so Stop can join them. A
-	// cancel func only asks a streamer to exit; a streamer already past its
-	// context check still performs one more replication-log read, and the
-	// caller of Stop closes the store next.
-	streamerWG sync.WaitGroup
-	// streamersStopped latches in Stop (guarded by streamersMu). Once set,
-	// startStreamerForLobe starts nothing: a streamer started after Stop has
-	// begun its join would be neither cancelled nor waited for.
-	streamersStopped bool
+	streamers     map[string]context.CancelFunc
+	streamersMu   sync.Mutex
+	replicationWG sync.WaitGroup
 
-	// pruneStop and pruneWG let Stop end and join the periodic prune loop
-	// (startPeriodicPrune). The loop is otherwise ended only by Run's context,
-	// which Stop does not own, and a tick still running when the caller closes
-	// the store panics with "pebble: closed" inside the prune's compaction.
-	// pruneStopped latches in Stop under pruneMu, the same way
-	// streamersStopped does: a loop started after Stop has begun its wait
-	// would be neither ended nor waited for.
-	pruneStop chan struct{}
 	// haltRetry is haltRetryInterval, as a field so a test can shorten it.
-	haltRetry    time.Duration
-	pruneMu      sync.Mutex
-	pruneStopped bool
-	pruneWG      sync.WaitGroup
+	haltRetry time.Duration
 	// streamerBeforeRead is handed to every NetworkStreamer this coordinator
 	// starts (NetworkStreamer.beforeRead). Test seam; nil in production.
 	streamerBeforeRead func()
@@ -276,8 +256,10 @@ func NewClusterCoordinator(
 		reconDelay = 2 * time.Second
 	}
 
+	runCtx, cancelRun := context.WithCancel(context.Background())
 	c := &ClusterCoordinator{
-		pruneStop:     make(chan struct{}),
+		runCtx:        runCtx,
+		cancelRun:     cancelRun,
 		haltRetry:     haltRetryInterval,
 		cfg:           cfg,
 		repLog:        repLog,
@@ -407,7 +389,15 @@ func NewClusterCoordinator(
 // If cfg.Role == "observer": joins replication stream, applies locally, no voting
 func (c *ClusterCoordinator) Run(ctx context.Context) error {
 	c.started.Store(true)
-	c.runCtx = ctx
+	if !c.beginReplication() {
+		return c.runCtx.Err()
+	}
+	defer c.replicationWG.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.runCtx, cancel)
+	defer c.cancelRun()
+	defer cancel()
+	defer stop()
 
 	// Observers do not participate in voting — do not register as voter.
 	if c.cfg.Role != "observer" {
@@ -432,16 +422,13 @@ func (c *ClusterCoordinator) Run(ctx context.Context) error {
 	if heartbeat <= 0 {
 		heartbeat = 1000 * time.Millisecond
 	}
-	mspCtx, mspCancel := context.WithCancel(ctx)
-	defer mspCancel()
-
 	// mspMissedThreshold: SDOWN after N missed heartbeat intervals (from config, default 3).
 	mspMissedThreshold := c.cfg.SDOWNBeats
 	if mspMissedThreshold <= 0 {
 		mspMissedThreshold = 3
 	}
 	go func() {
-		if err := c.msp.Run(mspCtx, heartbeat, mspMissedThreshold); err != nil && !errors.Is(err, context.Canceled) {
+		if err := c.msp.Run(ctx, heartbeat, mspMissedThreshold); err != nil && !errors.Is(err, context.Canceled) {
 			slog.Error("cluster: MSP exited with error", "err", err)
 		}
 	}()
@@ -665,10 +652,6 @@ func (c *ClusterCoordinator) probeForLeader(ctx context.Context) (ldrID, ldrAddr
 	return "", "", 0, false, maxEpoch
 }
 
-// joinWithRetry attempts to join the Cortex, cycling through all seeds on each
-// attempt and retrying with equal-jitter exponential backoff until success or
-// ctx is canceled. Each attempt uses its own 30 s timeout so a canceled startup
-// context does not abort in-flight dials.
 func (c *ClusterCoordinator) joinWithRetry(ctx context.Context, seeds []string, role string) (JoinResult, error) {
 	const maxAttempts = 10
 	const joinTimeout = 30 * time.Second
@@ -682,7 +665,7 @@ func (c *ClusterCoordinator) joinWithRetry(ctx context.Context, seeds []string, 
 			cortexAddr = seeds[(attempt-1)%len(seeds)]
 		}
 		redirect = ""
-		joinCtx, cancel := context.WithTimeout(context.Background(), joinTimeout)
+		joinCtx, cancel := context.WithTimeout(ctx, joinTimeout)
 		resp, err := c.joinClient.Join(joinCtx, cortexAddr)
 		cancel()
 		if err == nil {
@@ -723,9 +706,6 @@ func (c *ClusterCoordinator) joinWithRetry(ctx context.Context, seeds []string, 
 }
 
 // runAsLobe connects to seed, joins, then blocks while receiving replication.
-// Join attempts use a dedicated per-attempt context (not the parent) so a
-// canceled startup context does not kill in-flight dials. Retries use
-// exponential backoff capped at 30 s.
 func (c *ClusterCoordinator) runAsLobe(ctx context.Context) error {
 	c.roleMu.Lock()
 	c.role = RoleReplica
@@ -778,8 +758,6 @@ func (c *ClusterCoordinator) streamReplication(ctx context.Context, role string)
 			}
 			continue
 		}
-		slog.Info("cluster: joined", "role", role, "cortex", resp.CortexID, "epoch", resp.Epoch)
-
 		// Register the Cortex connection and reconcile its identity so the Lobe's
 		// MSP heartbeats reach it (keeping it a live voter) and so the GetPeer-based
 		// reply paths — VoteResponse, ReplAck, CogForward, HandoffAck — actually
@@ -789,25 +767,21 @@ func (c *ClusterCoordinator) streamReplication(ctx context.Context, role string)
 		if cortexAddr == "" && len(seeds) > 0 {
 			cortexAddr = seeds[0]
 		}
+		var streamErr error
 		if resp.CortexID != "" && resp.Conn != nil {
 			c.mgr.RegisterConn(resp.CortexID, cortexAddr, resp.Conn)
 			c.upstream.Store(&resp)
-			c.reconcileJoinedPeer(resp.CortexID, cortexAddr, RolePrimary)
-			// Adopt the Cortex named by the JoinResponse as our leader, so the
-			// election layer knows currentLeader even if its CortexClaim broadcast
-			// raced ahead of our join (reliable leader discovery, #531 PR1). This is
-			// what lets OnODown tell a leader's death from a mere lobe's.
-			if resp.CortexID != c.cfg.NodeID {
-				c.election.HandleCortexClaim(mbp.CortexClaim{
-					CortexID:     resp.CortexID,
-					CortexAddr:   cortexAddr,
-					Epoch:        resp.Epoch,
-					FencingToken: resp.Epoch,
-				})
+			if c.election.followJoin(resp.CortexID, resp.Epoch) {
+				c.reconcileJoinedPeer(resp.CortexID, cortexAddr, RolePrimary)
+			} else {
+				streamErr = fmt.Errorf("cluster: superseded join to %s at epoch %d", resp.CortexID, resp.Epoch)
 			}
 		}
 
-		streamErr := c.streamFromCortex(ctx, resp.Conn, resp.CortexID)
+		if streamErr == nil {
+			slog.Info("cluster: joined", "role", role, "cortex", resp.CortexID, "epoch", resp.Epoch)
+			streamErr = c.streamFromCortex(ctx, resp.Conn, resp.CortexID)
+		}
 		c.upstream.Store(nil)
 
 		if resp.Conn != nil {
@@ -1510,25 +1484,45 @@ func (c *ClusterCoordinator) HandleIncomingJoin(conn net.Conn, payload []byte) (
 		return req.NodeID, false, nil
 	}
 
+	if !c.beginReplication() {
+		return req.NodeID, false, nil
+	}
+	defer c.replicationWG.Done()
+
 	resp := c.joinHandler.HandleJoinRequest(req)
 	respPayload, err := msgpack.Marshal(resp)
 	if err != nil {
 		return req.NodeID, false, fmt.Errorf("marshal JoinResponse: %w", err)
 	}
-	if !resp.Accepted {
-		err := mbp.WriteFrame(conn, &mbp.Frame{
-			Version:       0x01,
-			Type:          mbp.TypeJoinResponse,
-			PayloadLength: uint32(len(respPayload)),
-			Payload:       respPayload,
-		})
-		return req.NodeID, false, err
-	}
-
-	peer := c.mgr.RegisterConn(req.NodeID, req.Addr, conn)
+	peer := &PeerConn{conn: conn}
+	stop := context.AfterFunc(c.runCtx, func() { _ = peer.Close() })
+	defer stop()
 	if err := peer.Send(mbp.TypeJoinResponse, respPayload); err != nil {
 		return req.NodeID, false, fmt.Errorf("cluster: send JoinResponse to %s: %w", req.NodeID, err)
 	}
+	if !resp.Accepted {
+		return req.NodeID, false, nil
+	}
+
+	if resp.NeedsSnapshot {
+		c.IncrementSnapshotCount()
+		defer c.DecrementSnapshotCount()
+		resp.SnapshotSeq, err = c.joinHandler.StreamSnapshot(c.runCtx, peer)
+		if err != nil {
+			return req.NodeID, false, fmt.Errorf("cluster: stream snapshot to %s: %w", req.NodeID, err)
+		}
+	}
+
+	c.streamersMu.Lock()
+	if c.runCtx.Err() != nil || !c.IsLeader() || c.CurrentEpoch() != resp.Epoch {
+		c.streamersMu.Unlock()
+		return req.NodeID, false, nil
+	}
+	c.mgr.RegisterConn(req.NodeID, req.Addr, conn)
+	if resp.NeedsSnapshot {
+		c.snapshotSeqs.Store(req.NodeID, resp.SnapshotSeq)
+	}
+	c.streamersMu.Unlock()
 
 	// Replace the seed placeholder with this joiner's real identity in MSP + voters
 	// so heartbeats and votes keyed by its node-id are no longer dropped (#522). Use
@@ -1540,20 +1534,6 @@ func (c *ClusterCoordinator) HandleIncomingJoin(conn net.Conn, payload []byte) (
 	}
 	c.reconcileJoinedPeer(req.NodeID, req.Addr, joinerRole)
 
-	if resp.NeedsSnapshot {
-		c.IncrementSnapshotCount()
-		defer c.DecrementSnapshotCount()
-		seq, err := c.joinHandler.StreamSnapshot(context.Background(), peer)
-		if err != nil {
-			_ = peer.Close()
-			return req.NodeID, false, fmt.Errorf("cluster: stream snapshot to %s: %w", req.NodeID, err)
-		}
-		if !peer.Is(conn) || !c.IsLeader() {
-			_ = peer.Close()
-			return req.NodeID, false, nil
-		}
-		c.snapshotSeqs.Store(req.NodeID, seq)
-	}
 	c.joinHandler.FireOnLobeJoined(req.NodeID)
 	return req.NodeID, true, nil
 }
@@ -1696,6 +1676,16 @@ func (c *ClusterCoordinator) HandleIncomingFrame(fromNodeID string, frameType ui
 	}
 }
 
+func (c *ClusterCoordinator) beginReplication() bool {
+	c.streamersMu.Lock()
+	defer c.streamersMu.Unlock()
+	if c.runCtx.Err() != nil {
+		return false
+	}
+	c.replicationWG.Add(1)
+	return true
+}
+
 // Stop shuts the replication streamers down and closes every peer connection.
 // It is terminal: no streamer starts on this coordinator afterwards.
 //
@@ -1704,25 +1694,11 @@ func (c *ClusterCoordinator) HandleIncomingFrame(fromNodeID string, frameType ui
 // replication log straight from Pebble, which panics on a read after Close.
 // Cancelling is not enough on its own: Stream checks its context and then
 // reads, so a streamer already past the check reads once more.
-//
-// The wait is short: a cancelled streamer exits at its next context check, and
-// between two checks it does one log read (at most 1000 entries) or one frame
-// send, which the connection close below fails.
-//
-// Only the streamers are joined. The other goroutines this coordinator starts
-// are not: they end with Run's context, with their connection, or on their
-// own, and nothing waits for them. Some of those use the store as well (the
-// periodic prune, the post-join snapshot sender, the frame readers that apply
-// entries), so "Stop returned" does not yet mean nothing in this package can
-// touch the store.
 func (c *ClusterCoordinator) Stop() error {
 	// Cancel all streamers and refuse new ones.
 	c.streamersMu.Lock()
-	c.streamersStopped = true
-	for id, cancel := range c.streamers {
-		cancel()
-		delete(c.streamers, id)
-	}
+	c.cancelRun()
+	clear(c.streamers)
 	c.streamersMu.Unlock()
 
 	// Close all peer connections. Before the join, not after: a streamer in
@@ -1730,18 +1706,7 @@ func (c *ClusterCoordinator) Stop() error {
 	// that write returns.
 	err := c.mgr.Close()
 
-	c.streamerWG.Wait()
-
-	// End the periodic prune loop and wait for it, including a tick that is
-	// in the middle of a delete and compaction: the caller closes the store
-	// next.
-	c.pruneMu.Lock()
-	if !c.pruneStopped {
-		c.pruneStopped = true
-		close(c.pruneStop)
-	}
-	c.pruneMu.Unlock()
-	c.pruneWG.Wait()
+	c.replicationWG.Wait()
 	return err
 }
 
@@ -2033,23 +1998,18 @@ func (c *ClusterCoordinator) startStreamerForLobe(info NodeInfo) {
 		return
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
 	c.streamersMu.Lock()
-	if c.streamersStopped {
-		// Stop has run (see streamersStopped). A Lobe can still get here: Stop
-		// drops its connection, it rejoins, and the join handler calls this.
+	if c.runCtx.Err() != nil {
 		c.streamersMu.Unlock()
-		cancel()
 		return
 	}
+	ctx, cancel := context.WithCancel(c.runCtx)
 	// Cancel any existing streamer for this lobe
 	if existing, ok := c.streamers[info.NodeID]; ok {
 		existing()
 	}
 	c.streamers[info.NodeID] = cancel
-	// Counted under the same lock as the streamersStopped check, so Stop's
-	// Wait cannot begin between that check and this Add.
-	c.streamerWG.Add(1)
+	c.replicationWG.Add(1)
 	c.streamersMu.Unlock()
 
 	startSeq := c.streamStartSeq(info.NodeID)
@@ -2058,7 +2018,7 @@ func (c *ClusterCoordinator) startStreamerForLobe(info NodeInfo) {
 		"lobe", info.NodeID, "from_seq", startSeq, "log_seq", logSeq, "backlog", logSeq-min(logSeq, startSeq))
 
 	go func() {
-		defer c.streamerWG.Done()
+		defer c.replicationWG.Done()
 		s := NewNetworkStreamer(c.repLog, peer, startSeq)
 		s.beforeRead = c.streamerBeforeRead
 		if err := s.Stream(ctx); err != nil && !errors.Is(err, context.Canceled) {
@@ -2702,15 +2662,11 @@ func (c *ClusterCoordinator) startPeriodicPrune(ctx context.Context) {
 	if c.mol == nil && c.repLog == nil {
 		return
 	}
-	c.pruneMu.Lock()
-	if c.pruneStopped {
-		c.pruneMu.Unlock()
+	if !c.beginReplication() {
 		return
 	}
-	c.pruneWG.Add(1)
-	c.pruneMu.Unlock()
 	go func() {
-		defer c.pruneWG.Done()
+		defer c.replicationWG.Done()
 		pruneInterval := time.Duration(c.cfg.PruneIntervalSec) * time.Second
 		if pruneInterval <= 0 {
 			pruneInterval = 60 * time.Second
@@ -2720,8 +2676,6 @@ func (c *ClusterCoordinator) startPeriodicPrune(ctx context.Context) {
 		for {
 			select {
 			case <-ctx.Done():
-				return
-			case <-c.pruneStop:
 				return
 			case <-ticker.C:
 				c.pruneOnce()

@@ -70,10 +70,10 @@ func TestJoin_ResnapshotResetsApplyCursor(t *testing.T) {
 	clientConn, done := mockCortexJoinWithSnapshot(t, cortexDB, cortexRepLog, snapshotSeq, 1)
 
 	// Lobe is far ahead of the rebuilt Cortex on BOTH counters.
-	lobeDB := newTestDB(t)
+	lobeES := newTestEpochStore(t)
+	lobeDB := lobeES.db
 	const staleCursor = 36557
 	seedLastApplied(t, lobeDB, staleCursor)
-	lobeES := newTestEpochStore(t)
 	if _, err := lobeES.Advance(49); err != nil {
 		t.Fatalf("seed epoch: %v", err)
 	}
@@ -134,8 +134,8 @@ func TestJoin_AdoptsLowerEpochAfterResnapshot(t *testing.T) {
 	defer cancel()
 	clientConn, done := mockCortexJoinWithSnapshot(t, cortexDB, cortexRepLog, snapshotSeq, 1)
 
-	lobeDB := newTestDB(t)
 	lobeES := newTestEpochStore(t)
+	lobeDB := lobeES.db
 	if _, err := lobeES.Advance(49); err != nil {
 		t.Fatalf("seed epoch: %v", err)
 	}
@@ -249,7 +249,9 @@ func TestEpochStore_AdoptForSnapshot(t *testing.T) {
 	if _, err := s.Advance(49); err != nil {
 		t.Fatalf("Advance(49): %v", err)
 	}
-	if err := s.AdoptForSnapshot(1); err != nil {
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	if err := s.AdoptForSnapshot(batch, 49, 1); err != nil {
 		t.Fatalf("AdoptForSnapshot(1): %v", err)
 	}
 	if got := s.Load(); got != 1 {

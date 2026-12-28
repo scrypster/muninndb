@@ -648,6 +648,10 @@ func (c *JoinClient) Join(ctx context.Context, cortexAddr string) (JoinResult, e
 // joinConn performs the join handshake over an already-established net.Conn.
 // Separated from Join() to allow net.Pipe()-based tests without real TCP.
 func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, error) {
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	initialEpoch := c.epochStore.Load()
+
 	var lastApplied uint64
 	var lastAppliedSum []byte
 	var halted bool
@@ -697,20 +701,9 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 		return JoinResult{}, fmt.Errorf("join: send request: %w", err)
 	}
 
-	// Read response — honour ctx cancellation by closing conn if ctx fires.
-	respDone := make(chan struct{})
-	var respFrame *mbp.Frame
-	var readErr error
-	go func() {
-		defer close(respDone)
-		respFrame, readErr = mbp.ReadFrame(conn)
-	}()
-
-	select {
-	case <-ctx.Done():
-		conn.Close()
+	respFrame, readErr := mbp.ReadFrame(conn)
+	if ctx.Err() != nil {
 		return JoinResult{}, ctx.Err()
-	case <-respDone:
 	}
 
 	if readErr != nil {
@@ -825,20 +818,11 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 
 	// Phase 2: receive snapshot if Cortex signals NeedsSnapshot.
 	if resp.NeedsSnapshot {
-		snapshotSeq, err := c.receiveSnapshot(ctx, conn)
+		snapshotSeq, err := c.receiveSnapshot(ctx, conn, max(initialEpoch, resp.Epoch), resp.Epoch)
 		if err != nil {
 			return result, fmt.Errorf("join: receive snapshot: %w", err)
 		}
 		result.StreamFromSeq = snapshotSeq
-
-		// Case 3 from the epoch switch above: the Cortex is at a LOWER epoch and
-		// has now replaced our state, so adopt its epoch. Doing this here rather
-		// than before the transfer means a failed snapshot leaves the epoch alone.
-		if resp.Epoch < localEpoch {
-			if err := c.epochStore.AdoptForSnapshot(resp.Epoch); err != nil {
-				return result, fmt.Errorf("join: adopt cortex epoch after resnapshot: %w", err)
-			}
-		}
 	}
 
 	// Register Cortex as a known peer in ConnManager.
@@ -930,11 +914,14 @@ func (c *JoinClient) upholdHalt(resp mbp.JoinResponse, lastApplied uint64) error
 	return rec.err()
 }
 
-func (c *JoinClient) receiveSnapshot(ctx context.Context, conn net.Conn) (uint64, error) {
-	if c.db == nil || c.applier == nil || c.applier.db != c.db {
-		return 0, fmt.Errorf("join: snapshot reception requires the applier's DB")
+func (c *JoinClient) receiveSnapshot(ctx context.Context, conn net.Conn, expected, leader uint64) (uint64, error) {
+	if c.db == nil || c.applier == nil || c.applier.db != c.db || c.epochStore.db != c.db {
+		return 0, fmt.Errorf("join: snapshot reception requires a shared DB for the applier and epoch store")
 	}
-	recv := SnapshotReceiver{applier: c.applier}
+	recv := SnapshotReceiver{
+		applier: c.applier,
+		join:    &snapshotJoin{store: c.epochStore, expected: expected, leader: leader},
+	}
 	return recv.Receive(ctx, &PeerConn{conn: conn})
 }
 

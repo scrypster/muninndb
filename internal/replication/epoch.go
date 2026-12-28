@@ -2,6 +2,7 @@ package replication
 
 import (
 	"encoding/binary"
+	"fmt"
 	"log/slog"
 	"sync"
 
@@ -110,19 +111,22 @@ func (s *EpochStore) Advance(newEpoch uint64) (bool, error) {
 // Every other caller uses Advance. Splitting the two means a future edit cannot
 // regress an epoch by accident; it has to call a method whose name it would have
 // to justify in review.
-func (s *EpochStore) AdoptForSnapshot(newEpoch uint64) error {
+func (s *EpochStore) AdoptForSnapshot(batch *pebble.Batch, expected, newEpoch uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if newEpoch == s.current {
-		return nil
+	if s.current != expected {
+		return fmt.Errorf("snapshot: local epoch changed from %d to %d during join", expected, s.current)
+	}
+	if err := batch.Set(clusterEpochKey(), binary.BigEndian.AppendUint64(nil, newEpoch), nil); err != nil {
+		return err
+	}
+	if err := batch.Commit(pebble.Sync); err != nil {
+		return err
 	}
 	if newEpoch < s.current {
 		slog.Warn("epoch store: adopting a LOWER epoch after a full resnapshot — the Cortex was rebuilt or restored",
 			"previous", s.current, "adopted", newEpoch)
-	}
-	if err := s.persist(newEpoch); err != nil {
-		return err
 	}
 	s.current = newEpoch
 	return nil

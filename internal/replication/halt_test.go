@@ -273,7 +273,8 @@ func TestJoin_ASnapshotNeitherCarriesNorKeepsARefusal(t *testing.T) {
 		t.Fatalf("write cortex refusal record: %v", err)
 	}
 
-	lobeDB := newTestDB(t)
+	lobeES := newTestEpochStore(t)
+	lobeDB := lobeES.db
 	lobeApplier := NewApplier(lobeDB)
 	for seq := uint64(1); seq <= 9; seq++ {
 		if err := lobeApplier.Apply(otherLeadersEntry(seq, "old-leader")); err != nil {
@@ -283,7 +284,7 @@ func TestJoin_ASnapshotNeitherCarriesNorKeepsARefusal(t *testing.T) {
 	if err := lobeApplier.SetHalt(inventedHalt(9)); err != nil {
 		t.Fatalf("SetHalt: %v", err)
 	}
-	client := NewJoinClientWithDB("node-lobe", "127.0.0.1:5", "", newTestEpochStore(t), lobeApplier, lobeDB, NewConnManager("node-lobe"))
+	client := NewJoinClientWithDB("node-lobe", "127.0.0.1:5", "", lobeES, lobeApplier, lobeDB, NewConnManager("node-lobe"))
 
 	for round := 1; round <= 2; round++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

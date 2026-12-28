@@ -628,8 +628,8 @@ func TestJoinClient_WithSnapshot_CatchesUp(t *testing.T) {
 	clientConn, done := mockCortexJoinWithSnapshot(t, cortexDB, cortexRepLog, snapshotSeq, 3)
 
 	// Lobe side: new empty DB + JoinClient with DB for snapshot reception
-	lobeDB := newTestDB(t)
 	lobeES := newTestEpochStore(t)
+	lobeDB := lobeES.db
 	lobeMgr := NewConnManager("lobe-snap")
 	lobeApplier := NewApplier(lobeDB)
 	client := NewJoinClientWithDB("lobe-snap", "127.0.0.1:9400", "", lobeES, lobeApplier, lobeDB, lobeMgr)

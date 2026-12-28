@@ -44,6 +44,7 @@ type Election struct {
 
 	state         ElectionState
 	currentLeader string // empty if unknown
+	followedEpoch uint64
 
 	// votes tracks received votes: epoch -> voterID -> granted.
 	votes map[uint64]map[string]bool
@@ -453,24 +454,9 @@ func (e *Election) HandleCortexClaim(claim mbp.CortexClaim) {
 	_, _ = e.epochStore.Advance(claim.Epoch)
 
 	wasLeader := e.state == ElectionLeader
-	e.state = ElectionFollower
-	e.currentLeader = claim.CortexID
-
+	e.followLocked(claim.CortexID, claim.Epoch)
 	onDemoted := e.OnDemoted
 	onNewLeader := e.OnNewLeader
-
-	// Clean up old election state for epochs < claim.Epoch
-	for ep := range e.votes {
-		if ep < claim.Epoch {
-			delete(e.votes, ep)
-		}
-	}
-	for ep := range e.votedFor {
-		if ep < claim.Epoch {
-			delete(e.votedFor, ep)
-		}
-	}
-
 	e.mu.Unlock()
 
 	// Invoke callbacks without lock held.
@@ -479,6 +465,35 @@ func (e *Election) HandleCortexClaim(claim mbp.CortexClaim) {
 	}
 	if onNewLeader != nil {
 		onNewLeader(claim.CortexID, claim.Epoch)
+	}
+}
+
+func (e *Election) followJoin(id string, epoch uint64) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if id == e.localNodeID || e.state == ElectionLeader || epoch != e.epochStore.Load() {
+		return false
+	}
+	if e.followedEpoch == epoch && e.currentLeader != "" && e.currentLeader != id {
+		return false
+	}
+	e.followLocked(id, epoch)
+	return true
+}
+
+func (e *Election) followLocked(id string, epoch uint64) {
+	e.state = ElectionFollower
+	e.currentLeader = id
+	e.followedEpoch = epoch
+	for ep := range e.votes {
+		if ep < epoch {
+			delete(e.votes, ep)
+		}
+	}
+	for ep := range e.votedFor {
+		if ep < epoch {
+			delete(e.votedFor, ep)
+		}
 	}
 }
 

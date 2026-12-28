@@ -318,6 +318,7 @@ func (a *Applier) HoldCursor(fn func(lastApplied uint64)) {
 type snapshotPosition struct {
 	seq   uint64
 	epoch []byte
+	join  *snapshotJoin
 }
 
 func (a *Applier) ResetTo(seq uint64) error {
@@ -336,11 +337,6 @@ func (a *Applier) storeSnapshotPosition(position *snapshotPosition) error {
 	var marker []byte
 	if position != nil {
 		seq = position.seq
-		if position.epoch != nil {
-			if err := batch.Set(clusterEpochKey(), position.epoch, nil); err != nil {
-				return err
-			}
-		}
 		marker = binary.BigEndian.AppendUint64(nil, seq)
 		if err := batch.Set(lastAppliedKey(), marker, nil); err != nil {
 			return err
@@ -362,7 +358,7 @@ func (a *Applier) storeSnapshotPosition(position *snapshotPosition) error {
 	if err := batch.Delete(replHaltKey(), nil); err != nil {
 		return err
 	}
-	if err := batch.Commit(pebble.Sync); err != nil {
+	if err := position.commit(batch); err != nil {
 		return fmt.Errorf("applier: persist snapshot position %d: %w", seq, err)
 	}
 	a.snapshotPending = position == nil
@@ -373,6 +369,18 @@ func (a *Applier) storeSnapshotPosition(position *snapshotPosition) error {
 		a.onReset()
 	}
 	return nil
+}
+
+func (p *snapshotPosition) commit(batch *pebble.Batch) error {
+	if p != nil && p.join != nil {
+		return p.join.store.AdoptForSnapshot(batch, p.join.expected, p.join.leader)
+	}
+	if p != nil && p.epoch != nil {
+		if err := batch.Set(clusterEpochKey(), p.epoch, nil); err != nil {
+			return err
+		}
+	}
+	return batch.Commit(pebble.Sync)
 }
 
 // IsLagging returns true if the replica's lastApplied is more than maxLag
