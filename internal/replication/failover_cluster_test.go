@@ -477,3 +477,24 @@ func TestFailover_FollowerBehindNewLeaderReceivesItsWrites(t *testing.T) {
 // asks again (haltRetryInterval). The wait is not a tuning knob, and nothing
 // these tests assert depends on its length, only on its being there.
 const testHaltRetry = 100 * time.Millisecond
+
+func TestGracefulFailover_AcknowledgesBeforeStoppingFollowerStream(t *testing.T) {
+	nodes := newCluster(t, []string{"leader", "target"}, []string{"primary", "replica"})
+	leader, target := nodes[0], nodes[1]
+	release := make(chan struct{})
+	defer close(release)
+	target.coord.OnBecameCortex = func(uint64) { <-release }
+	target.start()
+	leader.start()
+	waitUntil(t, leader.coord.IsLeader, func() string { return "no leader" })
+	leader.write("handoff", "replicated")
+	waitUntil(t, func() bool { return target.has("handoff") }, func() string { return "no replication" })
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	if err := leader.coord.GracefulFailover(ctx, target.id); err != nil {
+		t.Fatal(err)
+	}
+	if leader.coord.IsLeader() || !target.coord.IsLeader() {
+		t.Fatal("handoff acknowledged without transferring leadership")
+	}
+}

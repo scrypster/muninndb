@@ -1755,6 +1755,14 @@ func (c *ClusterCoordinator) Stop() error {
 
 // handlePromotion is called when this node wins an election.
 func (c *ClusterCoordinator) handlePromotion(epoch uint64) error {
+	if err := c.promoteIfElected(epoch); err != nil {
+		return err
+	}
+	c.notifyPromotion(epoch)
+	return nil
+}
+
+func (c *ClusterCoordinator) promoteIfElected(epoch uint64) error {
 	// Acquire the election mutex to atomically check state and set role.
 	// This serializes against HandleCortexClaim, which also holds election.mu
 	// when demoting. Without this, a concurrent CortexClaim from another node
@@ -1777,11 +1785,15 @@ func (c *ClusterCoordinator) handlePromotion(epoch uint64) error {
 	c.election.mu.Unlock()
 
 	slog.Info("cluster: promoted to Cortex", "epoch", epoch, "node", c.cfg.NodeID)
-
-	c.pushRoleEvent(roleEvent{promoted: true})
-
-	c.invokeOnBecameCortex(epoch)
 	return nil
+}
+
+func (c *ClusterCoordinator) notifyPromotion(epoch uint64) {
+	if !c.IsLeader() {
+		return
+	}
+	c.pushRoleEvent(roleEvent{promoted: true})
+	c.invokeOnBecameCortex(epoch)
 }
 
 // takeLeaderRole makes this node the leader: it brings the replication log's
@@ -2527,9 +2539,10 @@ func (c *ClusterCoordinator) HandleHandoff(fromNodeID string, payload []byte) er
 	c.election.state = ElectionLeader
 	c.election.currentLeader = c.cfg.NodeID
 	c.election.mu.Unlock()
-	if err := c.handlePromotion(newEpoch); err != nil {
+	if err := c.promoteIfElected(newEpoch); err != nil {
 		return errors.Join(err, c.epochStore.PersistRole(""))
 	}
+	defer c.notifyPromotion(newEpoch)
 	c.election.broadcastClaim(newEpoch)
 
 	// Send HANDOFF_ACK back to the old Cortex.
