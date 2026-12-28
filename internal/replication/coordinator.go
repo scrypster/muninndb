@@ -340,46 +340,28 @@ func NewClusterCoordinator(
 		c.checkQuorumHealth()
 	}
 
-	// Wire OnRecover to restart the streamer when a peer recovers from SDOWN
-	// and trigger cognitive reconciliation after initial WAL catch-up.
 	msp.OnRecover = func(nodeID string) {
+		if !c.IsLeader() || c.reconciler == nil || c.reconcileOnHeal.Load() != 1 {
+			return
+		}
+		time.Sleep(c.reconDelay)
 		if !c.IsLeader() {
-			return // only restart streamer if we are Cortex
+			return
 		}
-		slog.Info("cluster: peer recovered from SDOWN, restarting streamer", "node", nodeID)
-		peers := c.msp.AllPeers()
-		for _, p := range peers {
-			if p.NodeID == nodeID {
-				c.startStreamerForLobe(NodeInfo{
-					NodeID: p.NodeID,
-					Addr:   p.Addr,
-					Role:   p.Role,
-				})
-				if c.reconciler != nil && c.reconcileOnHeal.Load() == 1 {
-					go func() {
-						time.Sleep(c.reconDelay)
-						if !c.IsLeader() {
-							return
-						}
-						ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-						defer cancel()
-						slog.Info("cluster: triggering post-reconnect reconciliation", "node", nodeID)
-						result, err := c.TriggerReconciliation(ctx, []string{nodeID})
-						if err != nil {
-							slog.Warn("cluster: post-reconnect reconciliation failed",
-								"node", nodeID, "err", err)
-							return
-						}
-						slog.Info("cluster: post-reconnect reconciliation complete",
-							"node", nodeID,
-							"checked", result.EngramsChecked,
-							"divergent", result.EngramsDivergent,
-							"synced", result.WeightsSynced)
-					}()
-				}
-				return
-			}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		slog.Info("cluster: triggering post-reconnect reconciliation", "node", nodeID)
+		result, err := c.TriggerReconciliation(ctx, []string{nodeID})
+		if err != nil {
+			slog.Warn("cluster: post-reconnect reconciliation failed",
+				"node", nodeID, "err", err)
+			return
 		}
+		slog.Info("cluster: post-reconnect reconciliation complete",
+			"node", nodeID,
+			"checked", result.EngramsChecked,
+			"divergent", result.EngramsDivergent,
+			"synced", result.WeightsSynced)
 	}
 
 	// Wire OnAddrChanged to update ConnManager when a peer moves to a new address
@@ -1512,43 +1494,22 @@ func (c *ClusterCoordinator) HandleIncomingJoin(conn net.Conn, payload []byte) (
 		return req.NodeID, false, nil
 	}
 
-	// A joiner that holds an entry this Cortex does not, or that was refused
-	// before and cannot be confirmed now, is refused BEFORE its conn is
-	// registered, for the reason the non-leader gate above gives:
-	// registering would evict the joiner's existing peer connection, the one
-	// carrying its heartbeats and votes, in exchange for a join conn that is
-	// about to be closed. A refused replica must stay a live voter. The answer
-	// goes out on the raw conn and the caller closes it.
-	//
-	// Only for a request the ordinary path would have admitted this far: an
-	// unauthenticated one must not learn the log head, and a version mismatch
-	// is the more useful thing to tell a joiner that has both problems. Those
-	// fall through and are rejected below as before.
-	if req.ProtocolVersion >= mbp.MinSupportedProtocolVersion && req.ProtocolVersion <= mbp.CurrentProtocolVersion &&
-		c.joinHandler.ValidSecret(req.NodeID, req.Role, req.ProtocolVersion, req.SecretHash) {
-		if resp, refused, _ := c.joinHandler.checkJoinState(req); refused {
-			if respPayload, err := msgpack.Marshal(resp); err == nil {
-				_ = mbp.WriteFrame(conn, &mbp.Frame{
-					Version:       0x01,
-					Type:          mbp.TypeJoinResponse,
-					PayloadLength: uint32(len(respPayload)),
-					Payload:       respPayload,
-				})
-			}
-			return req.NodeID, false, nil
-		}
-	}
-
-	// Register the live inbound conn so peer.Send succeeds immediately.
-	// RegisterConn returns the PeerConn it created under the write lock,
-	// eliminating the TOCTOU gap of a separate GetPeer call.
-	peer := c.mgr.RegisterConn(req.NodeID, req.Addr, conn)
-
-	resp := c.joinHandler.HandleJoinRequest(req, peer)
+	resp := c.joinHandler.HandleJoinRequest(req)
 	respPayload, err := msgpack.Marshal(resp)
 	if err != nil {
 		return req.NodeID, false, fmt.Errorf("marshal JoinResponse: %w", err)
 	}
+	if !resp.Accepted {
+		err := mbp.WriteFrame(conn, &mbp.Frame{
+			Version:       0x01,
+			Type:          mbp.TypeJoinResponse,
+			PayloadLength: uint32(len(respPayload)),
+			Payload:       respPayload,
+		})
+		return req.NodeID, false, err
+	}
+
+	peer := c.mgr.RegisterConn(req.NodeID, req.Addr, conn)
 	if err := peer.Send(mbp.TypeJoinResponse, respPayload); err != nil {
 		return req.NodeID, false, fmt.Errorf("cluster: send JoinResponse to %s: %w", req.NodeID, err)
 	}
@@ -1557,13 +1518,11 @@ func (c *ClusterCoordinator) HandleIncomingJoin(conn net.Conn, payload []byte) (
 	// so heartbeats and votes keyed by its node-id are no longer dropped (#522). Use
 	// the joiner's advertised role (0 = legacy = replica) so a joining Observer is
 	// not registered as a voter (#529).
-	if resp.Accepted {
-		joinerRole := NodeRole(req.Role)
-		if joinerRole == RoleUnknown {
-			joinerRole = RoleReplica
-		}
-		c.reconcileJoinedPeer(req.NodeID, req.Addr, joinerRole)
+	joinerRole := NodeRole(req.Role)
+	if joinerRole == RoleUnknown {
+		joinerRole = RoleReplica
 	}
+	c.reconcileJoinedPeer(req.NodeID, req.Addr, joinerRole)
 
 	if resp.NeedsSnapshot {
 		// Record the seq the snapshot is guaranteed to cover so a later stream

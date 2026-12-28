@@ -366,9 +366,10 @@ func TestJoinHandler_ALobeThatWasRefusedBeforeIsAdmittedOnlyOnAMatch(t *testing.
 			t.Run(tc.name+"/"+who, func(t *testing.T) {
 				id := fmt.Sprintf("node-lobe-%d-%v", i, refusedBefore)
 				resp := l.h.HandleJoinRequest(mbp.JoinRequest{
-					NodeID: id, LastApplied: tc.at, LastAppliedSum: tc.sum, Halted: refusedBefore,
+					SnapshotSchema: CurrentSchemaVersion,
+					NodeID:         id, LastApplied: tc.at, LastAppliedSum: tc.sum, Halted: refusedBefore,
 					ProtocolVersion: mbp.CurrentProtocolVersion,
-				}, nil)
+				})
 				if got := outcome(resp); got != want {
 					t.Fatalf("%s at seq %d: %s, want %s (reason %q)", who, tc.at, got, want, resp.RejectReason)
 				}
@@ -415,7 +416,8 @@ func TestHandleIncomingJoin_UnconfirmedLobeIsRefusedBeforeItsConnectionIsTouched
 	}
 
 	req := mbp.JoinRequest{
-		NodeID: "node-refused", Addr: "127.0.0.1:2",
+		SnapshotSchema: CurrentSchemaVersion,
+		NodeID:         "node-refused", Addr: "127.0.0.1:2",
 		LastApplied: 7, LastAppliedSum: otherSum(7, "old-leader"), Halted: true,
 		ProtocolVersion: mbp.CurrentProtocolVersion,
 	}
@@ -570,8 +572,9 @@ func TestJoin_ARefusedLobeIsAdmittedAgainByACortexThatHoldsItsLastEntry(t *testi
 		t.Fatalf("precondition: lobe mark = (%d, ok=%v)", seq, ok)
 	}
 	resp := l.h.HandleJoinRequest(mbp.JoinRequest{
-		NodeID: "node-lobe", LastApplied: seq, LastAppliedSum: sumBytes(sum), Halted: true, ProtocolVersion: mbp.CurrentProtocolVersion,
-	}, nil)
+		SnapshotSchema: CurrentSchemaVersion,
+		NodeID:         "node-lobe", LastApplied: seq, LastAppliedSum: sumBytes(sum), Halted: true, ProtocolVersion: mbp.CurrentProtocolVersion,
+	})
 	if !resp.Accepted || !resp.Matched {
 		t.Fatalf("the leader answered Accepted=%v Matched=%v (%q), want an admission that confirms the entry", resp.Accepted, resp.Matched, resp.RejectReason)
 	}
@@ -708,12 +711,6 @@ func TestMixedVersions_AnOlderCortexDoesNotReleaseARefusedLobe(t *testing.T) {
 	<-sawRequest
 }
 
-// TestMixedVersions_AnOlderLobeAndThisCortex is the other direction. An older
-// replica sends a position and nothing else. This leader still refuses it when
-// the position alone is proof, the older replica reads that as an ordinary
-// rejection, and everything else is admitted, including what a replica that
-// could say it had been refused would not be: an older build does not read the
-// record, so it does not say so.
 func TestMixedVersions_AnOlderLobeAndThisCortex(t *testing.T) {
 	l := newMatchLeader(t)
 	l.follow(0, 40, "old-leader")
@@ -736,7 +733,7 @@ func TestMixedVersions_AnOlderLobeAndThisCortex(t *testing.T) {
 		if req.Halted || len(req.LastAppliedSum) != 0 {
 			t.Fatalf("an older lobe's request decoded with Halted=%v LastAppliedSum=%x", req.Halted, req.LastAppliedSum)
 		}
-		answered, err := msgpack.Marshal(l.h.HandleJoinRequest(req, nil))
+		answered, err := msgpack.Marshal(l.h.HandleJoinRequest(req))
 		if err != nil {
 			t.Fatalf("marshal response: %v", err)
 		}
@@ -747,12 +744,9 @@ func TestMixedVersions_AnOlderLobeAndThisCortex(t *testing.T) {
 		return got
 	}
 
-	if got := ask(60); got.Accepted || !strings.HasPrefix(got.RejectReason, aheadRejectPrefix) || got.CortexID != "node-cortex" || got.Epoch != 2 {
-		t.Errorf("an older lobe past the log head read the answer as %+v, want a rejection that says why", got)
-	}
-	for _, at := range []uint64{50, 47, 42, 30} {
-		if got := ask(at); !got.Accepted || got.CortexID != "node-cortex" || got.Epoch != 2 {
-			t.Errorf("an older lobe at %d read the answer as %+v, want an admission", at, got)
+	for _, at := range []uint64{60, 50, 47, 42, 30} {
+		if got := ask(at); got.Accepted || !strings.Contains(got.RejectReason, "schema") || got.CortexID != "node-cortex" || got.Epoch != 2 {
+			t.Errorf("an older lobe at %d read the answer as %+v, want a schema rejection", at, got)
 		}
 	}
 }

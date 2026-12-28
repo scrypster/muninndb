@@ -146,7 +146,7 @@ func TestP2Integration_SnapshotJoin(t *testing.T) {
 			return
 		}
 
-		resp := nodeA.coord.joinHandler.HandleJoinRequest(req, nil)
+		resp := nodeA.coord.joinHandler.HandleJoinRequest(req)
 
 		payload, err := msgpack.Marshal(resp)
 		if err != nil {
@@ -323,6 +323,7 @@ func TestP2Integration_JoinResponseBeforeReplEntry(t *testing.T) {
 	}()
 
 	req := mbp.JoinRequest{
+		SnapshotSchema:  CurrentSchemaVersion,
 		NodeID:          "lobe-wo",
 		Addr:            "127.0.0.1:9700",
 		ProtocolVersion: mbp.CurrentProtocolVersion,

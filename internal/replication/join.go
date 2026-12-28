@@ -139,19 +139,7 @@ func (h *JoinHandler) ValidSecret(nodeID string, role uint8, protoVer uint16, se
 }
 
 // HandleJoinRequest processes a JoinRequest from a connecting Lobe.
-// On success it adds the Lobe to the members map and returns an accepted
-// JoinResponse. It deliberately does NOT register the conn in mgr (the
-// coordinator already did so via RegisterConn before calling this) and does
-// NOT fire OnLobeJoined. The caller must invoke FireOnLobeJoined(req.NodeID)
-// only after the JoinResponse — and any post-join snapshot — has been written
-// to the wire. See FireOnLobeJoined for the handshake race this split avoids.
-//
-// Epoch validation: we reject a JoinRequest only when epoch == 0, meaning the
-// cluster has not yet elected a Cortex and cannot safely accept new members.
-// In Phase 1 there is no other epoch-based check on JoinRequest; the joining
-// Lobe's LastApplied field carries its last replication seq (not an epoch), and
-// any stale lobe is brought up to date via NetworkStreamer starting from seq=0.
-func (h *JoinHandler) HandleJoinRequest(req mbp.JoinRequest, conn *PeerConn) mbp.JoinResponse {
+func (h *JoinHandler) HandleJoinRequest(req mbp.JoinRequest) mbp.JoinResponse {
 	currentEpoch := h.epochStore.Load()
 
 	if req.NodeID == "" {
@@ -163,21 +151,11 @@ func (h *JoinHandler) HandleJoinRequest(req mbp.JoinRequest, conn *PeerConn) mbp
 		}
 	}
 
-	// Validate cluster secret if configured. Protocol v2+ covers Role in the HMAC
-	// to prevent role spoofing (#538); v1 senders use nodeID-only for rolling-upgrade compat.
-	if h.clusterSecret != "" {
-		expectedHash := hmac.New(sha256.New, []byte(h.clusterSecret))
-		expectedHash.Write([]byte(req.NodeID))
-		if req.ProtocolVersion >= 2 {
-			expectedHash.Write([]byte{req.Role})
-		}
-		if !hmac.Equal(req.SecretHash, expectedHash.Sum(nil)) {
-			return mbp.JoinResponse{
-				Accepted:     false,
-				RejectReason: "invalid cluster secret",
-				Epoch:        currentEpoch,
-				CortexID:     h.localNodeID,
-			}
+	if !h.ValidSecret(req.NodeID, req.Role, req.ProtocolVersion, req.SecretHash) {
+		return mbp.JoinResponse{
+			RejectReason: "invalid cluster secret",
+			Epoch:        currentEpoch,
+			CortexID:     h.localNodeID,
 		}
 	}
 
@@ -249,11 +227,14 @@ func (h *JoinHandler) HandleJoinRequest(req mbp.JoinRequest, conn *PeerConn) mbp
 		}
 	}
 
-	// A joiner that holds an entry this Cortex does not is not admitted, and
-	// neither is one that was refused before and cannot be confirmed now. The
-	// coordinator asks the same question before it registers the connection
-	// (HandleIncomingJoin); this is the answer for every other caller.
-	refusal, refused, matched := h.checkJoinState(req)
+	if req.SnapshotSchema < CurrentSchemaVersion {
+		return mbp.JoinResponse{
+			RejectReason: fmt.Sprintf("replication requires schema %d, upgrade the replica first", CurrentSchemaVersion),
+			Epoch:        currentEpoch,
+			CortexID:     h.localNodeID,
+		}
+	}
+	refusal, refused, matched := h.refuseIfAhead(req)
 	if refused {
 		return refusal
 	}
@@ -268,21 +249,6 @@ func (h *JoinHandler) HandleJoinRequest(req mbp.JoinRequest, conn *PeerConn) mbp
 	h.mu.Lock()
 	h.members[req.NodeID] = info
 	h.mu.Unlock()
-
-	// NOTE: do NOT call h.mgr.AddPeer here. The coordinator already called
-	// mgr.RegisterConn(nodeID, addr, conn) with the live inbound TCP connection
-	// before invoking HandleJoinRequest. Calling AddPeer would close that live
-	// connection and replace it with a disconnected PeerConn{conn: nil},
-	// causing the immediately-following peer.Send(JoinResponse) to return
-	// ErrNotConnected.
-	//
-	// NOTE: OnLobeJoined is NOT fired here. Firing it inline would spawn the
-	// NetworkStreamer goroutine before the caller has sent the JoinResponse
-	// frame on the shared PeerConn — racing the streamer's first ReplEntry
-	// frame against the JoinResponse frame and corrupting the lobe-side
-	// handshake parser (issue: cortex join-race / #409 follow-up). The caller
-	// must invoke FireOnLobeJoined(nodeID) after JoinResponse (+ Snapshot)
-	// have been fully written to the wire.
 
 	resp := mbp.JoinResponse{
 		Accepted:   true,
@@ -320,13 +286,6 @@ func (h *JoinHandler) HandleJoinRequest(req mbp.JoinRequest, conn *PeerConn) mbp
 	}
 
 	return resp
-}
-
-func (h *JoinHandler) checkJoinState(req mbp.JoinRequest) (mbp.JoinResponse, bool, bool) {
-	if h.db != nil && req.SnapshotSchema < CurrentSchemaVersion {
-		return mbp.JoinResponse{RejectReason: fmt.Sprintf("snapshot requires schema %d, upgrade the replica first", CurrentSchemaVersion)}, true, false
-	}
-	return h.refuseIfAhead(req)
 }
 
 // refuseIfAhead decides whether a joiner must be turned away, and returns the
@@ -716,10 +675,7 @@ func (c *JoinClient) joinConn(ctx context.Context, conn net.Conn) (JoinResult, e
 		SecretHash:      secretHash,
 		Role:            uint8(c.localRole),
 		ProtocolVersion: mbp.CurrentProtocolVersion,
-	}
-
-	if c.db != nil {
-		req.SnapshotSchema = CurrentSchemaVersion
+		SnapshotSchema:  CurrentSchemaVersion,
 	}
 
 	payload, err := msgpack.Marshal(req)

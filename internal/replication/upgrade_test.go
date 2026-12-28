@@ -127,7 +127,7 @@ func TestProtocolVersionMismatch(t *testing.T) {
 			if err := msgpack.Unmarshal(frame.Payload, &req); err != nil {
 				return
 			}
-			resp := nodeA.coord.joinHandler.HandleJoinRequest(req, nil)
+			resp := nodeA.coord.joinHandler.HandleJoinRequest(req)
 			payload, _ := msgpack.Marshal(resp)
 			_ = mbp.WriteFrame(serverConn, &mbp.Frame{
 				Version:       0x01,
@@ -203,7 +203,7 @@ func TestProtocolVersionMismatch(t *testing.T) {
 			if err := msgpack.Unmarshal(frame.Payload, &req); err != nil {
 				return
 			}
-			resp := nodeA.coord.joinHandler.HandleJoinRequest(req, nil)
+			resp := nodeA.coord.joinHandler.HandleJoinRequest(req)
 			payload, _ := msgpack.Marshal(resp)
 			_ = mbp.WriteFrame(serverConn, &mbp.Frame{
 				Version:       0x01,

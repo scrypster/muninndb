@@ -486,7 +486,7 @@ func TestDivergence_CannotCompareMeansAdmit(t *testing.T) {
 			NodeID: "node-lobe", LastApplied: 3, LastAppliedSum: otherSum(3, "someone-else"),
 			SnapshotSchema:  CurrentSchemaVersion,
 			ProtocolVersion: mbp.CurrentProtocolVersion,
-		}, nil)
+		})
 		if !resp.Accepted || !resp.NeedsSnapshot || resp.Diverged {
 			t.Fatalf("Accepted=%v NeedsSnapshot=%v Diverged=%v, want an accepted join with a snapshot", resp.Accepted, resp.NeedsSnapshot, resp.Diverged)
 		}
@@ -517,8 +517,9 @@ func TestJoin_DivergedRefusalEndToEnd(t *testing.T) {
 		t.Fatalf("precondition: follower mark = (%d, ok=%v)", seq, ok)
 	}
 	resp := l.h.HandleJoinRequest(mbp.JoinRequest{
-		NodeID: "node-lobe", LastApplied: seq, LastAppliedSum: sumBytes(sum), ProtocolVersion: mbp.CurrentProtocolVersion,
-	}, nil)
+		SnapshotSchema: CurrentSchemaVersion,
+		NodeID:         "node-lobe", LastApplied: seq, LastAppliedSum: sumBytes(sum), ProtocolVersion: mbp.CurrentProtocolVersion,
+	})
 	if resp.Accepted || !resp.Diverged {
 		t.Fatalf("leader answered Accepted=%v Diverged=%v, want a refusal marked diverged", resp.Accepted, resp.Diverged)
 	}
@@ -575,7 +576,8 @@ func TestHandleIncomingJoin_DivergedLobeIsRefusedBeforeItsConnectionIsTouched(t 
 	}
 
 	resp, adopted, _ := serveJoin(t, coord, mbp.JoinRequest{
-		NodeID: "node-diverged", Addr: "127.0.0.1:2",
+		SnapshotSchema: CurrentSchemaVersion,
+		NodeID:         "node-diverged", Addr: "127.0.0.1:2",
 		LastApplied: 7, LastAppliedSum: otherSum(7, "old-leader"),
 		ProtocolVersion: mbp.CurrentProtocolVersion,
 	})

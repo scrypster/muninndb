@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -160,17 +161,45 @@ func TestSnapshot_LegacyRelationships(t *testing.T) {
 	require.Zero(t, applied)
 }
 
-func TestSnapshot_RefusesIncompatibleJoinBeforeRegistration(t *testing.T) {
-	leader := newLeaderForJoinTest(t, 0)
-	leader.joinHandler.db = leader.repLog.db
-	resp, adopted, conn := serveJoin(t, leader, mbp.JoinRequest{NodeID: "legacy", ProtocolVersion: mbp.CurrentProtocolVersion})
-	conn.Close()
-	require.Eventually(t, func() bool { return !leader.SnapshotInProgress() }, 3*time.Second, time.Millisecond)
-	require.False(t, resp.Accepted)
-	require.False(t, adopted)
-	_, found := leader.mgr.GetPeer("legacy")
-	require.False(t, found)
-	require.Empty(t, leader.joinHandler.Members())
+func TestJoin_RefusesIncompatibleReplicaBeforeRegistration(t *testing.T) {
+	for _, mode := range []string{"incremental", "snapshot"} {
+		t.Run(mode, func(t *testing.T) {
+			leader := newLeaderForJoinTest(t, 1)
+			if mode == "snapshot" {
+				leader.joinHandler.db = leader.repLog.db
+			}
+			standing, remote := net.Pipe()
+			defer remote.Close()
+			peer, ok := leader.mgr.RegisterConnKind("legacy", "peer", standing, kindHello, true)
+			require.True(t, ok)
+			resp, adopted, conn := serveJoin(t, leader, mbp.JoinRequest{NodeID: "legacy", ProtocolVersion: mbp.CurrentProtocolVersion})
+			conn.Close()
+			require.False(t, resp.Accepted)
+			require.Contains(t, resp.RejectReason, "schema")
+			require.False(t, adopted)
+			require.True(t, peer.IsConnected())
+			require.Empty(t, leader.joinHandler.Members())
+		})
+	}
+}
+
+func TestRecovery_DoesNotStreamOverDiscoveryConnection(t *testing.T) {
+	leader := newLeaderForJoinTest(t, 1)
+	synctest.Test(t, func(t *testing.T) {
+		defer stopInsideBubble(leader)
+		conn := newPacedConn(1<<20, 0)
+		defer conn.Close()
+		hello, err := msgpack.Marshal(mbp.PeerHello{NodeID: "legacy", Addr: "peer", Role: uint8(RoleReplica)})
+		require.NoError(t, err)
+		id, adopted, err := leader.HandleIncomingHello(conn, hello)
+		require.NoError(t, err)
+		require.True(t, adopted)
+		leader.msp.peers[id].SDown = true
+		require.NoError(t, leader.HandleIncomingFrame(id, mbp.TypePong, nil))
+		synctest.Wait()
+		require.False(t, leader.msp.IsSDown(id))
+		require.Empty(t, decodeReplEntries(t, conn.Frames()))
+	})
 }
 
 func TestSnapshot_RejectsNewerSchemaBeforeWipe(t *testing.T) {

@@ -119,15 +119,16 @@ func TestJoinHandler_HandleJoinRequest_DoesNotFireCallback(t *testing.T) {
 	handler.OnLobeJoined = func(info NodeInfo) { cbFired = true }
 
 	req := mbp.JoinRequest{
+		SnapshotSchema:  CurrentSchemaVersion,
 		NodeID:          "lobe-1",
 		Addr:            "127.0.0.1:9001",
 		ProtocolVersion: mbp.CurrentProtocolVersion,
 	}
 	cortexConn, lobeConn := net.Pipe()
 	t.Cleanup(func() { cortexConn.Close(); lobeConn.Close() })
-	peer := mgr.RegisterConn(req.NodeID, req.Addr, cortexConn)
+	mgr.RegisterConn(req.NodeID, req.Addr, cortexConn)
 
-	resp := handler.HandleJoinRequest(req, peer)
+	resp := handler.HandleJoinRequest(req)
 	if !resp.Accepted {
 		t.Fatalf("expected Accepted=true, got %q", resp.RejectReason)
 	}
@@ -157,6 +158,7 @@ func TestJoinHandler_HandleJoinRequest_Success(t *testing.T) {
 	}
 
 	req := mbp.JoinRequest{
+		SnapshotSchema:  CurrentSchemaVersion,
 		NodeID:          "lobe-1",
 		Addr:            "127.0.0.1:9001",
 		LastApplied:     0,
@@ -169,7 +171,7 @@ func TestJoinHandler_HandleJoinRequest_Success(t *testing.T) {
 	t.Cleanup(func() { cortexConn.Close(); lobeConn.Close() })
 	peer := mgr.RegisterConn(req.NodeID, req.Addr, cortexConn)
 
-	resp := handler.HandleJoinRequest(req, peer)
+	resp := handler.HandleJoinRequest(req)
 
 	if !resp.Accepted {
 		t.Fatalf("expected Accepted=true, got false: %s", resp.RejectReason)
@@ -227,6 +229,7 @@ func TestJoinHandler_HandleJoinRequest_LiveConnPreserved(t *testing.T) {
 	handler := NewJoinHandler("cortex-1", "", es, repLog, mgr)
 
 	req := mbp.JoinRequest{
+		SnapshotSchema:  CurrentSchemaVersion,
 		NodeID:          "test-lobe",
 		Addr:            "127.0.0.1:9100",
 		LastApplied:     0,
@@ -246,7 +249,7 @@ func TestJoinHandler_HandleJoinRequest_LiveConnPreserved(t *testing.T) {
 		readErrs <- err
 	}()
 
-	resp := handler.HandleJoinRequest(req, peer)
+	resp := handler.HandleJoinRequest(req)
 	if !resp.Accepted {
 		t.Fatalf("HandleJoinRequest rejected: %s", resp.RejectReason)
 	}
@@ -283,12 +286,13 @@ func TestJoinHandler_HandleJoinRequest_WrongEpoch(t *testing.T) {
 	handler := NewJoinHandler("cortex-1", "", es, repLog, mgr)
 
 	req := mbp.JoinRequest{
-		NodeID:      "lobe-2",
-		Addr:        "127.0.0.1:9002",
-		LastApplied: 0,
+		SnapshotSchema: CurrentSchemaVersion,
+		NodeID:         "lobe-2",
+		Addr:           "127.0.0.1:9002",
+		LastApplied:    0,
 	}
 
-	resp := handler.HandleJoinRequest(req, nil)
+	resp := handler.HandleJoinRequest(req)
 
 	if resp.Accepted {
 		t.Fatal("expected Accepted=false for epoch-0 cluster, got true")
@@ -319,8 +323,8 @@ func TestJoinHandler_HandleLeave(t *testing.T) {
 	}
 
 	// First, join lobe-3.
-	req := mbp.JoinRequest{NodeID: "lobe-3", Addr: "127.0.0.1:9003"}
-	resp := handler.HandleJoinRequest(req, nil)
+	req := mbp.JoinRequest{SnapshotSchema: CurrentSchemaVersion, NodeID: "lobe-3", Addr: "127.0.0.1:9003"}
+	resp := handler.HandleJoinRequest(req)
 	if !resp.Accepted {
 		t.Fatalf("join failed: %s", resp.RejectReason)
 	}
@@ -372,10 +376,11 @@ func TestJoinHandler_Members_ThreadSafe(t *testing.T) {
 			for i := 0; i < joins; i++ {
 				nodeID := fmt.Sprintf("lobe-%d-%d", g, i)
 				req := mbp.JoinRequest{
-					NodeID: nodeID,
-					Addr:   fmt.Sprintf("127.0.0.1:%d", 10000+g*joins+i),
+					SnapshotSchema: CurrentSchemaVersion,
+					NodeID:         nodeID,
+					Addr:           fmt.Sprintf("127.0.0.1:%d", 10000+g*joins+i),
 				}
-				handler.HandleJoinRequest(req, nil)
+				handler.HandleJoinRequest(req)
 			}
 		}()
 	}
@@ -440,6 +445,9 @@ func TestJoinClient_Join_Success(t *testing.T) {
 
 	// Validate request sent by client.
 	req := <-reqCh
+	if req.SnapshotSchema != CurrentSchemaVersion {
+		t.Errorf("join advertised schema %d, want %d", req.SnapshotSchema, CurrentSchemaVersion)
+	}
 	if req.NodeID != "lobe-1" {
 		t.Errorf("req.NodeID = %q, want lobe-1", req.NodeID)
 	}
@@ -733,12 +741,13 @@ func TestJoinHandler_HMACSecretMismatch_Rejected(t *testing.T) {
 
 	// SecretHash computed from a DIFFERENT secret.
 	req := mbp.JoinRequest{
-		NodeID:     "lobe-hmac",
-		Addr:       "127.0.0.1:9900",
-		SecretHash: computeHMAC("wrong-secret", "lobe-hmac"),
+		SnapshotSchema: CurrentSchemaVersion,
+		NodeID:         "lobe-hmac",
+		Addr:           "127.0.0.1:9900",
+		SecretHash:     computeHMAC("wrong-secret", "lobe-hmac"),
 	}
 
-	resp := handler.HandleJoinRequest(req, nil)
+	resp := handler.HandleJoinRequest(req)
 
 	if resp.Accepted {
 		t.Fatal("expected Accepted=false for wrong secret, got true")
@@ -767,12 +776,13 @@ func TestJoinHandler_HMACSecretMatch_Accepted(t *testing.T) {
 
 	// SecretHash correctly computed from "correct-secret".
 	req := mbp.JoinRequest{
-		NodeID:     "lobe-hmac",
-		Addr:       "127.0.0.1:9901",
-		SecretHash: computeHMAC("correct-secret", "lobe-hmac"),
+		SnapshotSchema: CurrentSchemaVersion,
+		NodeID:         "lobe-hmac",
+		Addr:           "127.0.0.1:9901",
+		SecretHash:     computeHMAC("correct-secret", "lobe-hmac"),
 	}
 
-	resp := handler.HandleJoinRequest(req, nil)
+	resp := handler.HandleJoinRequest(req)
 
 	if !resp.Accepted {
 		t.Fatalf("expected Accepted=true for correct secret, got false: %s", resp.RejectReason)
@@ -798,12 +808,13 @@ func TestJoinHandler_EmptySecret_AlwaysAccepted(t *testing.T) {
 	handler := NewJoinHandler("cortex-1", "", es, repLog, mgr)
 
 	req := mbp.JoinRequest{
-		NodeID:     "lobe-open",
-		Addr:       "127.0.0.1:9902",
-		SecretHash: nil, // any value, including nil
+		SnapshotSchema: CurrentSchemaVersion,
+		NodeID:         "lobe-open",
+		Addr:           "127.0.0.1:9902",
+		SecretHash:     nil, // any value, including nil
 	}
 
-	resp := handler.HandleJoinRequest(req, nil)
+	resp := handler.HandleJoinRequest(req)
 
 	if !resp.Accepted {
 		t.Fatalf("expected Accepted=true for open cluster (empty secret), got false: %s", resp.RejectReason)
@@ -812,12 +823,7 @@ func TestJoinHandler_EmptySecret_AlwaysAccepted(t *testing.T) {
 
 // ---- Protocol version negotiation tests (rolling upgrade) ----
 
-// TestJoinHandler_LegacyLobe_Accepted verifies that a JoinRequest with
-// ProtocolVersion=0 (legacy pre-versioned Lobe) is accepted by the Cortex
-// with a warning. This is critical for rolling upgrades: old Lobes will send
-// version 0 (the msgpack zero-value for omitempty), and the new Cortex must
-// accept them gracefully.
-func TestJoinHandler_LegacyLobe_Accepted(t *testing.T) {
+func TestJoinHandler_LegacyProtocolCurrentSchema_Accepted(t *testing.T) {
 	es := newTestEpochStore(t)
 	if _, err := es.Advance(1); err != nil {
 		t.Fatalf("Advance: %v", err)
@@ -834,13 +840,14 @@ func TestJoinHandler_LegacyLobe_Accepted(t *testing.T) {
 
 	// Legacy Lobe sends ProtocolVersion=0 (msgpack zero-value because omitempty).
 	req := mbp.JoinRequest{
+		SnapshotSchema:  CurrentSchemaVersion,
 		NodeID:          "legacy-lobe-1",
 		Addr:            "127.0.0.1:9050",
 		LastApplied:     0,
 		ProtocolVersion: 0,
 	}
 
-	resp := handler.HandleJoinRequest(req, nil)
+	resp := handler.HandleJoinRequest(req)
 
 	// Must be accepted.
 	if !resp.Accepted {
@@ -883,13 +890,14 @@ func TestJoinHandler_CurrentVersionLobe_Accepted(t *testing.T) {
 
 	// Current version Lobe sends the current protocol version.
 	req := mbp.JoinRequest{
+		SnapshotSchema:  CurrentSchemaVersion,
 		NodeID:          "current-lobe-1",
 		Addr:            "127.0.0.1:9051",
 		LastApplied:     0,
 		ProtocolVersion: mbp.CurrentProtocolVersion,
 	}
 
-	resp := handler.HandleJoinRequest(req, nil)
+	resp := handler.HandleJoinRequest(req)
 
 	// Must be accepted.
 	if !resp.Accepted {
@@ -923,13 +931,14 @@ func TestJoinHandler_FutureVersionLobe_Rejected(t *testing.T) {
 	// Future Lobe sends a version we don't support.
 	futureVersion := mbp.CurrentProtocolVersion + 5
 	req := mbp.JoinRequest{
+		SnapshotSchema:  CurrentSchemaVersion,
 		NodeID:          "future-lobe-1",
 		Addr:            "127.0.0.1:9052",
 		LastApplied:     0,
 		ProtocolVersion: futureVersion,
 	}
 
-	resp := handler.HandleJoinRequest(req, nil)
+	resp := handler.HandleJoinRequest(req)
 
 	// Must be rejected.
 	if resp.Accepted {
@@ -974,13 +983,14 @@ func TestJoinHandler_TooOldVersionLobe_Rejected(t *testing.T) {
 
 	// Version 0 is now below MinSupportedProtocolVersion=1 → should be rejected.
 	req := mbp.JoinRequest{
+		SnapshotSchema:  CurrentSchemaVersion,
 		NodeID:          "old-lobe-1",
 		Addr:            "127.0.0.1:9053",
 		LastApplied:     0,
 		ProtocolVersion: 0,
 	}
 
-	resp := handler.HandleJoinRequest(req, nil)
+	resp := handler.HandleJoinRequest(req)
 
 	// Must be rejected.
 	if resp.Accepted {
@@ -1029,13 +1039,14 @@ func TestJoinHandler_ProtocolVersionRollingUpgrade(t *testing.T) {
 
 	for _, lobe := range lobes {
 		req := mbp.JoinRequest{
+			SnapshotSchema:  CurrentSchemaVersion,
 			NodeID:          lobe.nodeID,
 			Addr:            fmt.Sprintf("127.0.0.1:9%03d", 100+len(handler.Members())),
 			LastApplied:     0,
 			ProtocolVersion: lobe.version,
 		}
 
-		resp := handler.HandleJoinRequest(req, nil)
+		resp := handler.HandleJoinRequest(req)
 
 		if !resp.Accepted {
 			t.Errorf("lobe %s (proto v%d) rejected: %s",
