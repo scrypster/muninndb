@@ -28,21 +28,17 @@ func newWorkflowTestStore(t *testing.T) *auth.Store {
 	return auth.NewStore(db)
 }
 
-// decodeRPCResult decodes a successful JSON-RPC response's result map.
-func decodeRPCResult(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
+func decodeWorkflowResult(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 	t.Helper()
-	var resp JSONRPCResponse
-	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
-		t.Fatalf("decode response: %v\nbody: %s", err, w.Body.String())
+	resp := decodeResp(t, w.Body.String())
+	payload := extractInnerJSON(t, resp)
+	result := resp.Result.(map[string]any)
+	for _, field := range []string{"vault", "capability_id", "capability_secret", "mode", "expires_at", "auto_evap_days", "warning"} {
+		if payload[field] == nil || result[field] != payload[field] {
+			t.Errorf("missing or inconsistent workflow result field %q", field)
+		}
 	}
-	if resp.Error != nil {
-		t.Fatalf("unexpected error: code=%d msg=%s", resp.Error.Code, resp.Error.Message)
-	}
-	m, ok := resp.Result.(map[string]any)
-	if !ok {
-		t.Fatalf("result is not a map: %T", resp.Result)
-	}
-	return m
+	return payload
 }
 
 // assertRPCError asserts the response is a JSON-RPC error with wantCode and a
@@ -143,7 +139,7 @@ func TestCreateWorkflowVault_HappyPath(t *testing.T) {
 
 	body := mkToolCallBody("muninn_create_workflow_vault", map[string]any{"name": "wf-happy"})
 	w := doAuthenticatedPost(srv, mkToken, body)
-	result := decodeRPCResult(t, w)
+	result := decodeWorkflowResult(t, w)
 
 	if result["vault"] != "wf-happy" {
 		t.Errorf("vault = %v, want wf-happy", result["vault"])
@@ -200,7 +196,7 @@ func TestCreateWorkflowVault_TTLHonored(t *testing.T) {
 		"ttl_hours": float64(1), // JSON numbers arrive as float64
 	})
 	w := doAuthenticatedPost(srv, mkToken, body)
-	result := decodeRPCResult(t, w)
+	result := decodeWorkflowResult(t, w)
 
 	capSecret, _ := result["capability_secret"].(string)
 	cap, err := store.ValidateCapability(capSecret)
@@ -231,7 +227,7 @@ func TestCreateWorkflowVault_AutoName(t *testing.T) {
 
 	body := mkToolCallBody("muninn_create_workflow_vault", map[string]any{})
 	w := doAuthenticatedPost(srv, mkToken, body)
-	result := decodeRPCResult(t, w)
+	result := decodeWorkflowResult(t, w)
 
 	name, _ := result["vault"].(string)
 	if !strings.HasPrefix(name, "wf-") || len(name) != len("wf-")+8 {

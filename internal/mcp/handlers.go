@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -3404,7 +3405,7 @@ func (s *MCPServer) handleCreateWorkflowVault(ctx context.Context, w http.Respon
 		return
 	}
 
-	sendResult(w, id, map[string]any{
+	result := map[string]any{
 		"vault":             name,
 		"capability_id":     cap.ID,
 		"capability_secret": token, // shown once
@@ -3412,5 +3413,7 @@ func (s *MCPServer) handleCreateWorkflowVault(ctx context.Context, w http.Respon
 		"expires_at":        expiresAt.Format(time.RFC3339),
 		"auto_evap_days":    7,
 		"warning":           "capability_secret is shown once; distribute it to worker agents. The vault auto-evaporates engrams after 7 days.",
-	})
+	}
+	maps.Copy(result, textContent(mustJSON(result)))
+	sendResult(w, id, result)
 }
