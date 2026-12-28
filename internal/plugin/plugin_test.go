@@ -48,7 +48,7 @@ func TestMockEnrichPluginEnrich(t *testing.T) {
 		Content: "content",
 	}
 
-	result, err := enrich.Enrich(ctx, eng)
+	result, err := enrich.Enrich(ctx, eng, AllEnrichmentStages)
 	if err != nil {
 		t.Fatalf("Enrich failed: %v", err)
 	}

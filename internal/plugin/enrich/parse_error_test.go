@@ -157,7 +157,7 @@ func TestPipelineRun_DoesNotLogModelOutput(t *testing.T) {
 			v := verbose
 			pipeline.SetConfig(&config.PluginConfig{LLMVerboseLogs: &v})
 
-			_, err := pipeline.Run(context.Background(), &storage.Engram{})
+			_, err := pipeline.Run(context.Background(), &storage.Engram{}, plugin.AllEnrichmentStages)
 			if err == nil {
 				t.Fatal("expected the pipeline to fail on unparseable output")
 			}

@@ -18,7 +18,7 @@ func (p *restTestEnrichPlugin) Init(_ context.Context, _ plugin.PluginConfig) er
 	return nil
 }
 func (p *restTestEnrichPlugin) Close() error { return nil }
-func (p *restTestEnrichPlugin) Enrich(_ context.Context, _ *plugin.Engram) (*plugin.EnrichmentResult, error) {
+func (p *restTestEnrichPlugin) Enrich(_ context.Context, _ *plugin.Engram, _ plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
 	return p.result, nil
 }
 

@@ -28,7 +28,7 @@ type enrichMockForRetro struct {
 	callCount    int
 }
 
-func (m *enrichMockForRetro) Enrich(ctx context.Context, eng *Engram) (*EnrichmentResult, error) {
+func (m *enrichMockForRetro) Enrich(ctx context.Context, eng *Engram, _ EnrichmentStages) (*EnrichmentResult, error) {
 	m.callCount++
 	if m.enrichFunc != nil {
 		return m.enrichFunc(ctx, eng)

@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -9,41 +10,34 @@ import (
 
 // PersistEnrichmentResult writes an enrichment result and marks per-stage flags
 // only after the corresponding stage data has been stored successfully.
-func PersistEnrichmentResult(ctx context.Context, store PluginStore, ref EngramRef, result *EnrichmentResult) error {
+func PersistEnrichmentResult(ctx context.Context, store EnrichmentStore, ref EngramRef, stages EnrichmentStages, result *EnrichmentResult) error {
 	if result == nil {
 		return fmt.Errorf("enrich returned nil result")
 	}
-	if err := store.UpdateDigest(ctx, ref, result); err != nil {
-		return fmt.Errorf("persist enriched digest: %w", err)
+	var digest EnrichmentResult
+	if stages&DigestSummarized != 0 {
+		digest.Summary, digest.KeyPoints = result.Summary, result.KeyPoints
 	}
-
-	var stageErrs []string
-	if result.Entities != nil {
-		if err := persistEntityStage(ctx, store, ref, result.Entities); err != nil {
-			stageErrs = append(stageErrs, err.Error())
+	if stages&DigestClassified != 0 {
+		digest.MemoryType, digest.TypeLabel = result.MemoryType, result.TypeLabel
+	}
+	if digest.Summary != "" || len(digest.KeyPoints) > 0 || digest.MemoryType != "" || digest.TypeLabel != "" {
+		if err := store.UpdateDigest(ctx, ref, &digest); err != nil {
+			return fmt.Errorf("persist enriched digest: %w", err)
 		}
 	}
 
-	switch {
-	case result.Relationships != nil:
-		if err := persistRelationshipStage(ctx, store, ref, result.Relationships); err != nil {
-			stageErrs = append(stageErrs, err.Error())
-		}
-	case result.Entities != nil && len(result.Entities) == 0:
-		// An entity pass that found nothing also implies there can be no
-		// relationship records for this engram.
-		if err := store.SetDigestFlag(ctx, ref.ID, DigestRelationships); err != nil {
-			stageErrs = append(stageErrs, fmt.Sprintf("set DigestRelationships flag: %v", err))
-		}
+	var entitiesErr, relationshipsErr error
+	if stages&DigestEntities != 0 && result.Entities != nil {
+		entitiesErr = persistEntityStage(ctx, store, ref, result.Entities)
 	}
-
-	if len(stageErrs) > 0 {
-		return fmt.Errorf("persist enrich graph: %s", strings.Join(stageErrs, "; "))
+	if stages&DigestRelationships != 0 && result.Relationships != nil {
+		relationshipsErr = persistRelationshipStage(ctx, store, ref, result.Relationships)
 	}
-	return nil
+	return errors.Join(entitiesErr, relationshipsErr)
 }
 
-func persistEntityStage(ctx context.Context, store PluginStore, ref EngramRef, entities []ExtractedEntity) error {
+func persistEntityStage(ctx context.Context, store EnrichmentStore, ref EngramRef, entities []ExtractedEntity) error {
 	var linkedEntityNames []string
 	var errs []string
 
@@ -83,7 +77,7 @@ func persistEntityStage(ctx context.Context, store PluginStore, ref EngramRef, e
 	return nil
 }
 
-func persistRelationshipStage(ctx context.Context, store PluginStore, ref EngramRef, relationships []ExtractedRelation) error {
+func persistRelationshipStage(ctx context.Context, store EnrichmentStore, ref EngramRef, relationships []ExtractedRelation) error {
 	var errs []string
 	for _, rel := range relationships {
 		if err := store.UpsertRelationship(ctx, ref, rel); err != nil {

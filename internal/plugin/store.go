@@ -17,32 +17,11 @@ type PluginStore interface {
 	PendingEngrams(ctx context.Context, exclude uint16, limit int) (storage.PendingWork, error)
 	ScanPending(ctx context.Context, span storage.PendingRange) EngramIterator
 
-	// SetDigestFlag sets a digest flag bit on an engram's metadata.
-	SetDigestFlag(ctx context.Context, id ULID, flag uint16) error
-
-	// GetDigestFlags returns the current digest flags for an engram.
-	GetDigestFlags(ctx context.Context, id ULID) (uint16, error)
+	EnrichmentStore
 
 	// UpdateEmbedding stores an embedding vector for an engram.
 	// Also updates the EmbedDim field in ERF metadata.
 	UpdateEmbedding(ctx context.Context, ref EngramRef, vec []float32) error
-
-	// UpdateDigest updates digest fields (summary, key_points, memory_type,
-	// type_label/topic classification) on an existing engram. Called by enrich.
-	UpdateDigest(ctx context.Context, ref EngramRef, result *EnrichmentResult) error
-
-	// UpsertEntity creates or updates a lightweight entity record in the engram's vault.
-	UpsertEntity(ctx context.Context, ref EngramRef, entity ExtractedEntity) error
-
-	// LinkEngramToEntity creates an association between an engram and an entity.
-	LinkEngramToEntity(ctx context.Context, ref EngramRef, entityName string) error
-
-	// IncrementEntityCoOccurrence increments the co-occurrence count for a pair
-	// of entity names within the vault that contains the given engram.
-	IncrementEntityCoOccurrence(ctx context.Context, ref EngramRef, nameA, nameB string) error
-
-	// UpsertRelationship stores a typed relationship in the association graph.
-	UpsertRelationship(ctx context.Context, ref EngramRef, rel ExtractedRelation) error
 
 	// HNSWInsert inserts a vector into the HNSW index.
 	HNSWInsert(ctx context.Context, ref EngramRef, vec []float32) error
@@ -60,6 +39,31 @@ type PluginStore interface {
 	// creates RELATES_TO associations with weight = similarity * 0.8.
 	// K = 5 (hardcoded, matching the design doc).
 	AutoLinkByEmbedding(ctx context.Context, ref EngramRef, vec []float32) error
+}
+
+type EnrichmentStore interface {
+	// SetDigestFlag sets a digest flag bit on an engram's metadata.
+	SetDigestFlag(ctx context.Context, id ULID, flag uint16) error
+
+	// GetDigestFlags returns the current digest flags for an engram.
+	GetDigestFlags(ctx context.Context, id ULID) (uint16, error)
+
+	// UpdateDigest updates digest fields (summary, key_points, memory_type,
+	// type_label/topic classification) on an existing engram. Called by enrich.
+	UpdateDigest(ctx context.Context, ref EngramRef, result *EnrichmentResult) error
+
+	// UpsertEntity creates or updates a lightweight entity record in the engram's vault.
+	UpsertEntity(ctx context.Context, ref EngramRef, entity ExtractedEntity) error
+
+	// LinkEngramToEntity creates an association between an engram and an entity.
+	LinkEngramToEntity(ctx context.Context, ref EngramRef, entityName string) error
+
+	// IncrementEntityCoOccurrence increments the co-occurrence count for a pair
+	// of entity names within the vault that contains the given engram.
+	IncrementEntityCoOccurrence(ctx context.Context, ref EngramRef, nameA, nameB string) error
+
+	// UpsertRelationship stores a typed relationship in the association graph.
+	UpsertRelationship(ctx context.Context, ref EngramRef, rel ExtractedRelation) error
 }
 
 // EngramIterator is a forward-only iterator over engrams.

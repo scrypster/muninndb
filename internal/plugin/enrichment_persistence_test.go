@@ -10,7 +10,7 @@ import (
 func TestPersistEnrichmentResult_NilResult(t *testing.T) {
 	store := &mockPluginStore{}
 
-	err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, nil)
+	err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, AllEnrichmentStages, nil)
 	if err == nil {
 		t.Fatal("expected error for nil enrichment result")
 	}
@@ -30,7 +30,7 @@ func TestPersistEnrichmentResult_EntityFailureDoesNotSetDigestEntities(t *testin
 		},
 	}
 
-	err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, result)
+	err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, AllEnrichmentStages, result)
 	if err == nil {
 		t.Fatal("expected entity persistence error")
 	}
@@ -53,7 +53,7 @@ func TestPersistEnrichmentResult_CoOccurrenceFailureDoesNotSetDigestEntities(t *
 		},
 	}
 
-	err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, result)
+	err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, AllEnrichmentStages, result)
 	if err == nil {
 		t.Fatal("expected co-occurrence persistence error")
 	}
@@ -75,7 +75,7 @@ func TestPersistEnrichmentResult_RelationshipFailureDoesNotSetDigestRelationship
 		},
 	}
 
-	err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, result)
+	err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, AllEnrichmentStages, result)
 	if err == nil {
 		t.Fatal("expected relationship persistence error")
 	}
@@ -87,20 +87,21 @@ func TestPersistEnrichmentResult_RelationshipFailureDoesNotSetDigestRelationship
 	}
 }
 
-func TestPersistEnrichmentResult_EmptyEntityStageMarksEntityAndRelationshipFlags(t *testing.T) {
+func TestPersistEnrichmentResult_EmptyGraphStagesMarkOnlyRequestedFlags(t *testing.T) {
 	store := &mockPluginStore{}
 	result := &EnrichmentResult{
-		Entities: []ExtractedEntity{},
+		Entities:      []ExtractedEntity{},
+		Relationships: []ExtractedRelation{},
 	}
 
-	if err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, result); err != nil {
+	if err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, DigestEntities, result); err != nil {
 		t.Fatalf("PersistEnrichmentResult: %v", err)
 	}
 	if !hasSetFlag(store, DigestEntities) {
 		t.Fatalf("expected DigestEntities flag, got %v", store.setFlags)
 	}
-	if !hasSetFlag(store, DigestRelationships) {
-		t.Fatalf("expected DigestRelationships flag when entity extraction found no entities, got %v", store.setFlags)
+	if hasSetFlag(store, DigestRelationships) {
+		t.Fatalf("unexpected DigestRelationships flag for unrequested stage, got %v", store.setFlags)
 	}
 }
 

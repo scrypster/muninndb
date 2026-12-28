@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	plugincfg "github.com/scrypster/muninndb/internal/config"
+	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/plugin"
 	enrichpkg "github.com/scrypster/muninndb/internal/plugin/enrich"
 	"github.com/scrypster/muninndb/internal/storage"
@@ -97,7 +98,7 @@ func TestBuildEnricher_StageConfigReachesPipeline(t *testing.T) {
 				t.Fatal(failure.err)
 			}
 			defer p.Close()
-			_, err := p.Enrich(t.Context(), &storage.Engram{Content: "Ferngrove uses PostgreSQL."})
+			_, err := p.Enrich(t.Context(), &storage.Engram{Content: "Ferngrove uses PostgreSQL."}, plugin.AllEnrichmentStages)
 			if len(tc.want) == 0 {
 				if !errors.Is(err, plugin.ErrNothingToEnrich) {
 					t.Errorf("disabled stages returned %v", err)
@@ -152,7 +153,7 @@ func TestEnrichStageConfigLiveUpdate(t *testing.T) {
 		t.Errorf("lost enrichment settings on save: %+v", saved)
 	}
 	eng := &storage.Engram{Content: "Ferngrove uses PostgreSQL."}
-	if _, err := p.Enrich(t.Context(), eng); err != nil {
+	if _, err := p.Enrich(t.Context(), eng, plugin.AllEnrichmentStages); err != nil {
 		t.Fatal(err)
 	}
 	if got := ollama.calls(); !slices.Equal(got, []string{"probe", "summary"}) {
@@ -160,7 +161,7 @@ func TestEnrichStageConfigLiveUpdate(t *testing.T) {
 	}
 	put(`{"enrich_mode":"full","enrich_summary":false}`, http.StatusOK)
 	put(`{"enrich_mode":"typo"}`, http.StatusBadRequest)
-	if _, err := p.Enrich(t.Context(), eng); err != nil {
+	if _, err := p.Enrich(t.Context(), eng, plugin.AllEnrichmentStages); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("Ollama calls across updates = %v", ollama.calls())
@@ -175,5 +176,68 @@ func TestBuildEnricher_InvalidStageConfigDoesNotContactProvider(t *testing.T) {
 	p, failure := buildEnricher(t.Context(), plugincfg.PluginConfig{EnrichMode: "typo"})
 	if p != nil || failure == nil || !strings.Contains(failure.err.Error(), "enrich_mode") || len(ollama.calls()) != 0 {
 		t.Fatalf("invalid mode: provider=%v, failure=%v, calls=%v", p, failure, ollama.calls())
+	}
+}
+
+func TestReplayEnrichmentRunsOnlyMissingStages(t *testing.T) {
+	ctx := t.Context()
+	ollama, url := newStageRecordingOllama(t)
+	t.Setenv("MUNINN_ENRICH_URL", url)
+	p, failure := buildEnricher(ctx, plugincfg.PluginConfig{})
+	if failure != nil {
+		t.Fatal(failure.err)
+	}
+	defer p.Close()
+	store, _ := wiringOpen(t, t.TempDir())
+	defer store.Close()
+	eng := engine.NewEngine(engine.EngineConfig{Store: store})
+	defer eng.Stop()
+	eng.SetEnrichPlugin(p)
+	ws := store.ResolveVaultPrefix("default")
+	id, err := store.WriteEngram(ctx, ws, &storage.Engram{State: storage.StateActive, Content: "Ferngrove uses PostgreSQL."})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var completed uint16
+	for _, step := range []struct {
+		stages []string
+		calls  []string
+		added  uint16
+	}{
+		{[]string{"summary"}, []string{"summary"}, plugin.DigestSummarized},
+		{[]string{"entities"}, []string{"entities"}, plugin.DigestEntities},
+		{[]string{"relationships"}, []string{"entities", "relationships"}, plugin.DigestRelationships},
+		{nil, []string{"classification"}, plugin.DigestClassified},
+		{nil, nil, 0},
+	} {
+		before := len(ollama.calls())
+		result, err := eng.ReplayEnrichment(ctx, "default", step.stages, 1, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		flags, err := store.GetDigestFlags(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		completed |= step.added
+		calls := ollama.calls()[before:]
+		if !slices.Equal(calls, step.calls) || flags != completed {
+			t.Errorf("replay %v: calls %v, flags %#x, want calls %v, flags %#x", step.stages, calls, flags, step.calls, completed)
+		}
+		if result.Failed != 0 || result.Processed+result.Skipped != 1 || (result.Skipped == 1) != (step.added == 0) {
+			t.Errorf("replay %v: %+v", step.stages, result)
+		}
+	}
+	entity, err := store.GetEntityRecord(ctx, ws, "PostgreSQL")
+	if err != nil || entity == nil || entity.MentionCount != 1 || entity.Source != "replay:enrich" {
+		t.Errorf("entity after replay = %+v, err = %v", entity, err)
+	}
+	var edges []storage.RelationshipRecord
+	if err := store.ScanEngramRelationships(ctx, ws, id, func(r storage.RelationshipRecord) error {
+		edges = append(edges, r)
+		return nil
+	}); err != nil || len(edges) != 1 || edges[0].Source != "replay:enrich" {
+		t.Errorf("relationships after replay = %+v, err = %v", edges, err)
 	}
 }

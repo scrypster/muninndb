@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -37,6 +36,7 @@ type EnrichmentPipeline struct {
 
 type pipelineSettings struct {
 	stages  []string
+	mask    plugin.EnrichmentStages
 	verbose bool
 }
 
@@ -60,8 +60,14 @@ func resolveSettings(cfg *config.PluginConfig) *pipelineSettings {
 	if cfg == nil {
 		cfg = &config.PluginConfig{}
 	}
+	stages := cfg.EnrichStages()
+	var mask plugin.EnrichmentStages
+	for _, stage := range stages {
+		mask |= plugin.EnrichmentStage(stage)
+	}
 	return &pipelineSettings{
-		stages:  cfg.EnrichStages(),
+		stages:  stages,
+		mask:    mask,
 		verbose: cfg.LLMVerboseLogs != nil && *cfg.LLMVerboseLogs,
 	}
 }
@@ -118,12 +124,7 @@ func (p *EnrichmentPipeline) recordComplete(ctx context.Context, callType string
 	}
 }
 
-// Run executes the enrichment pipeline for one engram.
-// The engram's existing fields are checked: if a stage's output is already
-// present (caller-provided via inline enrichment), that stage is skipped.
-// Returns an error if every enabled stage either fails or produces no output.
-// Partial failures are logged per-stage and still return any successful output.
-func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram) (result *plugin.EnrichmentResult, err error) {
+func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram, requested plugin.EnrichmentStages) (result *plugin.EnrichmentResult, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("enrich pipeline panic: %v", r)
@@ -131,13 +132,16 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram) (resu
 		}
 	}()
 
-	stages := p.settings.Load().stages
+	stages := requested.MissingFrom(eng) & p.settings.Load().mask
+	if stages == 0 {
+		return nil, ErrNothingToEnrich
+	}
 	result = &plugin.EnrichmentResult{}
 	var stageErrors []string
 
 	// Call 1: Entity extraction
 	var entities []plugin.ExtractedEntity
-	if slices.Contains(stages, "entities") && !engramHasEntities(eng) {
+	if stages&(plugin.DigestEntities|plugin.DigestRelationships) != 0 {
 		ents, err := p.extractEntities(ctx, eng)
 		if err != nil {
 			if shouldAbortPipeline(err) {
@@ -148,11 +152,13 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram) (resu
 			ents = nil
 		}
 		entities = ents
-		result.Entities = entities
+		if stages&plugin.DigestEntities != 0 {
+			result.Entities = entities
+		}
 	}
 
 	// Call 2: Relationship extraction (only if we have entities and stage enabled)
-	if slices.Contains(stages, "relationships") && len(entities) > 0 {
+	if stages&plugin.DigestRelationships != 0 && entities != nil {
 		rels, err := p.extractRelationships(ctx, eng, entities)
 		if err != nil {
 			if shouldAbortPipeline(err) {
@@ -166,8 +172,8 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram) (resu
 	}
 
 	// Call 3: Classification
-	if slices.Contains(stages, "classification") && !engramHasClassification(eng) {
-		memType, typeLabel, category, subcategory, tags, err := p.classify(ctx, eng)
+	if stages&plugin.DigestClassified != 0 {
+		memType, typeLabel, category, subcategory, _, err := p.classify(ctx, eng)
 		if err != nil {
 			if shouldAbortPipeline(err) {
 				return nil, fmt.Errorf("enrich classification: %w", err)
@@ -181,12 +187,11 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram) (resu
 			if category != "" && subcategory != "" {
 				result.Classification = category + "/" + subcategory
 			}
-			_ = tags
 		}
 	}
 
 	// Call 4: Summarization
-	if slices.Contains(stages, "summary") && !engramHasSummary(eng) {
+	if stages&plugin.DigestSummarized != 0 {
 		summary, keyPoints, err := p.summarize(ctx, eng)
 		if err != nil {
 			if shouldAbortPipeline(err) {
@@ -202,7 +207,7 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram) (resu
 
 	// If ALL stages produced nothing, return error so retry can be attempted
 	if result.Summary == "" && len(result.KeyPoints) == 0 &&
-		len(result.Entities) == 0 && result.MemoryType == "" &&
+		result.Entities == nil && result.Relationships == nil && result.MemoryType == "" &&
 		result.TypeLabel == "" && result.Classification == "" {
 		if len(stageErrors) > 0 {
 			return nil, fmt.Errorf("enrich: all pipeline stages failed for engram %s: %s", eng.ID.String(), strings.Join(stageErrors, "; "))
@@ -219,26 +224,6 @@ func shouldAbortPipeline(err error) bool {
 	}
 	var providerErr *plugin.ProviderError
 	return errors.As(err, &providerErr)
-}
-
-// engramHasEntities returns true if the engram already has caller-provided entities,
-// used as a skip-if-present guard in pipeline.Run for inline enrichment only.
-// The retroactive processor uses GetDigestFlags (DigestEntities flag) instead of this check.
-// This heuristic: only skip if both KeyPoints AND Summary are present, indicating the
-// caller provided a fully pre-enriched engram.
-func engramHasEntities(eng *storage.Engram) bool {
-	return len(eng.KeyPoints) > 0 && eng.Summary != ""
-}
-
-// engramHasSummary returns true if the engram already has a caller-provided summary.
-func engramHasSummary(eng *storage.Engram) bool {
-	return eng.Summary != ""
-}
-
-// engramHasClassification returns true if the engram already has a non-default MemoryType
-// set by the caller (anything beyond the zero-value TypeFact with a TypeLabel).
-func engramHasClassification(eng *storage.Engram) bool {
-	return eng.MemoryType != storage.TypeFact || eng.TypeLabel != ""
 }
 
 // memoryTypeNames maps LLM classification output strings to storage.MemoryType values.
@@ -295,6 +280,9 @@ func (p *EnrichmentPipeline) extractEntities(ctx context.Context, eng *storage.E
 
 // extractRelationships executes Call 2: relationship extraction.
 func (p *EnrichmentPipeline) extractRelationships(ctx context.Context, eng *storage.Engram, entities []plugin.ExtractedEntity) ([]plugin.ExtractedRelation, error) {
+	if len(entities) == 0 {
+		return []plugin.ExtractedRelation{}, nil
+	}
 	if err := p.limiter.Wait(ctx); err != nil {
 		return nil, err
 	}

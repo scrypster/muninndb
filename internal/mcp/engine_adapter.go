@@ -407,13 +407,7 @@ func (a *mcpEngineAdapter) RetryEnrich(ctx context.Context, vault, id string) (*
 		return nil, fmt.Errorf("retry enrich: get engram: %w", err)
 	}
 
-	// Run enrichment
-	result, err := a.enricher.Enrich(ctx, eng)
-	if err != nil {
-		return nil, fmt.Errorf("retry enrich: enrich failed: %w", err)
-	}
-
-	if err := plugin.PersistEnrichmentResult(ctx, a.pStore, ref, result); err != nil {
+	if err := plugin.RetryEnrichment(ctx, a.pStore, a.enricher, ref, eng); err != nil {
 		return nil, fmt.Errorf("retry enrich: %w", err)
 	}
 

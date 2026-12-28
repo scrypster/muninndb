@@ -1,7 +1,6 @@
 package enrich
 
 import (
-	"bytes"
 	"encoding/json"
 	"strings"
 
@@ -106,9 +105,6 @@ func ParseEntityResponse(raw string) ([]plugin.ExtractedEntity, error) {
 	jsonStr := extractJSON(raw)
 
 	if rawEntities, ok, err := extractTopLevelField(jsonStr, "entities"); err == nil && ok {
-		if isJSONNull(rawEntities) {
-			return nil, nil
-		}
 		var entities []plugin.ExtractedEntity
 		if err := json.Unmarshal(rawEntities, &entities); err != nil {
 			return nil, newParseError("entities", n, err)
@@ -131,9 +127,6 @@ func ParseRelationshipResponse(raw string) ([]plugin.ExtractedRelation, error) {
 	jsonStr := extractJSON(raw)
 
 	if rawRelationships, ok, err := extractTopLevelField(jsonStr, "relationships"); err == nil && ok {
-		if isJSONNull(rawRelationships) {
-			return nil, nil
-		}
 		var wrapper []struct {
 			From   string  `json:"from"`
 			To     string  `json:"to"`
@@ -184,10 +177,6 @@ func extractTopLevelField(jsonStr, field string) (json.RawMessage, bool, error) 
 	}
 	value, ok := wrapper[field]
 	return value, ok, nil
-}
-
-func isJSONNull(raw json.RawMessage) bool {
-	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
 
 // ParseClassificationResponse parses the JSON response from the classification call.

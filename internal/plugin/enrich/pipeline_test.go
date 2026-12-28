@@ -39,7 +39,7 @@ func TestPipelineRun_RetryableProviderErrorStopsAndPreservesMetadata(t *testing.
 	}
 	pipeline := NewPipeline(mock, NewTokenBucketLimiter(100, 100))
 
-	result, err := pipeline.Run(context.Background(), &storage.Engram{})
+	result, err := pipeline.Run(context.Background(), &storage.Engram{}, plugin.AllEnrichmentStages)
 	if err == nil {
 		t.Fatal("expected retryable provider error")
 	}
@@ -62,7 +62,7 @@ func TestPipelineRun_MalformedSuccessfulOutputRemainsPermanent(t *testing.T) {
 	}
 	pipeline := NewPipeline(mock, NewTokenBucketLimiter(100, 100))
 
-	result, err := pipeline.Run(context.Background(), &storage.Engram{})
+	result, err := pipeline.Run(context.Background(), &storage.Engram{}, plugin.AllEnrichmentStages)
 	if err == nil || result != nil {
 		t.Fatalf("malformed output = (%#v, %v), want permanent failure", result, err)
 	}
@@ -137,7 +137,7 @@ func TestPipelineRun_Success(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	result, err := pipeline.Run(ctx, eng)
+	result, err := pipeline.Run(ctx, eng, plugin.AllEnrichmentStages)
 
 	if err != nil {
 		t.Fatalf("pipeline.Run failed: %v", err)
@@ -181,7 +181,7 @@ func TestPipelineRun_ProviderError(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	result, err := pipeline.Run(ctx, eng)
+	result, err := pipeline.Run(ctx, eng, plugin.AllEnrichmentStages)
 
 	if err != nil {
 		t.Fatalf("pipeline.Run failed: %v", err)
@@ -222,7 +222,7 @@ func TestPipelineRun_AllFail(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	result, err := pipeline.Run(ctx, eng)
+	result, err := pipeline.Run(ctx, eng, plugin.AllEnrichmentStages)
 
 	if err == nil {
 		t.Fatalf("expected error when all calls fail")
@@ -251,7 +251,7 @@ func TestPipelineRun_ContextTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Millisecond)
 	defer cancel()
 
-	result, err := pipeline.Run(ctx, eng)
+	result, err := pipeline.Run(ctx, eng, plugin.AllEnrichmentStages)
 
 	// Should timeout or return an error
 	if err == nil && result == nil {
@@ -259,39 +259,18 @@ func TestPipelineRun_ContextTimeout(t *testing.T) {
 	}
 }
 
-// TestPipelineRelationshipSkippedWithoutEntities tests that Call 2 is skipped when Call 1 has no entities.
 func TestPipelineRelationshipSkippedWithoutEntities(t *testing.T) {
 	mock := NewMockLLMProvider()
-	limiter := NewTokenBucketLimiter(100.0, 100.0)
-	pipeline := NewPipeline(mock, limiter)
-
-	// Set up custom complete to return empty entities
-	mock.entityResponse = `{"entities": []}`
-
-	eng := &storage.Engram{
-		ID:      storage.NewULID(),
-		Concept: "test-concept",
-		Content: "test content here",
+	mock.entityResponse = `{"entities":[]}`
+	pipeline := NewPipeline(mock, NewTokenBucketLimiter(100, 100))
+	result, err := pipeline.Run(t.Context(), &storage.Engram{Content: "no names"}, plugin.DigestEntities|plugin.DigestRelationships)
+	if err != nil || result == nil || result.Entities == nil || result.Relationships == nil {
+		t.Fatalf("expected two completed graph stages, got %+v, err = %v", result, err)
 	}
-
-	ctx := context.Background()
-	result, err := pipeline.Run(ctx, eng)
-
-	if err != nil {
-		t.Fatalf("pipeline.Run failed: %v", err)
-	}
-
-	if result == nil {
-		t.Fatalf("expected non-nil result")
-	}
-
-	// Relationships should be empty because Call 1 returned no entities
-	if len(result.Relationships) != 0 {
-		t.Fatalf("expected 0 relationships (no entities), got: %d", len(result.Relationships))
+	if mock.callCount != 1 || len(result.Entities) != 0 || len(result.Relationships) != 0 {
+		t.Errorf("expected one call and an empty graph, got %d calls, %+v", mock.callCount, result)
 	}
 }
-
-// --- Task 8: Background Enrichment Restructure Tests ---
 
 func boolPtr(b bool) *bool { return &b }
 
@@ -317,7 +296,7 @@ func TestLightMode_OnlyOneLLMCall(t *testing.T) {
 		Content: "content",
 	}
 
-	result, err := pipeline.Run(context.Background(), eng)
+	result, err := pipeline.Run(context.Background(), eng, plugin.AllEnrichmentStages)
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
@@ -371,7 +350,7 @@ func TestDisableEntitiesStage(t *testing.T) {
 	pipeline.SetConfig(&config.PluginConfig{EnrichEntities: boolPtr(false)})
 
 	eng := &storage.Engram{ID: storage.NewULID(), Concept: "c", Content: "x"}
-	result, err := pipeline.Run(context.Background(), eng)
+	result, err := pipeline.Run(context.Background(), eng, plugin.AllEnrichmentStages)
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
@@ -400,7 +379,7 @@ func TestDisableClassificationStage(t *testing.T) {
 	pipeline.SetConfig(&config.PluginConfig{EnrichClassification: boolPtr(false)})
 
 	eng := &storage.Engram{ID: storage.NewULID(), Concept: "c", Content: "x"}
-	result, err := pipeline.Run(context.Background(), eng)
+	result, err := pipeline.Run(context.Background(), eng, plugin.AllEnrichmentStages)
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
@@ -418,7 +397,7 @@ func TestDisableSummaryStage(t *testing.T) {
 	pipeline.SetConfig(&config.PluginConfig{EnrichSummary: boolPtr(false)})
 
 	eng := &storage.Engram{ID: storage.NewULID(), Concept: "c", Content: "x"}
-	result, err := pipeline.Run(context.Background(), eng)
+	result, err := pipeline.Run(context.Background(), eng, plugin.AllEnrichmentStages)
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
@@ -509,7 +488,7 @@ func TestSkipIfPresent_Summary(t *testing.T) {
 		Summary: "existing summary",
 	}
 
-	_, err := pipeline.Run(context.Background(), eng)
+	_, err := pipeline.Run(context.Background(), eng, plugin.AllEnrichmentStages)
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
@@ -549,7 +528,7 @@ func TestSkipIfPresent_Classification(t *testing.T) {
 		MemoryType: storage.TypeDecision,
 	}
 
-	_, err := pipeline.Run(context.Background(), eng)
+	_, err := pipeline.Run(context.Background(), eng, plugin.AllEnrichmentStages)
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
@@ -558,69 +537,16 @@ func TestSkipIfPresent_Classification(t *testing.T) {
 	}
 }
 
-// TestSkipIfPresent_Entities verifies entity extraction is skipped only when both
-// KeyPoints AND Summary are present (caller provided full enrichment).
-// With only KeyPoints set (no Summary), entity extraction must NOT be skipped —
-// KeyPoints alone may have been set by summarization and do not proxy for entity extraction.
-func TestSkipIfPresent_Entities(t *testing.T) {
-	var calledEntities bool
-	mock := NewMockLLMProvider()
-	mock.customComplete = func(_ context.Context, system, _ string) (string, error) {
-		if strings.Contains(system, "entity extraction") {
-			calledEntities = true
-			return `{"entities": []}`, nil
+func TestSummaryDoesNotCompleteEntityExtraction(t *testing.T) {
+	for _, summary := range []string{"", "existing summary"} {
+		mock := NewMockLLMProvider()
+		pipeline := NewPipeline(mock, NewTokenBucketLimiter(100, 100))
+		eng := &storage.Engram{Content: "app uses PostgreSQL", Summary: summary, KeyPoints: []string{"point"}}
+		result, err := pipeline.Run(t.Context(), eng, plugin.AllEnrichmentStages)
+		if err != nil || result == nil || len(result.Entities) == 0 || len(result.Relationships) == 0 {
+			t.Errorf("summary %q: missing graph data in %+v, err = %v", summary, result, err)
 		}
-		if strings.Contains(system, "summarization") {
-			return `{"summary": "s", "key_points": ["k"]}`, nil
-		}
-		if strings.Contains(system, "memory classification") {
-			return `{"memory_type": "fact", "category": "c", "subcategory": "s", "tags": []}`, nil
-		}
-		return `{}`, nil
 	}
-
-	limiter := NewTokenBucketLimiter(100.0, 100.0)
-	pipeline := NewPipeline(mock, limiter)
-
-	t.Run("KeyPointsOnly_MustNotSkip", func(t *testing.T) {
-		// With only KeyPoints set (no Summary), entity extraction must proceed.
-		// The old code used KeyPoints alone as a skip-proxy — this was the bug.
-		calledEntities = false
-		eng := &storage.Engram{
-			ID:        storage.NewULID(),
-			Concept:   "c",
-			Content:   "x",
-			KeyPoints: []string{"existing key point"},
-			// Summary intentionally empty
-		}
-		_, err := pipeline.Run(context.Background(), eng)
-		if err != nil {
-			t.Fatalf("Run failed: %v", err)
-		}
-		if !calledEntities {
-			t.Fatal("entity extraction must NOT be skipped when only KeyPoints are set (no Summary)")
-		}
-	})
-
-	t.Run("KeyPointsAndSummary_MaySkip", func(t *testing.T) {
-		// With both KeyPoints AND Summary set, caller provided full enrichment —
-		// entity extraction may be skipped (conservative heuristic).
-		calledEntities = false
-		eng := &storage.Engram{
-			ID:        storage.NewULID(),
-			Concept:   "c",
-			Content:   "x",
-			KeyPoints: []string{"existing key point"},
-			Summary:   "existing summary",
-		}
-		_, err := pipeline.Run(context.Background(), eng)
-		if err != nil {
-			t.Fatalf("Run failed: %v", err)
-		}
-		if calledEntities {
-			t.Fatal("entity extraction should be skipped when both KeyPoints and Summary are present")
-		}
-	})
 }
 
 // TestFullModeBackwardCompat verifies full mode (default) runs all 4 calls.
@@ -649,7 +575,7 @@ func TestFullModeBackwardCompat(t *testing.T) {
 	// No config set = full mode (default)
 
 	eng := &storage.Engram{ID: storage.NewULID(), Concept: "c", Content: "x"}
-	result, err := pipeline.Run(context.Background(), eng)
+	result, err := pipeline.Run(context.Background(), eng, plugin.AllEnrichmentStages)
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
@@ -682,7 +608,6 @@ func TestPipelineRun_AllStagesSkipped_ReturnsNothingToEnrich(t *testing.T) {
 	limiter := NewTokenBucketLimiter(100.0, 100.0)
 	pipeline := NewPipeline(mock, limiter)
 
-	// Fully pre-enriched engram: all stages will be skipped.
 	eng := &storage.Engram{
 		ID:         storage.NewULID(),
 		Concept:    "pre-enriched",
@@ -692,7 +617,7 @@ func TestPipelineRun_AllStagesSkipped_ReturnsNothingToEnrich(t *testing.T) {
 		MemoryType: storage.TypeDecision,
 	}
 
-	result, err := pipeline.Run(context.Background(), eng)
+	result, err := pipeline.Run(context.Background(), eng, plugin.DigestSummarized|plugin.DigestClassified)
 	if !errors.Is(err, ErrNothingToEnrich) {
 		t.Fatalf("expected ErrNothingToEnrich, got: %v", err)
 	}
@@ -731,7 +656,7 @@ func TestDisableRelationshipsStage_EntitiesStillExtracted(t *testing.T) {
 	pipeline.SetConfig(&config.PluginConfig{EnrichRelationships: boolPtr(false)})
 
 	eng := &storage.Engram{ID: storage.NewULID(), Concept: "c", Content: "x"}
-	result, err := pipeline.Run(context.Background(), eng)
+	result, err := pipeline.Run(context.Background(), eng, plugin.AllEnrichmentStages)
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}

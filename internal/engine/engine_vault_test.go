@@ -102,7 +102,7 @@ func (p *blockingEngineClearEnricher) Init(context.Context, plugin.PluginConfig)
 }
 func (p *blockingEngineClearEnricher) Close() error { return nil }
 
-func (p *blockingEngineClearEnricher) Enrich(_ context.Context, _ *plugin.Engram) (*plugin.EnrichmentResult, error) {
+func (p *blockingEngineClearEnricher) Enrich(_ context.Context, _ *plugin.Engram, _ plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
 	p.mu.Lock()
 	p.calls++
 	call := p.calls

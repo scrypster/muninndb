@@ -147,6 +147,18 @@ func TestRetryEnrichDoesNotMarkFailedGraphStageComplete(t *testing.T) {
 	if err != nil || flags != plugin.DigestEntities|plugin.DigestSummarized {
 		t.Errorf("stage flags=%#x, want only summary and entities, err=%v", flags, err)
 	}
+	adapter = NewEngineAdapter(eng, retryEnricher{}, plugin.NewStoreAdapter(store, nil))
+	if _, err := adapter.RetryEnrich(ctx, "target", id.String()); err != nil {
+		t.Fatal(err)
+	}
+	flags, err = store.GetDigestFlags(ctx, id)
+	if err != nil || flags != plugin.DigestEntities|plugin.DigestSummarized|plugin.DigestRelationships {
+		t.Errorf("stage flags after retry=%#x, err=%v", flags, err)
+	}
+	entity, err := store.GetEntityRecord(ctx, ws, "database")
+	if err != nil || entity == nil || entity.MentionCount != 1 || entity.Source != "plugin:enrich" {
+		t.Errorf("entity after retry = %+v, err = %v", entity, err)
+	}
 }
 
 type retryEnricher struct{}
@@ -155,7 +167,7 @@ func (retryEnricher) Name() string                                    { return "
 func (retryEnricher) Tier() plugin.PluginTier                         { return plugin.TierEnrich }
 func (retryEnricher) Init(context.Context, plugin.PluginConfig) error { return nil }
 func (retryEnricher) Close() error                                    { return nil }
-func (retryEnricher) Enrich(_ context.Context, eng *plugin.Engram) (*plugin.EnrichmentResult, error) {
+func (retryEnricher) Enrich(_ context.Context, eng *plugin.Engram, _ plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
 	return &plugin.EnrichmentResult{
 		Summary:       eng.Concept,
 		Entities:      []plugin.ExtractedEntity{{Name: "queue"}, {Name: "database"}},

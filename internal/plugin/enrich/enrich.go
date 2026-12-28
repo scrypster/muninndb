@@ -219,7 +219,7 @@ func (s *EnrichService) SetBreakerStateChangeHook(registry interface {
 // been failing consecutively, ErrOpen is returned immediately without hitting
 // the network. If the breaker is nil (e.g. when constructing EnrichService
 // directly in tests), the pipeline is called without circuit-breaker gating.
-func (s *EnrichService) Enrich(ctx context.Context, eng *storage.Engram) (*plugin.EnrichmentResult, error) {
+func (s *EnrichService) Enrich(ctx context.Context, eng *storage.Engram, stages plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -237,7 +237,7 @@ func (s *EnrichService) Enrich(ctx context.Context, eng *storage.Engram) (*plugi
 
 	// Fast path: no circuit breaker (test construction or future embedded use).
 	if s.breaker == nil {
-		result, err := s.pipeline.Run(ctx, eng)
+		result, err := s.pipeline.Run(ctx, eng, stages)
 		s.recordProviderOutcome(err, admissionGen)
 		return result, err
 	}
@@ -245,7 +245,7 @@ func (s *EnrichService) Enrich(ctx context.Context, eng *storage.Engram) (*plugi
 	var result *plugin.EnrichmentResult
 	err = s.breaker.DoIgnoring(func() error {
 		var runErr error
-		result, runErr = s.pipeline.Run(ctx, eng)
+		result, runErr = s.pipeline.Run(ctx, eng, stages)
 		return runErr
 	}, ignoreProviderOutcome)
 	s.recordProviderOutcome(err, admissionGen)

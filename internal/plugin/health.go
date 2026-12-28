@@ -110,6 +110,6 @@ func (h *PluginHealthChecker) probeEnrich(ctx context.Context, enrich EnrichPlug
 		Concept: "health",
 		Content: "check",
 	}
-	_, err := enrich.Enrich(ctx, dummy)
+	_, err := enrich.Enrich(ctx, dummy, AllEnrichmentStages)
 	return err
 }

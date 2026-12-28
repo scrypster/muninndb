@@ -156,7 +156,7 @@ func TestEnrichService_Enrich_NotInitialized(t *testing.T) {
 	}
 
 	eng := &storage.Engram{ID: storage.NewULID(), Concept: "c", Content: "x"}
-	_, err := es.Enrich(context.Background(), eng)
+	_, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages)
 	if err == nil {
 		t.Fatal("expected error when pipeline is nil")
 	}
@@ -170,7 +170,7 @@ func TestEnrichService_Enrich_WhenClosed(t *testing.T) {
 	}
 
 	eng := &storage.Engram{ID: storage.NewULID(), Concept: "c", Content: "x"}
-	_, err := es.Enrich(context.Background(), eng)
+	_, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages)
 	if err == nil {
 		t.Fatal("expected error when service is closed")
 	}
@@ -189,7 +189,7 @@ func TestEnrichService_Enrich_Success(t *testing.T) {
 	}
 
 	eng := &storage.Engram{ID: storage.NewULID(), Concept: "test", Content: "hello world"}
-	result, err := es.Enrich(context.Background(), eng)
+	result, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages)
 	if err != nil {
 		t.Fatalf("Enrich failed: %v", err)
 	}
@@ -247,10 +247,10 @@ func TestEnrichService_HTTP429Then200HonorsRetryAfter(t *testing.T) {
 	}
 	eng := &storage.Engram{ID: storage.NewULID(), Concept: "original", Content: "pending"}
 
-	if _, err := es.Enrich(context.Background(), eng); !plugin.IsRetryableProviderError(err) {
+	if _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); !plugin.IsRetryableProviderError(err) {
 		t.Fatalf("first Enrich error = %v, want typed 429", err)
 	}
-	result, err := es.Enrich(context.Background(), eng)
+	result, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages)
 	if err != nil || result == nil || result.Summary != "recovered" {
 		t.Fatalf("recovery result = (%#v, %v)", result, err)
 	}
@@ -316,8 +316,8 @@ func TestEnrichService_OlderConcurrentSuccessCannotClearNewThrottle(t *testing.T
 	}
 	eng := &storage.Engram{ID: storage.NewULID()}
 	results := make(chan error, 2)
-	go func() { _, err := es.Enrich(context.Background(), eng); results <- err }()
-	go func() { _, err := es.Enrich(context.Background(), eng); results <- err }()
+	go func() { _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); results <- err }()
+	go func() { _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); results <- err }()
 	<-entered
 	<-entered // both calls were admitted before either outcome
 
@@ -330,7 +330,7 @@ func TestEnrichService_OlderConcurrentSuccessCannotClearNewThrottle(t *testing.T
 		t.Fatalf("older concurrent call = %v, want success", err)
 	}
 
-	if _, err := es.Enrich(context.Background(), eng); err != nil {
+	if _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); err != nil {
 		t.Fatalf("post-throttle request failed: %v", err)
 	}
 	waitsMu.Lock()
@@ -366,7 +366,7 @@ func TestEnrichService_RepeatedThrottleUsesBoundedExponentialBackoff(t *testing.
 	eng := &storage.Engram{ID: storage.NewULID()}
 
 	for range 4 {
-		if _, err := es.Enrich(context.Background(), eng); !plugin.IsRetryableProviderError(err) {
+		if _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); !plugin.IsRetryableProviderError(err) {
 			t.Fatalf("Enrich error = %v, want retryable throttle", err)
 		}
 	}
@@ -415,11 +415,11 @@ func TestEnrichService_BackpressureWaitHonorsContextCancellation(t *testing.T) {
 		jitterFn: func(wait time.Duration) time.Duration { return wait },
 	}
 	eng := &storage.Engram{ID: storage.NewULID()}
-	_, _ = es.Enrich(context.Background(), eng)
+	_, _ = es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := es.Enrich(ctx, eng)
+	_, err := es.Enrich(ctx, eng, plugin.AllEnrichmentStages)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Enrich error = %v, want context.Canceled", err)
 	}
@@ -438,10 +438,10 @@ func TestEnrichService_AuthenticationFailureStillOpensCircuit(t *testing.T) {
 	es := &EnrichService{provider: mock, pipeline: pipeline, breaker: circuit.New(1, time.Hour)}
 	eng := &storage.Engram{ID: storage.NewULID()}
 
-	if _, err := es.Enrich(context.Background(), eng); err == nil || plugin.IsRetryableProviderError(err) {
+	if _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); err == nil || plugin.IsRetryableProviderError(err) {
 		t.Fatalf("first Enrich error = %v, want observable non-retryable auth failure", err)
 	}
-	if _, err := es.Enrich(context.Background(), eng); !errors.Is(err, circuit.ErrOpen) {
+	if _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); !errors.Is(err, circuit.ErrOpen) {
 		t.Fatalf("second Enrich error = %v, want circuit.ErrOpen", err)
 	}
 }
@@ -464,10 +464,10 @@ func TestEnrichService_CallerCancellationDoesNotOpenCircuit(t *testing.T) {
 	es := &EnrichService{provider: mock, pipeline: pipeline, breaker: circuit.New(1, time.Hour)}
 	eng := &storage.Engram{ID: storage.NewULID()}
 
-	if _, err := es.Enrich(context.Background(), eng); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("first Enrich error = %v, want context.DeadlineExceeded discoverable via errors.Is", err)
 	}
-	if _, err := es.Enrich(context.Background(), eng); errors.Is(err, circuit.ErrOpen) {
+	if _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); errors.Is(err, circuit.ErrOpen) {
 		t.Fatalf("second Enrich error = %v, want the circuit still closed — a caller cancellation must never count as a provider failure", err)
 	}
 }
@@ -512,12 +512,12 @@ func TestEnrichService_SkippedStagesDoNotTripBreaker(t *testing.T) {
 	svc := &EnrichService{pipeline: NewPipeline(mock, NewTokenBucketLimiter(100, 100)), breaker: circuit.New(breakerMaxFails, breakerResetAfter)}
 	svc.SetEnrichConfig(&config.PluginConfig{EnrichMode: "light"})
 	for i := range 200 {
-		_, err := svc.Enrich(t.Context(), &storage.Engram{Summary: "already done"})
+		_, err := svc.Enrich(t.Context(), &storage.Engram{Summary: "already done"}, plugin.AllEnrichmentStages)
 		if !errors.Is(err, ErrNothingToEnrich) {
 			t.Fatalf("skipped memory %d: %v", i+1, err)
 		}
 	}
-	if _, err := svc.Enrich(t.Context(), &storage.Engram{Content: "needs a summary"}); err != nil {
+	if _, err := svc.Enrich(t.Context(), &storage.Engram{Content: "needs a summary"}, plugin.AllEnrichmentStages); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -536,11 +536,11 @@ func TestEnrichService_StageUpdateAppliesToNextRun(t *testing.T) {
 		return `{"summary":"done"}`, nil
 	}
 	eng := &storage.Engram{Content: "test"}
-	first, err := svc.Enrich(t.Context(), eng)
+	first, err := svc.Enrich(t.Context(), eng, plugin.AllEnrichmentStages)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := svc.Enrich(t.Context(), eng)
+	second, err := svc.Enrich(t.Context(), eng, plugin.AllEnrichmentStages)
 	if err != nil {
 		t.Fatal(err)
 	}

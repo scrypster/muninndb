@@ -44,7 +44,7 @@ func (m *healthMockEnrich) Name() string                                 { retur
 func (m *healthMockEnrich) Tier() PluginTier                             { return TierEnrich }
 func (m *healthMockEnrich) Init(_ context.Context, _ PluginConfig) error { return nil }
 func (m *healthMockEnrich) Close() error                                 { return nil }
-func (m *healthMockEnrich) Enrich(_ context.Context, _ *Engram) (*EnrichmentResult, error) {
+func (m *healthMockEnrich) Enrich(_ context.Context, _ *Engram, _ EnrichmentStages) (*EnrichmentResult, error) {
 	m.callCount.Add(1)
 	if m.enrichErr != nil {
 		return nil, m.enrichErr

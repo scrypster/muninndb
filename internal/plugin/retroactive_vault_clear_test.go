@@ -66,7 +66,7 @@ func (p *blockingVaultClearEmbedder) calls() int {
 	return p.callCount
 }
 
-func (p *blockingVaultClearEnricher) Enrich(_ context.Context, eng *Engram) (*EnrichmentResult, error) {
+func (p *blockingVaultClearEnricher) Enrich(_ context.Context, eng *Engram, _ EnrichmentStages) (*EnrichmentResult, error) {
 	p.mu.Lock()
 	p.callIDs = append(p.callIDs, eng.ID)
 	call := len(p.callIDs)

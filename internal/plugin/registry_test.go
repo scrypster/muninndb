@@ -44,7 +44,7 @@ type mockEnrichPlugin struct {
 	mockPlugin
 }
 
-func (m *mockEnrichPlugin) Enrich(ctx context.Context, eng *Engram) (*EnrichmentResult, error) {
+func (m *mockEnrichPlugin) Enrich(ctx context.Context, eng *Engram, _ EnrichmentStages) (*EnrichmentResult, error) {
 	return &EnrichmentResult{}, nil
 }
 

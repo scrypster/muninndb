@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/engine/circuit"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/storage"
@@ -584,31 +583,12 @@ func (rp *RetroactiveProcessor) enrichOne(ctx context.Context, item pendingEngra
 }
 
 func (rp *RetroactiveProcessor) processEnrichEngram(ctx context.Context, ref EngramRef, eng *Engram) error {
-	// Check if this is an enrich plugin
 	if enrich, ok := rp.plugin.(EnrichPlugin); ok {
-		// Read per-stage digest flags so we don't re-run stages the caller already provided.
-		// engramHasEntities previously used len(eng.KeyPoints) > 0, which incorrectly
-		// conflated summarization keypoints with entity extraction. Flags are authoritative.
-		flags, err := rp.store.GetDigestFlags(ctx, ref.ID)
-		if err != nil {
-			if errors.Is(err, pebble.ErrNotFound) {
-				flags = 0
-			} else {
-				return fmt.Errorf("read enrichment flags: %w", err)
-			}
+		stages, err := PendingEnrichmentStages(ctx, rp.store, eng)
+		if err != nil || stages == 0 {
+			return err
 		}
-		hasSummary := eng.Summary != "" || (flags&DigestSummarized != 0)
-		hasEntities := flags&DigestEntities != 0
-		hasRelationships := flags&DigestRelationships != 0
-		hasClassification := flags&DigestClassified != 0
-
-		// All pipeline stages are already done for this engram — skip it entirely.
-		if hasSummary && hasEntities && hasRelationships && hasClassification {
-			return nil
-		}
-
-		// Call Enrich for missing fields.
-		result, err := enrich.Enrich(ctx, eng)
+		result, err := enrich.Enrich(ctx, eng, stages)
 		if err != nil {
 			// Transient: circuit open, context cancelled/deadline exceeded.
 			// Do not wrap — the caller must not mark the engram as permanently failed.
@@ -624,25 +604,7 @@ func (rp *RetroactiveProcessor) processEnrichEngram(ctx context.Context, ref Eng
 			return errLLMFailed
 		}
 
-		// Only overwrite fields the caller didn't provide.
-		// hasSummary covers both eng.Summary != "" and DigestSummarized flag;
-		// KeyPoints are part of the summarization output so they're guarded by hasSummary.
-		if hasSummary {
-			result.Summary = eng.Summary
-			if len(eng.KeyPoints) > 0 {
-				result.KeyPoints = eng.KeyPoints
-			}
-		}
-
-		if hasEntities {
-			result.Entities = nil
-		}
-		if hasRelationships {
-			result.Relationships = nil
-		}
-
-		return PersistEnrichmentResult(ctx, rp.store, ref, result)
+		return PersistEnrichmentResult(ctx, rp.store, ref, stages, result)
 	}
-
 	return nil
 }

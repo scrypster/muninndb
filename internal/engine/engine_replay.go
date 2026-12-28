@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/scrypster/muninndb/internal/plugin"
-	"github.com/scrypster/muninndb/internal/plugin/enrich"
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
@@ -82,14 +81,6 @@ type EnrichmentApplyResult struct {
 	DigestFlags   uint16
 }
 
-// stageToFlag maps a stage name to its DigestFlag bit.
-var stageToFlag = map[string]uint16{
-	"entities":       plugin.DigestEntities,
-	"relationships":  plugin.DigestRelationships,
-	"classification": plugin.DigestClassified,
-	"summary":        plugin.DigestSummarized,
-}
-
 // defaultReplayStages are used when no stages param is provided.
 var defaultReplayStages = []string{"entities", "relationships", "classification", "summary"}
 
@@ -117,13 +108,13 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 			stages = enabled
 		} else {
 			for _, stage := range stages {
-				if _, known := stageToFlag[stage]; known && !slices.Contains(enabled, stage) {
+				if plugin.EnrichmentStage(stage) != 0 && !slices.Contains(enabled, stage) {
 					return nil, fmt.Errorf("replay enrichment: stage %q is disabled by the server configuration", stage)
 				}
 			}
 		}
 	}
-	stageMask, validStages, seen, err := normalizeEnrichmentStages(stages)
+	stageMask, validStages, err := normalizeEnrichmentStages(stages)
 	if err != nil {
 		return nil, err
 	}
@@ -143,84 +134,41 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 		return nil, fmt.Errorf("replay enrichment: list active engrams: %w", err)
 	}
 
+	out := &ReplayEnrichmentResult{StagesRun: validStages, DryRun: dryRun}
 	if len(ids) == 0 {
-		return &ReplayEnrichmentResult{
-			Processed: 0,
-			Skipped:   0,
-			Failed:    0,
-			Remaining: 0,
-			StagesRun: validStages,
-			DryRun:    dryRun,
-		}, nil
+		return out, nil
 	}
-
-	// Fetch full engram records.
 	engrams, err := e.store.GetEngrams(ctx, ws, ids)
 	if err != nil {
 		return nil, fmt.Errorf("replay enrichment: get engrams: %w", err)
 	}
 
-	// On dry run, count how many engrams are missing at least one requested stage.
-	if dryRun {
-		needed := 0
-		skipped := 0
-		for _, eng := range engrams {
-			if eng == nil {
-				skipped++
-				continue
-			}
-			// "not found" means no flags set yet — treat as 0.
-			flags, _ := e.store.GetDigestFlags(ctx, plugin.ULID(eng.ID))
-			if flags&stageMask != stageMask {
-				needed++
-			} else {
-				skipped++
-			}
-		}
-		return &ReplayEnrichmentResult{
-			Processed: needed,
-			Skipped:   skipped,
-			Failed:    0,
-			Remaining: 0,
-			StagesRun: validStages,
-			DryRun:    true,
-		}, nil
-	}
-
-	// Real run: require an enrich plugin.
-	if e.enrichPlugin == nil {
+	if !dryRun && e.enrichPlugin == nil {
 		return nil, fmt.Errorf("enrichment pipeline not configured: no enrich plugin available")
 	}
 
-	processed := 0
-	skipped := 0
-	failed := 0
-
+	store := plugin.NewEnrichmentStore(e.store, "replay:enrich")
 	for i, eng := range engrams {
 		if eng == nil {
-			skipped++
+			out.Skipped++
 			continue
 		}
-
-		// Honour context cancellation (deadline, manual cancel) — report remaining work.
 		if ctx.Err() != nil {
-			return &ReplayEnrichmentResult{
-				Processed: processed,
-				Skipped:   skipped,
-				Failed:    failed,
-				Remaining: countNonNilEngrams(engrams[i:]),
-				StagesRun: validStages,
-				DryRun:    false,
-			}, nil
+			out.Remaining = countNonNilEngrams(engrams[i:])
+			break
 		}
 
-		// Check which stages are already done.
-		// "pebble: not found" means no flags written yet — treat as 0 (all stages needed).
-		flags, _ := e.store.GetDigestFlags(ctx, plugin.ULID(eng.ID))
-
-		// If all requested stages are already done, skip this engram.
-		if flags&stageMask == stageMask {
-			skipped++
+		pending, err := plugin.PendingEnrichmentStages(ctx, store, eng)
+		if err != nil {
+			return nil, fmt.Errorf("replay enrichment: %w", err)
+		}
+		pending &= stageMask
+		if pending == 0 {
+			out.Skipped++
+			continue
+		}
+		if dryRun {
+			out.Processed++
 			continue
 		}
 
@@ -231,7 +179,7 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 		if failCount >= maxReplayFails {
 			slog.Debug("replay enrichment: skipping persistently failing engram",
 				"id", eng.ID.String(), "fails", failCount)
-			skipped++
+			out.Skipped++
 			continue
 		}
 
@@ -241,14 +189,14 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 		if e.replayEnrichTimeout > 0 {
 			enrichCtx, enrichCancel = context.WithTimeout(ctx, e.replayEnrichTimeout)
 		}
-		result, enrichErr := e.enrichPlugin.Enrich(enrichCtx, eng)
+		result, enrichErr := e.enrichPlugin.Enrich(enrichCtx, eng, pending)
 		if enrichCancel != nil {
 			enrichCancel()
 		}
 		if enrichErr != nil {
-			if errors.Is(enrichErr, enrich.ErrNothingToEnrich) {
+			if errors.Is(enrichErr, plugin.ErrNothingToEnrich) {
 				slog.Debug("replay enrichment: nothing to enrich, skipping", "id", eng.ID.String())
-				skipped++
+				out.Skipped++
 				continue
 			}
 			// Track consecutive failures; skip if threshold reached next time.
@@ -258,105 +206,19 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 			e.replayFailMu.Unlock()
 			slog.Warn("replay enrichment: enrich failed, skipping",
 				"id", eng.ID.String(), "err", enrichErr, "fail_count", newCount)
-			failed++
+			out.Failed++
 			continue
 		}
-		// Success — clear any prior failure count.
-		e.replayFailMu.Lock()
-		delete(e.replayFailCounts, eng.ID)
-		e.replayFailMu.Unlock()
-
-		// Persist enrichment results (summary, key_points, memory_type, type_label).
-		if updateErr := e.store.UpdateDigest(ctx, ws, eng.ID, result.Summary, result.KeyPoints, result.MemoryType, result.TypeLabel); updateErr != nil {
-			slog.Warn("replay enrichment: UpdateDigest failed",
-				"id", eng.ID.String(), "err", updateErr)
-			failed++
+		e.ResetReplayFailCount(eng.ID)
+		ref := plugin.EngramRef{WS: ws, ID: eng.ID}
+		if err := plugin.PersistEnrichmentResult(ctx, store, ref, pending, result); err != nil {
+			slog.Warn("replay enrichment: persist failed", "id", eng.ID.String(), "err", err)
+			out.Failed++
 			continue
 		}
-
-		// Upsert entities if entities stage was requested and not already done.
-		if flags&plugin.DigestEntities == 0 && seen["entities"] {
-			var linkedNames []string
-			for _, entity := range result.Entities {
-				record := storage.EntityRecord{
-					Name:       entity.Name,
-					Type:       entity.Type,
-					Confidence: entity.Confidence,
-				}
-				if upsertErr := e.store.UpsertEntityRecord(ctx, ws, record, "replay:enrich"); upsertErr != nil {
-					slog.Warn("replay enrichment: UpsertEntityRecord failed",
-						"id", eng.ID.String(), "name", entity.Name, "err", upsertErr)
-					continue
-				}
-				if linkErr := e.store.WriteEntityEngramLink(ctx, ws, eng.ID, entity.Name); linkErr != nil {
-					slog.Warn("replay enrichment: WriteEntityEngramLink failed",
-						"id", eng.ID.String(), "name", entity.Name, "err", linkErr)
-					continue
-				}
-				linkedNames = append(linkedNames, entity.Name)
-			}
-			for i := 0; i < len(linkedNames); i++ {
-				for j := i + 1; j < len(linkedNames); j++ {
-					_ = e.store.IncrementEntityCoOccurrence(ctx, ws, linkedNames[i], linkedNames[j])
-				}
-			}
-			if len(result.Entities) > 0 {
-				if setErr := e.store.SetDigestFlag(ctx, plugin.ULID(eng.ID), plugin.DigestEntities); setErr != nil {
-					slog.Warn("replay enrichment: SetDigestFlag(DigestEntities) failed",
-						"id", eng.ID.String(), "err", setErr)
-				}
-			}
-		}
-
-		// Upsert relationships if relationships stage was requested and not already done.
-		if flags&plugin.DigestRelationships == 0 && seen["relationships"] {
-			for _, rel := range result.Relationships {
-				record := storage.RelationshipRecord{
-					FromEntity: rel.FromEntity,
-					ToEntity:   rel.ToEntity,
-					RelType:    rel.RelType,
-					Weight:     rel.Weight,
-					Source:     "replay:enrich",
-				}
-				if upsertErr := e.store.UpsertRelationshipRecord(ctx, ws, eng.ID, record); upsertErr != nil {
-					slog.Warn("replay enrichment: UpsertRelationshipRecord failed",
-						"id", eng.ID.String(), "err", upsertErr)
-				}
-			}
-			if len(result.Relationships) > 0 {
-				if setErr := e.store.SetDigestFlag(ctx, plugin.ULID(eng.ID), plugin.DigestRelationships); setErr != nil {
-					slog.Warn("replay enrichment: SetDigestFlag(DigestRelationships) failed",
-						"id", eng.ID.String(), "err", setErr)
-				}
-			}
-		}
-
-		// Set classification flag if requested and produced output.
-		if flags&plugin.DigestClassified == 0 && seen["classification"] && result.Classification != "" {
-			if setErr := e.store.SetDigestFlag(ctx, plugin.ULID(eng.ID), plugin.DigestClassified); setErr != nil {
-				slog.Warn("replay enrichment: SetDigestFlag(DigestClassified) failed",
-					"id", eng.ID.String(), "err", setErr)
-			}
-		}
-
-		// Set summarized flag if requested and produced output.
-		if flags&plugin.DigestSummarized == 0 && seen["summary"] && result.Summary != "" {
-			if setErr := e.store.SetDigestFlag(ctx, plugin.ULID(eng.ID), plugin.DigestSummarized); setErr != nil {
-				slog.Warn("replay enrichment: SetDigestFlag(DigestSummarized) failed",
-					"id", eng.ID.String(), "err", setErr)
-			}
-		}
-
-		processed++
+		out.Processed++
 	}
-
-	return &ReplayEnrichmentResult{
-		Processed: processed,
-		Skipped:   skipped,
-		Failed:    failed,
-		StagesRun: validStages,
-		DryRun:    false,
-	}, nil
+	return out, nil
 }
 
 // GetEnrichmentCandidates returns active engrams missing at least one requested
@@ -369,7 +231,7 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 // Adaptive batch sizing: starts at limit*4, doubles (up to 2000) if a batch
 // yields 0 candidates — this converges quickly for highly-enriched vaults.
 func (e *Engine) GetEnrichmentCandidates(ctx context.Context, vault string, stages []string, afterID storage.ULID, limit int) ([]EnrichmentCandidate, []string, storage.ULID, error) {
-	stageMask, validStages, _, err := normalizeEnrichmentStages(stages)
+	stageMask, validStages, err := normalizeEnrichmentStages(stages)
 	if err != nil {
 		return nil, nil, storage.ULID{}, err
 	}
@@ -424,7 +286,7 @@ func (e *Engine) GetEnrichmentCandidates(ctx context.Context, vault string, stag
 				continue
 			}
 			flags, _ := e.store.GetDigestFlags(ctx, plugin.ULID(eng.ID))
-			if flags&stageMask == stageMask {
+			if plugin.EnrichmentStages(flags)&stageMask == stageMask {
 				lastCheckedID = id
 				continue
 			}
@@ -616,30 +478,29 @@ func countNonNilEngrams(engrams []*storage.Engram) int {
 	return n
 }
 
-func normalizeEnrichmentStages(stages []string) (uint16, []string, map[string]bool, error) {
+func normalizeEnrichmentStages(stages []string) (plugin.EnrichmentStages, []string, error) {
 	if len(stages) == 0 {
 		stages = defaultReplayStages
 	}
-	stageMask := uint16(0)
-	validStages := make([]string, 0, len(stages))
-	seen := make(map[string]bool, len(stages))
-	for _, s := range stages {
-		if _, ok := stageToFlag[s]; !ok {
-			return 0, nil, nil, fmt.Errorf("unknown enrichment stage %q: valid stages are entities, relationships, classification, summary", s)
+	var mask plugin.EnrichmentStages
+	valid := make([]string, 0, len(stages))
+	for _, stage := range stages {
+		flag := plugin.EnrichmentStage(stage)
+		if flag == 0 {
+			return 0, nil, fmt.Errorf("unknown enrichment stage %q: valid stages are entities, relationships, classification, summary", stage)
 		}
-		if !seen[s] {
-			stageMask |= stageToFlag[s]
-			validStages = append(validStages, s)
-			seen[s] = true
+		if mask&flag == 0 {
+			mask |= flag
+			valid = append(valid, stage)
 		}
 	}
-	return stageMask, validStages, seen, nil
+	return mask, valid, nil
 }
 
 func normalizeExplicitEnrichmentStages(stages []string) (map[string]bool, error) {
 	seen := make(map[string]bool, len(stages))
 	for _, s := range stages {
-		if _, ok := stageToFlag[s]; !ok {
+		if plugin.EnrichmentStage(s) == 0 {
 			return nil, fmt.Errorf("unknown enrichment stage %q: valid stages are entities, relationships, classification, summary", s)
 		}
 		seen[s] = true
@@ -650,7 +511,7 @@ func normalizeExplicitEnrichmentStages(stages []string) (map[string]bool, error)
 func missingStagesForFlags(flags uint16, stages []string) []string {
 	missing := make([]string, 0, len(stages))
 	for _, stage := range stages {
-		if flags&stageToFlag[stage] == 0 {
+		if plugin.EnrichmentStages(flags)&plugin.EnrichmentStage(stage) == 0 {
 			missing = append(missing, stage)
 		}
 	}

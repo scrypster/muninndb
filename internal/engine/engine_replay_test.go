@@ -24,7 +24,7 @@ func (m *mockEnrichPlugin) Tier() plugin.PluginTier                             
 func (m *mockEnrichPlugin) Init(_ context.Context, _ plugin.PluginConfig) error { return nil }
 func (m *mockEnrichPlugin) Close() error                                        { return nil }
 
-func (m *mockEnrichPlugin) Enrich(ctx context.Context, eng *storage.Engram) (*plugin.EnrichmentResult, error) {
+func (m *mockEnrichPlugin) Enrich(ctx context.Context, eng *storage.Engram, _ plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
 	m.calls++
 	if m.enrichFn != nil {
 		return m.enrichFn(ctx, eng)

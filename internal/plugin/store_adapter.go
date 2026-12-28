@@ -11,13 +11,18 @@ import (
 // pluginStoreAdapter wraps *storage.PebbleStore and the HNSW registry to
 // implement the plugin.PluginStore interface.
 type pluginStoreAdapter struct {
-	store *storage.PebbleStore
-	hnsw  *hnswpkg.Registry
+	store  *storage.PebbleStore
+	hnsw   *hnswpkg.Registry
+	source string
 }
 
 // NewStoreAdapter returns a PluginStore backed by the given PebbleStore and HNSW registry.
 func NewStoreAdapter(store *storage.PebbleStore, hnsw *hnswpkg.Registry) PluginStore {
-	return &pluginStoreAdapter{store: store, hnsw: hnsw}
+	return &pluginStoreAdapter{store: store, hnsw: hnsw, source: "plugin:enrich"}
+}
+
+func NewEnrichmentStore(store *storage.PebbleStore, source string) EnrichmentStore {
+	return &pluginStoreAdapter{store: store, source: source}
 }
 
 func (a *pluginStoreAdapter) PendingEngrams(ctx context.Context, exclude uint16, limit int) (storage.PendingWork, error) {
@@ -77,7 +82,7 @@ func (a *pluginStoreAdapter) UpsertEntity(ctx context.Context, ref EngramRef, en
 		Type:       entity.Type,
 		Confidence: entity.Confidence,
 	}
-	return a.store.UpsertEntityRecord(ctx, ref.WS, record, "plugin:enrich")
+	return a.store.UpsertEntityRecord(ctx, ref.WS, record, a.source)
 }
 
 func (a *pluginStoreAdapter) LinkEngramToEntity(ctx context.Context, ref EngramRef, entityName string) error {
@@ -103,7 +108,7 @@ func (a *pluginStoreAdapter) UpsertRelationship(ctx context.Context, ref EngramR
 		ToEntity:   rel.ToEntity,
 		RelType:    rel.RelType,
 		Weight:     rel.Weight,
-		Source:     "plugin:enrich",
+		Source:     a.source,
 	}
 	return a.store.UpsertRelationshipRecord(ctx, ref.WS, ref.ID, record)
 }

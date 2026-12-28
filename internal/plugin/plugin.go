@@ -59,5 +59,5 @@ type EnrichPlugin interface {
 
 	// Enrich processes one engram and returns enrichment data.
 	// Called asynchronously after write ACK. Never blocks the write path.
-	Enrich(ctx context.Context, eng *Engram) (*EnrichmentResult, error)
+	Enrich(ctx context.Context, eng *Engram, stages EnrichmentStages) (*EnrichmentResult, error)
 }
