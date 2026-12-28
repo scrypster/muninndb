@@ -13,6 +13,9 @@ export {
 export type {
   MuninnClientOptions,
   Engram,
+  EngramItem,
+  InlineEntity,
+  InlineRelationship,
   WriteOptions,
   WriteResponse,
   BatchWriteResult,

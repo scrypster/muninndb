@@ -18,29 +18,50 @@ export interface MuninnClientOptions {
 // Engram
 // ---------------------------------------------------------------------------
 
-export interface Engram {
+interface EngramFields {
   id: string;
-  vault: string;
   concept: string;
   content: string;
-  tags: string[];
+  tags?: string[];
   confidence: number;
+  created_at: number;
+  embed_dim?: number;
+}
+
+export interface Engram extends EngramFields {
+  vault?: string;
   stability: number;
   memory_type: number;
-  type_label: string;
-  summary: string;
-  entities?: unknown[];
+  type_label?: string;
+  summary?: string;
+  entities?: InlineEntity[];
   relationships?: unknown[];
   state: number;
-  created_at: number;
   updated_at: number;
+  access_count: number;
+  last_access: number;
   deleted_at?: number;
   [key: string]: unknown;
+}
+
+export interface EngramItem extends EngramFields {
+  vault: string;
 }
 
 // ---------------------------------------------------------------------------
 // Write
 // ---------------------------------------------------------------------------
+
+export interface InlineEntity {
+  name: string;
+  type: string;
+}
+
+export interface InlineRelationship {
+  target_id: string;
+  relation: string;
+  weight?: number;
+}
 
 export interface WriteOptions {
   vault?: string;
@@ -49,11 +70,11 @@ export interface WriteOptions {
   tags?: string[];
   confidence?: number;
   stability?: number;
-  memory_type?: string;
+  memory_type?: number;
   type_label?: string;
   summary?: string;
-  entities?: string[];
-  relationships?: string[];
+  entities?: InlineEntity[];
+  relationships?: InlineRelationship[];
 }
 
 export interface WriteResponse {
@@ -95,8 +116,10 @@ export interface ActivationItem {
   concept: string;
   content: string;
   score: number;
-  tags: string[];
-  memory_type: string;
+  confidence: number;
+  tags?: string[];
+  memory_type?: number;
+  type_label?: string;
   why?: string;
   [key: string]: unknown;
 }
@@ -333,7 +356,7 @@ export interface StatsResponse {
 // ---------------------------------------------------------------------------
 
 export interface ListEngramsResponse {
-  engrams: Engram[];
+  engrams: EngramItem[];
   total: number;
   limit: number;
   offset: number;

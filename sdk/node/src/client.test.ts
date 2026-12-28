@@ -10,7 +10,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { setupServer } from "msw/node";
 import { http, HttpResponse } from "msw";
 import { MuninnClient } from "./client.js";
-import type { BatchWriteResult, TraverseOptions } from "./types.js";
+import type {
+  ActivateResponse,
+  BatchWriteResult,
+  ListEngramsResponse,
+  TraverseOptions,
+  WriteResponse,
+} from "./types.js";
 
 const BASE_URL = "http://muninn-test";
 
@@ -71,18 +77,51 @@ describe("TraverseOptions type", () => {
 // ---------------------------------------------------------------------------
 
 describe("write", () => {
-  it("returns id and created_at", async () => {
+  it("writes a numeric memory type, entities and links", async () => {
+    const receipt = {
+      id: "01ARZ3",
+      created_at: 1700000000000000000,
+    } satisfies WriteResponse;
+    let body: unknown;
     server.use(
-      http.post(`${BASE_URL}/api/engrams`, () =>
-        HttpResponse.json(
-          { id: "01ARZ3", created_at: "2024-01-01T00:00:00Z" },
-          { status: 201 },
-        ),
-      ),
+      http.post(`${BASE_URL}/api/engrams`, async ({ request }) => {
+        body = await request.json();
+        return HttpResponse.json(receipt, { status: 201 });
+      }),
     );
-    const client = makeClient();
-    const resp = await client.write({ concept: "test", content: "body" });
-    expect(resp.id).toBe("01ARZ3");
+    const input = {
+      concept: "test",
+      content: "body",
+      memory_type: 2,
+      entities: [{ name: "ceramics", type: "topic" }],
+      relationships: [{ target_id: "id-1", relation: "supports", weight: 0.6 }],
+    };
+    expect(await makeClient().write(input)).toEqual(receipt);
+    expect(body).toEqual({ ...input, vault: "default" });
+  });
+});
+
+describe("listEngrams", () => {
+  it("returns summaries without full record metadata", async () => {
+    const page: ListEngramsResponse = {
+      engrams: [
+        {
+          id: "id-1",
+          vault: "default",
+          concept: "kiln",
+          content: "kiln schedule",
+          confidence: 1,
+          created_at: 1700000000000000000,
+        },
+      ],
+      total: 1,
+      limit: 1,
+      offset: 0,
+    };
+    server.use(
+      http.get(`${BASE_URL}/api/engrams`, () => HttpResponse.json(page)),
+    );
+    expect(await makeClient().listEngrams("default", 1)).toEqual(page);
   });
 });
 
@@ -129,18 +168,19 @@ describe("activate", () => {
               concept: "hit",
               content: "body",
               score: 0.9,
-              tags: [],
-              memory_type: "",
+              confidence: 1,
+              memory_type: 2,
             },
           ],
           latency_ms: 5,
-        }),
+        } satisfies ActivateResponse),
       ),
     );
     const client = makeClient();
     const resp = await client.activate({ context: ["query"] });
     expect(resp.total_found).toBe(1);
     expect(resp.activations[0]?.id).toBe("a1");
+    expect(resp.activations[0]?.memory_type).toBe(2);
   });
 });
 
