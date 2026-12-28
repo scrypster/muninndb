@@ -1,14 +1,10 @@
 package plugin
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
-	"runtime"
-	"slices"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -219,6 +215,9 @@ func (rp *RetroactiveProcessor) BeginVaultClear(ctx context.Context, ws [8]byte)
 }
 
 func (rp *RetroactiveProcessor) vaultGuard(ws [8]byte) *retroactiveVaultGuard {
+	if guard, ok := rp.vaultGuards.Load(ws); ok {
+		return guard.(*retroactiveVaultGuard)
+	}
 	guard, _ := rp.vaultGuards.LoadOrStore(ws, &retroactiveVaultGuard{
 		changed: make(chan struct{}),
 	})
@@ -421,488 +420,166 @@ func (rp *RetroactiveProcessor) backoff(ctx context.Context, consecutiveErrors i
 	}
 }
 
-// processBatch scans for unprocessed engrams and processes up to maxBatchSize
-// in one pass. Returns true on success (including zero-work passes), false if
-// a store-level error prevents processing (used by run() for backoff decisions).
-//
-// For EmbedPlugin: accumulates up to MaxBatchSize() engrams and issues one
-// inference call per micro-batch, then scatters vectors back individually.
-// For EnrichPlugin: processes one engram at a time (LLM call per engram).
-func (rp *RetroactiveProcessor) processBatch(ctx context.Context) (success bool) {
-	// Capture generations before opening the Pebble snapshot. A vault clear
-	// increments its generation before waiting for an in-flight call, so an old
-	// iterator can never gain admission after the clear boundary advances.
-	scanGenerations := rp.snapshotVaultGenerations()
+type pendingEngram struct {
+	ref EngramRef
+	eng *Engram
+}
 
-	// Reset rate/ETA at the start of every pass so stale values from a prior
-	// pass don't leak into the embed-status API response while the processor is idle.
+type batchProgress struct {
+	completed int
+	failed    int
+	stop      bool
+}
+
+func (rp *RetroactiveProcessor) processBatch(ctx context.Context) (success bool) {
+	generations := rp.snapshotVaultGenerations()
 	rp.statsMu.Lock()
 	rp.stats.RatePerSec = 0
 	rp.stats.ETASeconds = 0
+	rp.stats.Status = "idle"
 	rp.statsMu.Unlock()
 
-	skipFlags := rp.skipFlags()
-	total, err := rp.store.CountWithoutFlag(ctx, rp.flagBit, skipFlags)
+	skip := rp.skipFlags()
+	total, err := rp.store.CountWithoutFlag(ctx, rp.flagBit, skip)
+	if ctx.Err() != nil {
+		return true
+	}
 	if err != nil {
 		slog.Error("retroactive processor: count failed", "plugin", rp.plugin.Name(), "error", err)
 		return false
 	}
 
+	rp.statsMu.Lock()
+	rp.stats.Total = rp.stats.Processed + total
+	rp.statsMu.Unlock()
 	if total == 0 {
 		return true
 	}
-	// Only the write-time twin check reads the pass start; with no hook
-	// wired (the check off) the processor does exactly what it did before.
-	if rp.onEmbedded != nil {
-		rp.passStartNs.Store(time.Now().UnixNano())
-		defer rp.passStartNs.Store(0)
-	}
-
-	// Snapshot cumulative processed count so we can detect per-pass work.
-	rp.statsMu.RLock()
-	passStart := rp.stats.Processed
-	rp.statsMu.RUnlock()
-
-	slog.Debug("retroactive processor: starting", "plugin", rp.plugin.Name(), "total", total)
-
-	rp.statsMu.Lock()
-	rp.stats.Total += total
-	rp.statsMu.Unlock()
-
-	iter := rp.store.ScanWithoutFlag(ctx, rp.flagBit, skipFlags)
+	iter := rp.store.ScanWithoutFlag(ctx, rp.flagBit, skip)
 	if iter == nil {
 		slog.Error("retroactive processor: failed to create iterator", "plugin", rp.plugin.Name())
 		return false
 	}
+	start := time.Now()
+	if rp.onEmbedded != nil {
+		rp.passStartNs.Store(start.UnixNano())
+		defer rp.passStartNs.Store(0)
+	}
+	var attempted, processed, mismatches int
+	rp.statsMu.Lock()
+	rp.stats.Status = "running"
+	rp.statsMu.Unlock()
 	defer func() {
+		rp.statsMu.Lock()
+		rp.stats.Status = "idle"
+		rp.statsMu.Unlock()
 		if err := iter.Close(); err != nil && ctx.Err() == nil {
 			slog.Error("retroactive processor: scan failed", "plugin", rp.plugin.Name(), "error", err)
 			success = false
 		}
+		if processed > 0 {
+			slog.Info("retroactive processor: complete", "plugin", rp.plugin.Name(), "pass_processed", processed, "total_processed", rp.Stats().Processed)
+		}
 	}()
 
-	startTime := time.Now()
-	batchCount := 0
-	dimSkipped := 0 // engrams skipped for a vault-dimension mismatch this pass (#582)
-
-	// For embed plugins, accumulate a micro-batch and embed in one ORT call.
-	// The batch size is determined by the plugin's MaxBatchSize() so the provider
-	// runs at its optimal throughput rather than a hardcoded constant.
-	embedPlugin, isEmbedPlugin := rp.plugin.(EmbedPlugin)
-	microBatchSize := 32 // fallback for the non-embed path (never used there)
-	if isEmbedPlugin {
-		microBatchSize = embedPlugin.MaxBatchSize()
+	embedder, _ := rp.plugin.(EmbedPlugin)
+	size := 1
+	if embedder != nil {
+		size = min(maxBatchSize, max(1, embedder.MaxBatchSize()))
 	}
-	type embedItem struct {
-		ref EngramRef
-		eng *Engram
-	}
-	microBatch := make([]embedItem, 0, microBatchSize)
-	microTexts := make([]string, 0, microBatchSize)
-	passInvalidated := false
-
-	flushMicroBatch := func() {
-		if !isEmbedPlugin || len(microBatch) == 0 {
-			return
+	batch := make([]pendingEngram, 0, size)
+	flush := func() bool {
+		var progress batchProgress
+		if embedder == nil {
+			progress = rp.enrichOne(ctx, generations, batch[0])
+		} else {
+			progress = rp.embedBatch(ctx, generations, embedder, batch)
 		}
-
-		vaultSet := make(map[[8]byte]struct{}, len(microBatch))
-		for _, item := range microBatch {
-			vaultSet[item.ref.WS] = struct{}{}
-		}
-		vaults := make([][8]byte, 0, len(vaultSet))
-		for ws := range vaultSet {
-			vaults = append(vaults, ws)
-		}
-		sort.Slice(vaults, func(i, j int) bool {
-			return bytes.Compare(vaults[i][:], vaults[j][:]) < 0
-		})
-
-		locked := make(map[[8]byte]*retroactiveVaultGuard, len(vaults))
-		stale := make(map[[8]byte]bool)
-		for _, ws := range vaults {
-			guard, current := rp.lockCurrentVault(ws, scanGenerations)
-			if !current {
-				stale[ws] = true
-				passInvalidated = true
-				continue
-			}
-			locked[ws] = guard
-		}
-		defer func() {
-			for _, guard := range locked {
-				guard.release()
-			}
-		}()
-
-		if len(stale) > 0 {
-			microBatch = slices.DeleteFunc(microBatch, func(item embedItem) bool {
-				return stale[item.ref.WS]
-			})
-			if len(microBatch) == 0 {
-				return
-			}
-		}
-
-		microTexts = microTexts[:0]
-		for _, item := range microBatch {
-			microTexts = append(microTexts, item.eng.Concept+" "+item.eng.Content)
-		}
-		vecs, embedErr := embedPlugin.Embed(ctx, microTexts)
-		if embedErr != nil {
-			ids := make([]string, len(microBatch))
-			for i, item := range microBatch {
-				ids[i] = item.ref.ID.String()
-			}
-			slog.Warn("retroactive processor: embed batch failed",
-				"plugin", rp.plugin.Name(),
-				"batch_size", len(microBatch),
-				"engram_ids", ids,
-				"error", embedErr)
-			// Mark each engram with DigestEmbedFailed so the processor does not
-			// retry them indefinitely. If the underlying provider recovers, an
-			// operator can clear the flag manually or via the admin API.
-			for _, item := range microBatch {
-				if flagErr := rp.store.SetDigestFlag(ctx, item.ref.ID, DigestEmbedFailed); flagErr != nil {
-					slog.Warn("retroactive processor: failed to set DigestEmbedFailed",
-						"plugin", rp.plugin.Name(), "engram_id", item.ref.ID.String(), "error", flagErr)
-				}
-			}
-			rp.statsMu.Lock()
-			rp.stats.Errors += int64(len(microBatch))
-			rp.statsMu.Unlock()
-			microBatch = microBatch[:0]
-			return
-		}
-		dim := len(vecs) / len(microBatch)
-		for i, item := range microBatch {
-			ref := item.ref
-			vec := vecs[i*dim : (i+1)*dim]
-			if storeErr := rp.store.UpdateEmbedding(ctx, ref, vec); storeErr != nil {
-				var dimErr *hnswpkg.DimMismatchError
-				if errors.As(storeErr, &dimErr) {
-					// Vault-level condition (#582), not an engram failure: leave
-					// the engram pending — deliberately NO DigestEmbedFailed — so
-					// it embeds normally once the vault is re-embedded or the
-					// configuration is fixed. (DigestEmbedFailed shares bit 0x80
-					// with DigestEnrichFailed; stamping it here would also stop
-					// enrichment.) The pre-scan CheckEmbedDim makes this branch a
-					// rare race, not the steady state.
-					slog.Warn("retroactive processor: embedding dimension mismatch — engram left pending until the vault is re-embedded (`muninn vault reembed`)",
-						"plugin", rp.plugin.Name(), "engram_id", ref.ID.String(),
-						"embedder_dim", dimErr.Got, "vault_dim", dimErr.Want)
-				} else {
-					slog.Warn("retroactive processor: UpdateEmbedding failed",
-						"plugin", rp.plugin.Name(), "engram_id", ref.ID.String(), "error", storeErr)
-				}
-				rp.statsMu.Lock()
-				rp.stats.Errors++
-				rp.statsMu.Unlock()
-				continue
-			}
-			if storeErr := rp.store.HNSWInsert(ctx, ref, vec); storeErr != nil {
-				var dimErr *hnswpkg.DimMismatchError
-				if errors.As(storeErr, &dimErr) {
-					// Refused by the registry's atomic guard (#582) — e.g. a
-					// concurrent first insert established a different dimension
-					// after the UpdateEmbedding pre-check passed. Leave the
-					// engram pending (no processed flag, no push notification):
-					// the next pass re-evaluates it against the settled vault.
-					slog.Warn("retroactive processor: HNSW refused embedding dimension — engram left pending",
-						"plugin", rp.plugin.Name(), "engram_id", ref.ID.String(),
-						"embedder_dim", dimErr.Got, "vault_dim", dimErr.Want)
-					rp.statsMu.Lock()
-					rp.stats.Errors++
-					rp.statsMu.Unlock()
-					continue
-				}
-				slog.Warn("retroactive processor: HNSWInsert failed",
-					"plugin", rp.plugin.Name(), "engram_id", ref.ID.String(), "error", storeErr)
-			} else {
-				if rp.onEmbed != nil {
-					// The vector is now searchable — let the engine re-evaluate push
-					// subscriptions with it (#512). Copy first: vec is a sub-slice of
-					// the batch result and the callback hands it to an async consumer.
-					rp.onEmbed(ref.WS, item.eng, append([]float32(nil), vec...))
-				}
-				if rp.onEmbedded != nil {
-					// The exact vector just stored and indexed — same text
-					// (Concept+" "+Content), same batch composition. Copied for
-					// the same reason as above.
-					rp.onEmbedded(ref.WS, item.eng, append([]float32(nil), vec...))
-				}
-			}
-			if storeErr := rp.store.AutoLinkByEmbedding(ctx, ref, vec); storeErr != nil {
-				slog.Warn("retroactive processor: AutoLinkByEmbedding failed",
-					"plugin", rp.plugin.Name(), "engram_id", ref.ID.String(), "error", storeErr)
-			}
-			if storeErr := rp.store.SetDigestFlag(ctx, ref.ID, rp.flagBit); storeErr != nil {
-				slog.Warn("retroactive processor: failed to set digest flag",
-					"plugin", rp.plugin.Name(), "engram_id", ref.ID.String(), "error", storeErr)
-				rp.statsMu.Lock()
-				rp.stats.Errors++
-				rp.statsMu.Unlock()
-				continue
-			}
-			rp.statsMu.Lock()
-			rp.stats.Processed++
-			rp.statsMu.Unlock()
-		}
-		microBatch = microBatch[:0]
-
-		// Rate/ETA fires after every micro-batch (not gated on %100 — always update).
-		// Use pass-local count (flushedProcessed - passStart) so rate reflects this
-		// pass's throughput, not the cumulative total across all passes.
-		// Log message fires only at 100-engram boundaries to avoid log spam.
-		rp.statsMu.RLock()
-		flushedProcessed := rp.stats.Processed
-		rp.statsMu.RUnlock()
-		passProcessedSoFar := flushedProcessed - passStart
-		if passProcessedSoFar > 0 {
-			elapsed := time.Since(startTime).Seconds()
-			if elapsed > 0 {
-				rate := float64(passProcessedSoFar) / elapsed
-				remaining := total - passProcessedSoFar
-				etaSeconds := int64(float64(remaining) / rate)
-				rp.statsMu.Lock()
-				rp.stats.RatePerSec = rate
-				rp.stats.ETASeconds = etaSeconds
-				rp.statsMu.Unlock()
-				if passProcessedSoFar%100 == 0 {
-					slog.Info("retroactive: progress",
-						"plugin", rp.plugin.Name(),
-						"processed", flushedProcessed,
-						"total", total,
-						"rate_per_sec", rate,
-						"eta_seconds", etaSeconds)
-				}
-			}
-		}
+		attempted += len(batch)
+		batch = batch[:0]
+		processed += progress.completed
+		rp.recordProgress(progress, processed, total, time.Since(start))
+		return progress.stop
 	}
 
-	type enrichAction uint8
-	const (
-		enrichContinue enrichAction = iota
-		enrichStopPass
-		enrichReturnSuccess
-		enrichInvalidatePass
-	)
-
-engramLoop:
 	for iter.Next() {
-		select {
-		case <-ctx.Done():
-			flushMicroBatch()
-			slog.Info("retroactive processor: cancelled mid-batch", "plugin", rp.plugin.Name())
+		if ctx.Err() != nil {
 			return true
-		default:
 		}
-
-		// Cap per-pass work to bound iterator lifetime during bulk imports.
-		if batchCount >= maxBatchSize {
-			flushMicroBatch()
-			rp.Notify()
+		if attempted+len(batch) == maxBatchSize {
+			if len(batch) > 0 && flush() {
+				return true
+			}
+			if processed > 0 {
+				rp.Notify()
+			}
 			break
 		}
-
 		eng := iter.Engram()
 		if eng == nil {
 			continue
 		}
 		ref := EngramRef{WS: iter.CurrentWS(), ID: eng.ID}
-
-		if isEmbedPlugin {
-			// Skip engrams of a vault whose established dimension does not
-			// match the active embedder BEFORE paying for inference (#582).
-			// Deliberately no failure flag: the mismatch is a vault-level
-			// configuration condition (resolved by `muninn vault reembed` or
-			// a config fix), and skipped engrams embed normally afterwards.
-			// Skips do not count toward the per-pass cap — one cheap check
-			// per engram per pass, no inference, no hot re-notify loop.
-			if dim := embedPlugin.Dimension(); dim > 0 {
-				if dimErr := rp.store.CheckEmbedDim(ctx, ref, dim); dimErr != nil {
-					dimSkipped++
-					continue
+		if embedder != nil {
+			if err := rp.store.CheckEmbedDim(ctx, ref, embedder.Dimension()); err != nil {
+				if _, mismatch := errors.AsType[*hnswpkg.DimMismatchError](err); mismatch {
+					mismatches++
+				} else {
+					slog.Warn("retroactive processor: cannot check embedding dimension", "engram_id", ref.ID.String(), "error", err)
+					rp.recordProgress(batchProgress{failed: 1}, processed, total, time.Since(start))
 				}
+				continue
 			}
-			// Accumulate into micro-batch; flush when full.
-			microBatch = append(microBatch, embedItem{ref: ref, eng: eng})
-			batchCount++
-			if len(microBatch) >= microBatchSize {
-				flushMicroBatch()
-				if passInvalidated {
-					// No self-notify: the clear that invalidated this pass owns
-					// the wake-up (its finish closure and cancellation arm both
-					// call rp.Notify at exactly the right moment). A notify here
-					// spins — the reawakened pass is rejected by the same held
-					// boundary and re-notifies itself, measured at ~175k
-					// passes/sec for the clear's whole duration, starving
-					// unrelated vaults' scans.
-					break
-				}
-			}
-			if batchCount%100 == 0 {
-				runtime.Gosched()
-			}
-			continue
 		}
-
-		// Non-embed (enrich) path: one-at-a-time as before. Keep the admission
-		// and its deferred release in this per-engram closure so every return
-		// path—including provider failures and cancellation—releases it.
-		action, processed := func() (enrichAction, int64) {
-			guard, current := rp.lockCurrentVault(ref.WS, scanGenerations)
-			if !current {
-				return enrichInvalidatePass, 0
-			}
-			defer guard.release()
-
-			if err := rp.processEnrichEngram(ctx, ref, eng); err != nil {
-				if errors.Is(err, ErrNothingToEnrich) {
-					// Nothing to enrich is not a failure — mark the engram as
-					// enrichment-complete so it is not retried on the next scan.
-					slog.Debug("retroactive processor: nothing to enrich, marking complete",
-						"plugin", rp.plugin.Name(),
-						"engram_id", ref.ID.String())
-					if flagErr := rp.store.SetDigestFlag(ctx, ref.ID, rp.flagBit); flagErr != nil {
-						slog.Warn("retroactive processor: failed to set digest flag after nothing-to-enrich",
-							"plugin", rp.plugin.Name(),
-							"engram_id", ref.ID.String(),
-							"error", flagErr)
-					}
-					rp.statsMu.Lock()
-					rp.stats.Processed++
-					rp.statsMu.Unlock()
-					batchCount++
-					return enrichContinue, 0
-				}
-				slog.Warn("retroactive processor: failed to process engram",
-					"plugin", rp.plugin.Name(),
-					"engram_id", ref.ID.String(),
-					"error", err)
-				rp.statsMu.Lock()
-				rp.stats.Errors++
-				rp.statsMu.Unlock()
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					return enrichReturnSuccess, 0
-				}
-				// Permanent per-engram failures — LLM-originated (bad output, parse
-				// error) or content-caused provider 4xx (400/413/422/404). Mark
-				// DigestEnrichFailed so the processor does not retry indefinitely
-				// (which would trip the circuit breaker) and, crucially, so
-				// ScanWithoutFlag excludes this engram on the next pass. A content 4xx
-				// that sorts first would otherwise re-break every pass and wedge every
-				// follower forever (#587). Continue so the rest of the batch drains.
-				// Storage/persistence errors are NOT latched — they are transient and
-				// retried once storage recovers.
-				if errors.Is(err, errLLMFailed) {
-					if flagErr := rp.store.SetDigestFlag(ctx, ref.ID, DigestEnrichFailed); flagErr != nil {
-						slog.Warn("retroactive processor: failed to set DigestEnrichFailed",
-							"plugin", rp.plugin.Name(), "engram_id", ref.ID.String(), "error", flagErr)
-					}
-					return enrichContinue, 0
-				}
-				if errors.Is(err, circuit.ErrOpen) || IsProviderError(err) {
-					// Systemic provider condition (throttle, auth/config outage,
-					// transport): stop this pass so the processor cannot fan the
-					// failure across the pending queue. The engram stays pending and
-					// retries once the provider recovers.
-					return enrichStopPass, 0
-				}
-				return enrichContinue, 0
-			}
-
-			if err := rp.store.SetDigestFlag(ctx, ref.ID, rp.flagBit); err != nil {
-				slog.Warn("retroactive processor: failed to set digest flag",
-					"plugin", rp.plugin.Name(),
-					"engram_id", ref.ID.String(),
-					"error", err)
-				rp.statsMu.Lock()
-				rp.stats.Errors++
-				rp.statsMu.Unlock()
-				return enrichContinue, 0
-			}
-
-			rp.statsMu.Lock()
-			rp.stats.Processed++
-			processed := rp.stats.Processed
-			rp.statsMu.Unlock()
-			batchCount++
-			return enrichContinue, processed
-		}()
-
-		switch action {
-		case enrichStopPass:
-			break engramLoop
-		case enrichReturnSuccess:
-			return true
-		case enrichInvalidatePass:
-			// No self-notify — see the micro-batch invalidation branch above.
-			passInvalidated = true
-			break engramLoop
-		}
-		if processed == 0 {
-			continue
-		}
-
-		if batchCount%100 == 0 {
-			runtime.Gosched()
-		}
-
-		passProcessedSoFar := processed - passStart
-		if passProcessedSoFar%100 == 0 {
-			elapsed := time.Since(startTime).Seconds()
-			if elapsed > 0 {
-				rate := float64(passProcessedSoFar) / elapsed
-				remaining := total - passProcessedSoFar
-				etaSeconds := int64(float64(remaining) / rate)
-
-				rp.statsMu.Lock()
-				rp.stats.RatePerSec = rate
-				rp.stats.ETASeconds = etaSeconds
-				rp.statsMu.Unlock()
-
-				slog.Info("retroactive processor: progress",
-					"plugin", rp.plugin.Name(),
-					"processed", processed,
-					"total", total,
-					"rate_per_sec", rate,
-					"eta_seconds", etaSeconds)
-			}
+		batch = append(batch, pendingEngram{ref: ref, eng: eng})
+		if len(batch) == size && flush() {
+			break
 		}
 	}
-
-	// Flush any remaining micro-batch at end of iterator. An invalidated pass
-	// does NOT re-notify here — see the micro-batch invalidation branch.
-	flushMicroBatch()
-
-	// One summary line per pass instead of one per engram — a mismatched
-	// vault can hold thousands of pending engrams.
-	if dimSkipped > 0 {
-		slog.Warn("retroactive processor: engrams skipped — vault embedding dimension does not match the active embedder; run `muninn vault reembed` to re-embed them",
-			"plugin", rp.plugin.Name(), "skipped", dimSkipped)
+	if len(batch) > 0 && ctx.Err() == nil {
+		flush()
 	}
-
-	rp.statsMu.Lock()
-	rp.stats.Status = "idle"
-	passProcessed := rp.stats.Processed - passStart
-	totalProcessed := rp.stats.Processed
-	totalErrors := rp.stats.Errors
-	rp.statsMu.Unlock()
-
-	if passProcessed > 0 {
-		slog.Info("retroactive processor: complete",
-			"plugin", rp.plugin.Name(),
-			"pass_processed", passProcessed,
-			"total_processed", totalProcessed,
-			"errors", totalErrors)
-	} else {
-		slog.Debug("retroactive processor: idle (phantom count)",
-			"plugin", rp.plugin.Name(),
-			"reported_total", total)
+	if mismatches > 0 {
+		slog.Warn("retroactive processor: vault embedding dimension mismatch, run muninn vault reembed", "plugin", rp.plugin.Name(), "skipped", mismatches)
 	}
-
 	return true
+}
+
+func (rp *RetroactiveProcessor) recordProgress(progress batchProgress, processed int, total int64, elapsed time.Duration) {
+	rp.statsMu.Lock()
+	defer rp.statsMu.Unlock()
+	rp.stats.Errors += int64(progress.failed)
+	rp.stats.Processed += int64(progress.completed)
+	if processed > 0 && elapsed > 0 {
+		rp.stats.RatePerSec = float64(processed) / elapsed.Seconds()
+		rp.stats.ETASeconds = int64(float64(max(0, total-int64(processed))) / rp.stats.RatePerSec)
+	}
+}
+
+func (rp *RetroactiveProcessor) enrichOne(ctx context.Context, generations map[[8]byte]uint64, item pendingEngram) batchProgress {
+	guard, current := rp.lockCurrentVault(item.ref.WS, generations)
+	if !current {
+		return batchProgress{stop: true}
+	}
+	defer guard.release()
+
+	err := rp.processEnrichEngram(ctx, item.ref, item.eng)
+	if err == nil || errors.Is(err, ErrNothingToEnrich) {
+		err = rp.store.SetDigestFlag(ctx, item.ref.ID, rp.flagBit)
+		if err == nil {
+			return batchProgress{completed: 1}
+		}
+	}
+
+	slog.Warn("retroactive processor: enrichment failed", "plugin", rp.plugin.Name(), "engram_id", item.ref.ID.String(), "error", err)
+	if errors.Is(err, errLLMFailed) {
+		if flagErr := rp.store.SetDigestFlag(ctx, item.ref.ID, DigestEnrichFailed); flagErr != nil {
+			slog.Warn("retroactive processor: cannot record failed enrichment", "engram_id", item.ref.ID.String(), "error", flagErr)
+		}
+		return batchProgress{failed: 1}
+	}
+	stop := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, circuit.ErrOpen) || IsProviderError(err)
+	return batchProgress{failed: 1, stop: stop}
 }
 
 func (rp *RetroactiveProcessor) processEnrichEngram(ctx context.Context, ref EngramRef, eng *Engram) error {
@@ -916,8 +593,7 @@ func (rp *RetroactiveProcessor) processEnrichEngram(ctx context.Context, ref Eng
 			if errors.Is(err, pebble.ErrNotFound) {
 				flags = 0
 			} else {
-				slog.Warn("enrich: failed to read digest flags, skipping engram", "id", ref.ID.String(), "err", err)
-				return nil
+				return fmt.Errorf("read enrichment flags: %w", err)
 			}
 		}
 		hasSummary := eng.Summary != "" || (flags&DigestSummarized != 0)
@@ -976,11 +652,7 @@ func (rp *RetroactiveProcessor) processEnrichEngram(ctx context.Context, ref Eng
 			result.Relationships = nil
 		}
 
-		if err := PersistEnrichmentResult(ctx, rp.store, ref, result); err != nil {
-			return err
-		}
-
-		return nil
+		return PersistEnrichmentResult(ctx, rp.store, ref, result)
 	}
 
 	return nil

@@ -26,7 +26,15 @@ type mockEmbedPlugin struct {
 
 func (m *mockEmbedPlugin) Embed(ctx context.Context, texts []string) ([]float32, error) {
 	m.embedCalls++
-	return make([]float32, len(texts)*384), nil
+	return testVectors(len(texts), m.Dimension()), nil
+}
+
+func testVectors(rows, dim int) []float32 {
+	out := make([]float32, rows*dim)
+	for i := range rows {
+		out[i*dim] = 1
+	}
+	return out
 }
 func (m *mockEmbedPlugin) Dimension() int    { return 384 }
 func (m *mockEmbedPlugin) MaxBatchSize() int { return 32 }

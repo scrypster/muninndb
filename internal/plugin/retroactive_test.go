@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -1067,5 +1069,123 @@ func TestRetroactiveProcessorScanFailure(t *testing.T) {
 	rp := NewRetroactiveProcessor(s, p, DigestEmbed)
 	if rp.processBatch(t.Context()) {
 		t.Fatal("a failed scan reported a successful pass")
+	}
+}
+
+func TestRetroactiveEmbeddingRetriesTransientFailure(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{"cancelled", context.Canceled},
+		{"timeout", context.DeadlineExceeded},
+		{"unavailable", &ProviderError{StatusCode: 503, Retryable: true}},
+		{"quota", &ProviderError{StatusCode: 429, Retryable: true}},
+		{"missing model", &ProviderError{StatusCode: 404}},
+		{"credentials", &ProviderError{StatusCode: 401}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			items := make([]*Engram, 65)
+			for i := range items {
+				items[i] = &Engram{ID: ULID{byte(i + 1)}, Content: "document"}
+			}
+			s := newFlagAwareStore(items...)
+			p := &healthMockEmbed{dim: 384, embedErr: test.err}
+			rp := NewRetroactiveProcessor(s, p, DigestEmbed)
+			rp.processBatch(t.Context())
+			if p.callCount.Load() != 1 || len(s.flags) != 0 {
+				t.Errorf("transient failure: attempted %d batches and marked %d rows", p.callCount.Load(), len(s.flags))
+			}
+			p.embedErr = nil
+			rp.processBatch(t.Context())
+			if rp.Stats().Processed != int64(len(items)) {
+				t.Errorf("after recovery processed %d of %d", rp.Stats().Processed, len(items))
+			}
+		})
+	}
+}
+
+func TestRetroactiveStorageFailuresLeaveWorkPending(t *testing.T) {
+	for _, stage := range []string{"index", "read flags", "write flags"} {
+		t.Run(stage, func(t *testing.T) {
+			s := &mockPluginStore{countResult: 1, scanResult: &mockIterator{engrams: []*Engram{{Content: "document"}}}}
+			err := errors.New("store unavailable")
+			p := &enrichMockForRetro{mockPlugin: mockPlugin{tier: TierEnrich}}
+			rp := NewRetroactiveProcessor(s, p, DigestEnrich)
+			switch stage {
+			case "index":
+				s.hnswInsertErr = err
+				rp = NewRetroactiveProcessor(s, &healthMockEmbed{dim: 384}, DigestEmbed)
+			case "read flags":
+				s.getFlagsErr = err
+			case "write flags":
+				s.setFlagErr = err
+				p.enrichErr = ErrNothingToEnrich
+			}
+			rp.processBatch(t.Context())
+			if got := rp.Stats(); got.Processed != 0 || got.Errors != 1 || (stage != "write flags" && len(s.setFlags) != 0) {
+				t.Errorf("failed %s: processed=%d, errors=%d, flags=%v", stage, got.Processed, got.Errors, s.setFlags)
+			}
+		})
+	}
+}
+
+type rejectedBatchEmbedder struct {
+	mockEmbedPlugin
+	shape string
+}
+
+func (p *rejectedBatchEmbedder) Embed(_ context.Context, texts []string) ([]float32, error) {
+	out := make([]float32, len(texts)*p.Dimension())
+	for i, text := range texts {
+		if strings.Contains(text, "rejected") {
+			return nil, &ProviderError{StatusCode: 422}
+		}
+		out[i*p.Dimension()] = 1
+	}
+	switch p.shape {
+	case "short":
+		return out[:len(out)-1], nil
+	case "empty":
+		return nil, nil
+	case "zero":
+		clear(out[:p.Dimension()])
+	case "nonfinite":
+		out[0] = float32(math.Inf(-1))
+	}
+	return out, nil
+}
+
+func TestRejectedEmbeddingDoesNotDiscardPeers(t *testing.T) {
+	good := &Engram{ID: ULID{1}, Content: "safe"}
+	bad := &Engram{ID: ULID{2}, Content: "rejected"}
+	other := &Engram{ID: ULID{3}, Content: "safe"}
+	s := newFlagAwareStore(good, bad, other)
+	p := &rejectedBatchEmbedder{}
+	rp := NewRetroactiveProcessor(s, p, DigestEmbed)
+	rp.processBatch(t.Context())
+	if s.flags[good.ID] != DigestEmbed || s.flags[bad.ID] != DigestEmbedFailed || s.flags[other.ID] != DigestEmbed || rp.Stats().Processed != 2 {
+		t.Fatalf("one rejected row: flags=%v, stats=%+v", s.flags, rp.Stats())
+	}
+}
+
+func TestMalformedEmbeddingRemainsPending(t *testing.T) {
+	for _, shape := range []string{"empty", "short", "zero", "nonfinite"} {
+		t.Run(shape, func(t *testing.T) {
+			first := &Engram{ID: ULID{1}, Content: "first"}
+			second := &Engram{ID: ULID{2}, Content: "second"}
+			s := newFlagAwareStore(first, second)
+			p := &rejectedBatchEmbedder{shape: shape}
+			rp := NewRetroactiveProcessor(s, p, DigestEmbed)
+			rp.processBatch(t.Context())
+			if s.flags[first.ID] != 0 || rp.Stats().Errors == 0 {
+				t.Errorf("invalid result marked as processed: flags=%v, stats=%+v", s.flags, rp.Stats())
+			}
+			p.shape = ""
+			rp.processBatch(t.Context())
+			if rp.Stats().Processed != 2 || rp.Stats().Total != 2 || s.flags[first.ID] != DigestEmbed || s.flags[second.ID] != DigestEmbed {
+				t.Errorf("after retry flags=%v, stats=%+v", s.flags, rp.Stats())
+			}
+		})
 	}
 }

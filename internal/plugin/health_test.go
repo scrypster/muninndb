@@ -31,8 +31,7 @@ func (m *healthMockEmbed) Embed(_ context.Context, texts []string) ([]float32, e
 	if m.embedErr != nil {
 		return nil, m.embedErr
 	}
-	out := make([]float32, len(texts)*m.dim)
-	return out, nil
+	return testVectors(len(texts), m.dim), nil
 }
 
 type healthMockEnrich struct {
