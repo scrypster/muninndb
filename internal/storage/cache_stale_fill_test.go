@@ -41,7 +41,7 @@ func writeProbe(t *testing.T, s *PebbleStore, vault string, relevance float32) (
 		t.Fatalf("WriteEngram: %v", err)
 	}
 	s.cache.Delete(ws, id)
-	s.metaCache.Remove([16]byte(id))
+	s.metaCache.Remove(metadataKey{ws, id})
 	return ws, id
 }
 
@@ -420,7 +420,7 @@ func cacheVsStore(t *testing.T, s *PebbleStore, ws [8]byte, ids []ULID) []string
 				diffs = append(diffs, "L1 "+id.String()+": "+d)
 			}
 		}
-		if m, ok := s.metaCache.Peek([16]byte(id)); ok {
+		if m, ok := s.metaCache.Peek(metadataKey{ws, id}); ok {
 			if m.State != want.State || m.Confidence != want.Confidence || m.Relevance != want.Relevance ||
 				m.AccessCount != want.AccessCount || m.Trust != want.Trust {
 				diffs = append(diffs, fmt.Sprintf("meta %s: cached{state=%v conf=%v rel=%v acc=%d trust=%v} store{state=%v conf=%v rel=%v acc=%d trust=%v}",
@@ -571,4 +571,34 @@ func committedFwdWeights(t *testing.T, s *PebbleStore, ws [8]byte, src ULID) []f
 		out = append(out, keys.WeightFromComplement(wc))
 	}
 	return out
+}
+
+func TestMetadataForSharedIDsStaysInItsVault(t *testing.T) {
+	store := newTestStore(t)
+	ctx := t.Context()
+	a, b, empty := store.VaultPrefix("trail"), store.VaultPrefix("copy"), store.VaultPrefix("empty")
+	id := NewULID()
+	for i, ws := range [][8]byte{a, b} {
+		_, err := store.WriteEngram(ctx, ws, &Engram{ID: id, Concept: "path", Content: "marked route", AccessCount: uint32(i + 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(ws [8]byte) *EngramMeta {
+		t.Helper()
+		rows, err := store.GetMetadata(ctx, ws, []ULID{id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows[0]
+	}
+	if got := read(a); got == nil || got.AccessCount != 1 {
+		t.Fatalf("original metadata = %+v", got)
+	}
+	if got := read(b); got == nil || got.AccessCount != 2 {
+		t.Errorf("copy metadata = %+v", got)
+	}
+	if got := read(empty); got != nil {
+		t.Errorf("unexpected metadata in empty vault for %s", id)
+	}
 }

@@ -842,10 +842,6 @@ func (ps *PebbleStore) UpdateDigest(ctx context.Context, ws [8]byte, id ULID, su
 
 	testRMWPoint("UpdateDigest", ws, id)
 
-	// Invalidate caches before commit — cached structs are stale.
-	ps.cache.Delete(ws, id)
-	ps.metaCache.Remove([16]byte(id))
-
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
 		return fmt.Errorf("UpdateDigest: commit: %w", err)
 	}

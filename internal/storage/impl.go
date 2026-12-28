@@ -103,12 +103,8 @@ type PebbleStore struct {
 	// cached-forward vs 152µs uncached-reverse, which pushed whole-recall p50
 	// ~15-20% over the pre-committed budget. Caching the reverse half restores
 	// the symmetry the cost model assumed.
-	revAssocCache *expirable.LRU[[24]byte, *revAssocCacheEntry]
-	// metaCache: [16]byte (engramID) → *EngramMeta
-	// Caches metadata for hot read-path engrams so GetMetadata never goes to Pebble twice.
-	// Populated by GetMetadata on first Pebble read. Invalidated by UpdateMetadata/WriteEngram.
-	// Bounded to 100_000 entries.
-	metaCache        *lru.Cache[[16]byte, *EngramMeta]
+	revAssocCache    *expirable.LRU[[24]byte, *revAssocCacheEntry]
+	metaCache        *lru.Cache[metadataKey, *EngramMeta]
 	vaultPrefixCache *lru.Cache[[8]byte, vaultIndex]
 	vaultOwners      *lru.Cache[[8]byte, string]
 	// recentActiveCache: [8]byte (wsPrefix) → *recentActiveCacheEntry
@@ -388,7 +384,7 @@ func (ps *PebbleStore) GetVaultCount(ctx context.Context, wsPrefix [8]byte) int6
 // NewPebbleStore creates a new PebbleStore wrapping a Pebble database and L1 cache.
 func NewPebbleStore(db *pebble.DB, cfg PebbleStoreConfig) *PebbleStore {
 	prov := provenance.NewStore(db)
-	metaCache, _ := lru.New[[16]byte, *EngramMeta](100_000)
+	metaCache, _ := lru.New[metadataKey, *EngramMeta](100_000)
 	vaultPrefixCache, _ := lru.New[[8]byte, vaultIndex](10_000)
 	vaultOwners, _ := lru.New[[8]byte, string](10_000)
 	assocCache := expirable.NewLRU[[24]byte, *assocCacheEntry](500_000, nil, assocCacheTTL)

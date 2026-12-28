@@ -140,7 +140,7 @@ func (ps *PebbleStore) invalidateKey(k []byte) {
 		var id [16]byte
 		copy(id[:], k[9:25])
 		ps.cache.Invalidate(ws, ULID(id)) // bumps before it deletes
-		ps.metaCache.Remove(id)
+		ps.metaCache.Remove(metadataKey{ws, id})
 	case prefix.AssocFwd, prefix.AssocRev:
 		if len(k) < 45 {
 			return
@@ -163,14 +163,7 @@ func (ps *PebbleStore) invalidateKey(k []byte) {
 // invalidateRange handles a range tombstone. Only vault clears write one over
 // a cache-backing prefix; they are rare, so the guard response is wholesale:
 // every stripe is bumped, so no fill in flight anywhere can install. Entries
-// are dropped per vault where the cache key carries the vault — the L1 cache
-// and both association caches, keyed (vault, engram) — when the range is
-// vault-scoped; otherwise everything goes.
-//
-// metaCache is the exception: it is keyed by engram ID alone, so an entry
-// cannot be attributed to a vault (and a cloned vault shares IDs with its
-// source), and scoping it would need a key-shape change. It is purged
-// whole; the cost is one cold metadata read per engram afterwards.
+// are dropped per vault when the range is vault-scoped.
 func (ps *PebbleStore) invalidateRange(start, end []byte) {
 	if bytes.Compare(start, []byte{prefix.VaultNameIndex + 1}) < 0 && (len(end) == 0 || bytes.Compare(end, []byte{prefix.VaultMeta}) > 0) {
 		ps.invalidateVaultCaches()
@@ -184,9 +177,9 @@ func (ps *PebbleStore) invalidateRange(start, end []byte) {
 	}
 	ps.cache.guard.bumpAll()
 	ps.cache.guard.bumpVault()
-	ps.metaCache.Purge()
 	ws, scoped := vaultOfRange(start, end)
 	if !scoped {
+		ps.metaCache.Purge()
 		ps.recentActiveCache.Clear()
 		ps.cache.InvalidateAll()
 		ps.assocCache.Purge()
@@ -195,6 +188,11 @@ func (ps *PebbleStore) invalidateRange(start, end []byte) {
 	}
 	ps.recentActiveCache.Delete(ws)
 	ps.cache.DeleteByVault(ws)
+	for _, key := range ps.metaCache.Keys() {
+		if key.ws == ws {
+			ps.metaCache.Remove(key)
+		}
+	}
 	for _, k := range ps.assocCache.Keys() {
 		if [8]byte(k[:8]) == ws {
 			ps.assocCache.Remove(k)
@@ -219,17 +217,22 @@ func vaultOfRange(start, end []byte) ([8]byte, bool) {
 	return ws, true
 }
 
+type metadataKey struct {
+	ws [8]byte
+	id ULID
+}
+
 // fillMeta installs meta in metaCache under the guard (R3/R4). metaCache has
 // no compare-and-delete, so R4 removes unconditionally — dropping a newer
 // entry there is only a miss.
-func (ps *PebbleStore) fillMeta(id [16]byte, meta *EngramMeta, tok uint64) {
+func (ps *PebbleStore) fillMeta(key metadataKey, meta *EngramMeta, tok uint64) {
 	g := &ps.cache.guard
-	if !g.engramClean(id, tok) {
+	if !g.engramClean(key.id, tok) {
 		return
 	}
-	ps.metaCache.Add(id, meta)
-	if !g.engramClean(id, tok) {
-		ps.metaCache.Remove(id)
+	ps.metaCache.Add(key, meta)
+	if !g.engramClean(key.id, tok) {
+		ps.metaCache.Remove(key)
 	}
 }
 

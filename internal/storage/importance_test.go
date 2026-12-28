@@ -112,7 +112,7 @@ func TestMetaDecodeCarriesTrust(t *testing.T) {
 	}
 	// Force the slow path (Pebble read + erf.DecodeMeta), not the caches.
 	store.cache.Delete(ws, id)
-	store.metaCache.Remove([16]byte(id))
+	store.metaCache.Remove(metadataKey{ws, id})
 
 	metas, err := store.GetMetadata(t.Context(), ws, []ULID{id})
 	if err != nil || len(metas) != 1 || metas[0] == nil {

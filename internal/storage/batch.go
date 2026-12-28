@@ -12,13 +12,6 @@ import (
 	"github.com/scrypster/muninndb/internal/storage/keys"
 )
 
-// stateUpdate records a (workspace, id) pair whose state was changed via
-// UpdateEngramState. Used by Commit to invalidate stale L1 cache entries.
-type stateUpdate struct {
-	ws [8]byte
-	id ULID
-}
-
 // pebbleStoreBatch implements StoreBatch using a single pebble.Batch.
 // All WriteEngram calls queue writes into the batch; Commit flushes them atomically.
 type pebbleStoreBatch struct {
@@ -28,10 +21,7 @@ type pebbleStoreBatch struct {
 	// pendingItems collects metadata needed for post-commit side effects
 	// (vault counters, WAL entries, provenance). They are processed after Commit.
 	pendingItems []batchPendingItem
-	// stateUpdatedIDs tracks engrams whose state was changed by UpdateEngramState.
-	// Their cache entries are invalidated in Commit after the batch flushes to Pebble.
-	stateUpdatedIDs []stateUpdate
-	assocEdges      []batchAssocEdge
+	assocEdges   []batchAssocEdge
 	// contradictsQueued records the vaults with a RelContradicts edge staged in
 	// this batch. The generation is bumped in Commit, AFTER the data is
 	// visible — see noteContradictsWrite.
@@ -354,8 +344,6 @@ func (b *pebbleStoreBatch) mutateEngramOpt(ctx context.Context, ws [8]byte, id U
 		return fmt.Errorf("%s: engram %s not found", op, id.String())
 	}
 	b.mutations = append(b.mutations, pendingMutation{ws: ws, id: id, op: op, refuseUndelete: refuseUndelete, mutate: mutate})
-	// Track for cache invalidation in Commit.
-	b.stateUpdatedIDs = append(b.stateUpdatedIDs, stateUpdate{ws: ws, id: id})
 	return nil
 }
 
@@ -571,19 +559,8 @@ func (b *pebbleStoreBatch) Commit() error {
 		syncErr = b.ps.syncWAL()
 	}
 
-	// The COG-29 debt scan cache's invalidation signal, bumped here rather than
-	// at stage time for the same reason the cache evictions below are: the
-	// generation must never advertise a write Pebble cannot serve yet.
 	for _, ws := range b.contradictsQueued {
 		b.ps.noteContradictsWrite(ws, RelContradicts)
-	}
-
-	// Invalidate L1 cache entries for all engrams whose state was updated.
-	// The batch has now been flushed to Pebble; any cached entry reflects the
-	// pre-commit state and must be evicted so subsequent reads see the new state.
-	for _, su := range b.stateUpdatedIDs {
-		b.ps.cache.Delete(su.ws, su.id)
-		b.ps.metaCache.Remove([16]byte(su.id))
 	}
 
 	// Provenance for the validity stamps that applied — the entry

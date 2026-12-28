@@ -423,7 +423,7 @@ func TestUpdateTags_ConcurrentSoftDeleteDoesNotResurrect(t *testing.T) {
 		// repopulates the cache post-commit, and the divergence under test is
 		// between the 0x02 record and the 0x0B index.
 		store.cache.Delete(ws, id)
-		store.metaCache.Remove([16]byte(id))
+		store.metaCache.Remove(metadataKey{ws, id})
 		eng, err := store.GetEngram(ctx, ws, id)
 		if err != nil {
 			t.Fatalf("GetEngram(%v): %v", id, err)
@@ -489,7 +489,7 @@ func TestUpdateTags_ConcurrentTouchAccessPreservesAccessCount(t *testing.T) {
 	reverted := 0
 	for _, id := range ids {
 		store.cache.Delete(ws, id)
-		store.metaCache.Remove([16]byte(id))
+		store.metaCache.Remove(metadataKey{ws, id})
 		eng, err := store.GetEngram(ctx, ws, id)
 		if err != nil {
 			t.Fatalf("GetEngram(%v): %v", id, err)

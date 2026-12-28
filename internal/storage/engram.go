@@ -186,7 +186,8 @@ func (ps *PebbleStore) GetMetadata(ctx context.Context, wsPrefix [8]byte, ids []
 		}
 
 		// Level 1: metadata-only cache (populated after first Pebble read).
-		if meta, ok := ps.metaCache.Get([16]byte(id)); ok {
+		cacheKey := metadataKey{wsPrefix, id}
+		if meta, ok := ps.metaCache.Get(cacheKey); ok {
 			result[i] = meta
 			continue
 		}
@@ -213,7 +214,7 @@ func (ps *PebbleStore) GetMetadata(ctx context.Context, wsPrefix [8]byte, ids []
 				Importance:  eng.Importance,
 			}
 			// Derived from the L1 entry, so it carries that entry's token.
-			ps.fillMeta([16]byte(id), meta, entry.token)
+			ps.fillMeta(cacheKey, meta, entry.token)
 			result[i] = meta
 			continue
 		}
@@ -258,7 +259,7 @@ func (ps *PebbleStore) GetMetadata(ctx context.Context, wsPrefix [8]byte, ids []
 		}
 		// Populate metaCache so subsequent calls for this engram skip Pebble.
 		testFillPoint(wsPrefix, id)
-		ps.fillMeta([16]byte(id), meta, tok)
+		ps.fillMeta(cacheKey, meta, tok)
 		result[i] = meta
 	}
 	return result, nil
@@ -384,10 +385,6 @@ func (ps *PebbleStore) patchMetaLocked(ctx context.Context, wsPrefix [8]byte, id
 
 	testRMWPoint("UpdateMetadata", wsPrefix, id)
 
-	// Invalidate L1 cache and metadata cache BEFORE commit — cached structs are stale.
-	ps.cache.Delete(wsPrefix, id)
-	ps.metaCache.Remove([16]byte(id))
-
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
 		return fmt.Errorf("commit batch: %w", err)
 	}
@@ -460,10 +457,6 @@ func (ps *PebbleStore) UpdateRelevance(ctx context.Context, wsPrefix [8]byte, id
 
 	testRMWPoint("UpdateRelevance", wsPrefix, id)
 
-	// Invalidate L1 cache and metadata cache BEFORE commit — cached structs are stale.
-	ps.cache.Delete(wsPrefix, id)
-	ps.metaCache.Remove([16]byte(id))
-
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
 		return fmt.Errorf("commit batch: %w", err)
 	}
@@ -510,10 +503,6 @@ func (ps *PebbleStore) UpdateTrust(ctx context.Context, wsPrefix [8]byte, id ULI
 	batch.Set(metaKey, erf.MetaKeySlice(rawBytes), nil)
 
 	testRMWPoint("UpdateTrust", wsPrefix, id)
-
-	// Invalidate L1 cache and metadata cache BEFORE commit — cached structs are stale.
-	ps.cache.Delete(wsPrefix, id)
-	ps.metaCache.Remove([16]byte(id))
 
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
 		return fmt.Errorf("commit batch: %w", err)
@@ -573,10 +562,6 @@ func (ps *PebbleStore) StampValidUntilLocked(ctx context.Context, wsPrefix [8]by
 	batch.Set(metaKey, erf.MetaKeySlice(rawBytes), nil)
 
 	testRMWPoint("StampValidUntil", wsPrefix, id)
-
-	// Invalidate L1 cache and metadata cache BEFORE commit — cached structs are stale.
-	ps.cache.Delete(wsPrefix, id)
-	ps.metaCache.Remove([16]byte(id))
 
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
 		return false, fmt.Errorf("commit batch: %w", err)
@@ -776,7 +761,6 @@ func (ps *PebbleStore) SoftDeleteLocked(ctx context.Context, ws [8]byte, id ULID
 	}
 	ps.replicateBatch(batch)
 	ps.recacheCommitted(ctx, ws, id)
-	ps.metaCache.Remove([16]byte(id))
 	return eng, nil
 }
 
@@ -816,14 +800,7 @@ func (ps *PebbleStore) SoftDeleteLocked(ctx context.Context, ws [8]byte, id ULID
 // diverged, and a concurrent TouchAccess reinforcement reverted on 95/200).
 // [STO-2] says "state or lease" and tags are neither, but the code here writes
 // State unconditionally, so the invariant applies. It follows SoftDelete's
-// locking shape — drop the cache entry before the authoritative GetEngram read
-// so a racing DeleteEngram's stale entry can't be reused, mutate the cache under
-// the stripe lock, re-cache the committed record post-commit — with two
-// deliberate additions SoftDelete does not need: an invalidate BEFORE the commit
-// (SoftDelete's only cache write is post-commit, so it has no pre-commit window
-// to close), and a deferred invalidation covering every failure exit, because
-// this method can reject a tag AFTER it has already mutated the cached record
-// (see the comment at that mutation).
+// locking shape.
 func (ps *PebbleStore) UpdateTags(ctx context.Context, wsPrefix [8]byte, id ULID, tags []string) error {
 	unlock := ps.LockEngram(id)
 	defer unlock()
@@ -870,34 +847,7 @@ func (ps *PebbleStore) UpdateTagsLocked(ctx context.Context, wsPrefix [8]byte, i
 		return err
 	}
 
-	// GetEngram hands back the L1 cache's LIVE entry, so every mutation below
-	// goes to a private clone (#858, STO-20). Before that clone existed the
-	// mutation poisoned the cached copy the instant it ran — before anything
-	// had been validated, let alone committed — and the invalidation below was
-	// the only thing undoing it. It used to return early from the
-	// WriteRawTagIndexEntry error branch, ahead of that invalidation: the call
-	// reported failure (a NUL byte in a key:value tag's value is rejected by
-	// ValidateRawTagValue, reachable straight from MCP since normalizeTags only
-	// checks type/emptiness/length), Pebble still held the old tags, and until
-	// eviction GetEngram served the REJECTED ones — so muninn_read echoed tags
-	// that were never stored and activation.PassesMetaFilter, which re-checks
-	// the poisoned eng.Tags, filtered the engram out of a recall on its REAL
-	// tags. An error-returning call producing a silent false negative is the
-	// worst failure class there is.
-	//
-	// The clone closes that at the source; the invalidation below STAYS because
-	// it also covers the invalidate-before-commit window further down (see the
-	// re-cache comment there), which the clone does not touch.
 	eng = eng.Clone()
-
-	committed := false
-	defer func() {
-		if committed {
-			return // success path already re-cached the committed record below
-		}
-		ps.cache.Delete(wsPrefix, id)
-		ps.metaCache.Remove([16]byte(id))
-	}()
 
 	// Snapshot the OLD tag set BEFORE the assignment below overwrites it — the
 	// removal diff further down is derived from it.
@@ -986,27 +936,11 @@ func (ps *PebbleStore) UpdateTagsLocked(ctx context.Context, wsPrefix [8]byte, i
 		}
 	}
 
-	// Invalidate L1 cache BEFORE commit — the in-memory struct already carries
-	// the new tags while Pebble still holds the old ones.
-	ps.cache.Delete(wsPrefix, id)
-	ps.metaCache.Remove([16]byte(id))
-
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
 		return fmt.Errorf("commit batch: %w", err)
 	}
 
-	// Re-cache the committed record, under the stripe lock, as SoftDelete and
-	// UpdateConfidence do. Without this the invalidate-above/commit-here window
-	// is open to an unlocked reader — recall calls GetEngram/GetEngrams
-	// constantly and readers do not take casLocks — which would miss the cache,
-	// read the PRE-commit Pebble value, and re-cache it, leaving a stale tag set
-	// cached indefinitely against a committed new one. The Set stays INSIDE the
-	// lock for the reason UpdateConfidence gives: outside it, a racing
-	// DeleteEngram's post-commit cache.Delete can land first and this Set would
-	// re-cache an engram Pebble has already deleted.
 	ps.recacheCommitted(ctx, wsPrefix, id)
-	ps.metaCache.Remove([16]byte(id))
-	committed = true
 
 	ps.replicateBatch(batch)
 
@@ -1150,8 +1084,6 @@ func (ps *PebbleStore) UpdateConfidence(ctx context.Context, wsPrefix [8]byte, i
 	// otherwise a racing DeleteEngram's post-commit cache.Delete can land before
 	// this cache.Set, re-caching an engram Pebble has already deleted.
 	ps.recacheCommitted(ctx, wsPrefix, id)
-	// Invalidate metadata cache — cached metadata is stale.
-	ps.metaCache.Remove([16]byte(id))
 	// Replicated under the stripe so the replication log sees same-engram
 	// batches in commit order (TestReplication_SameEngramBatchesShipInCommitOrder).
 	testCommittedPoint("UpdateConfidence", wsPrefix, id)
@@ -1227,18 +1159,6 @@ func (ps *PebbleStore) TouchAccess(ctx context.Context, wsPrefix [8]byte, id ULI
 //     batch.Set(0x01|0x02) + Commit resurrects the deleted engram's keys.
 //
 // Under the lock the function serializes with same-id CAS and delete paths.
-// Post-commit cleanup (replicateBatch, cache, metaCache) runs unlocked to keep
-// the stripe free during O(n) work — same shape as DeleteEngram.
-//
-// Cache invalidation before the read: DeleteEngram populates the engram cache
-// during its own locked GetEngram read and only invalidates it AFTER mu.Unlock
-// (post-commit). Without dropping the cache here, a racing DeleteEngram that
-// committed-then-unlocked (but has not yet reached its post-commit cache.Delete)
-// would leave this function's GetEngram reading a stale cached entry — which
-// then gets written back via batch.Set(0x01|0x02), resurrecting the deleted
-// engram. Dropping the cache under the lock forces a fresh Pebble read that
-// observes the delete's committed state. Mirrors the authoritative-read-under-
-// lock expectation without altering DeleteEngram's post-commit cleanup order.
 //
 // The caller is responsible for rejecting NaN/Inf deltas before invoking; this
 // method assumes delta is finite.
@@ -1347,7 +1267,6 @@ func (ps *PebbleStore) UpdateConfidenceWithContradiction(ctx context.Context, ws
 	// DeleteEngram's cache.Delete always runs after we release.
 	// replicateBatch stays post-commit (no local-cache effect).
 	ps.recacheCommitted(ctx, wsPrefix, id)
-	ps.metaCache.Remove(id16)
 	ps.replicateBatch(batch) // under the stripe: commit order == log order
 	mu.Unlock()
 
