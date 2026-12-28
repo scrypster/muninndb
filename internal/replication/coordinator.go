@@ -212,8 +212,7 @@ type ClusterCoordinator struct {
 	// replicaSeqs tracks the last ack'd seq per replica (nodeID -> seq).
 	replicaSeqs sync.Map
 
-	// snapshotSeqs tracks the SnapshotSeq quoted to each Lobe in its
-	// JoinResponse (nodeID -> seq). A Lobe that received a snapshot holds every
+	// snapshotSeqs tracks the SnapshotSeq sent to each Lobe (nodeID -> seq). A Lobe that received a snapshot holds every
 	// entry up to that seq even though its Applier has not acked them, so this
 	// is the floor a restarted stream resumes from (#627). Kept separate from
 	// replicaSeqs on purpose: replicaSeqs is what SafePrune trusts, and only a
@@ -1542,31 +1541,20 @@ func (c *ClusterCoordinator) HandleIncomingJoin(conn net.Conn, payload []byte) (
 	c.reconcileJoinedPeer(req.NodeID, req.Addr, joinerRole)
 
 	if resp.NeedsSnapshot {
-		// Record the seq the snapshot is guaranteed to cover so a later stream
-		// restart resumes there instead of from 0 (#627). Stored before the
-		// transfer starts, matching the JoinResponse the Lobe has already been
-		// given; a snapshot that fails closes the conn and the Lobe rejoins,
-		// which overwrites this with a fresh value.
-		c.snapshotSeqs.Store(req.NodeID, resp.SnapshotSeq)
 		c.IncrementSnapshotCount()
-		go func() {
-			defer c.DecrementSnapshotCount()
-			ctx := context.Background()
-			if _, err := c.joinHandler.StreamSnapshot(ctx, peer); err != nil {
-				slog.Error("cluster: snapshot stream failed; closing connection so lobe can reconnect and retry",
-					"lobe", req.NodeID, "err", err)
-				_ = peer.Close()
-				return
-			}
-			// Snapshot complete — only NOW is it safe to start the streamer.
-			// See JoinHandler.FireOnLobeJoined doc for the race this avoids.
-			c.joinHandler.FireOnLobeJoined(req.NodeID)
-		}()
-	} else {
-		// No snapshot path: JoinResponse already on the wire, safe to start
-		// the streamer immediately.
-		c.joinHandler.FireOnLobeJoined(req.NodeID)
+		defer c.DecrementSnapshotCount()
+		seq, err := c.joinHandler.StreamSnapshot(context.Background(), peer)
+		if err != nil {
+			_ = peer.Close()
+			return req.NodeID, false, fmt.Errorf("cluster: stream snapshot to %s: %w", req.NodeID, err)
+		}
+		if !peer.Is(conn) || !c.IsLeader() {
+			_ = peer.Close()
+			return req.NodeID, false, nil
+		}
+		c.snapshotSeqs.Store(req.NodeID, seq)
 	}
+	c.joinHandler.FireOnLobeJoined(req.NodeID)
 	return req.NodeID, true, nil
 }
 
@@ -2098,14 +2086,9 @@ func (c *ClusterCoordinator) startStreamerForLobe(info NodeInfo) {
 // Two independent sources of proof, and the higher wins:
 //
 //   - the Lobe's last ReplAck (replicaSeqs) — what it has actually applied;
-//   - the SnapshotSeq quoted in its JoinResponse (snapshotSeqs) — the Cortex
+//   - the SnapshotSeq sent in its snapshot (snapshotSeqs) — the Cortex
 //     guarantees the snapshot contains every entry up to that seq, and the
 //     Lobe's own JoinResult.StreamFromSeq already says catch-up begins there.
-//
-// The snapshot source is not redundant: the snapshot receiver does not update
-// the Lobe's Applier.lastApplied, so a freshly-snapshotted Lobe acks 0 while
-// holding a complete database. Taking the max is what keeps that case from
-// re-streaming everything the snapshot just delivered.
 //
 // Falling back to 0 for an unknown node is the safe direction: replay is
 // idempotent (Applier skips seq <= lastApplied), so an under-estimate costs

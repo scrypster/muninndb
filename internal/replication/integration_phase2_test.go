@@ -118,66 +118,21 @@ func TestP2Integration_SnapshotJoin(t *testing.T) {
 	// node-D is a fresh Lobe (empty DB) that will join via snapshot.
 	nodeD := newTestNodeWithDB(t, "node-D", "replica")
 
-	// Create a net.Pipe() pair for the join + snapshot handshake.
 	clientConn, serverConn := net.Pipe()
-	t.Cleanup(func() {
-		clientConn.Close()
-		serverConn.Close()
-	})
-
-	// Server side (node-A): read JoinRequest, send JoinResponse, then stream snapshot.
-	serverDone := make(chan error, 1)
+	serverDone := make(chan struct{})
 	go func() {
-		defer serverConn.Close()
-
-		frame, err := mbp.ReadFrame(serverConn)
-		if err != nil {
-			serverDone <- fmt.Errorf("read JoinRequest: %w", err)
-			return
-		}
-		if frame.Type != mbp.TypeJoinRequest {
-			serverDone <- fmt.Errorf("expected TypeJoinRequest, got 0x%02x", frame.Type)
-			return
-		}
-
-		var req mbp.JoinRequest
-		if err := msgpack.Unmarshal(frame.Payload, &req); err != nil {
-			serverDone <- fmt.Errorf("unmarshal JoinRequest: %w", err)
-			return
-		}
-
-		resp := nodeA.coord.joinHandler.HandleJoinRequest(req)
-
-		payload, err := msgpack.Marshal(resp)
-		if err != nil {
-			serverDone <- fmt.Errorf("marshal JoinResponse: %w", err)
-			return
-		}
-		respFrame := &mbp.Frame{
-			Version:       0x01,
-			Type:          mbp.TypeJoinResponse,
-			PayloadLength: uint32(len(payload)),
-			Payload:       payload,
-		}
-		if err := mbp.WriteFrame(serverConn, respFrame); err != nil {
-			serverDone <- fmt.Errorf("write JoinResponse: %w", err)
-			return
-		}
-
-		// Stream snapshot if needed.
-		if resp.NeedsSnapshot {
-			snapPeer := &PeerConn{conn: serverConn}
-			if _, err := nodeA.coord.joinHandler.StreamSnapshot(context.Background(), snapPeer); err != nil {
-				serverDone <- fmt.Errorf("StreamSnapshot: %w", err)
-				return
-			}
-		}
-
-		serverDone <- nil
+		defer close(serverDone)
+		nodeA.coord.ServeConn(serverConn)
 	}()
-
-	// Client side (node-D): perform join handshake (includes snapshot reception).
-	result, err := nodeD.coord.joinClient.joinConn(context.Background(), clientConn)
+	defer func() {
+		clientConn.Close()
+		<-serverDone
+		nodeA.coord.Stop()
+	}()
+	if err := clientConn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	result, err := nodeD.coord.joinClient.joinConn(t.Context(), clientConn)
 	if err != nil {
 		t.Fatalf("joinConn: %v", err)
 	}
@@ -188,9 +143,8 @@ func TestP2Integration_SnapshotJoin(t *testing.T) {
 		t.Fatal("expected NeedsSnapshot=true in JoinResponse")
 	}
 
-	// Wait for server to finish.
-	if err := <-serverDone; err != nil {
-		t.Fatalf("server side error: %v", err)
+	if result.StreamFromSeq != 1000 || nodeD.applier.LastApplied() != 1000 {
+		t.Fatalf("snapshot position = %d, applied = %d, want 1000", result.StreamFromSeq, nodeD.applier.LastApplied())
 	}
 
 	// Verify node-D has all 1000 keys from the snapshot.
@@ -213,13 +167,17 @@ func TestP2Integration_SnapshotJoin(t *testing.T) {
 		t.Errorf("node-D epoch=%d, expected %d", nodeD.coord.CurrentEpoch(), nodeA.coord.CurrentEpoch())
 	}
 
-	// Now wire node-D into the cluster for streaming catch-up.
-	connectNodes(t, nodeA, nodeD)
-
-	// Start a NetworkStreamer on A targeting D from the snapshot seq.
-	snapshotSeq := result.StreamFromSeq
-	cancelStream := startStreamer(t, nodeA, nodeD, snapshotSeq)
-	defer cancelStream()
+	ctx, cancel := context.WithCancel(t.Context())
+	streamDone := make(chan error, 1)
+	go func() {
+		streamDone <- nodeD.coord.streamFromCortex(ctx, clientConn, nodeA.id)
+	}()
+	defer func() {
+		cancel()
+		if err := <-streamDone; err != nil {
+			t.Errorf("replication stream: %v", err)
+		}
+	}()
 
 	// Write 50 more entries on node-A after the snapshot.
 	for i := 1; i <= 50; i++ {

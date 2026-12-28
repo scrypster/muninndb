@@ -1595,26 +1595,13 @@ func TestClusterCoordinator_HandleIncomingJoin_SnapshotFails_NoCallback(t *testi
 		t.Fatalf("marshal JoinRequest: %v", err)
 	}
 
-	nodeID, _, err := coord.HandleIncomingJoin(cortexConn, payload)
-	if err != nil {
-		t.Fatalf("HandleIncomingJoin: %v", err)
-	}
-	if nodeID != "lobe-snapfail" {
-		t.Fatalf("nodeID = %q, want lobe-snapfail", nodeID)
-	}
-
+	nodeID, adopted, err := coord.HandleIncomingJoin(cortexConn, payload)
 	<-lobeReadDone
-
-	// Wait for the snapshot goroutine to finish. IncrementSnapshotCount runs
-	// synchronously inside HandleIncomingJoin before the goroutine is spawned,
-	// and the goroutine decrements via defer — so SnapshotInProgress() flips
-	// back to false exactly when the (failed) snapshot attempt completes.
-	deadline := time.Now().Add(3 * time.Second)
-	for coord.SnapshotInProgress() {
-		if time.Now().After(deadline) {
-			t.Fatal("snapshot goroutine did not finish within 3s")
-		}
-		time.Sleep(5 * time.Millisecond)
+	if err == nil || adopted || nodeID != "lobe-snapfail" {
+		t.Fatalf("failed snapshot join returned node %q, adopted %t, error %v", nodeID, adopted, err)
+	}
+	if coord.SnapshotInProgress() {
+		t.Fatal("snapshot still in progress after a failed transfer")
 	}
 
 	// StreamSnapshot failed → OnLobeJoined must not have fired.

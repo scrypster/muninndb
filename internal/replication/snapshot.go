@@ -174,38 +174,22 @@ func (s *SnapshotSender) countKeys(snap *pebble.Snapshot) (uint64, error) {
 	return count, iter.Error()
 }
 
-// waitForAck reads a TypeSnapAck from the connection, respecting ctx cancellation.
-// A read deadline is set on the underlying connection so that the receive
-// goroutine exits when the deadline passes, preventing a goroutine leak if ctx
-// is cancelled before the ack arrives.
 func (s *SnapshotSender) waitForAck(ctx context.Context, conn *PeerConn) error {
-	if tc, ok := conn.conn.(interface{ SetReadDeadline(time.Time) error }); ok {
-		_ = tc.SetReadDeadline(time.Now().Add(ackTimeout))
-		defer tc.SetReadDeadline(time.Time{}) // clear deadline after
-	}
-
-	type result struct {
-		frameType uint8
-		err       error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		ft, _, err := conn.Receive()
-		ch <- result{ft, err}
-	}()
-
-	select {
-	case <-ctx.Done():
+	ctx, cancel := context.WithTimeout(ctx, ackTimeout)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	frameType, _, err := conn.Receive()
+	if ctx.Err() != nil {
 		return ctx.Err()
-	case r := <-ch:
-		if r.err != nil {
-			return r.err
-		}
-		if r.frameType != mbp.TypeSnapAck {
-			return fmt.Errorf("expected TypeSnapAck (0x%02x), got 0x%02x", mbp.TypeSnapAck, r.frameType)
-		}
-		return nil
 	}
+	if err != nil {
+		return err
+	}
+	if frameType != mbp.TypeSnapAck {
+		return fmt.Errorf("expected TypeSnapAck (0x%02x), got 0x%02x", mbp.TypeSnapAck, frameType)
+	}
+	return nil
 }
 
 // streamChunks iterates the snapshot and sends KV pairs in chunks.
