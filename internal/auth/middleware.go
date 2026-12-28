@@ -91,7 +91,7 @@ func (s *Store) vaultAuthMiddleware(route VaultRoute, next http.HandlerFunc) htt
 			return
 		}
 		if route != VaultStream {
-			release, err := s.vaults.admit(vault)
+			release, err := s.vaults.admit(vault, vaultShared)
 			if err != nil {
 				http.Error(w, `{"error":"vault unavailable"}`, http.StatusUnauthorized)
 				return

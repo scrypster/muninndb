@@ -105,7 +105,7 @@ func TestDedupOnlyAbsorbsLiveMembersOnce(t *testing.T) {
 
 	w := NewWorker(eng)
 	for _, want := range []int{1, 0} {
-		report := &ConsolidationReport{}
+		report := &ConsolidationReport{Vault: vault}
 		if err := w.deduplicate(ctx, ws, report, candidates); err != nil {
 			t.Fatal(err)
 		}

@@ -83,7 +83,7 @@ func (w *Worker) deduplicate(ctx context.Context, wsPrefix [8]byte, report *Cons
 			continue
 		}
 
-		merged, err := w.Engine.MergeDuplicates(ctx, wsPrefix, cluster)
+		merged, err := w.Engine.MergeDuplicates(ctx, report.Vault, wsPrefix, cluster)
 		report.MergedEngrams += merged
 		if err != nil {
 			if ctx.Err() != nil {

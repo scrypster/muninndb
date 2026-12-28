@@ -33,7 +33,7 @@ func (m *consolidationMockEngine) ListVaults(ctx context.Context) ([]string, err
 	return names, nil
 }
 
-func (m *consolidationMockEngine) MergeDuplicates(ctx context.Context, ws [8]byte, cluster storage.DuplicateCluster) (int, error) {
+func (m *consolidationMockEngine) MergeDuplicates(ctx context.Context, vault string, ws [8]byte, cluster storage.DuplicateCluster) (int, error) {
 	unlock := m.store.LockDuplicateCluster(cluster)
 	defer unlock()
 	result, err := m.store.MergeDuplicatesLocked(ctx, ws, cluster)

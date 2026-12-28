@@ -16,7 +16,7 @@ type EngineInterface interface {
 	Store() *storage.PebbleStore
 	// ListVaults returns all vault names
 	ListVaults(ctx context.Context) ([]string, error)
-	MergeDuplicates(ctx context.Context, ws [8]byte, cluster storage.DuplicateCluster) (int, error)
+	MergeDuplicates(ctx context.Context, vault string, ws [8]byte, cluster storage.DuplicateCluster) (int, error)
 }
 
 // Worker is the main consolidation worker that periodically runs a 5-phase

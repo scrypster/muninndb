@@ -128,7 +128,7 @@ func (e *Engine) ClearVault(ctx context.Context, vaultName string) error {
 	opCtx, stop := e.vaultOpContext(ctx)
 	defer stop()
 
-	_, release, err := e.vaults.Begin(vaultName)
+	_, release, err := e.vaults.BeginReset(vaultName)
 	if err != nil {
 		return err
 	}
@@ -311,20 +311,25 @@ func (e *Engine) beginRegisteredVault(name string) ([8]byte, func(), error) {
 	if err != nil {
 		return [8]byte{}, nil, err
 	}
-	if !e.store.VaultNameExists(name) {
-		configured, err := e.authStore.HasVaultConfig(name)
-		if err == nil && !configured {
-			err = fmt.Errorf("vault %q: %w", name, ErrVaultNotFound)
-		}
-		if err == nil {
-			err = e.store.WriteVaultName(ws, name)
-		}
-		if err != nil {
-			release()
-			return [8]byte{}, nil, err
-		}
+	if err := e.ensureVaultRegistered(name, ws); err != nil {
+		release()
+		return [8]byte{}, nil, err
 	}
 	return ws, release, nil
+}
+
+func (e *Engine) ensureVaultRegistered(name string, ws [8]byte) error {
+	if e.store.VaultNameExists(name) {
+		return nil
+	}
+	configured, err := e.authStore.HasVaultConfig(name)
+	if err != nil {
+		return err
+	}
+	if !configured {
+		return fmt.Errorf("vault %q: %w", name, ErrVaultNotFound)
+	}
+	return e.store.WriteVaultName(ws, name)
 }
 
 func (e *Engine) RegisterVaultName(name string) error {

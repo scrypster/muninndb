@@ -132,7 +132,7 @@ func (e *Engine) RememberTree(ctx context.Context, req *RememberTreeRequest) (*R
 	if err := validateTreeNode(req.Root, 0); err != nil {
 		return nil, fmt.Errorf("RememberTree: %w", err)
 	}
-	ws, release, err := e.vaults.Begin(req.Vault)
+	ws, release, err := e.vaults.BeginWrite(req.Vault)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +260,7 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 	if input == nil {
 		return nil, fmt.Errorf("add child: input must not be nil")
 	}
-	ws, release, err := e.vaults.Begin(vault)
+	ws, release, err := e.vaults.BeginWrite(vault)
 	if err != nil {
 		return nil, err
 	}

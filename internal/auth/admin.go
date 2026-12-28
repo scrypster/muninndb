@@ -19,7 +19,7 @@ type Store struct {
 }
 
 func NewStore(db *pebble.DB) *Store {
-	return &Store{db: db, vaults: VaultAccess{users: make(map[string]int)}}
+	return &Store{db: db, vaults: VaultAccess{users: make(map[string]vaultUsers)}}
 }
 
 // CreateAdmin hashes the password and persists the admin user.

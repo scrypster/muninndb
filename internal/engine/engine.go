@@ -1215,7 +1215,11 @@ func (e *Engine) UpdateTags(ctx context.Context, vault string, id storage.ULID, 
 	if err := e.refuseWrite(ctx); err != nil {
 		return err
 	}
-	wsPrefix := e.store.ResolveVaultPrefix(vault)
+	wsPrefix, release, err := e.vaults.BeginWrite(vault)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	unlock := e.store.LockEngram(id)
 	defer unlock()
@@ -1244,9 +1248,17 @@ func (e *Engine) reindexTags(ws [8]byte, change *storage.TagChange) error {
 	return err
 }
 
-func (e *Engine) MergeDuplicates(ctx context.Context, ws [8]byte, cluster storage.DuplicateCluster) (int, error) {
+func (e *Engine) MergeDuplicates(ctx context.Context, vault string, ws [8]byte, cluster storage.DuplicateCluster) (int, error) {
 	if err := e.refuseWrite(ctx); err != nil {
 		return 0, err
+	}
+	current, release, err := e.vaults.BeginWrite(vault)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	if current != ws {
+		return 0, ErrVaultNameCollision
 	}
 	unlock := e.store.LockDuplicateCluster(cluster)
 	defer unlock()
@@ -1455,7 +1467,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		}
 	}
 	writeStart := time.Now()
-	wsPrefix, release, err := e.vaults.Begin(req.Vault)
+	wsPrefix, release, err := e.vaults.BeginWrite(req.Vault)
 	if err != nil {
 		return nil, err
 	}
@@ -1919,7 +1931,7 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 	for i, req := range reqs {
 		wsPrefix, ok := workspaces[req.Vault]
 		if !ok {
-			ws, release, err := e.vaults.Begin(req.Vault)
+			ws, release, err := e.vaults.BeginWrite(req.Vault)
 			if err != nil {
 				errs[i] = err
 				continue
@@ -3346,7 +3358,7 @@ func (e *Engine) Forget(ctx context.Context, req *mbp.ForgetRequest) (*mbp.Forge
 	if err := e.refuseWrite(ctx); err != nil {
 		return nil, err
 	}
-	wsPrefix, release, err := e.vaults.Begin(req.Vault)
+	wsPrefix, release, err := e.vaults.BeginWrite(req.Vault)
 	if err != nil {
 		return nil, err
 	}
@@ -3733,7 +3745,11 @@ func (e *Engine) Restore(ctx context.Context, vault, id string) (*storage.Engram
 	if err := e.refuseWrite(ctx); err != nil {
 		return nil, err
 	}
-	ws := e.store.ResolveVaultPrefix(vault)
+	ws, release, err := e.vaults.BeginWrite(vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	ulid, err := storage.ParseULID(id)
 	if err != nil {
 		return nil, fmt.Errorf("parse id: %w", err)
@@ -4021,7 +4037,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 	if err := e.refuseWrite(ctx); err != nil {
 		return nil, err
 	}
-	wsPrefix, release, err := e.vaults.Begin(vault)
+	wsPrefix, release, err := e.vaults.BeginWrite(vault)
 	if err != nil {
 		return nil, err
 	}
@@ -4855,7 +4871,7 @@ func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Ti
 	opCtx, stop := e.vaultOpContext(ctx)
 	defer stop()
 
-	ws, release, err := e.vaults.Begin(vaultName)
+	ws, release, err := e.vaults.BeginWrite(vaultName)
 	if err != nil {
 		return 0, err
 	}

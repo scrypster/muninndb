@@ -261,7 +261,7 @@ func (c *countingEngineInterface) ListVaults(ctx context.Context) ([]string, err
 	return c.vaults, nil
 }
 
-func (c *countingEngineInterface) MergeDuplicates(ctx context.Context, ws [8]byte, cluster storage.DuplicateCluster) (int, error) {
+func (c *countingEngineInterface) MergeDuplicates(ctx context.Context, vault string, ws [8]byte, cluster storage.DuplicateCluster) (int, error) {
 	return 0, nil
 }
 
@@ -423,7 +423,7 @@ func (p *panicEngineInterface) ListVaults(ctx context.Context) ([]string, error)
 	return nil, nil
 }
 
-func (p *panicEngineInterface) MergeDuplicates(ctx context.Context, ws [8]byte, cluster storage.DuplicateCluster) (int, error) {
+func (p *panicEngineInterface) MergeDuplicates(ctx context.Context, vault string, ws [8]byte, cluster storage.DuplicateCluster) (int, error) {
 	return 0, nil
 }
 
@@ -440,7 +440,7 @@ func (m *mockEngineInterface) ListVaults(ctx context.Context) ([]string, error) 
 	return m.store.ListVaultNames()
 }
 
-func (m *mockEngineInterface) MergeDuplicates(ctx context.Context, ws [8]byte, cluster storage.DuplicateCluster) (int, error) {
+func (m *mockEngineInterface) MergeDuplicates(ctx context.Context, vault string, ws [8]byte, cluster storage.DuplicateCluster) (int, error) {
 	unlock := m.store.LockDuplicateCluster(cluster)
 	defer unlock()
 	result, err := m.store.MergeDuplicatesLocked(ctx, ws, cluster)

@@ -153,7 +153,7 @@ func (s *Store) RevokeCapability(vault, capID string) error {
 	if err != nil || len(idBytes) != 8 {
 		return ErrCapabilityNotFound
 	}
-	release, err := s.vaults.admit(vault)
+	release, err := s.vaults.admit(vault, vaultShared)
 	if err != nil {
 		return err
 	}

@@ -975,3 +975,60 @@ func TestEngineRenameVault_JobActive(t *testing.T) {
 	// Clean up: complete the job so the engine can shut down cleanly.
 	eng.jobManager.Complete(job)
 }
+
+func TestKeywordMaintenanceExcludesSameVaultWriters(t *testing.T) {
+	e, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	const vault = "birds"
+	resp, err := e.Write(ctx, writeReq(vault, "kestrel", "orchard falcon"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := storage.ParseULID(resp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, release, err := e.vaults.BeginWrite(vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ClearVault(ctx, vault); !errors.Is(err, auth.ErrVaultBusy) {
+		t.Errorf("clear during write: %v", err)
+	}
+	if _, err := e.ReindexFTSVault(ctx, vault); !errors.Is(err, auth.ErrVaultBusy) {
+		t.Errorf("rebuild during write: %v", err)
+	}
+	release()
+	_, readDone, err := e.vaults.Begin(vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readDone()
+	_, unlock, err := e.vaults.BeginReset(vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.GetEngram(ctx, vault, id); err != nil {
+		t.Errorf("read during maintenance: %v", err)
+	}
+	if _, err := e.Write(ctx, writeReq(vault, "crow", "oak grove")); !errors.Is(err, auth.ErrVaultBusy) {
+		t.Errorf("write during maintenance: %v", err)
+	}
+	if err := e.UpdateTags(ctx, vault, id, nil); !errors.Is(err, auth.ErrVaultBusy) {
+		t.Errorf("retag during maintenance: %v", err)
+	}
+	if _, err := e.Restore(ctx, vault, resp.ID); !errors.Is(err, auth.ErrVaultBusy) {
+		t.Errorf("restore during maintenance: %v", err)
+	}
+	if _, err := e.MergeDuplicates(ctx, vault, ws, storage.DuplicateCluster{Survivor: id}); !errors.Is(err, auth.ErrVaultBusy) {
+		t.Errorf("merge during maintenance: %v", err)
+	}
+	if _, err := e.Write(ctx, writeReq("forest", "cedar", "evergreen tree")); err != nil {
+		t.Error(err)
+	}
+	unlock()
+	if _, err := e.Write(ctx, writeReq(vault, "crow", "oak grove")); err != nil {
+		t.Fatalf("write after maintenance: %v", err)
+	}
+}
