@@ -155,6 +155,7 @@ func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan *En
 	defer batch.Close()
 	var copied, pending int64
 	var decoder erf.ScanDecoder
+	var record []byte
 	var pendingWidth int
 	flush := func() error {
 		if pending == 0 {
@@ -217,7 +218,8 @@ func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan *En
 		}
 		last := meta.LastAccess
 		if !plan.merge {
-			raw = bytes.Clone(raw)
+			record = append(record[:0], raw...)
+			raw = record
 			created, updated, access := normalizeEngramTimes(meta.CreatedAt, meta.UpdatedAt, meta.LastAccess)
 			last = access
 			binary.BigEndian.PutUint64(raw[erf.OffsetCreatedAt:], uint64(created.UnixNano()))
@@ -274,6 +276,7 @@ func (ps *PebbleStore) commitCopyBatch(batch *pebble.Batch, ws [8]byte, width in
 func (ps *PebbleStore) copyIndex(ctx context.Context, plan vaultCopy, snap *pebble.Snapshot, p byte) error {
 	batch := ps.db.NewBatch()
 	defer batch.Close()
+	var key []byte
 	err := ps.scanVaultPrefix(ctx, snap, plan.source, p, func(k, value []byte) error {
 		if p == prefix.VaultCount && len(k) == 9 {
 			return nil
@@ -281,7 +284,7 @@ func (ps *PebbleStore) copyIndex(ctx context.Context, plan vaultCopy, snap *pebb
 		if len(plan.skipped) > 0 && skipCopiedIndex(plan.skipped, k, value) {
 			return nil
 		}
-		key := bytes.Clone(k)
+		key = append(key[:0], k...)
 		copy(key[1:9], plan.target[:])
 		if plan.merge {
 			exists, err := ps.keyExists(key)
