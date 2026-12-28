@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/provenance"
 	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
@@ -598,316 +600,112 @@ func (ps *PebbleStore) StampValidUntilLocked(ctx context.Context, wsPrefix [8]by
 
 // DeleteEngram performs a hard delete: removes the engram, all association keys,
 // and all secondary indexes. Reads the engram first to gather index data.
-func (ps *PebbleStore) DeleteEngram(ctx context.Context, wsPrefix [8]byte, id ULID) error {
-	// The vault's count lock, shared, before the stripe and before the commit,
-	// so the decrement is atomic with the delete per vault (vault_count.go).
-	hold := ps.holdCounts(ctx, wsPrefix)
+func (ps *PebbleStore) DeleteEngram(ctx context.Context, ws [8]byte, id ULID) error {
+	hold := ps.holdCounts(ctx, ws)
 	defer hold.release()
-	// Serialize against CompareAndSet on the same engram: hold the per-engram
-	// stripe lock across the read + delete-batch-commit, mirroring what
-	// CompareAndSet does. Otherwise a concurrent CAS can read the engram, this
-	// delete can commit, and the CAS's later metadata/lease write lands after
-	// the delete — resurrecting a record the caller believes is gone. Under the
-	// lock the two paths serialize: a CAS that loses the race reads not-found
-	// and writes nothing.
-	//
-	// The lock only needs to span the read and the batch commit: once the batch
-	// is committed the metadata/lease are gone, so a later CAS reads not-found.
-	// Post-commit cleanup (cache, entity counts) is unlocked to
-	// keep the stripe free during the O(n) entity work.
-	mu := ps.casLocks.For(id[:])
-	mu.Lock()
 
-	// Read engram to collect secondary index data for cleanup. A cache hit is
-	// safe here: every 0x01 writer holds this stripe (STO-24), so nothing can
-	// commit between this read and the delete, and STO-22 guarantees a cached
-	// entry is not older than the last commit.
-	eng, readErr := ps.GetEngram(ctx, wsPrefix, id)
-	batch := ps.db.NewBatch()
-	defer batch.Close()
-
-	// Primary records
-	batch.Delete(keys.EngramKey(wsPrefix, [16]byte(id)), nil)
-	batch.Delete(keys.MetaKey(wsPrefix, [16]byte(id)), nil)
-	batch.Delete(keys.LeaseKey(wsPrefix, [16]byte(id)), nil)
-
-	entityNames, err := ps.deleteEntityLinks(wsPrefix, id, batch)
+	unlock := ps.LockEngram(id)
+	entityNames, removed, err := ps.deleteEngramLocked(ctx, ws, id)
+	unlock()
 	if err != nil {
-		mu.Unlock()
 		return fmt.Errorf("delete engram: %w", err)
 	}
-	if readErr != nil {
-		if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-			mu.Unlock()
-			return err
+
+	ps.decrementEntityCounts(ctx, ws, id, entityNames)
+	if removed {
+		if h := ps.deleteBeforeCountForTest; h != nil {
+			h()
 		}
-		ps.replicateBatch(batch) // under the stripe: commit order == log order
-		mu.Unlock()
-		ps.cache.Delete(wsPrefix, id)
-		ps.decrementEntityCounts(ctx, wsPrefix, id, entityNames)
-		return nil
+		hold.add(ws, -1)
+	}
+	return nil
+}
+
+func (ps *PebbleStore) deleteEngramLocked(ctx context.Context, ws [8]byte, id ULID) ([]string, bool, error) {
+	eng, err := ps.GetEngramUncached(ctx, ws, id)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, false, err
 	}
 
-	// Secondary indexes
-	batch.Delete(keys.StateIndexKey(wsPrefix, uint8(eng.State), [16]byte(id)), nil)
-	batch.Delete(keys.CreatorIndexKey(wsPrefix, keys.Hash(eng.CreatedBy), [16]byte(id)), nil)
-	batch.Delete(keys.RelevanceBucketKey(wsPrefix, eng.Relevance, [16]byte(id)), nil)
-	for _, tag := range eng.Tags {
-		batch.Delete(keys.TagIndexKey(wsPrefix, keys.Hash(tag), [16]byte(id)), nil)
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	batch.Delete(keys.EngramKey(ws, id), nil)
+	batch.Delete(keys.MetaKey(ws, id), nil)
+	batch.Delete(keys.LeaseKey(ws, id), nil)
+	batch.Delete(keys.EmbeddingKey(ws, id), nil)
+	entityNames, err := ps.deleteEntityLinks(ws, id, batch)
+	if err != nil {
+		return nil, false, err
 	}
-	for _, tag := range eng.Tags {
-		DeleteRawTagIndexEntry(batch, wsPrefix, tag, [16]byte(id))
-	}
 
-	// Association forward/reverse keys — scan live Pebble keys rather than
-	// trusting the inline ERF associations, which may have stale weights if
-	// the Hebbian worker has updated them since the engram was last written.
-	//
-	// Forward pass: scan 0x03|ws|id to find all associations FROM this engram.
-	// Each hit gives us the actual current weight and targetID, so we can delete:
-	//   - the forward key itself
-	//   - the reverse key 0x04|ws|targetID|weight|id (uses actual weight)
-	//   - the weight index key 0x14|ws|id|targetID
-	//
-	// assocCacheDirty collects the sources whose cached forward-association list
-	// names this engram; they are invalidated post-commit (STO-12, below).
-	assocCacheDirty := []ULID{id}
-	// revAssocCacheDirty is the 0x04 mirror (#818). revAssocCache is keyed on
-	// the DESTINATION, so the entries this delete invalidates are:
-	//   - id itself, whose inbound edges are all being removed, and
-	//   - every TARGET of an outbound edge, whose inbound list names id.
-	// Without it the dead engram stayed reachable INTO its former targets for
-	// the 2s TTL — the #803 forward eviction alone left the reverse half stale.
-	revAssocCacheDirty := []ULID{id}
-
-	// STO-11: the upper bound MUST carry-propagate (keys.PrefixUpperBound), not
-	// append a 0xFF sentinel. A 0x03 key is prefix(25)|weightComplement(4)|dst(16)
-	// and keys.WeightComplement is MaxUint32 - uint32(w*MaxUint32), so
-	// complement[0] == 0xFF for every weight at or below ~1/256 — and the whole
-	// complement is 0xFFFFFFFF at weight 0, which is also the byte position a
-	// pre-fix weight-1.0 edge was written at (legacyFullWeightComplement). A
-	// 26-byte `prefix|0xFF` bound sorts at or below all of those, so the cascade
-	// silently skipped them and the edges outlived their endpoint permanently
-	// (nothing else reaps them: DecayAssocWeights never reads 0x01).
-	//
-	// The bound is now also TIGHT in the other direction. keys.PrefixUpperBound
-	// used to increment the first sub-0xFF byte from the right and return
-	// without clearing the trailing 0xFF bytes, so for a prefix whose last byte
-	// was 0xFF (~1 engram ID in 256) it spanned into the NEXT engram's
-	// association keyspace; #816 made it carry-and-truncate.
-	//
-	// The explicit bytes.Equal(k[:25], prefix) break below STAYS — belt and
-	// braces now rather than the sole protection. It costs one comparison per
-	// key on a path that is already deleting, it is what the STO-11 table
-	// measures, and it is the property that has to hold no matter which helper a
-	// future edit reaches for. Removing it would make correctness of a delete
-	// loop depend entirely on a helper edited in another package.
-	//
-	// Reachability of the old looseness, for the record — it was STRUCTURAL
-	// HYGIENE, never a live data-loss report. ~1 in 256 was the rate at which
-	// the BOUND WAS LOOSE, not the rate at which anything was lost. To land
-	// inside the widened band a second engram had to share the victim's first 14
-	// ID bytes: the whole 48-bit ULID millisecond timestamp AND 8 of the 10
-	// crypto-random entropy bytes, i.e. ~2^-64 on top of a same-millisecond
-	// collision. With ULID-shaped keys that was not operationally reachable, and
-	// the STO-11 test has to CONSTRUCT its IDs to reproduce it. A future
-	// non-ULID ID tail (a counter, a truncated hash, a content-addressed key)
-	// would collapse that 64-bit gap to zero — which is the other reason the
-	// per-key guard is worth its one comparison.
-	//
-	// There is a FIFTH scan over a 25-byte prefix — RestoreArchivedEdges' own
-	// candidate loop — which has no such guard because it hand-rolls a TIGHT
-	// bound instead. See the comment there: it stays hand-rolled even now that
-	// the shared helper agrees with it, because that loop's bound is its ONLY
-	// protection and it is destructive AND creative.
-	//
-	// It is also why these two loops must keep SeekGE and must NOT be converted
-	// to PrefixIterator, whose First/Valid shape changes the break-vs-continue
-	// semantics on short keys. Pinned by
-	// TestSTO12_DeleteEngramCascadeStaysInsideItsOwnPrefix and, across all four
-	// scans, TestSTO11_EveryDestructivePrefixScanStaysInsideItsOwnPrefix.
-	fwdPrefix := keys.AssocFwdPrefixForID(wsPrefix, [16]byte(id))
-	fwdIter, err := ps.db.NewIter(&pebble.IterOptions{
-		LowerBound: fwdPrefix,
-		UpperBound: keys.PrefixUpperBound(append([]byte{}, fwdPrefix...)),
-	})
-	if err == nil {
-		for fwdIter.SeekGE(fwdPrefix); fwdIter.Valid(); fwdIter.Next() {
-			k := fwdIter.Key()
-			if len(k) < 25 || !bytes.Equal(k[:25], fwdPrefix) {
-				break
-			}
-			if len(k) < 45 {
-				continue
-			}
-			// Extract actual weight and targetID from the live key.
-			var wc [4]byte
-			copy(wc[:], k[25:29])
-			weight := keys.WeightFromComplement(wc)
-			var targetID [16]byte
-			copy(targetID[:], k[29:45])
-
-			batch.Delete(k, nil) // forward key (exact live key)
-			batch.Delete(keys.AssocRevKey(wsPrefix, targetID, weight, [16]byte(id)), nil)
-			batch.Delete(keys.AssocWeightIndexKey(wsPrefix, [16]byte(id), targetID), nil)
-			// #818: the 0x04 row deleted above is keyed on targetID, so that
-			// target's cached REVERSE list still names this engram.
-			revAssocCacheDirty = append(revAssocCacheDirty, ULID(targetID))
+	if eng != nil {
+		batch.Delete(keys.StateIndexKey(ws, uint8(eng.State), id), nil)
+		batch.Delete(keys.CreatorIndexKey(ws, keys.Hash(eng.CreatedBy), id), nil)
+		batch.Delete(keys.RelevanceBucketKey(ws, eng.Relevance, id), nil)
+		batch.Delete(keys.LastAccessIndexKey(ws, eng.LastAccess.UnixMilli(), id), nil)
+		for _, tag := range eng.Tags {
+			batch.Delete(keys.TagIndexKey(ws, keys.Hash(tag), id), nil)
+			DeleteRawTagIndexEntry(batch, ws, tag, id)
 		}
-		fwdIter.Close()
-	}
-
-	// Reverse pass: scan 0x04|ws|id to find all associations TO this engram
-	// (from other engrams). Clean up the reverse index entries and the
-	// corresponding forward keys in those other engrams.
-	// STO-11 again — same weight-complement reasoning as the forward pass, and
-	// the same bytes.Equal guard, kept as belt and braces now that #816 made
-	// keys.PrefixUpperBound tight.
-	revPrefix := keys.AssocRevPrefixForID(wsPrefix, [16]byte(id))
-	revIter, err := ps.db.NewIter(&pebble.IterOptions{
-		LowerBound: revPrefix,
-		UpperBound: keys.PrefixUpperBound(append([]byte{}, revPrefix...)),
-	})
-	if err == nil {
-		for revIter.SeekGE(revPrefix); revIter.Valid(); revIter.Next() {
-			k := revIter.Key()
-			if len(k) < 25 || !bytes.Equal(k[:25], revPrefix) {
-				break
-			}
-			if len(k) < 45 {
-				continue
-			}
-			// Key layout: 0x04 | ws(8) | dstID(16) | weightComplement(4) | srcID(16)
-			var wc [4]byte
-			copy(wc[:], k[25:29])
-			weight := keys.WeightFromComplement(wc)
-			var srcID [16]byte
-			copy(srcID[:], k[29:45])
-
-			batch.Delete(k, nil) // reverse key
-			batch.Delete(keys.AssocFwdKey(wsPrefix, srcID, weight, [16]byte(id)), nil)
-			batch.Delete(keys.AssocWeightIndexKey(wsPrefix, srcID, [16]byte(id)), nil)
-			// STO-12: the rows go, but GetAssociations serves a 2s-TTL cache
-			// keyed by SOURCE engram, so without this the served graph keeps
-			// naming the dead engram for up to two seconds after its rows are
-			// gone — traversal hops to an ID that can never materialise. The
-			// scan already has every source in hand; invalidate post-commit.
-			assocCacheDirty = append(assocCacheDirty, ULID(srcID))
-		}
-		revIter.Close()
-	}
-
-	// Archived-association cleanup (0x25) — STO-12.
-	//
-	// The 0x03/0x04 passes above do not see an edge that decay ARCHIVED before
-	// this engram was hard-deleted: DecayAssocWeights moves such an edge out of
-	// the live index into 0x25. Left behind, recall's lazy
-	// RestoreArchivedEdgesTransitive writes it straight back into 0x03/0x04/0x14
-	// as a dangling row — and stamps restoredAt, which permanently exempts it
-	// from GCArchivedEdges. Fixing only the FTS/HNSW cascades does not close it.
-	//
-	// Key: 0x25 | ws(8) | src(16) | dst(16) = 41 bytes.
-	// As source: a bounded prefix scan.
-	//
-	// STO-11, the same guard and for the same reason as the 0x03/0x04 loops
-	// above. This prefix is byte-for-byte the same 25-byte kind|ws|id shape.
-	// PrefixIterator used to open-code a byte-identical COPY of the pre-#816
-	// loose bound; it now delegates to keys.PrefixUpperBound, so there is one
-	// implementation. The guard STAYS as belt and braces — a delete loop should
-	// not depend on a helper in another package for the only thing keeping it
-	// inside its own keyspace.
-	// Pinned by TestSTO11_EveryDestructivePrefixScanStaysInsideItsOwnPrefix.
-	archSrcPrefix := keys.ArchiveAssocPrefixForID(wsPrefix, [16]byte(id))
-	if archSrcIter, aErr := PrefixIterator(ps.db, archSrcPrefix); aErr == nil {
-		for archSrcIter.First(); archSrcIter.Valid(); archSrcIter.Next() {
-			k := archSrcIter.Key()
-			// break, not continue: keys are returned in order from a lower
-			// bound of exactly this prefix, so the first key that does not
-			// carry it is already past the prefix — including a key SHORTER
-			// than 25 bytes, which can only sort at or above the prefix by
-			// differing (greater) within its own length.
-			if len(k) < 25 || !bytes.Equal(k[:25], archSrcPrefix) {
-				break
-			}
-			batch.Delete(append([]byte{}, k...), nil)
-		}
-		archSrcIter.Close()
-	}
-	// As target: dst is the trailing 16 bytes, so this needs a vault-wide 0x25
-	// scan. Same shape and cost class as the ordinal child scan below, which
-	// has scanned the vault's 0x1E range on every delete since it was written.
-	archVaultPrefix := keys.ArchiveAssocRangeStart(wsPrefix)
-	if archDstIter, aErr := PrefixIterator(ps.db, archVaultPrefix); aErr == nil {
-		idBytes := [16]byte(id)
-		for archDstIter.First(); archDstIter.Valid(); archDstIter.Next() {
-			k := archDstIter.Key()
-			if len(k) != 41 {
-				continue
-			}
-			if bytes.Equal(k[25:41], idBytes[:]) {
-				batch.Delete(append([]byte{}, k...), nil)
+		for _, lower := range [][]byte{
+			keys.AssocFwdPrefixForID(ws, id),
+			keys.AssocRevPrefixForID(ws, id),
+			keys.ArchiveAssocRangeStart(ws),
+			keys.OrdinalWorkspacePrefix(ws),
+		} {
+			if err := ps.deleteEngramEdges(batch, ws, id, lower); err != nil {
+				return nil, false, fmt.Errorf("scan 0x%02x: %w", lower[0], err)
 			}
 		}
-		archDstIter.Close()
-	}
-
-	// Ordinal cleanup: scan all ordinal keys in this workspace and delete any where
-	// this engram is the child (bytes [25:41] == id).
-	// Key: 0x1E|ws(8)|parentID(16)|childID(16) = 41 bytes; childID at [25:41].
-	ordinalPrefix := keys.OrdinalWorkspacePrefix(wsPrefix)
-	ordIter, ordErr := PrefixIterator(ps.db, ordinalPrefix)
-	if ordErr == nil {
-		idBytes := [16]byte(id)
-		for ordIter.First(); ordIter.Valid(); ordIter.Next() {
-			k := ordIter.Key()
-			if len(k) != 41 {
-				continue
-			}
-			if bytes.Equal(k[25:41], idBytes[:]) {
-				batch.Delete(k, nil)
-			}
-		}
-		ordIter.Close()
-	}
-
-	// Also clean up ordinal keys where the deleted engram was a parent.
-	// These are keys of the form 0x1E|ws|deletedID|childID.
-	parentPrefix := keys.OrdinalPrefixForParent(wsPrefix, [16]byte(id))
-	parentIter, parentIterErr := PrefixIterator(ps.db, parentPrefix)
-	if parentIterErr == nil {
-		for parentIter.First(); parentIter.Valid(); parentIter.Next() {
-			batch.Delete(parentIter.Key(), nil)
-		}
-		parentIter.Close()
 	}
 
 	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-		mu.Unlock()
-		return fmt.Errorf("delete engram: %w", err)
+		return nil, false, err
 	}
-	ps.replicateBatch(batch) // under the stripe: commit order == log order
-	mu.Unlock()
+	ps.replicateBatch(batch)
+	return entityNames, eng != nil, nil
+}
 
-	ps.cache.Delete(wsPrefix, id)
-	for _, src := range assocCacheDirty {
-		ps.assocCache.Remove(assocCacheKey(wsPrefix, src))
+func (ps *PebbleStore) deleteEngramEdges(batch *pebble.Batch, ws [8]byte, id ULID, lower []byte) error {
+	raw, err := PrefixIterator(ps.db, lower)
+	if err != nil {
+		return err
 	}
-	for _, dst := range revAssocCacheDirty {
-		ps.revAssocCache.Remove(assocCacheKey(wsPrefix, dst))
+	iter := ps.scanIter(lower, raw)
+	for iter.SeekGE(lower); iter.Valid(); iter.Next() {
+		k := iter.Key()
+		if !bytes.HasPrefix(k, lower) {
+			break
+		}
+		switch k[0] {
+		case prefix.AssocFwd, prefix.AssocRev:
+			if len(k) < 45 {
+				continue
+			}
+			peer := ULID(k[29:45])
+			src, dst := id, peer
+			mirror := [45]byte(k)
+			mirror[0] = prefix.AssocRev
+			if k[0] == prefix.AssocRev {
+				src, dst = peer, id
+				mirror[0] = prefix.AssocFwd
+			}
+			copy(mirror[9:25], peer[:])
+			copy(mirror[29:45], id[:])
+			batch.Delete(k, nil)
+			batch.Delete(mirror[:], nil)
+			batch.Delete(keys.AssocWeightIndexKey(ws, src, dst), nil)
+		case prefix.ArchiveAssoc, prefix.Ordinal:
+			if len(k) == 41 && (bytes.Equal(k[9:25], id[:]) || bytes.Equal(k[25:], id[:])) {
+				batch.Delete(k, nil)
+			}
+		}
 	}
-
-	ps.decrementEntityCounts(ctx, wsPrefix, id, entityNames)
-
-	// The in-memory count drops now, so a caller never reads a stale count
-	// after DeleteEngram returns. The key is the sweep's to save: this path
-	// used to write it directly, and a write overlapping the delete could then
-	// leave the delete's older count as the saved one.
-	if h := ps.deleteBeforeCountForTest; h != nil {
-		h()
+	if err := iter.Error(); err != nil {
+		iter.Close()
+		return err
 	}
-	hold.add(wsPrefix, -1)
-
-	return nil
+	return iter.Close()
 }
 
 func (ps *PebbleStore) decrementEntityCounts(ctx context.Context, wsPrefix [8]byte, id ULID, entityNames []string) {

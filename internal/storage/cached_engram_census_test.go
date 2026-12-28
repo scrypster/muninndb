@@ -212,7 +212,7 @@ func TestCachedEngramMutationCensus(t *testing.T) {
 var cachedEngramKnownSources = map[string]string{
 	"internal/storage/batch.go:pebbleStoreBatch.mutateEngramOpt": "#858 itself (mutateEngram delegates here) — the reported race, reached from " +
 		"Engine.EvolveAt via SupersedeEngram and from UpdateEngramState",
-	"internal/storage/engram.go:PebbleStore.DeleteEngram": "hard delete reads shared index data under the stripe lock. SoftDeleteLocked now uses a private GetEngramUncached decode",
+	"internal/engine/engine.go:Engine.Forget": "hard forget reads cached fields for search index cleanup. DeleteEngram uses a private GetEngramUncached decode",
 	"internal/storage/engram.go:PebbleStore.UpdateTagsLocked": "replaced eng.Tags on the shared struct, which is " +
 		"also the STO-18 removal-diff source",
 	"internal/storage/engram.go:PebbleStore.UpdateConfidence": "demonstrated under -race against a reader goroutine " +
