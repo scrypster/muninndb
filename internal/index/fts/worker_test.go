@@ -9,16 +9,17 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage/keys"
 )
 
-// panicIndex is a stub *Index whose IndexEngram panics on the first N calls.
 type panicIndex struct {
 	panicCount atomic.Int64
 	callCount  atomic.Int64
 }
 
-func (p *panicIndex) IndexEngram(ws [8]byte, id [16]byte, concept, createdBy, content string, tags []string) error {
-	p.callCount.Add(1)
+func (p *panicIndex) indexDocuments(jobs []*IndexJob) error {
+	p.callCount.Add(int64(len(jobs)))
 	if p.panicCount.Add(-1) >= 0 {
 		panic("synthetic fts panic")
 	}
@@ -50,8 +51,8 @@ func TestWorkerContinuesAfterPanic(t *testing.T) {
 // countingIndex records every engram it is asked to index.
 type countingIndex struct{ indexed atomic.Int64 }
 
-func (c *countingIndex) IndexEngram(ws [8]byte, id [16]byte, concept, createdBy, content string, tags []string) error {
-	c.indexed.Add(1)
+func (c *countingIndex) indexDocuments(jobs []*IndexJob) error {
+	c.indexed.Add(int64(len(jobs)))
 	return nil
 }
 
@@ -75,16 +76,14 @@ func TestWorkerStopDrainsJobsSubmittedBeforeStart(t *testing.T) {
 	}
 }
 
-// slowIndex blocks each IndexEngram call briefly so jobs are provably still in
-// flight when Flush is called.
 type slowIndex struct {
 	indexed atomic.Int64
 	delay   time.Duration
 }
 
-func (s *slowIndex) IndexEngram(ws [8]byte, id [16]byte, concept, createdBy, content string, tags []string) error {
+func (s *slowIndex) indexDocuments(jobs []*IndexJob) error {
 	time.Sleep(s.delay)
-	s.indexed.Add(1)
+	s.indexed.Add(int64(len(jobs)))
 	return nil
 }
 
@@ -142,7 +141,7 @@ type pausedIndex struct {
 	release chan struct{}
 }
 
-func (s *pausedIndex) IndexEngram([8]byte, [16]byte, string, string, string, []string) error {
+func (s *pausedIndex) indexDocuments(jobs []*IndexJob) error {
 	<-s.release
 	return errors.New("index failure")
 }
@@ -211,4 +210,48 @@ func TestWorkerWaitsOnlyForMatchingWrites(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestWorkerCountsTermsOncePerDocumentAndVault(t *testing.T) {
+	db, closeDB := openTestDB(t)
+	defer closeDB()
+	idx := New(db)
+	w := NewWorker(idx)
+	defer w.Stop()
+	const perVault = 100
+	orchard, ledger := keys.VaultPrefix("orchard"), keys.VaultPrefix("ledger")
+	for i := range perVault * 2 {
+		ws := orchard
+		if i/10%2 == 1 {
+			ws = ledger
+		}
+		id := [16]byte{byte(i + 1)}
+		doc := Document{Concept: "orchard", Tags: []string{"orchard"}}
+		if ws == ledger {
+			doc = Document{Concept: "ledger", Content: "ledger ledger", Tags: []string{"ledger"}}
+		}
+		if !w.Prepare(ws, id, doc).Finish(true) {
+			t.Fatal("index job rejected")
+		}
+	}
+	if err := w.Flush(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		ws     [8]byte
+		word   string
+		other  string
+		length float32
+	}{
+		{orchard, "orchard", "ledger", 2},
+		{ledger, "ledger", "orchard", 4},
+	} {
+		stats := mustStats(t, idx, tt.ws)
+		df, missing := dfOf(t, idx, tt.ws, tt.word)
+		if missing || df != perVault || stats.TotalEngrams != perVault || stats.AvgDocLen != tt.length {
+			t.Fatalf("%s: df=%d, stats=%+v, want %d documents of length %v", tt.word, df, stats, perVault, tt.length)
+		}
+		requireAllFound(t, idx, tt.ws, tt.word, perVault, "after worker flush")
+		requireAllFound(t, idx, tt.ws, tt.other, 0, "after worker flush")
+	}
 }

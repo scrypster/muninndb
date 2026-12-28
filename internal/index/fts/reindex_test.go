@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"testing"
 
+	"github.com/cockroachdb/pebble"
+
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 )
@@ -304,4 +306,38 @@ func TestAdjustDF_DecrementClampsAtZero(t *testing.T) {
 // the same number of terms and only the day component's membership changes.
 func twoDigit(n int) string {
 	return string([]byte{byte('0' + n/10), byte('0' + n%10)})
+}
+
+func TestReindexMovesAWordBetweenFieldsAndPreservesSharedTrigrams(t *testing.T) {
+	db, cleanup := openTestDB(t)
+	defer cleanup()
+	idx := New(db)
+	ws, id := keys.VaultPrefix("fields"), [16]byte{1}
+	prev := Document{Concept: "orchard", Tags: []string{"orchid"}}
+	next := Document{Content: "orchard orchard"}
+	if err := idx.IndexEngram(ws, id, prev.Concept, prev.CreatedBy, prev.Content, prev.Tags); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.ReindexEngram(ws, id, prev, next); err != nil {
+		t.Fatal(err)
+	}
+	word := stemOf(t, "orchard")
+	if _, closer, err := db.Get(keys.FTSPostingKey(ws, word, FieldConcept, id)); err == nil {
+		closer.Close()
+		t.Fatal("old concept posting survived the edit")
+	} else if err != pebble.ErrNotFound {
+		t.Fatal(err)
+	}
+	value, err := storage.Get(db, keys.FTSPostingKey(ws, word, FieldContent, id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decodePosting(value); got != (PostingValue{Field: FieldContent, TF: 2, DocLen: 2}) {
+		t.Fatalf("content posting = %+v", got)
+	}
+	_, closer, err := db.Get(keys.TrigramKey(ws, [3]byte{'o', 'r', 'c'}, id))
+	if err != nil {
+		t.Fatalf("orchard lost a shared trigram: %v", err)
+	}
+	closer.Close()
 }

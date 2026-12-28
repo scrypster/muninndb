@@ -4,13 +4,16 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-const workerBufSize = 32768
+const (
+	workerBufSize    = 32768
+	workerBatchSize  = 64
+	workerBatchBytes = 64 << 10
+)
 
 type IndexJob struct {
 	worker *Worker
@@ -19,7 +22,7 @@ type IndexJob struct {
 }
 
 type indexer interface {
-	IndexEngram(ws [8]byte, id [16]byte, concept, createdBy, content string, tags []string) error
+	indexDocuments(jobs []*IndexJob) error
 }
 
 type documentKey struct {
@@ -101,12 +104,8 @@ func newWorkerWithIndex(idx indexer, writes *indexWrites) *Worker {
 	}
 	writes.mu.Unlock()
 	w := &Worker{idx: idx, writes: writes, input: make(chan *IndexJob, workerBufSize)}
-	for range runtime.NumCPU() {
-		w.wg.Go(func() {
-			for job := range w.input {
-				w.index(job)
-			}
-		})
+	for range 2 {
+		w.wg.Go(w.run)
 	}
 	return w
 }
@@ -159,16 +158,69 @@ func (p *indexWrites) finish(key documentKey) {
 	}
 }
 
-func (w *Worker) index(job *IndexJob) {
-	defer w.writes.finish(job.key)
+func (w *Worker) run() {
+	jobs := make([]*IndexJob, 0, workerBatchSize)
+	for first := range w.input {
+		jobs = append(jobs[:0], first)
+		for len(jobs) < cap(jobs) {
+			job := w.takeReady()
+			if job == nil {
+				break
+			}
+			jobs = append(jobs, job)
+		}
+		for pending := jobs; len(pending) > 0; {
+			n := batchSize(pending)
+			w.index(pending[:n])
+			pending = pending[n:]
+		}
+		clear(jobs)
+	}
+}
+
+func (w *Worker) takeReady() *IndexJob {
+	select {
+	case job := <-w.input:
+		return job
+	default:
+		return nil
+	}
+}
+
+func batchSize(jobs []*IndexJob) int {
+	ws := jobs[0].key.ws
+	size := jobs[0].doc.textBytes()
+	for i := 1; i < len(jobs); i++ {
+		if jobs[i].key.ws != ws {
+			return i
+		}
+		size += jobs[i].doc.textBytes()
+		if size > workerBatchBytes {
+			return i
+		}
+	}
+	return len(jobs)
+}
+
+func (doc Document) textBytes() int {
+	size := len(doc.Concept) + len(doc.CreatedBy) + len(doc.Content)
+	for _, tag := range doc.Tags {
+		size += len(tag)
+	}
+	return size
+}
+
+func (w *Worker) index(jobs []*IndexJob) {
 	defer func() {
 		if r := recover(); r != nil {
-			slog.Error("fts: worker failed to index engram", "engram_id", job.key.id, "panic", r)
+			slog.Error("fts: indexing failed", "first_id", jobs[0].key.id, "count", len(jobs), "panic", r)
+		}
+		for _, job := range jobs {
+			w.writes.finish(job.key)
 		}
 	}()
-	doc := job.doc
-	if err := w.idx.IndexEngram(job.key.ws, job.key.id, doc.Concept, doc.CreatedBy, doc.Content, doc.Tags); err != nil {
-		slog.Warn("fts: worker failed to index engram", "engram_id", job.key.id, "err", err)
+	if err := w.idx.indexDocuments(jobs); err != nil {
+		slog.Warn("fts: indexing failed", "first_id", jobs[0].key.id, "count", len(jobs), "err", err)
 	}
 }
 

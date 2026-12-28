@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
+	"maps"
 	"math"
 	"sort"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/kljensen/snowball"
@@ -110,16 +113,9 @@ func New(db *pebble.DB) *Index {
 // and stopword removal — but NOT stemming. Used for backward-compatible
 // dual-path search against un-migrated (pre-stemming) indexes.
 func tokenizeRaw(text string) []string {
-	text = strings.ToLower(text)
-	var b strings.Builder
-	for _, r := range text {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == ' ' {
-			b.WriteRune(r)
-		} else {
-			b.WriteRune(' ')
-		}
-	}
-	tokens := strings.Fields(b.String())
+	tokens := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
 	result := tokens[:0]
 	for _, t := range tokens {
 		if len(t) < 2 {
@@ -128,7 +124,7 @@ func tokenizeRaw(text string) []string {
 		if stopWords[t] {
 			continue
 		}
-		if len([]rune(t)) > 64 {
+		if len(t) > 64 && utf8.RuneCountInString(t) > 64 {
 			t = string([]rune(t)[:64])
 		}
 		result = append(result, t)
@@ -139,29 +135,29 @@ func tokenizeRaw(text string) []string {
 // Tokenize applies tokenizeRaw then Porter2 stemming.
 // New engrams are indexed with stemmed tokens via this function.
 func Tokenize(text string) []string {
-	raw := tokenizeRaw(text)
-	out := make([]string, 0, len(raw))
-	for _, tok := range raw {
-		stemmed, err := snowball.Stem(tok, "english", true)
-		if err == nil && stemmed != "" {
-			out = append(out, stemmed)
-		} else {
-			out = append(out, tok) // fallback: keep original
-		}
+	tokens := tokenizeRaw(text)
+	for i, token := range tokens {
+		tokens[i] = stem(token)
 	}
-	return out
+	return tokens
 }
 
-// Trigrams extracts 3-character windows from a term.
-func Trigrams(term string) [][3]byte {
-	if len(term) < 3 {
-		return nil
+func stem(token string) string {
+	stemmed, err := snowball.Stem(token, "english", true)
+	if err != nil || stemmed == "" {
+		return token
 	}
-	var result [][3]byte
-	for i := 0; i+2 < len(term); i++ {
-		result = append(result, [3]byte{term[i], term[i+1], term[i+2]})
+	return stemmed
+}
+
+func trigrams(term string) iter.Seq[[3]byte] {
+	return func(yield func([3]byte) bool) {
+		for i := 0; i+2 < len(term); i++ {
+			if !yield([3]byte{term[i], term[i+1], term[i+2]}) {
+				return
+			}
+		}
 	}
-	return result
 }
 
 // encodePosting encodes a PostingValue into 7 bytes.
@@ -211,53 +207,53 @@ type Document struct {
 	Tags      []string
 }
 
-// docTermCounts returns the per-(term, field) term frequency for a document plus
-// its total token length — the BM25 length normalizer, which must count every
-// indexed field. Shared by IndexEngram and ReindexEngram so the two entry points
-// cannot drift on what a document's terms are.
-func docTermCounts(concept, createdBy, content string, tags []string) (map[string]map[uint8]int, uint16) {
-	termCounts := make(map[string]map[uint8]int)
-	addTerms := func(text string, field uint8) {
-		tokens := Tokenize(text)
-		for _, t := range tokens {
-			if termCounts[t] == nil {
-				termCounts[t] = make(map[uint8]int)
+type fieldCounts [FieldCreatedBy + 1]int
+
+func (doc Document) tokens(yield func(string, uint8) bool) {
+	visit := func(text string, field uint8) bool {
+		for _, term := range Tokenize(text) {
+			if !yield(term, field) {
+				return false
 			}
-			termCounts[t][field]++
+		}
+		return true
+	}
+	if !visit(doc.Concept, FieldConcept) ||
+		!visit(doc.CreatedBy, FieldCreatedBy) ||
+		!visit(doc.Content, FieldContent) {
+		return
+	}
+	for _, tag := range doc.Tags {
+		if !visit(tag, FieldTags) {
+			return
 		}
 	}
-
-	addTerms(concept, FieldConcept)
-	addTerms(createdBy, FieldCreatedBy)
-	addTerms(content, FieldContent)
-	for _, tag := range tags {
-		addTerms(tag, FieldTags)
-	}
-
-	allTokens := Tokenize(concept + " " + content + " " + createdBy + " " + strings.Join(tags, " "))
-	return termCounts, uint16(len(allTokens))
 }
 
-// docTermSet returns the set of distinct terms a document was indexed under.
-// This is document-level membership, deliberately NOT per-field: a tag token can
-// coincide with a content token, and the two entry points that reason about a
-// term entering or leaving the index (DeleteEngram, ReindexEngram) must agree on
-// what "the document contains this term" means.
-func docTermSet(concept, createdBy, content string, tags []string) map[string]struct{} {
-	termSet := make(map[string]struct{})
-	addTerms := func(text string) {
-		for _, t := range Tokenize(text) {
-			termSet[t] = struct{}{}
-		}
+func (doc Document) termCounts() (map[string]fieldCounts, uint16) {
+	counts := make(map[string]fieldCounts)
+	var length uint16
+	for term, field := range doc.tokens {
+		fields := counts[term]
+		fields[field]++
+		counts[term] = fields
+		length++
 	}
+	return counts, length
+}
 
-	addTerms(concept)
-	addTerms(createdBy)
-	addTerms(content)
-	for _, tag := range tags {
-		addTerms(tag)
+func (idx *Index) hasPostings(ws [8]byte, id [16]byte, terms iter.Seq2[string, uint8]) (bool, error) {
+	for term, field := range terms {
+		_, closer, err := idx.db.Get(keys.FTSPostingKey(ws, term, field, id))
+		if errors.Is(err, pebble.ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, closer.Close()
 	}
-	return termSet
+	return true, nil
 }
 
 // HasPostings reports whether the engram whose document is doc has its
@@ -265,83 +261,71 @@ func docTermSet(concept, createdBy, content string, tags []string) map[string]st
 // batch per engram, so any one of them stands for all. A document with no
 // indexable terms reports true (there is nothing to be missing).
 func (idx *Index) HasPostings(ws [8]byte, id [16]byte, doc Document) (bool, error) {
-	counts, _ := docTermCounts(doc.Concept, doc.CreatedBy, doc.Content, doc.Tags)
-	for term, fields := range counts {
-		for field := range fields {
-			_, closer, err := idx.db.Get(keys.FTSPostingKey(ws, term, field, id))
-			if err == pebble.ErrNotFound {
-				return false, nil
-			}
-			if err != nil {
-				return false, err
-			}
-			closer.Close()
-			return true, nil
+	return idx.hasPostings(ws, id, doc.tokens)
+}
+
+func putTerm(batch *pebble.Batch, ws [8]byte, id [16]byte, term string, fields fieldCounts, length uint16) {
+	for field := FieldConcept; field <= FieldCreatedBy; field++ {
+		if count := fields[field]; count > 0 {
+			value := PostingValue{TF: float32(count), Field: field, DocLen: length}
+			batch.Set(keys.FTSPostingKey(ws, term, field, id), encodePosting(value), nil)
 		}
 	}
-	return true, nil
+	for tri := range trigrams(term) {
+		batch.Set(keys.TrigramKey(ws, tri, id), nil, nil)
+	}
+}
+
+func removeTerms(batch *pebble.Batch, ws [8]byte, id [16]byte, old map[string]uint8, next map[string]fieldCounts) {
+	for term := range old {
+		fields, retained := next[term]
+		for field := FieldConcept; field <= FieldCreatedBy; field++ {
+			if fields[field] == 0 {
+				batch.Delete(keys.FTSPostingKey(ws, term, field, id), nil)
+			}
+		}
+		if !retained {
+			for tri := range trigrams(term) {
+				batch.Delete(keys.TrigramKey(ws, tri, id), nil)
+			}
+		}
+	}
 }
 
 // IndexEngram writes FTS posting list entries for an engram.
 // ws is the 8-byte workspace prefix. id is the ULID.
 func (idx *Index) IndexEngram(ws [8]byte, id [16]byte, concept, createdBy, content string, tags []string) error {
-	// Collect all (term, field, docLen) tuples
-	termCounts, docLen := docTermCounts(concept, createdBy, content, tags)
+	doc := Document{Concept: concept, CreatedBy: createdBy, Content: content, Tags: tags}
+	return idx.indexDocuments([]*IndexJob{{key: documentKey{ws, id}, doc: doc}})
+}
 
-	// Acquire lock BEFORE reading current DF values to prevent lost-update races
-	// under concurrent IndexEngram calls.
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-
-	// Build a single batch containing both posting lists AND DF updates so that
-	// the two writes are committed atomically. A crash after the old two-phase
-	// approach (posting batch committed first, DF written separately) could leave
-	// posting lists with stale DF counts.
+func (idx *Index) indexDocuments(jobs []*IndexJob) error {
+	ws := jobs[0].key.ws
 	batch := idx.db.NewBatch()
 	defer batch.Close()
-
-	for term, fieldCounts := range termCounts {
-		for field, count := range fieldCounts {
-			pv := PostingValue{
-				TF:     float32(count),
-				Field:  field,
-				DocLen: docLen,
-			}
-			key := keys.FTSPostingKey(ws, term, field, id)
-			val := encodePosting(pv)
-			batch.Set(key, val, nil)
+	frequencies := make(map[string]int)
+	lengths := make([]int, len(jobs))
+	for i, job := range jobs {
+		terms, docLen := job.doc.termCounts()
+		for term, fields := range terms {
+			putTerm(batch, ws, job.key.id, term, fields, docLen)
+			frequencies[term]++
 		}
-
-		// Write trigrams
-		for _, tri := range Trigrams(term) {
-			tkey := keys.TrigramKey(ws, tri, id)
-			batch.Set(tkey, nil, nil)
-		}
-
-		// Read current DF and write updated DF into the same batch. A read
-		// that FAILS is not a count of zero: writing 1 over a count that could
-		// not be read would durably reset the word's frequency.
-		currentDF, _, err := readDF(idx.db, ws, term)
-		if err != nil {
-			return err
-		}
-		var dfBuf [8]byte
-		binary.BigEndian.PutUint32(dfBuf[:4], currentDF+1)
-		batch.Set(keys.TermStatsKey(ws, term), dfBuf[:], nil)
+		lengths[i] = int(docLen)
 	}
 
-	// The corpus statistics (document count, average length) ride in the same
-	// batch. Written separately, as they were, every index left a window — and
-	// every crash in it a permanent state — where a word's frequency counted a
-	// document the corpus size did not.
-	st, err := idx.statsWithDocument(ws, int(docLen))
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	for term, increment := range frequencies {
+		if err := idx.adjustDF(batch, ws, term, increment); err != nil {
+			return err
+		}
+	}
+	st, err := idx.statsWithDocuments(ws, lengths)
 	if err != nil {
 		return err
 	}
 	batch.Set(keys.FTSStatsKey(ws), encodeStats(st), nil)
-
-	// Commit single atomic batch: postings, DF updates and corpus statistics
-	// land together.
 	return batch.Commit(pebble.Sync)
 }
 
@@ -349,9 +333,9 @@ func (idx *Index) IndexEngram(ws [8]byte, id [16]byte, concept, createdBy, conte
 // Called from SoftDelete to prevent soft-deleted engrams from appearing in search results.
 // Does NOT update global stats (stats are approximate; no need to recount on soft delete).
 func (idx *Index) DeleteEngram(ws [8]byte, id [16]byte, concept, createdBy, content string, tags []string) error {
-	// Collect all unique terms that were indexed for this engram.
 	idx.writes.waitForDocument(ws, id)
-	termSet := docTermSet(concept, createdBy, content, tags)
+	doc := Document{Concept: concept, CreatedBy: createdBy, Content: content, Tags: tags}
+	termSet := maps.Collect(doc.tokens)
 
 	if len(termSet) == 0 {
 		return nil
@@ -362,36 +346,16 @@ func (idx *Index) DeleteEngram(ws [8]byte, id [16]byte, concept, createdBy, cont
 	batch := idx.db.NewBatch()
 	defer batch.Close()
 
-	for term := range termSet {
-		// Delete posting-list keys for this engram across all fields.
-		// Deleting a non-existent key is a no-op in Pebble.
-		for _, field := range []uint8{FieldConcept, FieldContent, FieldTags, FieldCreatedBy} {
-			key := keys.FTSPostingKey(ws, term, field, id)
-			batch.Delete(key, nil)
-		}
-
-		// Delete trigram keys for this term.
-		for _, tri := range Trigrams(term) {
-			tkey := keys.TrigramKey(ws, tri, id)
-			batch.Delete(tkey, nil)
-		}
-	}
-
+	removeTerms(batch, ws, id, termSet, nil)
 	return batch.Commit(pebble.Sync)
 }
 
-// ReindexEngram atomically replaces every FTS entry for ONE engram: it drops the
-// postings and trigrams derived from prev, then writes the ones derived from
-// next, under a single idx.mu and a single Pebble batch. It is the entry point
-// for an in-place edit of an already-indexed engram (Engine.UpdateTags); it does
-// not change IndexEngram or DeleteEngram, which keep serving first-write and
-// delete.
-//
+// ReindexEngram atomically replaces every FTS entry for ONE engram.
 // The reason it exists rather than callers pairing DeleteEngram with IndexEngram
 // is that the pair is NOT statistics-neutral, and the corpus statistics are what
 // BM25 — and therefore COG-24's full_text_relevance — is defined over:
 //
-//   - IndexEngram calls UpdateStats (TotalEngrams/AvgDocLen) and DeleteEngram
+//   - IndexEngram updates TotalEngrams/AvgDocLen and DeleteEngram
 //     deliberately does not, so the pair inflates the corpus size N by one per
 //     call. Second-order: idfMax grows like ln N.
 //   - IndexEngram increments the per-term document frequency df_t for EVERY term
@@ -445,8 +409,8 @@ func (idx *Index) DeleteEngram(ws [8]byte, id [16]byte, concept, createdBy, cont
 // (deferred, #720).
 func (idx *Index) ReindexEngram(ws [8]byte, id [16]byte, prev, next Document) error {
 	idx.writes.waitForDocument(ws, id)
-	oldTerms := docTermSet(prev.Concept, prev.CreatedBy, prev.Content, prev.Tags)
-	newCounts, docLen := docTermCounts(next.Concept, next.CreatedBy, next.Content, next.Tags)
+	oldTerms := maps.Collect(prev.tokens)
+	newCounts, docLen := next.termCounts()
 
 	if len(oldTerms) == 0 && len(newCounts) == 0 {
 		return nil
@@ -459,42 +423,14 @@ func (idx *Index) ReindexEngram(ws [8]byte, id [16]byte, prev, next Document) er
 	batch := idx.db.NewBatch()
 	defer batch.Close()
 
-	// Is this an edit of a document with no postings? Its first index has not
-	// run, or was dropped, or it is a forgotten memory being restored. The first
-	// two leave a word's frequency ahead of the document count until the first
-	// index runs (see reportStatsBehind), so the edit is noted for the report.
-	indexed, err := idx.HasPostings(ws, id, prev)
+	indexed, err := idx.hasPostings(ws, id, maps.All(oldTerms))
 	if err != nil {
 		return fmt.Errorf("fts: read postings: %w", err)
 	}
 
-	// Drop everything the OLD document put in the index first.
-	for term := range oldTerms {
-		for _, field := range []uint8{FieldConcept, FieldContent, FieldTags, FieldCreatedBy} {
-			batch.Delete(keys.FTSPostingKey(ws, term, field, id), nil)
-		}
-		for _, tri := range Trigrams(term) {
-			batch.Delete(keys.TrigramKey(ws, tri, id), nil)
-		}
-	}
-
-	// ...then write what the NEW document needs, at the new docLen.
-	for term, fieldCounts := range newCounts {
-		for field, count := range fieldCounts {
-			pv := PostingValue{
-				TF:     float32(count),
-				Field:  field,
-				DocLen: docLen,
-			}
-			batch.Set(keys.FTSPostingKey(ws, term, field, id), encodePosting(pv), nil)
-		}
-		for _, tri := range Trigrams(term) {
-			batch.Set(keys.TrigramKey(ws, tri, id), nil, nil)
-		}
-	}
-
-	// DF adjustments: membership changes only.
-	for term := range newCounts {
+	removeTerms(batch, ws, id, oldTerms, newCounts)
+	for term, fields := range newCounts {
+		putTerm(batch, ws, id, term, fields, docLen)
 		if _, retained := oldTerms[term]; !retained {
 			if err := idx.adjustDF(batch, ws, term, 1); err != nil {
 				return err
@@ -700,10 +636,9 @@ func (idx *Index) SearchLive(ctx context.Context, ws [8]byte, query string, topK
 func (idx *Index) scoreAll(ws [8]byte, query string) ([]ScoredID, error) {
 	// Dual-path: search both stemmed tokens (new index) and unstemmed tokens (legacy index).
 	// This ensures backward compatibility for vaults not yet re-indexed with stemming.
-	stemmedTokens := Tokenize(query)
 	rawTokens := tokenizeRaw(query)
 
-	if len(stemmedTokens) == 0 {
+	if len(rawTokens) == 0 {
 		return nil, nil
 	}
 
@@ -757,12 +692,6 @@ func (idx *Index) scoreAll(ws [8]byte, query string) ([]ScoredID, error) {
 		avgdl = 1
 	}
 
-	// Guard against zero avgdl before the BM25 loop to prevent division by zero
-	// in the b*dl/avgdl term, even if readStats returns a zero value.
-	if avgdl <= 0 {
-		avgdl = 1.0
-	}
-
 	// idfMax is the IDF a term would have at the maximum possible rarity
 	// (df=0) for this corpus — the charge for a query term the corpus has
 	// NEVER seen (getIDF returns 0 for "no TermStats entry", which is
@@ -771,13 +700,11 @@ func (idx *Index) scoreAll(ws [8]byte, query string) ([]ScoredID, error) {
 
 	// numer accumulates Σ_t idf_t'·cov_t(d) per engram; denom accumulates
 	// Σ_t idf_t' — the query+corpus-only normalizer (never the result set).
-	numer := make(map[[16]byte]float64, len(stemmedTokens)*20)
+	numer := make(map[[16]byte]float64, len(rawTokens)*20)
 	var denom float64
 
-	// stemmedTokens[i] and rawTokens[i] are the stemmed/unstemmed forms of the
-	// SAME query word (Tokenize derives stemmedTokens from tokenizeRaw output
-	// 1:1, in order — see Tokenize). Both forms are still searched independently
-	// for real postings (a legacy, un-reindexed vault can have some engrams
+	// Both forms are searched independently for real postings
+	// (a legacy, un-reindexed vault can have some engrams
 	// indexed under the raw key and others under the stemmed key for the same
 	// word — see TestFTS_DualPathSearch), so each real match still contributes
 	// its own idf/coverage exactly as before #711. The ONLY change is: when
@@ -785,14 +712,14 @@ func (idx *Index) scoreAll(ws [8]byte, query string) ([]ScoredID, error) {
 	// the query word is charged idfMax exactly ONCE — not once per form —
 	// otherwise every dual-path query on a legacy vault would double-penalize
 	// absent words relative to a reindexed vault searching the same query.
-	seenStem := make(map[string]bool, len(stemmedTokens))
-	for i, stemmed := range stemmedTokens {
+	seenStem := make(map[string]bool, len(rawTokens))
+	for _, raw := range rawTokens {
+		stemmed := stem(raw)
 		if seenStem[stemmed] {
 			continue // duplicate query word — already scored via its first occurrence
 		}
 		seenStem[stemmed] = true
 
-		raw := rawTokens[i]
 		tryRaw := useRawFallback && raw != stemmed
 
 		idfStemmed, err := idx.getIDF(r, ws, stemmed, N)
@@ -1104,10 +1031,7 @@ func (idx *Index) noteUnindexedEdit(ws [8]byte) {
 	v.(*atomic.Int64).Store(idx.now().UnixNano())
 }
 
-// statsWithDocument returns the vault's corpus statistics as they stand after
-// one more document of docLen tokens. Caller holds idx.mu: this is the read half
-// of a read-modify-write.
-func (idx *Index) statsWithDocument(ws [8]byte, docLen int) (FTSStats, error) {
+func (idx *Index) statsWithDocuments(ws [8]byte, lengths []int) (FTSStats, error) {
 	// Not found means an empty index. A read that FAILED must not: carrying on
 	// would write a document count of 1 over the real one.
 	val, closer, err := idx.db.Get(keys.FTSStatsKey(ws))
@@ -1120,10 +1044,11 @@ func (idx *Index) statsWithDocument(ws [8]byte, docLen int) (FTSStats, error) {
 		return FTSStats{}, fmt.Errorf("fts: read corpus statistics: %w", err)
 	}
 
-	// Rolling average of doc length
-	oldTotal := float64(st.TotalEngrams) * float64(st.AvgDocLen)
-	st.TotalEngrams++
-	st.AvgDocLen = float32((oldTotal + float64(docLen)) / float64(st.TotalEngrams))
+	for _, docLen := range lengths {
+		oldTotal := float64(st.TotalEngrams) * float64(st.AvgDocLen)
+		st.TotalEngrams++
+		st.AvgDocLen = float32((oldTotal + float64(docLen)) / float64(st.TotalEngrams))
+	}
 	return st, nil
 }
 
@@ -1135,7 +1060,7 @@ func (idx *Index) UpdateStats(ws [8]byte, docLen int) error {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	st, err := idx.statsWithDocument(ws, docLen)
+	st, err := idx.statsWithDocuments(ws, []int{docLen})
 	if err != nil {
 		return err
 	}
