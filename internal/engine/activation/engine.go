@@ -16,11 +16,11 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/scrypster/muninndb/internal/embedlane"
-	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/rankorder"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/types"
 )
 
 // DefaultWeights for composite scoring.
@@ -1478,7 +1478,7 @@ func (e *ActivationEngine) phase2(ctx context.Context, req *ActivateRequest, p1 
 	g.Go(func() error {
 		results, shadows, err := e.searchHNSW(gctx, ws, p1.embedding, k, isRetired, shadowBudget)
 		if err != nil {
-			var dimErr *hnswpkg.DimMismatchError
+			var dimErr *types.DimMismatchError
 			if errors.As(err, &dimErr) {
 				// The active embedder's dimension does not match this vault's
 				// existing vectors (#582). FTS results below still apply — same

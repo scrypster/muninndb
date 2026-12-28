@@ -329,7 +329,7 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 		if err := batch.WriteOrdinal(ctx, ws, pid, child.ID, ord); err != nil {
 			return fmt.Errorf("queue ordinal: %w", err)
 		}
-		return batch.Commit()
+		return clientEmbeddingError(batch.Commit())
 	}
 
 	if input.Ordinal != nil {

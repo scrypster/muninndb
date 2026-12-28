@@ -131,6 +131,22 @@ const (
 	RelUserDefined      RelType = 0x8000
 )
 
+type DimMismatchError struct {
+	Got  int
+	Want int
+}
+
+func (e *DimMismatchError) Error() string {
+	return fmt.Sprintf("embedding dimension %d does not match vault dimension %d — run `muninn vault reembed <vault>` after changing embedding models", e.Got, e.Want)
+}
+
+func CheckDim(want, got int) error {
+	if want > 0 && got != want {
+		return &DimMismatchError{Got: got, Want: want}
+	}
+	return nil
+}
+
 // EmbedDimension encodes embedding dimensionality (uint8 on disk).
 type EmbedDimension uint8
 

@@ -38,6 +38,7 @@ import (
 	"github.com/scrypster/muninndb/internal/scoring"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/types"
 	"github.com/scrypster/muninndb/internal/writetwin"
 )
 
@@ -1192,21 +1193,20 @@ func (e *Engine) GetVaultEmbedDim(_ context.Context, vault string) int {
 // BEFORE anything is persisted — the MCP layer already enforces this with
 // -32602; checking here extends the same contract to every other transport
 // (MBP, gRPC, SDKs, embedded library). The dimension peek never loads a
-// graph: cached index first, one Pebble seek otherwise. Registry.Insert
-// remains the atomic authority; this check exists so a refused vector is
-// never persisted first.
+// graph: cached index first, one Pebble seek otherwise.
 func (e *Engine) validateClientEmbeddingDim(wsPrefix [8]byte, vec []float32) error {
 	if len(vec) == 0 || e.hnswRegistry == nil {
 		return nil
 	}
-	want := e.hnswRegistry.CachedVaultDim(wsPrefix)
-	if want == 0 && e.store != nil {
-		want, _ = e.store.VaultEmbedDimOnDisk(wsPrefix)
-	}
-	if err := hnsw.CheckDim(want, len(vec)); err != nil {
+	err := e.store.CheckEmbeddingDim(wsPrefix, e.hnswRegistry.CachedVaultDim(wsPrefix), len(vec))
+	return clientEmbeddingError(err)
+}
+
+func clientEmbeddingError(err error) error {
+	if _, mismatch := errors.AsType[*types.DimMismatchError](err); mismatch {
 		return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
-	return nil
+	return err
 }
 
 // UpdateTags replaces the tags on an engram, keeping the FTS posting lists in
@@ -3196,8 +3196,9 @@ func (e *Engine) Unsubscribe(ctx context.Context, subID string) error {
 
 func engramWriteError(err error) error {
 	var refused *inlineSupersedesError
+	var mismatch *types.DimMismatchError
 	switch {
-	case errors.Is(err, storage.ErrAssocRelTypeCollision):
+	case errors.Is(err, storage.ErrAssocRelTypeCollision), errors.As(err, &mismatch):
 		return fmt.Errorf("%w: write refused, nothing was stored: %w", ErrInvalidRequest, err)
 	case errors.Is(err, storage.ErrDanglingEndpoint):
 		return fmt.Errorf("%w: %v", ErrInvalidID, err)
@@ -4350,7 +4351,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		batch.RepointUpsertKey(wsPrefix, *upsertKeyHash, newULID)
 	}
 	if err := batch.Commit(); err != nil {
-		return nil, fmt.Errorf("evolve: batch commit: %w", err)
+		return nil, fmt.Errorf("evolve: batch commit: %w", clientEmbeddingError(err))
 	}
 
 	// Fund the ledgers for the carried links. The mention-count and

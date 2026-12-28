@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/scrypster/muninndb/internal/engine/circuit"
-	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/types"
 )
 
 // errLLMFailed is an unexported sentinel wrapping errors that originate from
@@ -459,7 +459,7 @@ func (rp *RetroactiveProcessor) processBatch(ctx context.Context) passState {
 			if errors.Is(err, storage.ErrNotFound) {
 				return passComplete
 			}
-			if _, mismatch := errors.AsType[*hnswpkg.DimMismatchError](err); mismatch {
+			if _, mismatch := errors.AsType[*types.DimMismatchError](err); mismatch {
 				mismatches++
 				rp.unresolved++
 				return passComplete

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/types"
 )
 
 func newDimTestRegistry(t *testing.T) (*Registry, *pebble.DB) {
@@ -53,7 +54,7 @@ func TestRegistryInsertDimMismatch(t *testing.T) {
 
 	// A mismatched vector is refused with a typed error.
 	err := reg.Insert(ctx, ws, [16]byte{3}, dimTestVec(768))
-	var dimErr *DimMismatchError
+	var dimErr *types.DimMismatchError
 	if !errors.As(err, &dimErr) {
 		t.Fatalf("expected *DimMismatchError, got %v", err)
 	}
@@ -102,7 +103,7 @@ func TestRegistrySearchDimMismatch(t *testing.T) {
 	// Mismatched query dimension returns the typed error instead of silently
 	// scoring 0 against every node.
 	_, err := reg.Search(ctx, ws, dimTestVec(768), 5)
-	var dimErr *DimMismatchError
+	var dimErr *types.DimMismatchError
 	if !errors.As(err, &dimErr) {
 		t.Fatalf("expected *DimMismatchError, got %v", err)
 	}
@@ -152,7 +153,7 @@ func TestRegistryConcurrentFirstInsertEstablishesOneDim(t *testing.T) {
 	go func() { errs <- reg.Insert(ctx, ws, [16]byte{2}, dimTestVec(768)) }()
 
 	var refused, accepted int
-	var dimErr *DimMismatchError
+	var dimErr *types.DimMismatchError
 	for i := 0; i < 2; i++ {
 		if err := <-errs; err == nil {
 			accepted++

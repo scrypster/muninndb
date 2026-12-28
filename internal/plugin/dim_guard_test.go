@@ -8,6 +8,7 @@ import (
 	"github.com/cockroachdb/pebble"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/types"
 )
 
 // openTestStoreWithHNSW returns a PebbleStore, an HNSW registry sharing the
@@ -63,7 +64,7 @@ func TestStoreAdapter_UpdateEmbeddingDimGuard(t *testing.T) {
 
 	// A 768-dim embedding must now be refused with the typed error.
 	err = adapter.UpdateEmbedding(ctx, second, guardTestVec(768))
-	var dimErr *hnswpkg.DimMismatchError
+	var dimErr *types.DimMismatchError
 	if !errors.As(err, &dimErr) {
 		t.Fatalf("expected *DimMismatchError from UpdateEmbedding, got %v", err)
 	}
@@ -110,7 +111,7 @@ func TestRetroactiveProcessor_DimMismatchSkipsBeforeInference(t *testing.T) {
 	store := &mockPluginStore{
 		countResult: 1,
 		scanResult:  iter,
-		checkDimErr: &hnswpkg.DimMismatchError{Got: 384, Want: 1024},
+		checkDimErr: &types.DimMismatchError{Got: 384, Want: 1024},
 	}
 	embedPlugin := &mockEmbedPlugin{
 		mockPlugin: mockPlugin{name: "embed-dim", tier: TierEmbed},
@@ -146,7 +147,7 @@ func TestRetroactiveProcessor_DimMismatchAtWriteLeftPending(t *testing.T) {
 	store := &mockPluginStore{
 		countResult:    1,
 		scanResult:     iter,
-		updateEmbedErr: &hnswpkg.DimMismatchError{Got: 384, Want: 1024},
+		updateEmbedErr: &types.DimMismatchError{Got: 384, Want: 1024},
 	}
 	embedPlugin := &mockEmbedPlugin{
 		mockPlugin: mockPlugin{name: "embed-dim-race", tier: TierEmbed},

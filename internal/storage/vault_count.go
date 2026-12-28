@@ -35,14 +35,21 @@ import (
 //  4. A start without a valid clean-shutdown marker recounts every vault from
 //     its records before anything reads a count (reconcileCountsAtOpen).
 
-// countLock returns ws's count lock. One mutex per vault, so a long bulk
-// operation on one vault never blocks writes to another.
-func (ps *PebbleStore) countLock(ws [8]byte) *sync.RWMutex {
-	if v, ok := ps.countLocks.Load(ws); ok {
-		return v.(*sync.RWMutex)
+type vaultLocks struct {
+	count     sync.RWMutex
+	dimension sync.RWMutex
+}
+
+func (ps *PebbleStore) locksForVault(ws [8]byte) *vaultLocks {
+	if v, ok := ps.vaultLocks.Load(ws); ok {
+		return v.(*vaultLocks)
 	}
-	v, _ := ps.countLocks.LoadOrStore(ws, &sync.RWMutex{})
-	return v.(*sync.RWMutex)
+	v, _ := ps.vaultLocks.LoadOrStore(ws, &vaultLocks{})
+	return v.(*vaultLocks)
+}
+
+func (ps *PebbleStore) countLock(ws [8]byte) *sync.RWMutex {
+	return &ps.locksForVault(ws).count
 }
 
 // countHold is a writer's shared hold on the count locks of the vaults it is

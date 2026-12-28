@@ -6,6 +6,7 @@ import (
 
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/types"
 )
 
 // pluginStoreAdapter wraps *storage.PebbleStore and the HNSW registry to
@@ -51,14 +52,10 @@ func (a *pluginStoreAdapter) GetDigestFlags(ctx context.Context, id ULID) (uint1
 }
 
 func (a *pluginStoreAdapter) UpdateEmbedding(ctx context.Context, ref EngramRef, vec []float32) error {
-	// Refuse an embedding whose dimension differs from the vault's established
-	// dimension (issue #582) — checked before the embedding is persisted, so a
-	// mismatched vector is never stranded in storage. HNSWInsert has the same
-	// guard, but by then the 0x18 embedding key would already be written.
-	if err := a.CheckEmbedDim(ctx, ref, len(vec)); err != nil {
+	if err := types.CheckDim(a.hnsw.CachedVaultDim(ref.WS), len(vec)); err != nil {
 		return err
 	}
-	return a.store.UpdateEmbedding(ctx, ref.WS, ref.ID, vec)
+	return a.store.UpdateExistingEmbedding(ctx, ref.WS, ref.ID, vec)
 }
 
 // CheckEmbedDim implements PluginStore (issue #582).
@@ -66,13 +63,7 @@ func (a *pluginStoreAdapter) CheckEmbedDim(_ context.Context, ref EngramRef, dim
 	if err := a.store.RequireEngram(ref.WS, ref.ID); err != nil {
 		return err
 	}
-	want := a.hnsw.CachedVaultDim(ref.WS)
-	if want == 0 {
-		// Best-effort: an error here just skips the pre-check; the
-		// Registry.Insert backstop still enforces the invariant.
-		want, _ = a.store.VaultEmbedDimOnDisk(ref.WS)
-	}
-	return hnswpkg.CheckDim(want, dim)
+	return a.store.CheckEmbeddingDim(ref.WS, a.hnsw.CachedVaultDim(ref.WS), dim)
 }
 
 func (a *pluginStoreAdapter) UpdateDigest(ctx context.Context, ref EngramRef, result *EnrichmentResult) error {

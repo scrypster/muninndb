@@ -5,14 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math/big"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
-	"github.com/scrypster/muninndb/internal/types"
 )
 
 type PendingRange struct {
@@ -218,93 +216,75 @@ func encodeDigestFlags(flags uint16) []byte {
 	return []byte{byte(flags), byte(flags >> 8)}
 }
 
-// UpdateEmbedding stores an embedding vector for an engram.
-// For ERF v2, only the 0x18 embedding key is written; the full engram is not re-encoded.
-// It also patches EmbedDim in the ERF record so the UI reflects embedding status.
-func (ps *PebbleStore) UpdateEmbedding(ctx context.Context, wsPrefix [8]byte, id ULID, vec []float32) error {
-	params, quantized := erf.Quantize(vec)
-	paramsBuf := erf.EncodeQuantizeParams(params)
-	embedBytes := make([]byte, 8+len(quantized))
-	copy(embedBytes[:8], paramsBuf[:])
-	for i, v := range quantized {
-		embedBytes[8+i] = byte(v)
+func (ps *PebbleStore) UpdateEmbedding(ctx context.Context, ws [8]byte, id ULID, vec []float32) error {
+	return ps.writeEmbedding(ctx, ws, id, vec, false)
+}
+
+func (ps *PebbleStore) UpdateExistingEmbedding(ctx context.Context, ws [8]byte, id ULID, vec []float32) error {
+	return ps.writeEmbedding(ctx, ws, id, vec, true)
+}
+
+func (ps *PebbleStore) writeEmbedding(ctx context.Context, ws [8]byte, id ULID, vec []float32, requireRecord bool) error {
+	if len(vec) == 0 {
+		return errors.New("update embedding: empty vector")
 	}
-
-	// Stripe lock across the 0x01 read-patch-commit below: unlocked, the
-	// EmbedDim patch wrote back a record read before a concurrent forget (or
-	// any other writer) committed, reverting it
-	// (TestUpdateEmbedding_ConcurrentForgetStaysForgotten).
-	//
-	// The lock covers the read, the patch and the memtable apply ONLY. The
-	// write's durability is unchanged — it is Sync, and this method does not
-	// return until the WAL holding it is synced — but the fsync runs after
-	// the lock is released (commit NoSync under the lock, then LogData(Sync),
-	// which syncs the WAL up to and including this batch). Holding a stripe
-	// across an fsync serialised every writer that hashed to the stripe
-	// (stripes are shared with other engrams and recall-label keys): with 4
-	// of 16 mixed writers embedding on 64 memories the other writers fell
-	// from 51.5k to 5.1k ops/s and their p99 rose from 0.2 ms to 34 ms.
-	unlock := ps.LockEngram(id)
-	locked := true
-	defer func() {
-		if locked {
-			unlock()
-		}
-	}()
-
-	batch := ps.db.NewBatch()
-	defer batch.Close()
-
-	// Write the quantized embedding vector.
-	batch.Set(keys.EmbeddingKey(wsPrefix, [16]byte(id)), embedBytes, nil)
-
-	// Patch EmbedDim in the ERF record so the UI reflects embedding status.
-	// EmbedDim lives at byte offset erf.OffsetEmbedDim (67) from the record start.
-	// PatchEmbedDim also recomputes the CRC32 trailer so the record stays valid.
-	dim := DimFromLen(len(vec))
-	if dim != types.EmbedNone {
-		erfKey := keys.EngramKey(wsPrefix, [16]byte(id))
-		val, closer, err := ps.db.Get(erfKey)
-		if err == nil {
-			buf := make([]byte, len(val))
-			copy(buf, val)
-			closer.Close()
-
-			if patchErr := erf.PatchEmbedDim(buf, uint8(dim)); patchErr != nil {
-				slog.Warn("UpdateEmbedding: failed to patch EmbedDim in ERF record",
-					"id", id,
-					"err", patchErr,
-				)
-			} else {
-				batch.Set(erfKey, buf, nil)
-				// Also update the 0x02 meta key so GetMetadata sees the new EmbedDim.
-				metaKey := keys.MetaKey(wsPrefix, [16]byte(id))
-				batch.Set(metaKey, erf.MetaKeySlice(buf), nil)
-				// Invalidate both caches so the next read re-fetches from Pebble.
-				ps.cache.Delete(wsPrefix, id)
-				ps.metaCache.Remove([16]byte(id))
-			}
-		}
-		// If the ERF record doesn't exist (race), skip — WriteEngram will set it.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	testRMWPoint("UpdateEmbedding", wsPrefix, id)
-	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-		return fmt.Errorf("update embedding: commit: %w", err)
+	if err := ps.applyEmbedding(ws, id, vec, requireRecord); err != nil {
+		return fmt.Errorf("update embedding: %w", err)
 	}
-	// Replicate BEFORE releasing the stripe: the replication log must see
-	// same-engram batches in commit order, or a forget committing in the gap
-	// ships first and a follower applies this older record on top of it
-	// (TestReplication_SameEngramBatchesShipInCommitOrder).
-	testCommittedPoint("UpdateEmbedding", wsPrefix, id)
-	ps.replicateBatch(batch)
-	locked = false
-	unlock()
-	// Make the commit durable before returning, as the Sync commit did. A
-	// failure here is returned; the batch is applied and already shipped.
 	if err := ps.syncWAL(); err != nil {
 		return fmt.Errorf("update embedding: sync: %w", err)
 	}
+	return nil
+}
+
+func (ps *PebbleStore) applyEmbedding(ws [8]byte, id ULID, vec []float32, requireRecord bool) error {
+	dimension := ps.holdEmbeddingDim(ws)
+	defer dimension.release()
+	if err := dimension.check(len(vec)); err != nil {
+		return err
+	}
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	if err := batch.Set(keys.EmbeddingKey(ws, id), encodeEmbedding(vec), nil); err != nil {
+		return err
+	}
+
+	unlock := ps.LockEngram(id)
+	defer unlock()
+	key := keys.EngramKey(ws, id)
+	raw, err := ps.pointGet(key)
+	if err != nil {
+		return err
+	}
+	if raw == nil && requireRecord {
+		return fmt.Errorf("engram %s: %w", id, ErrNotFound)
+	}
+	if raw != nil {
+		if err := erf.CheckHeader(raw); err != nil {
+			return err
+		}
+		if !erf.VerifyCRC32(raw) {
+			return errors.New("invalid engram checksum")
+		}
+		if err := erf.PatchEmbedDim(raw, uint8(DimFromLen(len(vec)))); err != nil {
+			return err
+		}
+		if err := batch.Set(key, raw, nil); err != nil {
+			return err
+		}
+		if err := batch.Set(keys.MetaKey(ws, id), erf.MetaKeySlice(raw), nil); err != nil {
+			return err
+		}
+	}
+	testRMWPoint("UpdateEmbedding", ws, id)
+	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	testCommittedPoint("UpdateEmbedding", ws, id)
+	ps.replicateBatch(batch)
 	return nil
 }
 

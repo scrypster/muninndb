@@ -81,10 +81,11 @@ type batchAssocEdge struct {
 // batchPendingItem holds the data required for post-commit vault counter and
 // provenance work for a single engram queued into the batch.
 type batchPendingItem struct {
-	wsPrefix  [8]byte
-	eng       *Engram
-	operation string              // provenance verb: "create" (default), "evolve", etc.
-	details   *provenance.Details // optional per-operation "what changed and why"; nil for plain creates
+	wsPrefix   [8]byte
+	eng        *Engram
+	vectorSize int
+	operation  string              // provenance verb: "create" (default), "evolve", etc.
+	details    *provenance.Details // optional per-operation "what changed and why"; nil for plain creates
 }
 
 // NewBatch returns a new StoreBatch that queues engram writes atomically.
@@ -151,7 +152,10 @@ func (b *pebbleStoreBatch) WriteEngramOpDetails(ctx context.Context, wsPrefix [8
 
 	// The writer identity (label pipeline) is captured here, where ctx is in
 	// scope; Commit has none.
-	b.pendingItems = append(b.pendingItems, batchPendingItem{wsPrefix: wsPrefix, eng: eng, operation: operation, details: stampWriterIdentity(ctx, details)})
+	b.pendingItems = append(b.pendingItems, batchPendingItem{
+		wsPrefix: wsPrefix, eng: eng, vectorSize: len(eng.Embedding),
+		operation: operation, details: stampWriterIdentity(ctx, details),
+	})
 	return nil
 }
 
@@ -489,14 +493,28 @@ func (b *pebbleStoreBatch) Commit() error {
 	// Count locks of the vaults this batch adds engrams to, shared, BEFORE the
 	// stripe locks taken below and before the commit (vault_count.go).
 	countWS := make([][8]byte, 0, len(b.pendingItems))
+	dimensions := make(embeddingWrites)
 	for _, item := range b.pendingItems {
 		countWS = append(countWS, item.wsPrefix)
+		if item.vectorSize > 0 {
+			dimensions[item.wsPrefix] = embeddingDimension{}
+		}
 	}
 	hold, err := b.ps.holdCounts(context.Background(), countWS...)
 	if err != nil {
 		return err
 	}
 	defer hold.release()
+	if len(dimensions) > 0 {
+		dimensions.acquire(b.ps)
+		defer dimensions.release()
+		for _, item := range b.pendingItems {
+			if err := dimensions[item.wsPrefix].check(item.vectorSize); err != nil {
+				return err
+			}
+			dimensions.record(item.wsPrefix, item.vectorSize)
+		}
+	}
 	// Queued read-modify-writes are applied now, under their stripe locks,
 	// to the records as committed — and the locks are held through the
 	// commit so nothing can land between that read and this write.

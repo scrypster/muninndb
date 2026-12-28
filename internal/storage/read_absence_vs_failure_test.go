@@ -89,6 +89,24 @@ var absenceVsFailureCases = []absenceVsFailureCase{
 		},
 	},
 	{
+		method:         "applyEmbedding",
+		routesPointGet: true,
+		faultPrefix:    prefix.Engram,
+		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {
+			seedEndpoints(t, s, ws, src)
+			if err := s.UpdateEmbedding(t.Context(), ws, src, []float32{1, 2}); err != nil {
+				t.Fatal(err)
+			}
+			return keys.EmbeddingKey(ws, src)
+		},
+		absent: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			return s.UpdateEmbedding(context.Background(), ws, NewULID(), []float32{2, 1})
+		},
+		call: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			return s.UpdateEmbedding(context.Background(), ws, src, []float32{2, 1})
+		},
+	},
+	{
 		method:         "queueEmbedReset",
 		routesPointGet: true,
 		faultPrefix:    prefix.DigestFlags,

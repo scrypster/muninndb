@@ -46,7 +46,7 @@ type PebbleStore struct {
 	gc            *wal.GroupCommitter
 	noSyncEngrams bool
 	vaultCounters sync.Map // [8]byte -> *vaultCounter
-	countLocks    sync.Map // [8]byte -> *sync.RWMutex (vault_count.go)
+	vaultLocks    sync.Map
 	// recountedAtOpen records whether this store recounted every vault when it
 	// opened (no valid clean-shutdown marker). For tests and logs.
 	recountedAtOpen bool
@@ -533,9 +533,13 @@ func (ps *PebbleStore) commitEngrams(items []EngramBatchItem, ids []ULID, errs [
 		accepted bool
 	}
 	siblings := make(map[address]sibling)
+	dimensions := make(embeddingWrites)
 	var pairs stripeSet
 	for _, item := range items {
 		eng := item.Engram
+		if len(eng.Embedding) > 0 {
+			dimensions[item.WSPrefix] = embeddingDimension{}
+		}
 		if len(items) > 1 && eng.ID != (ULID{}) {
 			key := address{item.WSPrefix, eng.ID}
 			_, seen := siblings[key]
@@ -545,6 +549,10 @@ func (ps *PebbleStore) commitEngrams(items []EngramBatchItem, ids []ULID, errs [
 		for _, edge := range eng.Associations {
 			pairs.add(assocPairLockKey(item.WSPrefix, eng.ID, edge.TargetID))
 		}
+	}
+	if len(dimensions) > 0 {
+		dimensions.acquire(ps)
+		defer dimensions.release()
 	}
 	if len(pairs.indices) > 0 {
 		unlock := pairs.lock(&ps.assocGuardLocks)
@@ -562,6 +570,12 @@ func (ps *PebbleStore) commitEngrams(items []EngramBatchItem, ids []ULID, errs [
 			errs[i] = err
 			continue
 		}
+		if size := len(eng.Embedding); size > 0 {
+			if err := dimensions[ws].check(size); err != nil {
+				errs[i] = err
+				continue
+			}
+		}
 		data, err := encodeNewEngram(eng)
 		if err != nil {
 			errs[i] = err
@@ -577,6 +591,7 @@ func (ps *PebbleStore) commitEngrams(items []EngramBatchItem, ids []ULID, errs [
 			errs[i] = err
 			continue
 		}
+		dimensions.record(ws, len(eng.Embedding))
 		if supplied {
 			state.accepted = true
 			siblings[key] = state

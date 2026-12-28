@@ -14,6 +14,7 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/rankorder"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/types"
 )
 
 const (
@@ -154,10 +155,7 @@ func (idx *Index) establishDim(n int) error {
 		idx.dim = n
 		return nil
 	}
-	if idx.dim != n {
-		return &DimMismatchError{Got: n, Want: idx.dim}
-	}
-	return nil
+	return types.CheckDim(idx.dim, n)
 }
 
 // Tombstone marks a node as deleted so it is skipped in future Search results.

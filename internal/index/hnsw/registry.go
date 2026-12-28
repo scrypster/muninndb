@@ -10,32 +10,8 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/types"
 )
-
-// DimMismatchError reports a vector whose dimension differs from the dimension
-// already established by a vault's existing vectors. Mixing dimensions inside
-// one vault silently splits it into mutually invisible embedding spaces
-// (issue #582): CosineSimilarity scores length-mismatched pairs 0, so a
-// mismatched vector would be stored but never surface in semantic search.
-type DimMismatchError struct {
-	Got  int // dimension of the offending vector
-	Want int // dimension established by the vault's existing vectors
-}
-
-func (e *DimMismatchError) Error() string {
-	return fmt.Sprintf("embedding dimension %d does not match vault dimension %d — run `muninn vault reembed <vault>` after changing embedding models", e.Got, e.Want)
-}
-
-// CheckDim is the single definition of the vault-dimension invariant: a vault
-// whose dimension is established (want > 0) only accepts vectors of exactly
-// that dimension; an empty vault (want == 0) accepts any — the first insert
-// establishes it.
-func CheckDim(want, got int) error {
-	if want > 0 && got != want {
-		return &DimMismatchError{Got: got, Want: want}
-	}
-	return nil
-}
 
 // Registry is a multi-vault HNSW index registry.
 // It lazily creates and caches one *Index per vault workspace prefix.
@@ -304,11 +280,11 @@ func (r *Registry) snapshotIndexes() []*Index {
 // Search implements activation.HNSWIndex and trigger.HNSWIndex.
 // It delegates to the per-vault Index.
 // A query vector whose dimension differs from the vault's established
-// dimension returns a *DimMismatchError instead of silently scoring 0 against
+// dimension returns a *types.DimMismatchError instead of silently scoring 0 against
 // every node (issue #582); callers already degrade to FTS on search errors.
 func (r *Registry) Search(ctx context.Context, ws [8]byte, vec []float32, topK int) ([]ScoredID, error) {
 	idx := r.getOrCreate(ws)
-	if err := CheckDim(idx.Dim(), len(vec)); err != nil {
+	if err := types.CheckDim(idx.Dim(), len(vec)); err != nil {
 		return nil, err
 	}
 	return idx.Search(ctx, vec, topK)
@@ -318,7 +294,7 @@ func (r *Registry) Search(ctx context.Context, ws [8]byte, vec []float32, topK i
 // results; see Index.SearchLive. Same dimension guard as Search.
 func (r *Registry) SearchLive(ctx context.Context, ws [8]byte, vec []float32, topK int, retired func([16]byte) bool, shadowBudget int) (live, shadows []ScoredID, stats LiveSearchStats, err error) {
 	idx := r.getOrCreate(ws)
-	if err := CheckDim(idx.Dim(), len(vec)); err != nil {
+	if err := types.CheckDim(idx.Dim(), len(vec)); err != nil {
 		return nil, nil, stats, err
 	}
 	return idx.SearchLive(ctx, vec, topK, retired, shadowBudget)
