@@ -301,7 +301,7 @@ func TestLocalProvider_NeverTwoBatchesInFlight(t *testing.T) {
 		})
 	}
 	// A marked call above the query lane's cap.
-	big := localQueryLaneMaxTexts + 1
+	big := embedlane.MaxQueryTexts + 1
 	p2 := func() error {
 		_, err := p.EmbedBatch(embedlane.WithQuery(context.Background()), laneTexts(big))
 		return err
@@ -327,7 +327,7 @@ func TestLocalProvider_NeverTwoBatchesInFlight(t *testing.T) {
 		t.Fatal(err)
 	}
 	if lane != "batch" {
-		t.Fatalf("a marked call of %d texts (> query cap %d) took lane %q, want batch", big, localQueryLaneMaxTexts, lane)
+		t.Fatalf("a marked call of %d texts (> query cap %d) took lane %q, want batch", big, embedlane.MaxQueryTexts, lane)
 	}
 	// And an unmarked single text is background work, never the query lane.
 	if _, err := p.EmbedBatch(context.Background(), []string{laneQuery}); err != nil {

@@ -36,12 +36,6 @@ const (
 	// 2 GB host and bounds how long one call holds the batch lane (~0.2 s).
 	// BatchEmbedder and the retroactive processor both chunk by MaxBatchSize.
 	localMaxBatch = 8
-	// localQueryLaneMaxTexts caps what may take the query lane. The query lane
-	// runs CONCURRENTLY with the batch lane on the shared session, so whatever
-	// it admits adds to peak memory; a marked call larger than this (an
-	// unusually long multi-phrase recall context) takes the batch lane instead
-	// — slower, never unbounded.
-	localQueryLaneMaxTexts = 4
 )
 
 // ortInitOnce guards the global ORT environment — there can only be one.
@@ -696,8 +690,8 @@ func (p *LocalProvider) Close() error {
 // works.
 func (p *LocalProvider) lanes() (query, batch *embedLane) {
 	p.lanesOnce.Do(func() {
-		p.queryLane = newEmbedLane("query")
-		p.batchLane = newEmbedLane("batch")
+		p.queryLane = newEmbedLane("local", "query")
+		p.batchLane = newEmbedLane("local", "batch")
 	})
 	return p.queryLane, p.batchLane
 }
@@ -721,7 +715,7 @@ func (p *LocalProvider) HoldLaneForTest(query bool) (release func()) {
 // call's shape: a single-text write embed is still background work.
 func (p *LocalProvider) laneFor(ctx context.Context, n int) *embedLane {
 	query, batch := p.lanes()
-	if embedlane.IsQuery(ctx) && n <= localQueryLaneMaxTexts {
+	if embedlane.IsQuery(ctx) && n <= embedlane.MaxQueryTexts {
 		return query
 	}
 	return batch

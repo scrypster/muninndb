@@ -761,6 +761,12 @@ func (s *Server) handlePutPluginConfig(w http.ResponseWriter, r *http.Request) {
 	if cfg.EnrichAPIKey == maskSecret(existing.EnrichAPIKey) {
 		cfg.EnrichAPIKey = existing.EnrichAPIKey
 	}
+	if cfg.EmbedProvider == "ollama" {
+		if err := plugin.ValidateOllamaURL(cfg.EmbedURL); err != nil {
+			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "embed_url: "+err.Error())
+			return
+		}
+	}
 	if err := cfg.ValidateEnrichMode(); err != nil {
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, err.Error())
 		return

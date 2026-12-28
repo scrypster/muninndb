@@ -214,12 +214,14 @@ document.addEventListener('alpine:init', () => {
     // Plugin configuration wizard state
     pluginCfg: {
       embedProvider: 'none',  // 'none' | 'ollama' | 'openai' | 'voyage'
+      embedOllamaUrl: '',
       embedOllamaModel: 'nomic-embed-text',
       embedApiKey: '',
       embedUrl: '',           // custom base URL for openai-compatible endpoints
       embedShowForm: false,
       embedError: '',
       enrichProvider: 'none', // 'none' | 'ollama' | 'openai' | 'anthropic' | 'google'
+      enrichOllamaUrl: '',
       enrichOllamaModel: 'llama3.2',
       enrichModel: 'claude-haiku-4-5-20251001',
       enrichApiKey: '',
@@ -228,6 +230,7 @@ document.addEventListener('alpine:init', () => {
       enrichError: '',
       ollamaModels: [],
       ollamaEmbedModels: [],
+      ollamaEnrichModels: [],
       ollamaDetected: null,   // null=unchecked, true=running, false=not found
       ollamaChecking: false,
       embedRatePerSec: 0,       // from embed-status API: engrams/sec, 0 when idle
@@ -1907,11 +1910,13 @@ document.addEventListener('alpine:init', () => {
             if (!parsed) return;
             const c = this.pluginCfg;
             c.embedProvider  = parsed.embedProvider;
+            c.embedOllamaUrl = parsed.embedOllamaModel ? data.embed_url : '';
             if (parsed.embedOllamaModel  !== null) c.embedOllamaModel  = parsed.embedOllamaModel;
             if (parsed.embedUrl          !== null) c.embedUrl          = parsed.embedUrl;
             if (parsed.embedApiKey       !== null) c.embedApiKey       = parsed.embedApiKey;
             c.enrichProvider = parsed.enrichProvider;
             c.llm_verbose_logs = data.llm_verbose_logs === true;
+            c.enrichOllamaUrl = parsed.enrichOllamaModel ? data.enrich_url : '';
             if (parsed.enrichOllamaModel !== null) c.enrichOllamaModel = parsed.enrichOllamaModel;
             if (parsed.enrichModel       !== null) c.enrichModel       = parsed.enrichModel;
             if (parsed.enrichApiKey      !== null) c.enrichApiKey      = parsed.enrichApiKey;
@@ -2647,17 +2652,20 @@ document.addEventListener('alpine:init', () => {
       const errorKey = section === 'embed' ? 'embedError' : 'enrichError';
       c[errorKey] = '';
 
+      const savedUrl = section === 'embed' ? c.embedOllamaUrl : c.enrichOllamaUrl;
+      const ollamaUrl = new URL(savedUrl || 'ollama://localhost:11434');
+      ollamaUrl.pathname = section === 'embed' ? c.embedOllamaModel : c.enrichOllamaModel;
       const cloudEnrich = ['openai', 'anthropic', 'google'].includes(c.enrichProvider);
       const payload = section === 'embed' ? {
         embed_provider: c.embedProvider === 'none' ? '' : c.embedProvider,
         embed_url: c.embedProvider === 'ollama'
-          ? `ollama://localhost:11434/${c.embedOllamaModel}`
+          ? ollamaUrl.href
           : c.embedProvider === 'openai' ? c.embedUrl : '',
         embed_api_key: ['openai', 'voyage'].includes(c.embedProvider) ? c.embedApiKey : '',
       } : {
         enrich_provider: c.enrichProvider === 'none' ? '' : c.enrichProvider,
         enrich_url: c.enrichProvider === 'ollama'
-          ? `ollama://localhost:11434/${c.enrichOllamaModel}`
+          ? ollamaUrl.href
           : cloudEnrich ? `${c.enrichProvider}://${c.enrichModel}` : '',
         enrich_api_key: cloudEnrich ? c.enrichApiKey : '',
         llm_verbose_logs: c.llm_verbose_logs,
@@ -2980,20 +2988,22 @@ document.addEventListener('alpine:init', () => {
         if (r.ok) {
           const data = await r.json();
           const models = (data.models || []).map(m => m.name);
-          this.pluginCfg.ollamaModels = models;
-          this.pluginCfg.ollamaEmbedModels = models.filter(m => m.toLowerCase().includes('embed'));
-          this.pluginCfg.ollamaDetected = true;
-          if (models.length) {
-            const embedList = this.pluginCfg.ollamaEmbedModels.length
-              ? this.pluginCfg.ollamaEmbedModels : models;
-            if (!embedList.includes(this.pluginCfg.embedOllamaModel)) {
-              this.pluginCfg.embedOllamaModel = embedList[0];
-            }
-            const llmList = models.filter(m => !m.toLowerCase().includes('embed'));
-            const enrichList = llmList.length ? llmList : models;
-            if (!enrichList.includes(this.pluginCfg.enrichOllamaModel)) {
-              this.pluginCfg.enrichOllamaModel = enrichList[0];
-            }
+          const c = this.pluginCfg;
+          c.ollamaModels = models;
+          c.ollamaDetected = true;
+          const embedModels = models.filter(m => m.toLowerCase().includes('embed'));
+          const llmModels = models.filter(m => !m.toLowerCase().includes('embed'));
+          const embedList = embedModels.length ? embedModels : models;
+          const enrichList = llmModels.length ? llmModels : models;
+          c.ollamaEmbedModels = embedList;
+          c.ollamaEnrichModels = enrichList;
+          if (models.length && !embedList.includes(c.embedOllamaModel)) {
+            if (c.embedOllamaUrl) c.ollamaEmbedModels = embedList.concat(c.embedOllamaModel);
+            else c.embedOllamaModel = embedList[0];
+          }
+          if (models.length && !enrichList.includes(c.enrichOllamaModel)) {
+            if (c.enrichOllamaUrl) c.ollamaEnrichModels = enrichList.concat(c.enrichOllamaModel);
+            else c.enrichOllamaModel = enrichList[0];
           }
         } else {
           this.pluginCfg.ollamaDetected = false;

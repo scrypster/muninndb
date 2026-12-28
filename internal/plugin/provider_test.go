@@ -199,3 +199,12 @@ func TestParseLocalURL_ExplicitModel(t *testing.T) {
 		t.Errorf("model = %q, want the explicit value to be preserved", cfg.Model)
 	}
 }
+
+func TestParseOllamaURL_InvalidBatchSize(t *testing.T) {
+	for _, bad := range []string{"0", "-4", "1025", "eight", "8.5", "", "1&batch_size=2", "%zz"} {
+		u := "ollama://localhost:11434/bge-m3?batch_size=" + bad
+		if _, err := ParseProviderURL(u); err == nil {
+			t.Errorf("accepted %q", u)
+		}
+	}
+}

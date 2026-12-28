@@ -74,7 +74,7 @@ func NewEmbedService(providerURL string) (*EmbedService, error) {
 	case plugin.SchemeLocal:
 		prov = &LocalProvider{}
 	case plugin.SchemeOllama:
-		prov = &OllamaProvider{}
+		prov = &OllamaProvider{batchSize: provCfg.BatchSize}
 	case plugin.SchemeOpenAI:
 		prov = &OpenAIProvider{}
 	case plugin.SchemeVoyage:

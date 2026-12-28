@@ -34,34 +34,28 @@
 export function parsePluginConfigResponse(data) {
     if (!data) return null;
 
+    const embedProvider = data.embed_provider || 'none';
+    const enrichProvider = data.enrich_provider || 'none';
+    const embedUrl = data.embed_url || '';
+    const enrichUrl = data.enrich_url || '';
     const result = {
-        embedProvider:     data.embed_provider  || 'none',
-        embedOllamaModel:  null,
-        embedUrl:          null,
-        embedApiKey:       data.embed_api_key   || null,
-        enrichProvider:    data.enrich_provider || 'none',
-        enrichOllamaModel: null,
-        enrichModel:       null,
-        enrichApiKey:      data.enrich_api_key  || null,
+        embedProvider,
+        embedOllamaModel: embedProvider === 'ollama' && embedUrl.startsWith('ollama://')
+            ? decodeURIComponent(new URL(embedUrl).pathname.slice(1)) || null : null,
+        embedUrl: null,
+        embedApiKey: data.embed_api_key || null,
+        enrichProvider,
+        enrichOllamaModel: enrichProvider === 'ollama' && enrichUrl.startsWith('ollama://')
+            ? decodeURIComponent(new URL(enrichUrl).pathname.slice(1)) || null : null,
+        enrichModel: null,
+        enrichApiKey: data.enrich_api_key || null,
     };
 
-    // ── Embed URL parsing ─────────────────────────────────────────────────────
-    const embedUrl = data.embed_url || '';
-    if (result.embedProvider === 'ollama' && embedUrl.startsWith('ollama://')) {
-        // "ollama://localhost:11434/nomic-embed-text" → "nomic-embed-text"
-        const model = embedUrl.split('/').pop();
-        if (model) result.embedOllamaModel = model;
-    } else if (embedUrl.startsWith('http://') || embedUrl.startsWith('https://')) {
+    if (embedUrl.startsWith('http://') || embedUrl.startsWith('https://')) {
         result.embedUrl = embedUrl;
     }
 
-    // ── Enrich URL parsing ────────────────────────────────────────────────────
-    const enrichUrl = data.enrich_url || '';
-    if (result.enrichProvider === 'ollama' && enrichUrl.startsWith('ollama://')) {
-        // "ollama://localhost:11434/llama3.2" → "llama3.2"
-        const model = enrichUrl.split('/').pop();
-        if (model) result.enrichOllamaModel = model;
-    } else if (result.enrichProvider === 'anthropic' && enrichUrl.startsWith('anthropic://')) {
+    if (result.enrichProvider === 'anthropic' && enrichUrl.startsWith('anthropic://')) {
         // "anthropic://claude-haiku-4-5-20251001" → "claude-haiku-4-5-20251001"
         const model = enrichUrl.replace('anthropic://', '');
         if (model) result.enrichModel = model;

@@ -5473,7 +5473,7 @@
                       </div>
                       <!-- Model dropdown (when detected) or text input (fallback) -->
                       <template
-                        x-if="pluginCfg.ollamaDetected === true && (pluginCfg.ollamaEmbedModels.length || pluginCfg.ollamaModels.length)"
+                        x-if="pluginCfg.ollamaDetected === true && pluginCfg.ollamaModels.length"
                       >
                         <div class="form-group">
                           <label>Embedding model</label>
@@ -5481,23 +5481,11 @@
                             class="input-field"
                             x-model="pluginCfg.embedOllamaModel"
                           >
-                            <template x-if="pluginCfg.ollamaEmbedModels.length">
-                              <template
-                                x-for="m in pluginCfg.ollamaEmbedModels"
-                                :key="m"
-                              >
-                                <option :value="m" x-text="m"></option>
-                              </template>
-                            </template>
                             <template
-                              x-if="!pluginCfg.ollamaEmbedModels.length"
+                              x-for="m in pluginCfg.ollamaEmbedModels"
+                              :key="m"
                             >
-                              <template
-                                x-for="m in pluginCfg.ollamaModels"
-                                :key="m"
-                              >
-                                <option :value="m" x-text="m"></option>
-                              </template>
+                              <option :value="m" x-text="m"></option>
                             </template>
                           </select>
                           <div
@@ -5506,7 +5494,7 @@
                               color: var(--text-muted);
                               margin-top: 0.25rem;
                             "
-                            x-show="!pluginCfg.ollamaEmbedModels.length"
+                            x-show="!pluginCfg.ollamaModels.some(m => m.toLowerCase().includes('embed'))"
                           >
                             No embed-specific models found. Any model listed
                             above can be used, but nomic-embed-text is
@@ -5514,7 +5502,9 @@
                           </div>
                         </div>
                       </template>
-                      <template x-if="pluginCfg.ollamaDetected !== true">
+                      <template
+                        x-if="pluginCfg.ollamaDetected !== true || !pluginCfg.ollamaModels.length"
+                      >
                         <div class="form-group">
                           <label>Model name</label>
                           <input
@@ -5919,25 +5909,17 @@
                             x-model="pluginCfg.enrichOllamaModel"
                           >
                             <template
-                              x-for="m in pluginCfg.ollamaModels.filter(m => !m.toLowerCase().includes('embed'))"
+                              x-for="m in pluginCfg.ollamaEnrichModels"
                               :key="m"
                             >
                               <option :value="m" x-text="m"></option>
                             </template>
-                            <template
-                              x-if="!pluginCfg.ollamaModels.filter(m => !m.toLowerCase().includes('embed')).length"
-                            >
-                              <template
-                                x-for="m in pluginCfg.ollamaModels"
-                                :key="m"
-                              >
-                                <option :value="m" x-text="m"></option>
-                              </template>
-                            </template>
                           </select>
                         </div>
                       </template>
-                      <template x-if="pluginCfg.ollamaDetected !== true">
+                      <template
+                        x-if="pluginCfg.ollamaDetected !== true || !pluginCfg.ollamaModels.length"
+                      >
                         <div class="form-group">
                           <label>Model name</label>
                           <input

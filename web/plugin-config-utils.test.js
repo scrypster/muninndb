@@ -41,6 +41,15 @@ describe('parsePluginConfigResponse', () => {
         expect(r.embedUrl).toBeNull();
     });
 
+    it('keeps namespaced Ollama models separate from request options', () => {
+        expect(parsePluginConfigResponse({
+            embed_provider: 'ollama',
+            embed_url: 'ollama://localhost:11434/team/embed:latest?batch_size=3',
+            enrich_provider: 'ollama',
+            enrich_url: 'ollama://localhost:11434/team/chat',
+        })).toMatchObject({ embedOllamaModel: 'team/embed:latest', enrichOllamaModel: 'team/chat' });
+    });
+
     it('parses openai embed with custom https base URL', () => {
         const r = parsePluginConfigResponse({
             embed_provider: 'openai',

@@ -3,6 +3,7 @@ package embed
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -102,10 +103,9 @@ func TestOllamaProvider_Embed(t *testing.T) {
 }
 
 func TestOllamaProvider_MaxBatchSize_Default(t *testing.T) {
-	// A fresh provider (useLegacyAPI=false) should return 64
 	provider := &OllamaProvider{}
-	if provider.MaxBatchSize() != 64 {
-		t.Errorf("expected batch size 64 (new batch endpoint), got %d", provider.MaxBatchSize())
+	if provider.MaxBatchSize() != 8 {
+		t.Errorf("expected batch size 8 (new batch endpoint), got %d", provider.MaxBatchSize())
 	}
 }
 
@@ -189,41 +189,30 @@ func TestOllamaProvider_Init_ProbeError(t *testing.T) {
 }
 
 func TestOllamaProvider_Embed_InvalidJSON(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "GET" {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		if r.Method == "POST" && r.URL.Path == "/api/embeddings" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/embed" {
+			var req ollamaBatchEmbedRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				return
+			}
+			if req.Input[0] == "dimension detection probe" {
+				w.Write([]byte(`{"embeddings":[[0.1]]}`))
+				return
+			}
 			w.Write([]byte("invalid json"))
-			return
 		}
-		w.WriteHeader(http.StatusNotFound)
 	}))
-	defer server.Close()
-
+	defer srv.Close()
 	provider := &OllamaProvider{}
-	cfg := ProviderHTTPConfig{
-		BaseURL: "http://" + server.Listener.Addr().String(),
-		Model:   "test-model",
+	if _, err := provider.Init(t.Context(), ProviderHTTPConfig{BaseURL: srv.URL, Model: "test-model"}); err != nil {
+		t.Fatal(err)
 	}
-
-	// Modify Init to handle bad JSON
-	provider.baseURL = cfg.BaseURL
-	provider.model = cfg.Model
-	transport := &http.Transport{
-		MaxIdleConns:        10,
-		MaxIdleConnsPerHost: 10,
-		IdleConnTimeout:     90,
-		TLSHandshakeTimeout: 10,
-	}
-	provider.client = &http.Client{Transport: transport, Timeout: 10}
-
-	_, err := provider.EmbedBatch(context.Background(), []string{"test"})
-	if err == nil {
-		t.Fatal("expected error for invalid JSON")
+	defer provider.Close()
+	_, err := provider.EmbedBatch(t.Context(), []string{"test"})
+	var syntaxError *json.SyntaxError
+	if !errors.As(err, &syntaxError) {
+		t.Fatalf("expected JSON syntax error, got %v", err)
 	}
 }
 
@@ -476,71 +465,40 @@ func TestOllamaProvider_EmbedBatch_LegacyFallback(t *testing.T) {
 // deadlineCapturingTransport is a RoundTripper that captures the context deadline
 // from the outgoing request (client-side) before delegating to the real transport.
 type deadlineCapturingTransport struct {
-	inner          http.RoundTripper
-	capturedDL     time.Time
-	capturedDLOnce bool
+	inner   http.RoundTripper
+	budgets []time.Duration
 }
 
 func (t *deadlineCapturingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Only capture for POST /api/embed (not for Init probes)
-	if req.Method == "POST" && req.URL.Path == "/api/embed" {
-		if dl, ok := req.Context().Deadline(); ok {
-			t.capturedDL = dl
-			t.capturedDLOnce = true
-		}
-	}
+	deadline, _ := req.Context().Deadline()
+	t.budgets = append(t.budgets, time.Until(deadline))
 	return t.inner.RoundTrip(req)
 }
 
-// TestOllamaProvider_DynamicTimeout verifies that embedBatchNew applies a per-batch
-// context deadline proportional to batch size: 30s + len(texts)*10s.
-// For batch=64, the deadline must be >= 670s from request start.
 func TestOllamaProvider_DynamicTimeout(t *testing.T) {
-	const batchSize = 64
-	expectedMinTimeout := 30*time.Second + batchSize*10*time.Second // 670s
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "GET" {
-			w.WriteHeader(http.StatusOK)
-			return
+	for _, tc := range []struct {
+		legacy bool
+		want   []time.Duration
+	}{
+		{false, []time.Duration{60 * time.Second, 40 * time.Second}},
+		{true, []time.Duration{40 * time.Second, 40 * time.Second, 40 * time.Second, 40 * time.Second}},
+	} {
+		svc := ollamaEmbedService(t, tc.legacy, "?batch_size=3", func([]string) {})
+		provider := svc.provider.(*OllamaProvider)
+		capture := &deadlineCapturingTransport{inner: provider.client.Transport}
+		provider.client.Transport = capture
+		if _, err := provider.EmbedBatch(t.Context(), []string{"1", "2", "3", "4"}); err != nil {
+			t.Fatal(err)
 		}
-		if r.Method == "POST" && r.URL.Path == "/api/embed" {
-			var req ollamaBatchEmbedRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			embeddings := make([][]float64, len(req.Input))
-			for i := range embeddings {
-				embeddings[i] = []float64{0.1, 0.2}
+		if len(capture.budgets) != len(tc.want) {
+			t.Fatalf("got request budgets %v, want %v", capture.budgets, tc.want)
+		}
+		for i, want := range tc.want {
+			got := capture.budgets[i]
+			if got > want || got < want-2*time.Second {
+				t.Errorf("legacy=%v, request %d: got %v, want %v", tc.legacy, i, got, want)
 			}
-			json.NewEncoder(w).Encode(ollamaBatchEmbedResponse{Embeddings: embeddings})
-			return
 		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer server.Close()
-
-	provider := &OllamaProvider{}
-	cfg := ProviderHTTPConfig{BaseURL: "http://" + server.Listener.Addr().String(), Model: "m"}
-	if _, err := provider.Init(context.Background(), cfg); err != nil {
-		t.Fatalf("Init failed: %v", err)
-	}
-
-	// Swap in the intercepting transport after Init so we only capture the
-	// EmbedBatch call's deadline, not the Init probe deadline.
-	capturing := &deadlineCapturingTransport{inner: http.DefaultTransport}
-	provider.client = &http.Client{Transport: capturing}
-
-	texts := make([]string, batchSize)
-	beforeCall := time.Now()
-	if _, err := provider.EmbedBatch(context.Background(), texts); err != nil {
-		t.Fatalf("EmbedBatch failed: %v", err)
-	}
-
-	if !capturing.capturedDLOnce {
-		t.Fatal("expected request context to have a deadline set on the outgoing POST /api/embed")
-	}
-	remaining := capturing.capturedDL.Sub(beforeCall)
-	if remaining < expectedMinTimeout-2*time.Second {
-		t.Errorf("timeout too short: got ~%v, expected >= %v", remaining.Round(time.Second), expectedMinTimeout)
 	}
 }
 
@@ -669,9 +627,11 @@ func TestOllamaProvider_BodyClosedPerIteration(t *testing.T) {
 	}))
 	defer server.Close()
 
-	provider := &OllamaProvider{useLegacyAPI: true}
-	provider.baseURL = "http://" + server.Listener.Addr().String()
-	provider.model = "m"
+	provider := &OllamaProvider{}
+	if _, err := provider.Init(t.Context(), ProviderHTTPConfig{BaseURL: server.URL, Model: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Close()
 	transport := &http.Transport{MaxIdleConns: 2, MaxIdleConnsPerHost: 2}
 	provider.client = &http.Client{Timeout: 5 * time.Second, Transport: transport}
 

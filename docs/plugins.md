@@ -67,7 +67,7 @@ Embed is activated by setting an embedding provider environment variable when st
 muninn server
 
 # Ollama — local, zero API cost, works offline
-export MUNINN_OLLAMA_URL="http://localhost:11434/llama2"
+export MUNINN_OLLAMA_URL="ollama://localhost:11434/nomic-embed-text?batch_size=8"
 muninn server
 
 # OpenAI
@@ -152,6 +152,10 @@ multilingual embedding model resolves this. Self-hosted example with Ollama:
 export MUNINN_OLLAMA_URL="ollama://localhost:11434/bge-m3"
 muninn server
 ```
+
+Ollama sends at most eight texts per embedding request by default. Set `?batch_size=N` on the `ollama://` URL in `MUNINN_OLLAMA_URL` or `embed_url` to choose a limit from 1 to 1024. Invalid values prevent startup. The legacy `/api/embeddings` endpoint always takes one text.
+
+Each provider sends one background request at a time. A recall query of up to four texts can reach Ollama while that request runs. A busy Ollama server can still make the query wait for work it has already accepted. Smaller batches reduce how much work one request queues.
 
 Several hosted providers in the table above also serve multilingual models —
 check your provider's model documentation. The same choice can be persisted in

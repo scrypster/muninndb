@@ -176,3 +176,26 @@ func TestHandlePutPluginConfig_ClearsEmptyKey(t *testing.T) {
 		t.Errorf("key should be cleared, got %q", stored.EmbedAPIKey)
 	}
 }
+
+func TestHandlePutPluginConfig_InvalidOllamaBatchSize(t *testing.T) {
+	dir := t.TempDir()
+	srv := NewServer("localhost:0", &MockEngine{}, newTestAuthStore(t), nil, nil, EmbedInfo{}, EnrichInfo{}, nil, dir, nil)
+	for _, tc := range []struct {
+		size   string
+		status int
+	}{{"3", http.StatusOK}, {"0", http.StatusBadRequest}} {
+		body := `{"embed_provider":"ollama","embed_url":"ollama://localhost:11434/bge-m3?batch_size=` + tc.size + `"}`
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/admin/plugin-config", strings.NewReader(body)))
+		if rec.Code != tc.status {
+			t.Errorf("batch_size=%s: status=%d, body=%s", tc.size, rec.Code, rec.Body)
+		}
+	}
+	cfg, err := config.LoadPluginConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EmbedURL != "ollama://localhost:11434/bge-m3?batch_size=3" {
+		t.Errorf("saved %q", cfg.EmbedURL)
+	}
+}

@@ -16,7 +16,7 @@ import (
 // error when ctx ends, without the holder ever releasing — the property a
 // sync.Mutex cannot have. Counters for the wait and the timeout move.
 func TestEmbedLane_QueuedAcquireHonoursContext(t *testing.T) {
-	l := newEmbedLane("query")
+	l := newEmbedLane("local", "query")
 	if err := l.acquire(context.Background()); err != nil {
 		t.Fatal(err)
 	}

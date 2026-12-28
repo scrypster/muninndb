@@ -405,7 +405,10 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 
 	// 1. Env var: Ollama
 	if url := os.Getenv(ollamaURL); url != "" {
-		slog.Info("initializing Ollama embedder", "url", url)
+		if err := plugin.ValidateOllamaURL(url); err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", ollamaURL, err)
+		}
+		slog.Info("initializing Ollama embedder", "url", sanitizeProviderURLForLog(url))
 		if svc := tryEmbedService(url, plugin.PluginConfig{}); svc != nil {
 			return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
 		}
@@ -524,11 +527,12 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 				slog.Warn("bundled local embedder init failed (saved config), falling back")
 			}
 		case "ollama":
-			if cfg.EmbedURL != "" {
-				slog.Info("initializing Ollama embedder from saved config", "url", cfg.EmbedURL)
-				if svc := tryEmbedService(cfg.EmbedURL, plugin.PluginConfig{}); svc != nil {
-					return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
-				}
+			if err := plugin.ValidateOllamaURL(cfg.EmbedURL); err != nil {
+				return nil, nil, fmt.Errorf("embed_url: %w", err)
+			}
+			slog.Info("initializing Ollama embedder from saved config", "url", sanitizeProviderURLForLog(cfg.EmbedURL))
+			if svc := tryEmbedService(cfg.EmbedURL, plugin.PluginConfig{}); svc != nil {
+				return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
 			}
 		case "openai":
 			if openAIEnvOverrideInvalid {
@@ -942,7 +946,7 @@ func runServer() {
 		fmt.Fprintf(os.Stderr, "Usage of muninndb:\n")
 		flag.PrintDefaults()
 		fmt.Fprintf(os.Stderr, "\nEnvironment variables (primary configuration; see docs for full list):\n")
-		fmt.Fprintf(os.Stderr, "  MUNINN_OLLAMA_URL            Ollama embedder base URL (e.g. http://localhost:11434)\n")
+		fmt.Fprintf(os.Stderr, "  MUNINN_OLLAMA_URL            Ollama embedder URL (e.g. ollama://localhost:11434/bge-m3?batch_size=8)\n")
 		fmt.Fprintf(os.Stderr, "  MUNINN_OPENAI_KEY            OpenAI embedder API key\n")
 		fmt.Fprintf(os.Stderr, "  MUNINN_OPENAI_URL            Optional OpenAI base URL or provider URL override\n")
 		fmt.Fprintf(os.Stderr, "  MUNINN_VOYAGE_KEY            Voyage embedder API key\n")

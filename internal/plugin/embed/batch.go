@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/embedlane"
 	"github.com/scrypster/muninndb/internal/plugin/llmstats"
 )
 
@@ -36,6 +37,9 @@ func (b *BatchEmbedder) SetVerboseLogs(flag *bool) {
 
 // Embed sends texts in batches, returns concatenated embeddings.
 func (b *BatchEmbedder) Embed(ctx context.Context, texts []string) ([]float32, error) {
+	if len(texts) > embedlane.MaxQueryTexts && embedlane.IsQuery(ctx) {
+		ctx = embedlane.WithBatch(ctx)
+	}
 	result := make([]float32, 0)
 
 	for i := 0; i < len(texts); i += b.batchSize {

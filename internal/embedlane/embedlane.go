@@ -1,7 +1,6 @@
 // Package embedlane carries the caller's explicit embed-lane choice through a
 // context.Context, from the code that knows WHY it is embedding (recall's query
-// embed) to the provider that schedules the work (the bundled local ONNX
-// embedder).
+// embed) to the provider that schedules the work.
 //
 // It is a leaf package on purpose: the recall pipeline (internal/engine/
 // activation) sets the marker and the embed providers (internal/plugin/embed)
@@ -18,6 +17,12 @@ package embedlane
 import "context"
 
 type queryKey struct{}
+
+const MaxQueryTexts = 4
+
+func WithBatch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, queryKey{}, false)
+}
 
 // WithQuery marks ctx as a recall query embed: a short text a caller is
 // actively waiting on, which must not queue behind background batch embeds.

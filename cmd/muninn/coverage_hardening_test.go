@@ -1769,23 +1769,26 @@ func TestBuildEmbedder_Noop(t *testing.T) {
 	}
 }
 
-func TestBuildEmbedder_OllamaEnvBadURL(t *testing.T) {
-	t.Setenv("MUNINN_OLLAMA_URL", "http://localhost:1/notreal")
-	t.Setenv("MUNINN_OPENAI_KEY", "")
-	t.Setenv("MUNINN_VOYAGE_KEY", "")
-	t.Setenv("MUNINN_COHERE_KEY", "")
-	t.Setenv("MUNINN_GOOGLE_KEY", "")
-	t.Setenv("MUNINN_JINA_KEY", "")
-	t.Setenv("MUNINN_MISTRAL_KEY", "")
-	t.Setenv("MUNINN_LOCAL_EMBED", "0")
-
-	cfg := plugincfg.PluginConfig{EmbedProvider: "none"}
-	embedder, _, err := buildEmbedder(context.Background(), cfg, t.TempDir())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if embedder == nil {
-		t.Error("expected noop embedder fallback, got nil")
+func TestBuildEmbedder_InvalidOllamaURL(t *testing.T) {
+	for _, source := range []string{"MUNINN_OLLAMA_URL", "embed_url"} {
+		for _, raw := range []string{"http://localhost:1/notreal", "local://model", "ollama://localhost:1/model?batch_size=0", "ollama://localhost:1/model?batch_size=1025"} {
+			t.Run(source+"/"+raw, func(t *testing.T) {
+				clearEmbedEnv(t)
+				var cfg plugincfg.PluginConfig
+				if source == "MUNINN_OLLAMA_URL" {
+					t.Setenv(source, raw)
+				} else {
+					cfg = plugincfg.PluginConfig{EmbedProvider: "ollama", EmbedURL: raw}
+				}
+				embedder, svc, err := buildEmbedder(t.Context(), cfg, t.TempDir())
+				if svc != nil {
+					defer svc.Close()
+				}
+				if embedder != nil || svc != nil || err == nil || !strings.Contains(err.Error(), source) {
+					t.Fatalf("invalid %s: embedder=%T, plugin=%T, err=%v", source, embedder, svc, err)
+				}
+			})
+		}
 	}
 }
 
@@ -1799,7 +1802,7 @@ func TestBuildEmbedder_SavedConfigOllama(t *testing.T) {
 	t.Setenv("MUNINN_MISTRAL_KEY", "")
 	t.Setenv("MUNINN_LOCAL_EMBED", "0")
 
-	cfg := plugincfg.PluginConfig{EmbedProvider: "ollama", EmbedURL: "http://localhost:1/bad"}
+	cfg := plugincfg.PluginConfig{EmbedProvider: "ollama", EmbedURL: "ollama://localhost:1/bad"}
 	embedder, _, err := buildEmbedder(context.Background(), cfg, t.TempDir())
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -1957,7 +1960,7 @@ func TestBuildEmbedder_SavedConfigMistral(t *testing.T) {
 }
 
 func TestBuildEmbedder_AllEnvVarsTried(t *testing.T) {
-	t.Setenv("MUNINN_OLLAMA_URL", "http://localhost:1/bad")
+	t.Setenv("MUNINN_OLLAMA_URL", "ollama://localhost:1/bad")
 	t.Setenv("MUNINN_OPENAI_KEY", "fake-key")
 	t.Setenv("MUNINN_VOYAGE_KEY", "fake-key")
 	t.Setenv("MUNINN_COHERE_KEY", "fake-key")
@@ -1999,7 +2002,7 @@ func TestBuildEmbedder_ExplicitProviderFailure_DoesNotSubstituteModel(t *testing
 	t.Setenv("MUNINN_JINA_KEY", "")
 	t.Setenv("MUNINN_MISTRAL_KEY", "")
 
-	cfg := plugincfg.PluginConfig{EmbedProvider: "ollama", EmbedURL: "http://localhost:1/bad"}
+	cfg := plugincfg.PluginConfig{EmbedProvider: "ollama", EmbedURL: "ollama://localhost:1/bad"}
 	var embedder activation.Embedder
 	stderr := captureStderr(func() {
 		var err error
@@ -2717,7 +2720,7 @@ func TestBuildEmbedder_UserModelKeysInactive_OtherProvider(t *testing.T) {
 
 	cfg := plugincfg.PluginConfig{
 		EmbedProvider:      "ollama",
-		EmbedURL:           "http://localhost:1/bad",
+		EmbedURL:           "ollama://localhost:1/bad",
 		EmbedModelPath:     "/nonexistent/model.onnx",
 		EmbedTokenizerPath: "/nonexistent/tokenizer.json",
 	}

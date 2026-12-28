@@ -24,11 +24,12 @@ const (
 
 // ProviderConfig holds the parsed provider configuration.
 type ProviderConfig struct {
-	Scheme  ProviderScheme // ollama, openai, anthropic, voyage
-	Host    string         // resolved host (e.g., "localhost" or "api.openai.com")
-	Port    int            // resolved port (e.g., 11434 or 443)
-	Model   string         // model name (e.g., "nomic-embed-text")
-	BaseURL string         // fully constructed base URL (e.g., "http://localhost:11434")
+	BatchSize int
+	Scheme    ProviderScheme // ollama, openai, anthropic, voyage
+	Host      string         // resolved host (e.g., "localhost" or "api.openai.com")
+	Port      int            // resolved port (e.g., 11434 or 443)
+	Model     string         // model name (e.g., "nomic-embed-text")
+	BaseURL   string         // fully constructed base URL (e.g., "http://localhost:11434")
 }
 
 // ParseProviderURL parses a provider URL and returns a ProviderConfig.
@@ -86,6 +87,17 @@ func ParseProviderURL(raw string) (*ProviderConfig, error) {
 	}
 }
 
+func ValidateOllamaURL(raw string) error {
+	cfg, err := ParseProviderURL(raw)
+	if err != nil {
+		return err
+	}
+	if cfg.Scheme != SchemeOllama {
+		return fmt.Errorf("expected ollama://host:port/model")
+	}
+	return nil
+}
+
 func parseOllamaURL(parsed *url.URL, config *ProviderConfig) (*ProviderConfig, error) {
 	// ollama://host:port/model
 	host := parsed.Hostname()
@@ -110,7 +122,17 @@ func parseOllamaURL(parsed *url.URL, config *ProviderConfig) (*ProviderConfig, e
 		return nil, fmt.Errorf("ollama URL requires a model (e.g., ollama://localhost:11434/nomic-embed-text)")
 	}
 	config.Model = model
-
+	params, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("invalid Ollama query: %w", err)
+	}
+	if values, ok := params["batch_size"]; ok {
+		n, err := strconv.Atoi(values[0])
+		if len(values) != 1 || err != nil || n < 1 || n > 1024 {
+			return nil, fmt.Errorf("Ollama batch_size must be a single integer from 1 to 1024")
+		}
+		config.BatchSize = n
+	}
 	config.BaseURL = fmt.Sprintf("http://%s:%d", config.Host, config.Port)
 	return config, nil
 }

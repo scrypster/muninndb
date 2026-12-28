@@ -14,12 +14,13 @@ import (
 // holder takes, whatever its own deadline says — which is how a 5 ms-deadline
 // query embed used to return, successfully, 2.4 s later behind a batch.
 type embedLane struct {
-	name string        // "query" | "batch" — the metrics label
-	slot chan struct{} // capacity 1: a token in the channel means "held"
+	provider string
+	name     string        // "query" | "batch" — the metrics label
+	slot     chan struct{} // capacity 1: a token in the channel means "held"
 }
 
-func newEmbedLane(name string) *embedLane {
-	return &embedLane{name: name, slot: make(chan struct{}, 1)}
+func newEmbedLane(provider, name string) *embedLane {
+	return &embedLane{provider: provider, name: name, slot: make(chan struct{}, 1)}
 }
 
 // acquire takes the lane, or returns an error wrapping ctx.Err() as soon as
@@ -39,8 +40,8 @@ func (l *embedLane) acquire(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		metrics.EmbedLaneTimeoutsTotal.WithLabelValues(l.name).Inc()
-		return fmt.Errorf("local embed: %s lane busy, gave up after %s: %w",
-			l.name, time.Since(start).Round(time.Millisecond), ctx.Err())
+		return fmt.Errorf("%s embed: %s lane busy, gave up after %s: %w",
+			l.provider, l.name, time.Since(start).Round(time.Millisecond), ctx.Err())
 	}
 }
 

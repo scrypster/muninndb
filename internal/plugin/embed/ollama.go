@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/embedlane"
 	"github.com/scrypster/muninndb/internal/plugin"
 )
 
@@ -16,6 +18,8 @@ import (
 // It probes /api/embed (batch endpoint) on Init; falls back to legacy
 // /api/embeddings (single-text) when /api/embed returns 404.
 type OllamaProvider struct {
+	batchLane    *embedLane
+	batchSize    int
 	client       *http.Client
 	baseURL      string
 	model        string
@@ -68,6 +72,7 @@ func (p *OllamaProvider) Name() string {
 func (p *OllamaProvider) Init(ctx context.Context, cfg ProviderHTTPConfig) (int, error) {
 	p.baseURL = cfg.BaseURL
 	p.model = cfg.Model
+	p.batchLane = newEmbedLane(p.Name(), "batch")
 
 	transport := &http.Transport{
 		MaxIdleConns:        10,
@@ -76,7 +81,7 @@ func (p *OllamaProvider) Init(ctx context.Context, cfg ProviderHTTPConfig) (int,
 		TLSHandshakeTimeout: 10 * time.Second,
 	}
 	// No client-level Timeout: all requests carry per-request context deadlines
-	// (set in probeEmbedEndpoint, embedBatchNew, etc.). A global Timeout would
+	// (set in probeEmbedEndpoint, embedRequest, etc.). A global Timeout would
 	// override context deadlines and silently kill large batch requests.
 	p.client = &http.Client{Transport: plugin.WrapTransport(transport)}
 
@@ -236,116 +241,89 @@ func (p *OllamaProvider) HardwareAccelerated() bool {
 	return p.hasGPU
 }
 
-// EmbedBatch embeds a batch of texts. Uses the batch /api/embed endpoint
-// unless useLegacyAPI is true, in which case falls back to the legacy
-// per-text /api/embeddings loop.
 func (p *OllamaProvider) EmbedBatch(ctx context.Context, texts []string) ([]float32, error) {
-	if p.useLegacyAPI {
-		return p.embedBatchLegacy(ctx, texts)
+	query := embedlane.IsQuery(ctx) && len(texts) <= embedlane.MaxQueryTexts
+	var result []float32
+	for chunk := range slices.Chunk(texts, p.MaxBatchSize()) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		vectors, err := p.embedRequest(ctx, chunk, query)
+		if err != nil {
+			return nil, err
+		}
+		if result == nil {
+			result = make([]float32, 0, len(texts)*len(vectors[0]))
+		}
+		for _, vector := range vectors {
+			for _, value := range vector {
+				result = append(result, float32(value))
+			}
+		}
 	}
-	return p.embedBatchNew(ctx, texts)
+	return result, nil
 }
 
-// embedBatchNew sends all texts in one POST /api/embed request.
-// Timeout scales with batch size: 30s + 10s per text.
-func (p *OllamaProvider) embedBatchNew(ctx context.Context, texts []string) ([]float32, error) {
-	perReqTimeout := 30*time.Second + time.Duration(len(texts))*10*time.Second
-	reqCtx, cancel := context.WithTimeout(ctx, perReqTimeout)
+func (p *OllamaProvider) embedRequest(ctx context.Context, texts []string, query bool) ([][]float64, error) {
+	if !query {
+		if err := p.batchLane.acquire(ctx); err != nil {
+			return nil, err
+		}
+		defer p.batchLane.release()
+	}
+	timeout := 30*time.Second + time.Duration(len(texts))*10*time.Second
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	body, _ := json.Marshal(ollamaBatchEmbedRequest{
-		Model: p.model,
-		Input: texts,
-	})
-	req, err := http.NewRequestWithContext(reqCtx, "POST", p.baseURL+"/api/embed", bytes.NewReader(body))
+	path := "/api/embed"
+	var body []byte
+	if p.useLegacyAPI {
+		path = "/api/embeddings"
+		body, _ = json.Marshal(ollamaEmbedRequest{Model: p.model, Prompt: texts[0]})
+	} else {
+		body, _ = json.Marshal(ollamaBatchEmbedRequest{Model: p.model, Input: texts})
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, p.baseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("ollama embed: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("ollama embed: %w", err)
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
 		return nil, plugin.ProviderHTTPError(p.Name(), resp)
 	}
 
-	var batchResp ollamaBatchEmbedResponse
-	if err := json.NewDecoder(resp.Body).Decode(&batchResp); err != nil {
+	var reply struct {
+		ollamaBatchEmbedResponse
+		ollamaEmbedResponse
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
 		return nil, fmt.Errorf("ollama decode: %w", err)
 	}
-
-	if len(batchResp.Embeddings) == 0 {
+	if p.useLegacyAPI {
+		return [][]float64{reply.Embedding}, nil
+	}
+	if len(reply.Embeddings) == 0 {
 		return nil, fmt.Errorf("ollama embed: server returned empty embeddings")
 	}
-	if len(batchResp.Embeddings) != len(texts) {
-		return nil, fmt.Errorf("ollama embed: server returned %d embeddings for %d texts", len(batchResp.Embeddings), len(texts))
+	if len(reply.Embeddings) != len(texts) {
+		return nil, fmt.Errorf("ollama embed: server returned %d embeddings for %d texts", len(reply.Embeddings), len(texts))
 	}
-	// Convert float64 → float32 (Ollama returns float64)
-	result := make([]float32, 0, len(texts)*len(batchResp.Embeddings[0]))
-	for _, embedding := range batchResp.Embeddings {
-		for _, v := range embedding {
-			result = append(result, float32(v))
-		}
-	}
-	return result, nil
+	return reply.Embeddings, nil
 }
 
-// embedBatchLegacy posts one text at a time to /api/embeddings (legacy path).
-// Each iteration uses an inline closure to ensure resp.Body.Close() fires
-// per-iteration (not at function return), preventing fd accumulation.
-func (p *OllamaProvider) embedBatchLegacy(ctx context.Context, texts []string) ([]float32, error) {
-	result := make([]float32, 0)
-
-	for _, text := range texts {
-		if err := func() error {
-			body, _ := json.Marshal(ollamaEmbedRequest{
-				Model:  p.model,
-				Prompt: text,
-			})
-			req, err := http.NewRequestWithContext(ctx, "POST",
-				p.baseURL+"/api/embeddings", bytes.NewReader(body))
-			if err != nil {
-				return fmt.Errorf("ollama embed: %w", err)
-			}
-			req.Header.Set("Content-Type", "application/json")
-
-			resp, err := p.client.Do(req)
-			if err != nil {
-				return fmt.Errorf("ollama embed: %w", err)
-			}
-			defer resp.Body.Close()
-
-			if resp.StatusCode != http.StatusOK {
-				return plugin.ProviderHTTPError(p.Name(), resp)
-			}
-
-			var ollamaResp ollamaEmbedResponse
-			if err := json.NewDecoder(resp.Body).Decode(&ollamaResp); err != nil {
-				return fmt.Errorf("ollama decode: %w", err)
-			}
-
-			for _, v := range ollamaResp.Embedding {
-				result = append(result, float32(v))
-			}
-			return nil
-		}(); err != nil {
-			return nil, err
-		}
-	}
-
-	return result, nil
-}
-
-// MaxBatchSize returns 64 when the batch endpoint is available, 1 in legacy mode.
 func (p *OllamaProvider) MaxBatchSize() int {
 	if p.useLegacyAPI {
 		return 1
 	}
-	return 64
+	if p.batchSize > 0 {
+		return p.batchSize
+	}
+	return 8
 }
 
 // probeContextLength queries /api/show for model context window size.

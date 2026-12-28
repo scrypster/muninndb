@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Light mode runs only summarization, and explicit disables take precedence.
   Saving a provider preserves other settings. Skipped stages no longer count
   as provider failures or pending work for the default replay.
+- Ollama recall queries can bypass queued background embeddings. Each batch
+  now defaults to eight texts. Set `?batch_size=N` on the Ollama URL to
+  change it. The console preserves custom hosts and request options.
 
 ---
 
