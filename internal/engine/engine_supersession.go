@@ -515,7 +515,7 @@ func (e *Engine) resolveSupersessionHeadCached(ctx context.Context, ws [8]byte, 
 			break // superseder retracted → supersession voided at this hop, for every caller
 		}
 		cur = next
-		if !nameable(eng) || gate.ViewFuture(eng) {
+		if !nameable(eng) {
 			// Hidden from this caller, not yet in this view, or — the ordinary
 			// evolve case — an intermediate that is itself superseded and so
 			// fails the default lifecycle cut. Traversable, never nameable.

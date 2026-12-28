@@ -76,7 +76,7 @@ func (g *visibilityGate) Admits(ctx context.Context, store *storage.PebbleStore,
 // the ID itself is the secret (#548: a lease-hidden work item's existence is
 // exactly what the checkout hides).
 //
-// Validity is deliberately NOT part of Nameable: supersession stamps
+// Expiry is deliberately NOT part of Nameable: supersession stamps
 // ValidUntil on every superseded engram (Link/evolve), so chain intermediates
 // are validity-expired BY CONSTRUCTION, and lineage annotations exist
 // precisely to name them ("this expired fact was replaced by X"). Expiry
@@ -115,7 +115,7 @@ func (g *visibilityGate) NameableAsLineage(ctx context.Context, store *storage.P
 }
 
 func (g *visibilityGate) nameable(ctx context.Context, store *storage.PebbleStore, ws [8]byte, eng *storage.Engram, asLineage bool) bool {
-	if eng == nil {
+	if eng == nil || g.ViewFuture(eng) {
 		return false
 	}
 	// Lifecycle state, evaluated under the caller's temporal view — the same

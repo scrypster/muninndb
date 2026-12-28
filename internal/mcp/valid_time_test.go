@@ -83,6 +83,55 @@ func TestHandleRecall_ValidTimeArgs_Wired(t *testing.T) {
 	}
 }
 
+func TestRecallOverMCP_AnnotationsRespectAsOf(t *testing.T) {
+	h, cleanup := newSupersedesMCPHarness(t)
+	defer cleanup()
+
+	remember := func(content, from string) string {
+		t.Helper()
+		res := extractInnerJSON(t, h.call("mk_full", "muninn_remember", map[string]any{
+			"concept": "kiln schedule", "content": content, "valid_from": from,
+		}))
+		return res["id"].(string)
+	}
+	old := remember("Fire the kiln on Tuesdays.", "2020-01-01T00:00:00Z")
+	head := remember("Fire the kiln on Thursdays.", "2022-01-01T00:00:00Z")
+	rival := remember("The kiln is out of service.", "2022-01-01T00:00:00Z")
+	extractInnerJSON(t, h.call("mk_full", "muninn_link", map[string]any{
+		"source_id": old, "target_id": rival, "relation": "contradicts",
+	}))
+	extractInnerJSON(t, h.call("mk_full", "muninn_link", map[string]any{
+		"source_id": head, "target_id": old, "relation": "supersedes",
+	}))
+	h.eng.WaitWriteTimeIdle()
+
+	annotations := func(history bool) map[string]any {
+		t.Helper()
+		res := extractInnerJSON(t, h.call("mk_observe", "muninn_recall", map[string]any{
+			"context": "kiln schedule", "annotate": true,
+			"as_of": "2021-01-01T00:00:00Z", "include_invalid": history,
+		}))
+		memories, _ := res["memories"].([]any)
+		for _, raw := range memories {
+			row := raw.(map[string]any)
+			if row["id"] == old {
+				ann, _ := row["annotations"].(map[string]any)
+				return ann
+			}
+		}
+		t.Fatalf("missing original schedule %s in %v", old, memoryIDs(t, res))
+		return nil
+	}
+	if a := annotations(false); a["superseded_by"] != nil || a["conflicts_with"] != nil {
+		t.Errorf("2021 annotations named a 2022 memory: %v", a)
+	}
+	a := annotations(true)
+	conflicts, _ := a["conflicts_with"].([]any)
+	if a["superseded_by"] != head || len(conflicts) != 1 || conflicts[0] != rival {
+		t.Errorf("full history must name successor %s and conflict %s, got %v", head, rival, a)
+	}
+}
+
 // TestHandleRecall_InvalidAsOf_Rejected verifies a malformed as_of fails loudly.
 func TestHandleRecall_InvalidAsOf_Rejected(t *testing.T) {
 	eng := &validityCapturingEngine{}
