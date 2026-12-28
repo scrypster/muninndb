@@ -1,57 +1,28 @@
 package storage
 
 import (
-	"bytes"
-	"crypto/rand"
 	"fmt"
 	"time"
 
-	"github.com/oklog/ulid/v2"
+	"github.com/scrypster/muninndb/internal/types"
 )
 
-// ULID is a 16-byte Universally Unique Lexicographically Sortable Identifier.
-// Stored as raw bytes internally, converted to 26-char Crockford base32 for APIs.
-type ULID [16]byte
+type ULID = types.ULID
 
-// NewULID generates a new ULID using the current timestamp and crypto/rand entropy.
 func NewULID() ULID {
-	entropy := ulid.Monotonic(rand.Reader, 0)
-	id := ulid.MustNew(ulid.Timestamp(time.Now()), entropy)
-	var u ULID
-	copy(u[:], id[:])
-	return u
+	return types.NewULID()
 }
 
-// NewULIDWithTime generates a ULID with a custom timestamp.
 func NewULIDWithTime(t time.Time) ULID {
-	entropy := ulid.Monotonic(rand.Reader, 0)
-	id := ulid.MustNew(ulid.Timestamp(t), entropy)
-	var u ULID
-	copy(u[:], id[:])
-	return u
+	return types.NewULIDWithTime(t)
 }
 
-// String returns the 26-character Crockford base32 string representation.
-func (u ULID) String() string {
-	var id ulid.ULID
-	copy(id[:], u[:])
-	return id.String()
-}
-
-// ParseULID parses a 26-character string into a ULID.
 func ParseULID(s string) (ULID, error) {
-	id, err := ulid.Parse(s)
-	if err != nil {
-		return ULID{}, fmt.Errorf("parse ulid: %w", err)
-	}
-	var u ULID
-	copy(u[:], id[:])
-	return u, nil
+	return types.ParseULID(s)
 }
 
-// CompareULIDs returns -1, 0, or 1 for lexicographic comparison.
 func CompareULIDs(a, b ULID) int {
-	return bytes.Compare(a[:], b[:])
+	return types.CompareULIDs(a, b)
 }
 
 // Engram is the full in-memory representation of a stored memory.

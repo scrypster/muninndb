@@ -17,18 +17,16 @@ type ULID [16]byte
 
 // NewULID generates a new ULID using the current timestamp and crypto/rand entropy.
 func NewULID() ULID {
-	entropy := ulid.Monotonic(rand.Reader, 0)
-	id := ulid.MustNew(ulid.Timestamp(time.Now()), entropy)
-	var u ULID
-	copy(u[:], id[:])
-	return u
+	return NewULIDWithTime(time.Now())
+}
+
+func NewULIDWithTime(t time.Time) ULID {
+	return ULID(ulid.MustNew(ulid.Timestamp(t), rand.Reader))
 }
 
 // String returns the 26-character Crockford base32 string representation.
 func (u ULID) String() string {
-	var id ulid.ULID
-	copy(id[:], u[:])
-	return id.String()
+	return ulid.ULID(u).String()
 }
 
 // ParseULID parses a 26-character string into a ULID.
@@ -37,9 +35,7 @@ func ParseULID(s string) (ULID, error) {
 	if err != nil {
 		return ULID{}, fmt.Errorf("parse ulid: %w", err)
 	}
-	var u ULID
-	copy(u[:], id[:])
-	return u, nil
+	return ULID(id), nil
 }
 
 // CompareULIDs returns -1, 0, or 1 for lexicographic comparison.

@@ -1,86 +1,89 @@
 package types
 
 import (
-	"bytes"
+	"encoding/json"
+	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/oklog/ulid/v2"
 )
 
-// TestNewULID_Monotonicity generates 1000 ULIDs, ensuring each is strictly
-// greater than the previous using lexicographic (byte) order.  Because
-// NewULID creates a new monotonic entropy source per call, ordering within
-// the same millisecond is not guaranteed; we therefore generate each ULID
-// with a distinct timestamp by using time.Sleep to advance the clock.
-// We still generate 1000 ULIDs and verify overall uniqueness and non-decrease,
-// and separately verify that ULIDs generated in different milliseconds are
-// strictly increasing.
-func TestNewULID_Monotonicity(t *testing.T) {
-	const n = 1000
-	ids := make([]ULID, n)
-	for i := 0; i < n; i++ {
-		ids[i] = NewULID()
-	}
-
-	// All IDs must be unique (no two identical).
-	seen := make(map[ULID]int)
-	for i, id := range ids {
+func TestNewULIDWithTime_SameMillisecond(t *testing.T) {
+	const count = 100_000
+	at := time.Unix(1_700_000_000, 123_999_999)
+	seen := make(map[ULID]int, count)
+	for i := range count {
+		id := NewULIDWithTime(at)
+		if got := ulid.ULID(id).Time(); got != uint64(at.UnixMilli()) {
+			t.Fatalf("ULID %s has timestamp %d, want %d", id, got, at.UnixMilli())
+		}
 		if prev, ok := seen[id]; ok {
-			t.Errorf("duplicate ULID at indices %d and %d: %s", prev, i, id.String())
-			return
+			t.Fatalf("duplicate ULID at indices %d and %d: %s", prev, i, id)
 		}
 		seen[id] = i
 	}
+}
 
-	// Generate two ULIDs separated by a millisecond sleep and confirm ordering.
-	a := NewULID()
-	time.Sleep(2 * time.Millisecond)
-	b := NewULID()
-	if bytes.Compare(b[:], a[:]) <= 0 {
-		t.Errorf("cross-millisecond ordering violated: %s should be > %s", b.String(), a.String())
+func TestCompareULIDs_AcrossMilliseconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		current := NewULID()
+		if got := ulid.ULID(current).Time(); got != uint64(now.UnixMilli()) {
+			t.Fatalf("current ULID has timestamp %d, want %d", got, now.UnixMilli())
+		}
+		before := NewULIDWithTime(now.Add(-time.Millisecond))
+		after := NewULIDWithTime(now.Add(time.Millisecond))
+		if CompareULIDs(before, current) != -1 || CompareULIDs(current, after) != -1 || CompareULIDs(after, before) != 1 {
+			t.Fatalf("expected %s < %s < %s", before, current, after)
+		}
+	})
+}
+
+func TestULIDEncoding(t *testing.T) {
+	const text = "01HGYY2BAE5P82007Z5W90KXPM"
+	const stored = "[1,140,61,225,45,78,45,144,32,0,255,47,18,9,246,212]"
+	var id ULID
+	if err := json.Unmarshal([]byte(stored), &id); err != nil {
+		t.Fatal(err)
+	}
+	if got := id.String(); got != text {
+		t.Fatalf("stored ULID formatted as %q, want %q", got, text)
+	}
+	parsed, err := ParseULID(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != stored {
+		t.Fatalf("ULID encoded as %s, want %s", data, stored)
 	}
 }
 
-// TestParseULID_InvalidInputs verifies that ParseULID returns an error for
-// each of the provided invalid inputs.
 func TestParseULID_InvalidInputs(t *testing.T) {
-	cases := []struct {
-		name  string
+	for _, tc := range []struct {
 		input string
+		want  error
 	}{
-		{"empty string", ""},
-		{"not a ulid", "not-a-ulid"},
-		{"all zeros too long", "000000000000000000000000000"}, // 27 chars — one too many
-		{"too short", "ABCD"},
-		// Crockford base32 excludes I, L, O, U; these are all invalid chars
-		{"confusable chars", "OOOOIILL00000000000000000000"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := ParseULID(tc.input)
-			if err == nil {
-				t.Errorf("expected error for input %q, got nil", tc.input)
-			}
-		})
+		{"", ulid.ErrDataSize},
+		{"not-a-ulid", ulid.ErrDataSize},
+		{"000000000000000000000000000", ulid.ErrDataSize},
+		{"80000000000000000000000000", ulid.ErrOverflow},
+	} {
+		id, err := ParseULID(tc.input)
+		if id != (ULID{}) || !errors.Is(err, tc.want) {
+			t.Errorf("ParseULID(%q) = (%s, %v), want zero ID and %v", tc.input, id, err, tc.want)
+		}
 	}
 }
 
-// TestCompareULIDs_TriangleProperty generates three ULIDs (a < b < c) and
-// verifies the transitive triangle property: if a < b and b < c then a < c.
-func TestCompareULIDs_TriangleProperty(t *testing.T) {
-	a := NewULID()
-	time.Sleep(2 * time.Millisecond)
-	b := NewULID()
-	time.Sleep(2 * time.Millisecond)
-	c := NewULID()
-
-	if CompareULIDs(a, b) >= 0 {
-		t.Fatalf("expected a < b, got CompareULIDs(a,b) = %d", CompareULIDs(a, b))
-	}
-	if CompareULIDs(b, c) >= 0 {
-		t.Fatalf("expected b < c, got CompareULIDs(b,c) = %d", CompareULIDs(b, c))
-	}
-	if CompareULIDs(a, c) >= 0 {
-		t.Errorf("triangle property violated: a < b and b < c but a >= c")
+func BenchmarkNewULID(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		NewULID()
 	}
 }
