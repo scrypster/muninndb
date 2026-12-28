@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -755,6 +756,88 @@ func TestApplyEnrichment_PersistsExplicitOutput(t *testing.T) {
 	}
 	if relationships[0].Source != "test-agent" {
 		t.Fatalf("relationship source: got %q, want %q", relationships[0].Source, "test-agent")
+	}
+}
+
+func TestApplyEnrichment_ExplicitStagesAndRepeatedLinks(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	eng.SetEnrichPlugin(&summaryOnlyPlugin{})
+	const vault = "default"
+	ws := eng.store.ResolveVaultPrefix(vault)
+	id, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{Concept: "service", Content: "app uses database"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := eng.GetEngram(ctx, vault, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &EnrichmentApplyRequest{ID: id.String(), ExpectedUpdatedAt: before.UpdatedAt, Entities: []EnrichmentApplyEntity{}}
+	if _, err := eng.ApplyEnrichment(ctx, vault, req); err == nil {
+		t.Fatal("accepted empty input without a completed stage")
+	}
+	req.StagesCompleted = []string{"summary", "entities", "summary"}
+	empty, err := eng.ApplyEnrichment(ctx, vault, req)
+	if err != nil || empty.DigestFlags != plugin.DigestEntities|plugin.DigestSummarized || !slices.Equal(empty.AppliedStages, []string{"entities", "summary"}) {
+		t.Fatalf("explicit empty completion = %+v, err=%v", empty, err)
+	}
+	req.StagesCompleted = nil
+	req.Entities = []EnrichmentApplyEntity{{Name: "app"}, {Name: "database", Type: "tool"}}
+	for _, tc := range []struct{ source, entityType, wantSource string }{
+		{"", "project", "mcp_agent"},
+		{"editor", "service", "editor"},
+	} {
+		req.Source = tc.source
+		req.Entities[0].Type = tc.entityType
+		applied, err := eng.ApplyEnrichment(ctx, vault, req)
+		if err != nil || !slices.Equal(applied.AppliedStages, []string{"entities"}) || !applied.UpdatedAt.Equal(before.UpdatedAt) {
+			t.Fatalf("graph update = %+v, err=%v", applied, err)
+		}
+		record, err := eng.store.GetEntityRecord(ctx, ws, "app")
+		if err != nil || record == nil || record.Type != tc.entityType || record.Source != tc.wantSource || record.MentionCount != 1 {
+			t.Fatalf("updated entity = %+v, err=%v", record, err)
+		}
+	}
+	var pairs []int
+	err = eng.store.ScanEntityClusters(ctx, ws, 1, func(_, _ string, n int) error {
+		pairs = append(pairs, n)
+		return nil
+	})
+	if err != nil || !slices.Equal(pairs, []int{1}) {
+		t.Errorf("pair counts = %v, err=%v", pairs, err)
+	}
+}
+
+func TestApplyEnrichment_ValidatesBeforeWriting(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	ws := eng.store.ResolveVaultPrefix("default")
+	id, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{Concept: "app", Summary: "original"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := eng.GetEngram(ctx, "default", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &EnrichmentApplyRequest{
+		ID: id.String(), ExpectedUpdatedAt: original.UpdatedAt, Summary: "updated",
+		Entities:      []EnrichmentApplyEntity{{Name: "app", Type: "project"}},
+		Relationships: []EnrichmentApplyRelationship{{FromEntity: "app"}},
+	}
+	if _, err := eng.ApplyEnrichment(ctx, "default", req); err == nil {
+		t.Fatal("accepted incomplete relationship")
+	}
+	got, err := eng.GetEngram(ctx, "default", id)
+	if err != nil || got.Summary != "original" || !got.UpdatedAt.Equal(original.UpdatedAt) {
+		t.Errorf("invalid input changed summary or timestamp: %+v, err=%v", got, err)
+	}
+	entity, err := eng.store.GetEntityRecord(ctx, ws, "app")
+	if err != nil || entity != nil {
+		t.Errorf("invalid input wrote an entity: %+v, err=%v", entity, err)
 	}
 }
 

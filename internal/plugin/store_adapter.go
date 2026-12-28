@@ -11,9 +11,10 @@ import (
 // pluginStoreAdapter wraps *storage.PebbleStore and the HNSW registry to
 // implement the plugin.PluginStore interface.
 type pluginStoreAdapter struct {
-	store  *storage.PebbleStore
-	hnsw   *hnswpkg.Registry
-	source string
+	store    *storage.PebbleStore
+	hnsw     *hnswpkg.Registry
+	source   string
+	explicit bool
 }
 
 // NewStoreAdapter returns a PluginStore backed by the given PebbleStore and HNSW registry.
@@ -23,6 +24,14 @@ func NewStoreAdapter(store *storage.PebbleStore, hnsw *hnswpkg.Registry) PluginS
 
 func NewEnrichmentStore(store *storage.PebbleStore, source string) EnrichmentStore {
 	return &pluginStoreAdapter{store: store, source: source}
+}
+
+func PersistManualEnrichment(ctx context.Context, store *storage.PebbleStore, ref EngramRef, source string, result *EnrichmentResult) error {
+	if source == "" {
+		source = "mcp_agent"
+	}
+	adapter := &pluginStoreAdapter{store: store, source: source, explicit: true}
+	return persistEnrichmentResult(ctx, adapter, ref, AllEnrichmentStages, result, adapter.explicit)
 }
 
 func (a *pluginStoreAdapter) PendingEngrams(ctx context.Context, exclude uint16, limit int) (storage.PendingWork, error) {
@@ -78,7 +87,7 @@ func (a *pluginStoreAdapter) StoreEntities(ctx context.Context, ref EngramRef, e
 	for i, entity := range entities {
 		records[i] = storage.EntityRecord{Name: entity.Name, Type: entity.Type, Confidence: entity.Confidence}
 	}
-	return a.store.ApplyEntityStage(ctx, ref.WS, ref.ID, storage.EntityStage{Records: records, Source: a.source})
+	return a.store.ApplyEntityStage(ctx, ref.WS, ref.ID, storage.EntityStage{Records: records, Source: a.source, Explicit: a.explicit})
 }
 
 func (a *pluginStoreAdapter) UpsertRelationship(ctx context.Context, ref EngramRef, rel ExtractedRelation) error {

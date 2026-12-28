@@ -11,6 +11,10 @@ import (
 // PersistEnrichmentResult writes an enrichment result and marks per-stage flags
 // only after the corresponding stage data has been stored successfully.
 func PersistEnrichmentResult(ctx context.Context, store EnrichmentStore, ref EngramRef, stages EnrichmentStages, result *EnrichmentResult) error {
+	return persistEnrichmentResult(ctx, store, ref, stages, result, false)
+}
+
+func persistEnrichmentResult(ctx context.Context, store EnrichmentStore, ref EngramRef, stages EnrichmentStages, result *EnrichmentResult, failFast bool) error {
 	if result == nil {
 		return fmt.Errorf("enrich returned nil result")
 	}
@@ -31,17 +35,23 @@ func PersistEnrichmentResult(ctx context.Context, store EnrichmentStore, ref Eng
 	var entitiesErr, relationshipsErr error
 	if stages&DigestEntities != 0 {
 		entitiesErr = store.StoreEntities(ctx, ref, result.Entities)
+		if failFast && entitiesErr != nil {
+			return entitiesErr
+		}
 	}
 	if stages&DigestRelationships != 0 {
-		relationshipsErr = persistRelationshipStage(ctx, store, ref, result.Relationships)
+		relationshipsErr = persistRelationshipStage(ctx, store, ref, result.Relationships, failFast)
 	}
 	return errors.Join(entitiesErr, relationshipsErr)
 }
 
-func persistRelationshipStage(ctx context.Context, store EnrichmentStore, ref EngramRef, relationships []ExtractedRelation) error {
+func persistRelationshipStage(ctx context.Context, store EnrichmentStore, ref EngramRef, relationships []ExtractedRelation, failFast bool) error {
 	var errs []string
 	for _, rel := range relationships {
 		if err := store.UpsertRelationship(ctx, ref, rel); err != nil {
+			if failFast {
+				return fmt.Errorf("upsert relationship %q: %w", rel.RelType, err)
+			}
 			slog.Warn("enrich: failed to upsert relationship",
 				"id", ref.ID.String(),
 				"from", rel.FromEntity,

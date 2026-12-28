@@ -46,19 +46,10 @@ type EnrichmentCandidate struct {
 }
 
 // EnrichmentApplyEntity is one externally generated entity result.
-type EnrichmentApplyEntity struct {
-	Name       string
-	Type       string
-	Confidence float32
-}
+type EnrichmentApplyEntity = plugin.ExtractedEntity
 
 // EnrichmentApplyRelationship is one externally generated relationship result.
-type EnrichmentApplyRelationship struct {
-	FromEntity string
-	ToEntity   string
-	RelType    string
-	Weight     float32
-}
+type EnrichmentApplyRelationship = plugin.ExtractedRelation
 
 // EnrichmentApplyRequest contains explicit agent-generated enrichment output.
 type EnrichmentApplyRequest struct {
@@ -288,7 +279,8 @@ func (e *Engine) GetEnrichmentCandidates(ctx context.Context, vault string, stag
 				continue
 			}
 			flags, _ := e.store.GetDigestFlags(ctx, plugin.ULID(eng.ID))
-			if plugin.EnrichmentStages(flags)&stageMask == stageMask {
+			missing := stageMask &^ plugin.EnrichmentStages(flags)
+			if missing == 0 {
 				lastCheckedID = id
 				continue
 			}
@@ -301,7 +293,7 @@ func (e *Engine) GetEnrichmentCandidates(ctx context.Context, vault string, stag
 				TypeLabel:     eng.TypeLabel,
 				CreatedAt:     eng.CreatedAt,
 				UpdatedAt:     eng.UpdatedAt,
-				MissingStages: missingStagesForFlags(flags, validStages),
+				MissingStages: stageNames(validStages, missing),
 				DigestFlags:   flags,
 			})
 			candidatesThisBatch++
@@ -360,98 +352,43 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 			req.ExpectedUpdatedAt.UTC().Format(time.RFC3339Nano))
 	}
 
-	completedSet, err := normalizeExplicitEnrichmentStages(req.StagesCompleted)
-	if err != nil {
-		return nil, fmt.Errorf("apply enrichment: %w", err)
+	var completed plugin.EnrichmentStages
+	if len(req.StagesCompleted) > 0 {
+		completed, _, err = normalizeEnrichmentStages(req.StagesCompleted)
+		if err != nil {
+			return nil, fmt.Errorf("apply enrichment: %w", err)
+		}
 	}
-	if req.Summary != "" {
-		completedSet["summary"] = true
+	for _, entity := range req.Entities {
+		if entity.Name == "" || entity.Type == "" {
+			return nil, fmt.Errorf("apply enrichment: entity name and type are required")
+		}
 	}
-	if req.MemoryType != "" || req.TypeLabel != "" {
-		completedSet["classification"] = true
+	for _, rel := range req.Relationships {
+		if rel.FromEntity == "" || rel.ToEntity == "" || rel.RelType == "" {
+			return nil, fmt.Errorf("apply enrichment: relationship from_entity, to_entity, and rel_type are required")
+		}
 	}
-	if len(req.Entities) > 0 {
-		completedSet["entities"] = true
+	result := &plugin.EnrichmentResult{Summary: req.Summary, MemoryType: req.MemoryType, TypeLabel: req.TypeLabel}
+	if len(req.Entities) != 0 {
+		result.Entities = req.Entities
 	}
-	if len(req.Relationships) > 0 {
-		completedSet["relationships"] = true
+	if len(req.Relationships) != 0 {
+		result.Relationships = req.Relationships
 	}
-	appliedStages := materializeStageSet(completedSet)
-	if len(appliedStages) == 0 {
+	produced := result.CompletedStages()
+	applied := completed | produced
+	if applied == 0 {
 		return nil, fmt.Errorf("apply enrichment: at least one enrichment field or completed stage is required")
 	}
 
-	if req.Summary != "" || req.MemoryType != "" || req.TypeLabel != "" {
-		if err := e.store.UpdateDigest(ctx, ws, id, req.Summary, nil, req.MemoryType, req.TypeLabel); err != nil {
-			return nil, fmt.Errorf("apply enrichment: update digest: %w", err)
-		}
+	ref := plugin.EngramRef{WS: ws, ID: id}
+	if err := plugin.PersistManualEnrichment(ctx, e.store, ref, req.Source, result); err != nil {
+		return nil, fmt.Errorf("apply enrichment: %w", err)
 	}
-
-	source := req.Source
-	if source == "" {
-		source = "mcp_agent"
-	}
-
-	if completedSet["entities"] {
-		linkedNames := make([]string, 0, len(req.Entities))
-		for _, entity := range req.Entities {
-			if entity.Name == "" || entity.Type == "" {
-				return nil, fmt.Errorf("apply enrichment: entity name and type are required")
-			}
-			record := storage.EntityRecord{
-				Name:       entity.Name,
-				Type:       entity.Type,
-				Confidence: entity.Confidence,
-			}
-			if err := e.store.UpsertEntityRecord(ctx, ws, record, source); err != nil {
-				return nil, fmt.Errorf("apply enrichment: upsert entity %q: %w", entity.Name, err)
-			}
-			if err := e.store.WriteEntityEngramLink(ctx, ws, id, entity.Name); err != nil {
-				return nil, fmt.Errorf("apply enrichment: link entity %q: %w", entity.Name, err)
-			}
-			linkedNames = append(linkedNames, entity.Name)
-		}
-		for i := 0; i < len(linkedNames); i++ {
-			for j := i + 1; j < len(linkedNames); j++ {
-				if err := e.store.IncrementEntityCoOccurrence(ctx, ws, linkedNames[i], linkedNames[j]); err != nil {
-					return nil, fmt.Errorf("apply enrichment: increment co-occurrence: %w", err)
-				}
-			}
-		}
-		if err := e.store.SetDigestFlag(ctx, plugin.ULID(id), plugin.DigestEntities); err != nil {
-			return nil, fmt.Errorf("apply enrichment: set entities digest flag: %w", err)
-		}
-	}
-
-	if completedSet["relationships"] {
-		for _, rel := range req.Relationships {
-			if rel.FromEntity == "" || rel.ToEntity == "" || rel.RelType == "" {
-				return nil, fmt.Errorf("apply enrichment: relationship from_entity, to_entity, and rel_type are required")
-			}
-			record := storage.RelationshipRecord{
-				FromEntity: rel.FromEntity,
-				ToEntity:   rel.ToEntity,
-				RelType:    rel.RelType,
-				Weight:     rel.Weight,
-				Source:     source,
-			}
-			if err := e.store.UpsertRelationshipRecord(ctx, ws, id, record); err != nil {
-				return nil, fmt.Errorf("apply enrichment: upsert relationship %q: %w", rel.RelType, err)
-			}
-		}
-		if err := e.store.SetDigestFlag(ctx, plugin.ULID(id), plugin.DigestRelationships); err != nil {
-			return nil, fmt.Errorf("apply enrichment: set relationships digest flag: %w", err)
-		}
-	}
-
-	if completedSet["classification"] {
-		if err := e.store.SetDigestFlag(ctx, plugin.ULID(id), plugin.DigestClassified); err != nil {
-			return nil, fmt.Errorf("apply enrichment: set classification digest flag: %w", err)
-		}
-	}
-	if completedSet["summary"] {
-		if err := e.store.SetDigestFlag(ctx, plugin.ULID(id), plugin.DigestSummarized); err != nil {
-			return nil, fmt.Errorf("apply enrichment: set summary digest flag: %w", err)
+	if empty := completed &^ produced; empty != 0 {
+		if err := e.store.SetDigestFlag(ctx, id, uint16(empty)); err != nil {
+			return nil, fmt.Errorf("apply enrichment: mark empty stages complete: %w", err)
 		}
 	}
 
@@ -459,11 +396,14 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 	if err != nil {
 		return nil, fmt.Errorf("apply enrichment: reload engram: %w", err)
 	}
-	flags, _ := e.store.GetDigestFlags(ctx, plugin.ULID(id))
+	flags, err := e.store.GetDigestFlags(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("apply enrichment: reload digest flags: %w", err)
+	}
 
 	return &EnrichmentApplyResult{
 		ID:            id,
-		AppliedStages: appliedStages,
+		AppliedStages: stageNames(defaultReplayStages, applied),
 		UpdatedAt:     updated.UpdatedAt,
 		DigestFlags:   flags,
 	}, nil
@@ -499,38 +439,14 @@ func normalizeEnrichmentStages(stages []string) (plugin.EnrichmentStages, []stri
 	return mask, valid, nil
 }
 
-func normalizeExplicitEnrichmentStages(stages []string) (map[string]bool, error) {
-	seen := make(map[string]bool, len(stages))
-	for _, s := range stages {
-		if plugin.EnrichmentStage(s) == 0 {
-			return nil, fmt.Errorf("unknown enrichment stage %q: valid stages are entities, relationships, classification, summary", s)
-		}
-		seen[s] = true
-	}
-	return seen, nil
-}
-
-func missingStagesForFlags(flags uint16, stages []string) []string {
-	missing := make([]string, 0, len(stages))
+func stageNames(stages []string, mask plugin.EnrichmentStages) []string {
+	names := make([]string, 0, len(stages))
 	for _, stage := range stages {
-		if plugin.EnrichmentStages(flags)&plugin.EnrichmentStage(stage) == 0 {
-			missing = append(missing, stage)
+		if mask&plugin.EnrichmentStage(stage) != 0 {
+			names = append(names, stage)
 		}
 	}
-	return missing
-}
-
-func materializeStageSet(stageSet map[string]bool) []string {
-	if len(stageSet) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(defaultReplayStages))
-	for _, stage := range defaultReplayStages {
-		if stageSet[stage] {
-			out = append(out, stage)
-		}
-	}
-	return out
+	return names
 }
 
 // SetEnrichPlugin registers an EnrichPlugin for use by ReplayEnrichment.
