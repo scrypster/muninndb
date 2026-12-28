@@ -194,12 +194,8 @@ func (a *vaultArchive) validate(ctx context.Context, ws [8]byte, opts ImportOpts
 			previous = ULID(key[9:])
 		}
 		if p == prefix.Engram {
-			meta, _, err := decoder.Decode(value)
-			if err != nil {
-				return fmt.Errorf("decode engram: %w", err)
-			}
-			if meta.ID != ULID(key[9:]) {
-				return fmt.Errorf("engram %x: record ID mismatch", key[9:])
+			if _, _, err := decoder.Decode(ULID(key[9:]), value); err != nil {
+				return fmt.Errorf("decode engram %x: %w", key[9:], err)
 			}
 			count++
 		}

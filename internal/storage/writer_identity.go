@@ -6,7 +6,6 @@ import (
 
 	"github.com/scrypster/muninndb/internal/provenance"
 	"github.com/scrypster/muninndb/internal/storage/erf"
-	"github.com/scrypster/muninndb/internal/storage/keys"
 )
 
 // WriterIdentity is the hashed identity of the caller that created an engram:
@@ -76,12 +75,9 @@ func (ps *PebbleStore) GetEngramUncached(ctx context.Context, wsPrefix [8]byte, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	val, err := Get(ps.db, keys.EngramKey(wsPrefix, [16]byte(id)))
+	val, err := ps.readEngramBytes(wsPrefix, id)
 	if err != nil {
-		return nil, fmt.Errorf("get engram: %w", err)
-	}
-	if val == nil {
-		return nil, fmt.Errorf("engram %w", ErrNotFound)
+		return nil, err
 	}
 	erfEng, err := erf.Decode(val)
 	if err != nil {

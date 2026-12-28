@@ -127,6 +127,9 @@ func (ps *PebbleStore) queueEmbedReset(batch *pebble.Batch, ws [8]byte, row embe
 	if raw == nil {
 		return false, batch.Delete(keys.EmbeddingKey(ws, id), nil)
 	}
+	if err := erf.CheckID(id, raw); err != nil {
+		return false, err
+	}
 	flagKey := keys.DigestFlagsKey(id)
 	digest, err := ps.pointGet(flagKey)
 	if err != nil {

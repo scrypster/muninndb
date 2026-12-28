@@ -272,7 +272,7 @@ func (ps *PebbleStore) recacheCommitted(_ context.Context, ws [8]byte, id ULID) 
 	if err != nil || raw == nil {
 		return
 	}
-	dec, err := erf.Decode(raw)
+	dec, err := erf.DecodeAt(id, raw)
 	if err != nil {
 		return
 	}

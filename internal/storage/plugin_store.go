@@ -263,6 +263,9 @@ func (ps *PebbleStore) applyEmbedding(ws [8]byte, id ULID, vec []float32, requir
 		return fmt.Errorf("engram %s: %w", id, ErrNotFound)
 	}
 	if raw != nil {
+		if err := erf.CheckID(id, raw); err != nil {
+			return err
+		}
 		if err := erf.CheckHeader(raw); err != nil {
 			return err
 		}
@@ -341,7 +344,7 @@ func (it *PluginEngramIterator) nextCandidate() bool {
 			continue
 		}
 		data := it.iter.Value()
-		if len(data) < erf.FixedOverhead {
+		if len(data) < erf.FixedOverhead || erf.CheckID([16]byte(key[9:]), data) != nil {
 			continue
 		}
 		state := LifecycleState(data[erf.OffsetState])

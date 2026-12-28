@@ -9,8 +9,8 @@ import (
 // DecodeMetaConcept decodes the metadata fields and the concept string from a
 // MetaKeySize-byte slim value stored under the 0x02 metadata key.
 // Returns (*EngramMeta, concept, error).
-func DecodeMetaConcept(data []byte) (*EngramMeta, string, error) {
-	meta, err := DecodeMeta(data)
+func DecodeMetaConcept(id [16]byte, data []byte) (*EngramMeta, string, error) {
+	meta, err := DecodeMetaAt(id, data)
 	if err != nil {
 		return nil, "", err
 	}
@@ -32,6 +32,13 @@ func DecodeMetaConcept(data []byte) (*EngramMeta, string, error) {
 	}
 	concept := string(data[conceptOff:end])
 	return meta, concept, nil
+}
+
+func DecodeMetaAt(id [16]byte, data []byte) (*EngramMeta, error) {
+	if err := CheckID(id, data); err != nil {
+		return nil, err
+	}
+	return DecodeMeta(data)
 }
 
 // DecodeMeta decodes only the first 108 bytes (header + metadata) into EngramMeta.

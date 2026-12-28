@@ -49,7 +49,7 @@ func deletionTime(reader pebble.Reader, ws [8]byte, id ULID, value []byte) (time
 		if err != nil || raw == nil {
 			return time.Time{}, err
 		}
-		meta, err := erf.DecodeMeta(raw)
+		meta, err := erf.DecodeMetaAt(id, raw)
 		if err != nil {
 			return time.Time{}, err
 		}
@@ -101,7 +101,7 @@ func (ps *PebbleStore) ListDeleted(ctx context.Context, ws [8]byte, limit int) (
 		if raw == nil {
 			continue
 		}
-		eng, err := erf.Decode(raw)
+		eng, err := erf.DecodeAt(entry.id, raw)
 		if err != nil {
 			return nil, err
 		}

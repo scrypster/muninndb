@@ -18,6 +18,20 @@ import (
 	"github.com/scrypster/muninndb/internal/storage/keys"
 )
 
+func (ps *PebbleStore) readEngramBytes(ws [8]byte, id ULID) ([]byte, error) {
+	raw, err := Get(ps.db, keys.EngramKey(ws, id))
+	if err != nil {
+		return nil, fmt.Errorf("get engram: %w", err)
+	}
+	if raw == nil {
+		return nil, fmt.Errorf("engram %w", ErrNotFound)
+	}
+	if err := erf.CheckID(id, raw); err != nil {
+		return nil, fmt.Errorf("engram %s: %w", id, err)
+	}
+	return raw, nil
+}
+
 // GetEngram reads a full engram record by ID.
 func (ps *PebbleStore) GetEngram(ctx context.Context, wsPrefix [8]byte, id ULID) (*Engram, error) {
 	noStamp := noAccessCacheStampFromContext(ctx)
@@ -33,23 +47,10 @@ func (ps *PebbleStore) GetEngram(ctx context.Context, wsPrefix [8]byte, id ULID)
 
 	// Get from pebble. The fill token is taken BEFORE the read (cache_guard.go).
 	tok := ps.cache.guard.token()
-	key := keys.EngramKey(wsPrefix, [16]byte(id))
-	val, err := Get(ps.db, key)
+	eng, err := ps.GetEngramUncached(ctx, wsPrefix, id)
 	if err != nil {
-		return nil, fmt.Errorf("get engram: %w", err)
+		return nil, err
 	}
-	if val == nil {
-		return nil, fmt.Errorf("engram %w", ErrNotFound)
-	}
-
-	// Decode
-	erfEng, err := erf.Decode(val)
-	if err != nil {
-		return nil, fmt.Errorf("decode engram: %w", err)
-	}
-
-	// Convert back to storage.Engram
-	eng := fromERFEngram(erfEng)
 
 	// Cache it (vault-scoped). A suppressed ctx caches the value (so a
 	// same-call re-read is still served without a Pebble round-trip) but
@@ -161,7 +162,7 @@ func (ps *PebbleStore) GetEngrams(ctx context.Context, wsPrefix [8]byte, ids []U
 		}
 		val := make([]byte, len(iter.Value()))
 		copy(val, iter.Value())
-		erfEng, err := erf.Decode(val)
+		erfEng, err := erf.DecodeAt(u.id, val)
 		if err != nil {
 			continue
 		}
@@ -233,7 +234,7 @@ func (ps *PebbleStore) GetMetadata(ctx context.Context, wsPrefix [8]byte, ids []
 			continue
 		}
 
-		erfMeta, err := erf.DecodeMeta(val)
+		erfMeta, err := erf.DecodeMetaAt(id, val)
 		if err != nil {
 			// Decode error is unexpected — return it (not a missing entry).
 			return nil, fmt.Errorf("decode metadata: %w", err)
@@ -327,15 +328,11 @@ func (ps *PebbleStore) AddAccessCount(ctx context.Context, wsPrefix [8]byte, id 
 // restore then skipped its 0x0B move), and a caller's earlier read predates
 // whatever committed since. Under the lock the record IS the last commit.
 func (ps *PebbleStore) patchMetaLocked(ctx context.Context, wsPrefix [8]byte, id ULID, fn func(m *EngramMeta)) error {
-	engramKey := keys.EngramKey(wsPrefix, [16]byte(id))
-	rawBytes, err := Get(ps.db, engramKey)
+	rawBytes, err := ps.readEngramBytes(wsPrefix, id)
 	if err != nil {
-		return fmt.Errorf("get engram raw: %w", err)
+		return err
 	}
-	if rawBytes == nil {
-		return fmt.Errorf("engram %w", ErrNotFound)
-	}
-	cur, err := erf.DecodeMeta(erf.MetaKeySlice(rawBytes))
+	cur, err := erf.DecodeMeta(rawBytes)
 	if err != nil {
 		return fmt.Errorf("decode metadata: %w", err)
 	}
@@ -380,7 +377,7 @@ func (ps *PebbleStore) patchMetaLocked(ctx context.Context, wsPrefix [8]byte, id
 		batch.Set(newB, []byte{}, nil)
 	}
 
-	batch.Set(engramKey, rawBytes, nil)
+	batch.Set(keys.EngramKey(wsPrefix, id), rawBytes, nil)
 	batch.Set(keys.MetaKey(wsPrefix, [16]byte(id)), erf.MetaKeySlice(rawBytes), nil)
 
 	testRMWPoint("UpdateMetadata", wsPrefix, id)
@@ -426,13 +423,9 @@ func (ps *PebbleStore) UpdateRelevance(ctx context.Context, wsPrefix [8]byte, id
 	defer unlock()
 
 	// Read raw 0x01 bytes without decoding the full ERF structure.
-	engramKey := keys.EngramKey(wsPrefix, [16]byte(id))
-	rawBytes, err := Get(ps.db, engramKey)
+	rawBytes, err := ps.readEngramBytes(wsPrefix, id)
 	if err != nil {
-		return fmt.Errorf("get engram raw: %w", err)
-	}
-	if rawBytes == nil {
-		return fmt.Errorf("engram %w", ErrNotFound)
+		return err
 	}
 	if len(rawBytes) < erf.OffsetRelevance+4 {
 		return fmt.Errorf("get engram raw: record too short (%d bytes)", len(rawBytes))
@@ -452,7 +445,7 @@ func (ps *PebbleStore) UpdateRelevance(ctx context.Context, wsPrefix [8]byte, id
 	batch.Set(keys.RelevanceBucketKey(wsPrefix, relevance, [16]byte(id)), []byte{}, nil)
 
 	// Write patched records.
-	batch.Set(engramKey, rawBytes, nil)
+	batch.Set(keys.EngramKey(wsPrefix, id), rawBytes, nil)
 	batch.Set(keys.MetaKey(wsPrefix, [16]byte(id)), erf.MetaKeySlice(rawBytes), nil)
 
 	testRMWPoint("UpdateRelevance", wsPrefix, id)
@@ -482,13 +475,9 @@ func (ps *PebbleStore) UpdateTrust(ctx context.Context, wsPrefix [8]byte, id ULI
 	unlock := ps.LockEngram(id)
 	defer unlock()
 
-	engramKey := keys.EngramKey(wsPrefix, [16]byte(id))
-	rawBytes, err := Get(ps.db, engramKey)
+	rawBytes, err := ps.readEngramBytes(wsPrefix, id)
 	if err != nil {
-		return fmt.Errorf("get engram raw: %w", err)
-	}
-	if rawBytes == nil {
-		return fmt.Errorf("engram %w", ErrNotFound)
+		return err
 	}
 
 	if err := erf.PatchTrust(rawBytes, uint8(trust)); err != nil {
@@ -498,7 +487,7 @@ func (ps *PebbleStore) UpdateTrust(ctx context.Context, wsPrefix [8]byte, id ULI
 	batch := ps.db.NewBatch()
 	defer batch.Close()
 
-	batch.Set(engramKey, rawBytes, nil)
+	batch.Set(keys.EngramKey(wsPrefix, id), rawBytes, nil)
 	metaKey := keys.MetaKey(wsPrefix, [16]byte(id))
 	batch.Set(metaKey, erf.MetaKeySlice(rawBytes), nil)
 
@@ -537,13 +526,9 @@ func (ps *PebbleStore) StampValidUntil(ctx context.Context, wsPrefix [8]byte, id
 // StampValidUntilLocked is StampValidUntil for a caller that already holds
 // the engram's stripe lock via LockEngram.
 func (ps *PebbleStore) StampValidUntilLocked(ctx context.Context, wsPrefix [8]byte, id ULID, until time.Time, onlyIfOpen bool) (bool, error) {
-	engramKey := keys.EngramKey(wsPrefix, [16]byte(id))
-	rawBytes, err := Get(ps.db, engramKey)
+	rawBytes, err := ps.readEngramBytes(wsPrefix, id)
 	if err != nil {
-		return false, fmt.Errorf("get engram raw: %w", err)
-	}
-	if rawBytes == nil {
-		return false, fmt.Errorf("engram %w", ErrNotFound)
+		return false, err
 	}
 
 	if onlyIfOpen && !erf.GetValidUntil(rawBytes).IsZero() {
@@ -557,7 +542,7 @@ func (ps *PebbleStore) StampValidUntilLocked(ctx context.Context, wsPrefix [8]by
 	batch := ps.db.NewBatch()
 	defer batch.Close()
 
-	batch.Set(engramKey, rawBytes, nil)
+	batch.Set(keys.EngramKey(wsPrefix, id), rawBytes, nil)
 	metaKey := keys.MetaKey(wsPrefix, [16]byte(id))
 	batch.Set(metaKey, erf.MetaKeySlice(rawBytes), nil)
 
@@ -987,7 +972,7 @@ func (ps *PebbleStore) GetConfidence(ctx context.Context, wsPrefix [8]byte, id U
 	}
 
 	// Decode metadata to extract confidence
-	erfMeta, err := erf.DecodeMeta(val)
+	erfMeta, err := erf.DecodeMetaAt(id, val)
 	if err != nil {
 		return 0.0, fmt.Errorf("decode metadata: %w", err)
 	}
@@ -1357,7 +1342,7 @@ func (ps *PebbleStore) ScanEngrams(ctx context.Context, ws [8]byte, fn func(*Eng
 		return err
 	}
 	return scan.forEachRecord(func(id ULID, raw []byte) error {
-		record, err := erf.Decode(raw)
+		record, err := erf.DecodeAt(id, raw)
 		if err != nil {
 			scan.warnCorrupt(id, err)
 			return nil

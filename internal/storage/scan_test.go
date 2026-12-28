@@ -93,6 +93,10 @@ func TestEngramScanSkipsMalformedRowsAndReadsLegacyData(t *testing.T) {
 	if err := store.db.Set(keys.EngramKey(ws, ULID{15: 2}), bad, nil); err != nil {
 		t.Fatal(err)
 	}
+	mismatched := ULID{15: 3}
+	if err := store.db.Set(keys.EngramKey(ws, mismatched), raw, nil); err != nil {
+		t.Fatal(err)
+	}
 
 	scan, err := store.NewEngramScan(t.Context(), ws)
 	if err != nil {
@@ -106,12 +110,64 @@ func TestEngramScanSkipsMalformedRowsAndReadsLegacyData(t *testing.T) {
 	if !slices.Equal(ids, []ULID{id}) {
 		t.Fatalf("scan returned %v, want only %s", ids, id)
 	}
+	if _, err := scan.Read(mismatched); err == nil {
+		t.Error("scan read a record stored under another ID")
+	}
 	if err := store.db.Delete(keys.EngramKey(ws, id), nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := scan.Read(id)
 	if err != nil || !slices.Equal(got.Embedding, vector) || len(got.Associations) != 1 || got.Associations[0].TargetID != (ULID{15: 3}) {
 		t.Fatalf("expected original record and inline data from the scan snapshot, got %+v, err=%v", got, err)
+	}
+}
+
+func TestMismatchedRecordCannotRedirectAnEdit(t *testing.T) {
+	store := openTestStore(t)
+	ctx := t.Context()
+	ws := store.VaultPrefix("notes")
+	first := ULID{15: 1}
+	second := writeTestEngram(t, store, ws, "second", "unchanged")
+	raw, err := Get(store.db, keys.EngramKey(ws, second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.Set(keys.EngramKey(ws, first), raw, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.Set(keys.MetaKey(ws, first), erf.MetaKeySlice(raw), nil); err != nil {
+		t.Fatal(err)
+	}
+	var ids []ULID
+	if err := store.ScanEngrams(ctx, ws, func(row *Engram) error {
+		ids = append(ids, row.ID)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(ids, []ULID{second}) {
+		t.Errorf("scan returned %v, want only %s", ids, second)
+	}
+	page, err := store.EngramsByCreatedSince(ctx, ws, time.Unix(0, 0), 1, 1)
+	if err != nil || len(page) != 0 {
+		t.Errorf("page after the only readable record returned %d rows, err = %v", len(page), err)
+	}
+	work, err := store.PendingEngrams(ctx, 0, 100)
+	if err != nil || work.Total != 1 {
+		t.Errorf("pending records = %d, err = %v, want one", work.Total, err)
+	}
+	if _, err := store.GetMetadata(ctx, ws, []ULID{first}); err == nil {
+		t.Error("metadata read accepted another ID")
+	}
+	if err := store.TouchAccess(ctx, ws, first); err == nil {
+		t.Error("access update accepted another ID")
+	}
+	if err := store.UpdateTags(ctx, ws, first, []string{"edited"}); err == nil {
+		t.Error("retagging a mismatched record succeeded")
+	}
+	kept, err := store.GetEngramUncached(ctx, ws, second)
+	if err != nil || len(kept.Tags) != 0 {
+		t.Fatalf("retagging changed the second record, got %+v, err = %v", kept, err)
 	}
 }
 

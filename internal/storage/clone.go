@@ -186,12 +186,9 @@ func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan cop
 		return ctx.Err()
 	}
 	err := scan.forEachRecord(func(id ULID, raw []byte) error {
-		meta, _, err := decoder.Decode(raw)
+		meta, _, err := decoder.Decode(id, raw)
 		if err != nil {
 			return fmt.Errorf("copy engram %s: %w", id, err)
-		}
-		if meta.ID != id {
-			return fmt.Errorf("copy engram %s: record ID mismatch", id)
 		}
 		if !plan.merge || !plan.resetAt.IsZero() {
 			record = append(record[:0], raw...)
@@ -252,7 +249,7 @@ func (ps *PebbleStore) prepareCopiedRecord(plan vaultCopy, key, raw []byte, meta
 	if !plan.resetAt.IsZero() {
 		last = plan.resetAt
 		if existing != nil {
-			prior, err := erf.DecodeMeta(existing)
+			prior, err := erf.DecodeMetaAt(meta.ID, existing)
 			if err != nil {
 				return time.Time{}, false, err
 			}

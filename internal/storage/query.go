@@ -261,27 +261,23 @@ func (ps *PebbleStore) EngramsByCreatedSince(ctx context.Context, wsPrefix [8]by
 	var engrams []*Engram
 	skipped := 0
 	for valid := iter.First(); valid; valid = iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		key := iter.Key()
-		if len(key) < 25 {
+		if len(key) != 25 {
 			continue
 		}
-
-		// Skip offset entries.
+		id := ULID(key[9:])
+		meta, concept, err := erf.DecodeMetaConcept(id, iter.Value())
+		if err != nil {
+			continue
+		}
 		if skipped < offset {
 			skipped++
 			continue
 		}
 
-		val := make([]byte, len(iter.Value()))
-		copy(val, iter.Value())
-
-		meta, concept, err := erf.DecodeMetaConcept(val)
-		if err != nil {
-			continue
-		}
-
-		var id ULID
-		copy(id[:], key[9:25])
 		engrams = append(engrams, &Engram{
 			ID:        id,
 			Concept:   concept,
@@ -292,7 +288,7 @@ func (ps *PebbleStore) EngramsByCreatedSince(ctx context.Context, wsPrefix [8]by
 			break
 		}
 	}
-	return engrams, nil
+	return engrams, iter.Error()
 }
 
 // LiveEngramsCreatedSinceNewestFirst is the session-timeline read: engrams
@@ -348,10 +344,11 @@ func (ps *PebbleStore) LiveEngramsCreatedSinceNewestFirst(ctx context.Context, w
 			return nil, 0, err
 		}
 		key := iter.Key()
-		if len(key) < 25 {
+		if len(key) != 25 {
 			continue
 		}
-		meta, concept, derr := erf.DecodeMetaConcept(iter.Value())
+		id := ULID(key[9:])
+		meta, concept, derr := erf.DecodeMetaConcept(id, iter.Value())
 		if derr != nil {
 			continue
 		}
@@ -359,13 +356,11 @@ func (ps *PebbleStore) LiveEngramsCreatedSinceNewestFirst(ctx context.Context, w
 			continue
 		}
 		if total >= offset && len(page) < limit {
-			var id ULID
-			copy(id[:], key[9:25])
 			page = append(page, &Engram{ID: id, Concept: concept, CreatedAt: meta.CreatedAt})
 		}
 		total++
 	}
-	return page, total, nil
+	return page, total, iter.Error()
 }
 
 // CountEngramsByDay counts engrams per calendar day between since and until

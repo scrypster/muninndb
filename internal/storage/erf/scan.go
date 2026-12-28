@@ -15,7 +15,10 @@ type ScanDecoder struct {
 	content []byte
 }
 
-func (d *ScanDecoder) Decode(data []byte) (*EngramMeta, [][]byte, error) {
+func (d *ScanDecoder) Decode(id [16]byte, data []byte) (*EngramMeta, [][]byte, error) {
+	if err := CheckID(id, data); err != nil {
+		return nil, nil, err
+	}
 	fields, err := readRecord(data, d.content[:0])
 	if err != nil {
 		return nil, nil, err

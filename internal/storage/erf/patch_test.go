@@ -130,7 +130,7 @@ func TestDecodeMetaConcept_ExtractsConcept(t *testing.T) {
 		t.Fatalf("Encode: %v", err)
 	}
 
-	meta, concept, err := DecodeMetaConcept(raw)
+	meta, concept, err := DecodeMetaConcept(eng.ID, raw)
 	if err != nil {
 		t.Fatalf("DecodeMetaConcept: %v", err)
 	}

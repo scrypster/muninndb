@@ -110,7 +110,7 @@ func (s *EngramScan) warnCorrupt(id ULID, err error) {
 func (s *EngramScan) ForEach(visit func(EngramFields)) error {
 	var decoder erf.ScanDecoder
 	return s.forEachRecord(func(id ULID, raw []byte) error {
-		meta, tags, err := decoder.Decode(raw)
+		meta, tags, err := decoder.Decode(id, raw)
 		if err != nil {
 			s.warnCorrupt(id, err)
 			return nil
@@ -141,7 +141,7 @@ func (s *EngramScan) Read(id ULID) (*Engram, error) {
 	if raw == nil {
 		return nil, fmt.Errorf("read scanned engram %s: %w", id, ErrNotFound)
 	}
-	record, err := erf.Decode(raw)
+	record, err := erf.DecodeAt(id, raw)
 	if err != nil {
 		return nil, fmt.Errorf("decode scanned engram %s: %w", id, err)
 	}

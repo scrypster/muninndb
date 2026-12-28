@@ -21,6 +21,23 @@ type recordFields struct {
 	extensions   []byte
 }
 
+func CheckID(id [16]byte, data []byte) error {
+	if len(data) < OffsetID+len(id) {
+		return errors.New("data too short for record ID")
+	}
+	if [16]byte(data[OffsetID:]) != id {
+		return errors.New("record ID mismatch")
+	}
+	return nil
+}
+
+func DecodeAt(id [16]byte, data []byte) (*Engram, error) {
+	if err := CheckID(id, data); err != nil {
+		return nil, err
+	}
+	return Decode(data)
+}
+
 func CheckHeader(data []byte) error {
 	if len(data) < FixedOverhead {
 		return errors.New("data too short for ERF record")
