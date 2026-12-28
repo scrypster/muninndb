@@ -698,7 +698,9 @@ func (s *Server) handleGetPluginConfig(w http.ResponseWriter, r *http.Request) {
 		s.sendJSON(w, http.StatusOK, plugincfg.PluginConfig{})
 		return
 	}
+	s.pluginConfigMu.Lock()
 	cfg, err := plugincfg.LoadPluginConfig(s.dataDir)
+	s.pluginConfigMu.Unlock()
 	if err != nil {
 		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, "failed to load plugin config: "+err.Error())
 		return
@@ -727,14 +729,25 @@ func maskSecret(s string) string {
 }
 
 // handlePutPluginConfig saves plugin configuration to disk.
-// A server restart is required for changes to take effect.
 func (s *Server) handlePutPluginConfig(w http.ResponseWriter, r *http.Request) {
 	if s.dataDir == "" {
 		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, "data directory not configured")
 		return
 	}
-	var cfg plugincfg.PluginConfig
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid request body: "+err.Error())
+		return
+	}
+	s.pluginConfigMu.Lock()
+	defer s.pluginConfigMu.Unlock()
+	existing, err := plugincfg.LoadPluginConfig(s.dataDir)
+	if err != nil {
+		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, "failed to load plugin config: "+err.Error())
+		return
+	}
+	cfg := existing
+	if err := json.Unmarshal(body, &cfg); err != nil {
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid request body: "+err.Error())
 		return
 	}
@@ -742,17 +755,27 @@ func (s *Server) handlePutPluginConfig(w http.ResponseWriter, r *http.Request) {
 	// masked value GET returned — so the mask is never persisted as the real
 	// key. A retyped key won't match the mask and is saved as-is; an explicit
 	// empty value clears the key.
-	if existing, err := plugincfg.LoadPluginConfig(s.dataDir); err == nil {
-		if cfg.EmbedAPIKey == maskSecret(existing.EmbedAPIKey) {
-			cfg.EmbedAPIKey = existing.EmbedAPIKey
-		}
-		if cfg.EnrichAPIKey == maskSecret(existing.EnrichAPIKey) {
-			cfg.EnrichAPIKey = existing.EnrichAPIKey
-		}
+	if cfg.EmbedAPIKey == maskSecret(existing.EmbedAPIKey) {
+		cfg.EmbedAPIKey = existing.EmbedAPIKey
+	}
+	if cfg.EnrichAPIKey == maskSecret(existing.EnrichAPIKey) {
+		cfg.EnrichAPIKey = existing.EnrichAPIKey
+	}
+	if err := cfg.ValidateEnrichMode(); err != nil {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, err.Error())
+		return
 	}
 	if err := plugincfg.SavePluginConfig(s.dataDir, cfg); err != nil {
 		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, "failed to save plugin config: "+err.Error())
 		return
+	}
+	if s.pluginRegistry != nil {
+		if svc, ok := s.pluginRegistry.GetEnrich().(interface{ SetEnrichConfig(*plugincfg.PluginConfig) }); ok {
+			svc.SetEnrichConfig(&cfg)
+		}
+		if svc, ok := s.pluginRegistry.GetEmbed().(interface{ SetServerConfig(*plugincfg.PluginConfig) }); ok {
+			svc.SetServerConfig(&cfg)
+		}
 	}
 	// Echo the saved config back masked so the response never carries cleartext.
 	cfg.EmbedAPIKey = maskSecret(cfg.EmbedAPIKey)

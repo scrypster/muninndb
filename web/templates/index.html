@@ -4810,8 +4810,8 @@
             >
               Semantic search uses the built-in model by default. Upgrade to a
               cloud provider for higher-quality embeddings, or add LLM
-              enrichment to auto-extract concepts from stored memories. Changes
-              require a server restart.
+              enrichment to auto-extract concepts from stored memories. Provider
+              changes require a restart. Logging changes apply immediately.
             </p>
 
             <!-- ── Plugin cards — side by side ── -->
@@ -5810,7 +5810,7 @@
                           :key="opt.val"
                         >
                           <button
-                            @click="pluginCfg.enrichProvider=opt.val;pluginCfg.enrichCmd='';if(opt.val==='google')pluginCfg.enrichModel='gemini-2.5-flash';if(opt.val==='anthropic')pluginCfg.enrichModel='claude-haiku-4-5-20251001'"
+                            @click="if(pluginCfg.enrichProvider!==opt.val){pluginCfg.enrichProvider=opt.val;pluginCfg.enrichCmd='';if(opt.val==='openai')pluginCfg.enrichModel='gpt-4o-mini';if(opt.val==='google')pluginCfg.enrichModel='gemini-2.5-flash';if(opt.val==='anthropic')pluginCfg.enrichModel='claude-haiku-4-5-20251001'}"
                             :class="pluginCfg.enrichProvider===opt.val ? 'tab-btn active' : 'tab-btn'"
                             x-text="opt.label"
                           ></button>
@@ -6071,8 +6071,7 @@
                       <input
                         type="checkbox"
                         id="llmVerboseLogs"
-                        :checked="pluginCfg.llm_verbose_logs === true"
-                        @change="pluginCfg.llm_verbose_logs = $event.target.checked || undefined"
+                        x-model="pluginCfg.llm_verbose_logs"
                         style="margin-top: 0.125rem; cursor: pointer"
                       />
                       <div>

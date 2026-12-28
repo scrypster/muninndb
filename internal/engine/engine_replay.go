@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/plugin"
@@ -106,6 +107,21 @@ var defaultReplayStages = []string{"entities", "relationships", "classification"
 func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []string, limit int, dryRun bool) (*ReplayEnrichmentResult, error) {
 	if err := e.refuseWrite(ctx); err != nil {
 		return nil, err
+	}
+	if reporter, ok := e.enrichPlugin.(interface{ EnabledStages() []string }); ok {
+		enabled := reporter.EnabledStages()
+		if len(enabled) == 0 {
+			return nil, fmt.Errorf("replay enrichment: all stages are disabled by the server configuration")
+		}
+		if len(stages) == 0 {
+			stages = enabled
+		} else {
+			for _, stage := range stages {
+				if _, known := stageToFlag[stage]; known && !slices.Contains(enabled, stage) {
+					return nil, fmt.Errorf("replay enrichment: stage %q is disabled by the server configuration", stage)
+				}
+			}
+		}
 	}
 	stageMask, validStages, seen, err := normalizeEnrichmentStages(stages)
 	if err != nil {

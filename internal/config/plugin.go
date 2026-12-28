@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -64,6 +65,34 @@ func (c *PluginConfig) EnrichStageEnabled(stage string) bool {
 // IsLightMode returns true when enrichment should use the light pipeline (summary only).
 func (c *PluginConfig) IsLightMode() bool {
 	return c.EnrichMode == "light"
+}
+
+func (c *PluginConfig) ValidateEnrichMode() error {
+	switch c.EnrichMode {
+	case "", "full", "light":
+		return nil
+	default:
+		return fmt.Errorf("invalid enrich_mode %q, expected full or light", c.EnrichMode)
+	}
+}
+
+func (c *PluginConfig) EnrichStages() []string {
+	var stages []string
+	if !c.IsLightMode() {
+		if c.EnrichStageEnabled("entities") {
+			stages = append(stages, "entities")
+			if c.EnrichStageEnabled("relationships") {
+				stages = append(stages, "relationships")
+			}
+		}
+		if c.EnrichStageEnabled("classification") {
+			stages = append(stages, "classification")
+		}
+	}
+	if c.EnrichStageEnabled("summary") {
+		stages = append(stages, "summary")
+	}
+	return stages
 }
 
 // LoadPluginConfig reads plugin_config.json from dataDir.

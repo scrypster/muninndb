@@ -109,6 +109,7 @@ type Server struct {
 	mcpHasToken bool   // whether a bearer token is configured
 
 	pluginRegistry *plugin.Registry
+	pluginConfigMu sync.Mutex
 
 	// dataDir is the server's data directory, used for reading/writing plugin_config.json.
 	dataDir string

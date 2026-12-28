@@ -506,3 +506,45 @@ func TestEnrichService_CreateRateLimiter(t *testing.T) {
 		}
 	}
 }
+
+func TestEnrichService_SkippedStagesDoNotTripBreaker(t *testing.T) {
+	mock := NewMockLLMProvider()
+	svc := &EnrichService{pipeline: NewPipeline(mock, NewTokenBucketLimiter(100, 100)), breaker: circuit.New(breakerMaxFails, breakerResetAfter)}
+	svc.SetEnrichConfig(&config.PluginConfig{EnrichMode: "light"})
+	for i := range 200 {
+		_, err := svc.Enrich(t.Context(), &storage.Engram{Summary: "already done"})
+		if !errors.Is(err, ErrNothingToEnrich) {
+			t.Fatalf("skipped memory %d: %v", i+1, err)
+		}
+	}
+	if _, err := svc.Enrich(t.Context(), &storage.Engram{Content: "needs a summary"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnrichService_StageUpdateAppliesToNextRun(t *testing.T) {
+	mock := NewMockLLMProvider()
+	svc := &EnrichService{pipeline: NewPipeline(mock, NewTokenBucketLimiter(100, 100))}
+	mock.customComplete = func(_ context.Context, system, _ string) (string, error) {
+		if system == DefaultPrompts().EntitiesSystem {
+			svc.SetEnrichConfig(&config.PluginConfig{EnrichMode: "light"})
+			return `{"entities":[]}`, nil
+		}
+		if system == DefaultPrompts().ClassifySystem {
+			return `{"memory_type":"fact"}`, nil
+		}
+		return `{"summary":"done"}`, nil
+	}
+	eng := &storage.Engram{Content: "test"}
+	first, err := svc.Enrich(t.Context(), eng)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := svc.Enrich(t.Context(), eng)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.MemoryType == "" || second.MemoryType != "" || second.Summary != "done" {
+		t.Fatalf("first = %+v, second = %+v", first, second)
+	}
+}

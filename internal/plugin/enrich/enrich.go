@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 
@@ -48,7 +49,7 @@ type EnrichService struct {
 	pipeline  *EnrichmentPipeline
 	limiter   *TokenBucketLimiter
 	cfg       plugin.PluginConfig
-	enrichCfg *config.PluginConfig
+	enrichCfg *pipelineSettings
 	name      string
 	provCfg   *plugin.ProviderConfig
 	mu        sync.Mutex
@@ -153,21 +154,29 @@ func (s *EnrichService) Init(ctx context.Context, cfg plugin.PluginConfig) error
 	// Set up pipeline
 	s.pipeline = NewPipeline(s.provider, s.limiter)
 	if s.enrichCfg != nil {
-		s.pipeline.SetConfig(s.enrichCfg)
+		s.pipeline.settings.Store(s.enrichCfg)
 	}
 
 	return nil
 }
 
 // SetEnrichConfig applies server-level enrichment configuration (per-stage flags, mode).
-// Must be called before Init, or the pipeline will use defaults.
 func (s *EnrichService) SetEnrichConfig(cfg *config.PluginConfig) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.enrichCfg = cfg
+	s.enrichCfg = resolveSettings(cfg)
 	if s.pipeline != nil {
-		s.pipeline.SetConfig(cfg)
+		s.pipeline.settings.Store(s.enrichCfg)
 	}
+}
+
+func (s *EnrichService) EnabledStages() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.enrichCfg == nil {
+		return (&config.PluginConfig{}).EnrichStages()
+	}
+	return slices.Clone(s.enrichCfg.stages)
 }
 
 // SetBreakerStateChangeHook wires a callback on the internal circuit breaker so
@@ -238,20 +247,13 @@ func (s *EnrichService) Enrich(ctx context.Context, eng *storage.Engram) (*plugi
 		var runErr error
 		result, runErr = s.pipeline.Run(ctx, eng)
 		return runErr
-	}, isCallerCancellation)
+	}, ignoreProviderOutcome)
 	s.recordProviderOutcome(err, admissionGen)
 	return result, err
 }
 
-// isCallerCancellation reports whether err was caused by the CALLER
-// cancelling or its context deadline expiring, as opposed to the provider
-// itself failing (#642). Such an outcome carries no signal about provider
-// health and must never count against the circuit breaker that exists to
-// detect a bad provider — otherwise a flurry of client-side timeouts can trip
-// the breaker and fail every other caller's healthy-provider enrichment with
-// circuit.ErrOpen until the reset window elapses.
-func isCallerCancellation(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+func ignoreProviderOutcome(err error) bool {
+	return errors.Is(err, ErrNothingToEnrich) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (s *EnrichService) waitForProvider(ctx context.Context) (uint64, error) {

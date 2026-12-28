@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Existing `enrich_mode` and `enrich_*` stage settings take effect on upgrade.
+  Light mode runs only summarization, and explicit disables take precedence.
+  Saving a provider preserves other settings. Skipped stages no longer count
+  as provider failures or pending work for the default replay.
+
 ---
 
 ## [0.13.0] - 2026-11-18

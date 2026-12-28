@@ -487,7 +487,9 @@ When the enrich plugin is active, a modular 4-stage pipeline runs asynchronously
 | **full** (default) | All 4 stages | Summary, entities, relationships, classification |
 | **light** | 1 stage only | Summary + key points (minimal cost) |
 
-Each stage can be individually enabled/disabled via server config. Stages are also skipped when the caller already provided that data (inline enrichment integration).
+Set `enrich_mode` and the stage flags in `plugin_config.json`. They also apply when `MUNINN_ENRICH_URL` sets the provider. The startup log lists the enabled stages. Light mode permits only summarization. An explicit `false` disables a stage even in light mode. Relationship detection requires entity extraction in the same run. The pipeline skips stages when the caller already supplied their data.
+
+A `PUT /api/admin/plugin-config` preserves omitted settings and applies stage changes to the next enrichment. Restart the server to change providers. Enabling a stage does not repeat completed background work. Replay defaults to enabled stages. External agents can still request candidates for any stage.
 
 ---
 

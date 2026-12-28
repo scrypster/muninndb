@@ -223,6 +223,7 @@ document.addEventListener('alpine:init', () => {
       enrichOllamaModel: 'llama3.2',
       enrichModel: 'claude-haiku-4-5-20251001',
       enrichApiKey: '',
+      llm_verbose_logs: false,
       enrichShowForm: false,
       enrichError: '',
       ollamaModels: [],
@@ -1910,6 +1911,7 @@ document.addEventListener('alpine:init', () => {
             if (parsed.embedUrl          !== null) c.embedUrl          = parsed.embedUrl;
             if (parsed.embedApiKey       !== null) c.embedApiKey       = parsed.embedApiKey;
             c.enrichProvider = parsed.enrichProvider;
+            c.llm_verbose_logs = data.llm_verbose_logs === true;
             if (parsed.enrichOllamaModel !== null) c.enrichOllamaModel = parsed.enrichOllamaModel;
             if (parsed.enrichModel       !== null) c.enrichModel       = parsed.enrichModel;
             if (parsed.enrichApiKey      !== null) c.enrichApiKey      = parsed.enrichApiKey;
@@ -2642,22 +2644,23 @@ document.addEventListener('alpine:init', () => {
     // ── Plugin config save ───────────────────────────────────────────────────
     async savePluginConfig(section) {
       const c = this.pluginCfg;
-      const errorKey = section + 'Error';
+      const errorKey = section === 'embed' ? 'embedError' : 'enrichError';
       c[errorKey] = '';
 
-      // Build payload from current pluginCfg state.
-      const payload = {
+      const cloudEnrich = ['openai', 'anthropic', 'google'].includes(c.enrichProvider);
+      const payload = section === 'embed' ? {
         embed_provider: c.embedProvider === 'none' ? '' : c.embedProvider,
-        embed_url: c.embedProvider === 'ollama' ? `ollama://localhost:11434/${c.embedOllamaModel}` : (c.embedProvider === 'openai' && c.embedUrl ? c.embedUrl : ''),
-        embed_api_key: (c.embedProvider === 'openai' || c.embedProvider === 'voyage') ? c.embedApiKey : '',
+        embed_url: c.embedProvider === 'ollama'
+          ? `ollama://localhost:11434/${c.embedOllamaModel}`
+          : c.embedProvider === 'openai' ? c.embedUrl : '',
+        embed_api_key: ['openai', 'voyage'].includes(c.embedProvider) ? c.embedApiKey : '',
+      } : {
         enrich_provider: c.enrichProvider === 'none' ? '' : c.enrichProvider,
         enrich_url: c.enrichProvider === 'ollama'
           ? `ollama://localhost:11434/${c.enrichOllamaModel}`
-          : c.enrichProvider === 'openai' ? 'openai://gpt-4o-mini'
-          : c.enrichProvider === 'anthropic' ? `anthropic://${c.enrichModel}`
-          : c.enrichProvider === 'google' ? `google://${c.enrichModel}`
-          : '',
-        enrich_api_key: (c.enrichProvider === 'openai' || c.enrichProvider === 'anthropic' || c.enrichProvider === 'google') ? c.enrichApiKey : '',
+          : cloudEnrich ? `${c.enrichProvider}://${c.enrichModel}` : '',
+        enrich_api_key: cloudEnrich ? c.enrichApiKey : '',
+        llm_verbose_logs: c.llm_verbose_logs,
       };
 
       try {

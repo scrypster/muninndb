@@ -985,7 +985,7 @@ func allToolDefinitions() []ToolDefinition {
 					"stages": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "string", "enum": []string{"entities", "relationships", "classification", "summary"}},
-						"description": "Which enrichment stages to re-run. Defaults to all four: entities, relationships, classification, summary. Only memories missing these stages will be processed.",
+						"description": "Defaults to the stages enabled on the server. Requesting a disabled stage returns an error. Only memories missing a requested stage are processed.",
 					},
 					"limit": map[string]any{
 						"type":        "integer",

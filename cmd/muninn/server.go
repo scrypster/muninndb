@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -393,6 +394,7 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 			slog.Warn("embedder service creation failed", "url", logURL, "error", err)
 			return nil
 		}
+		svc.SetServerConfig(&cfg)
 		if err := svc.Init(ctx, pcfg); err != nil {
 			slog.Warn("embedder init failed, trying next provider", "url", logURL, "error", err)
 			_ = svc.Close()
@@ -483,6 +485,7 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 				}
 				slog.Info("initializing user-supplied local ONNX embedder from saved config",
 					"model_path", cfg.EmbedModelPath, "tokenizer_path", cfg.EmbedTokenizerPath)
+				svc.SetServerConfig(&cfg)
 				if err := svc.Init(ctx, plugin.PluginConfig{
 					DataDir:            dataDir,
 					LocalModelPath:     cfg.EmbedModelPath,
@@ -689,6 +692,10 @@ func buildEnricher(ctx context.Context, cfg plugincfg.PluginConfig) (plugin.Enri
 		return nil, nil
 	}
 
+	if err := cfg.ValidateEnrichMode(); err != nil {
+		slog.Warn("LLM enrichment disabled", "err", err)
+		return nil, &enrichInitFailure{name: enrichFailureName(enrichURL), err: err}
+	}
 	enrichURL = injectOpenAIBaseURL(enrichURL, strings.TrimSpace(os.Getenv("MUNINN_OPENAI_URL")))
 	slog.Info("initializing enrich plugin", "url", enrichURL)
 	svc, err := enrichpkg.NewEnrichService(enrichURL)
@@ -708,12 +715,17 @@ func buildEnricher(ctx context.Context, cfg plugincfg.PluginConfig) (plugin.Enri
 	if apiKey == "" {
 		apiKey = cfg.EnrichAPIKey // saved config fallback
 	}
+	svc.SetEnrichConfig(&cfg)
 	if err := svc.Init(ctx, plugin.PluginConfig{APIKey: apiKey}); err != nil {
 		slog.Warn("enrich plugin init failed (LLM provider may be down), LLM enrichment disabled", "err", err)
 		return nil, &enrichInitFailure{name: svc.Name(), err: err}
 	}
 
-	slog.Info("enrich plugin initialized", "url", enrichURL)
+	stages := svc.EnabledStages()
+	if len(stages) == 0 {
+		slog.Warn("all enrichment stages are disabled, background enrichment will mark memories complete without processing them")
+	}
+	slog.Info("enrich plugin initialized", "url", enrichURL, "mode", cmp.Or(cfg.EnrichMode, "full"), "stages", stages)
 	return svc, nil
 }
 

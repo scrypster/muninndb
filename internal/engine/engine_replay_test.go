@@ -1224,3 +1224,35 @@ func TestReplayEnrichment_ResetFailCount(t *testing.T) {
 		t.Errorf("want Failed=1 after reset (still failing), got %d", result.Failed)
 	}
 }
+
+type summaryOnlyPlugin struct{ mockEnrichPlugin }
+
+func (*summaryOnlyPlugin) EnabledStages() []string { return []string{"summary"} }
+
+func TestReplayEnrichment_SkipsDisabledStages(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	writeTestEngrams(t, ctx, eng, "default", 2)
+	mock := &summaryOnlyPlugin{}
+	eng.SetEnrichPlugin(mock)
+	first, err := eng.ReplayEnrichment(ctx, "default", nil, 50, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Processed != 2 || len(first.StagesRun) != 1 || first.StagesRun[0] != "summary" {
+		t.Errorf("summary-only replay = %+v", first)
+	}
+	for _, dry := range []bool{true, false} {
+		res, err := eng.ReplayEnrichment(ctx, "default", nil, 50, dry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Skipped != 2 || mock.calls != 2 {
+			t.Errorf("dry=%v: second replay = %+v, provider calls = %d", dry, res, mock.calls)
+		}
+	}
+	if _, err := eng.ReplayEnrichment(ctx, "default", []string{"entities"}, 50, false); err == nil {
+		t.Error("expected error for a disabled stage")
+	}
+}

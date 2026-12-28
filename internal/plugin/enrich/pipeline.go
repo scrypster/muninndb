@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/config"
@@ -29,36 +31,44 @@ type EnrichmentPipeline struct {
 	provider LLMProvider
 	prompts  *Prompts
 	limiter  *TokenBucketLimiter
-	cfg      *config.PluginConfig
+	settings atomic.Pointer[pipelineSettings]
 	stats    llmstats.LLMCallStats
 }
 
+type pipelineSettings struct {
+	stages  []string
+	verbose bool
+}
+
 // NewPipeline creates a new enrichment pipeline.
-// cfg may be nil, in which case all stages are enabled in full mode.
 func NewPipeline(provider LLMProvider, limiter *TokenBucketLimiter) *EnrichmentPipeline {
-	return &EnrichmentPipeline{
+	p := &EnrichmentPipeline{
 		provider: provider,
 		prompts:  DefaultPrompts(),
 		limiter:  limiter,
 	}
+	p.SetConfig(nil)
+	return p
 }
 
 // SetConfig applies server-level enrichment configuration (per-stage flags, mode).
 func (p *EnrichmentPipeline) SetConfig(cfg *config.PluginConfig) {
-	p.cfg = cfg
+	p.settings.Store(resolveSettings(cfg))
+}
+
+func resolveSettings(cfg *config.PluginConfig) *pipelineSettings {
+	if cfg == nil {
+		cfg = &config.PluginConfig{}
+	}
+	return &pipelineSettings{
+		stages:  cfg.EnrichStages(),
+		verbose: cfg.LLMVerboseLogs != nil && *cfg.LLMVerboseLogs,
+	}
 }
 
 // LLMStats returns a point-in-time snapshot of LLM call metrics.
 func (p *EnrichmentPipeline) LLMStats() llmstats.Snapshot {
 	return p.stats.Snapshot()
-}
-
-// verboseLogsFlag returns the LLMVerboseLogs config flag pointer, or nil if cfg is nil.
-func (p *EnrichmentPipeline) verboseLogsFlag() *bool {
-	if p.cfg == nil {
-		return nil
-	}
-	return p.cfg.LLMVerboseLogs
 }
 
 // recordParseError increments TotalErrors when a provider call succeeded but the
@@ -69,7 +79,7 @@ func (p *EnrichmentPipeline) recordParseError(ctx context.Context, callType stri
 		return
 	}
 	p.stats.TotalErrors.Add(1)
-	if llmstats.VerboseEnabled(p.verboseLogsFlag()) {
+	if llmstats.VerboseEnabledBool(p.settings.Load().verbose) {
 		attrs := []any{
 			"source", "llm",
 			"subsystem", "enrich",
@@ -93,7 +103,7 @@ func (p *EnrichmentPipeline) recordComplete(ctx context.Context, callType string
 	if err != nil {
 		p.stats.TotalErrors.Add(1)
 	}
-	if llmstats.VerboseEnabled(p.verboseLogsFlag()) {
+	if llmstats.VerboseEnabledBool(p.settings.Load().verbose) {
 		attrs := []any{
 			"source", "llm",
 			"subsystem", "enrich",
@@ -106,17 +116,6 @@ func (p *EnrichmentPipeline) recordComplete(ctx context.Context, callType string
 		}
 		slog.InfoContext(ctx, "llm.complete", attrs...)
 	}
-}
-
-// stageEnabled returns whether a named stage is enabled given config and light-mode rules.
-func (p *EnrichmentPipeline) stageEnabled(stage string) bool {
-	if p.cfg == nil {
-		return true
-	}
-	if p.cfg.IsLightMode() {
-		return stage == "summary"
-	}
-	return p.cfg.EnrichStageEnabled(stage)
 }
 
 // Run executes the enrichment pipeline for one engram.
@@ -132,12 +131,13 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram) (resu
 		}
 	}()
 
+	stages := p.settings.Load().stages
 	result = &plugin.EnrichmentResult{}
 	var stageErrors []string
 
 	// Call 1: Entity extraction
 	var entities []plugin.ExtractedEntity
-	if p.stageEnabled("entities") && !engramHasEntities(eng) {
+	if slices.Contains(stages, "entities") && !engramHasEntities(eng) {
 		ents, err := p.extractEntities(ctx, eng)
 		if err != nil {
 			if shouldAbortPipeline(err) {
@@ -152,7 +152,7 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram) (resu
 	}
 
 	// Call 2: Relationship extraction (only if we have entities and stage enabled)
-	if p.stageEnabled("relationships") && len(entities) > 0 {
+	if slices.Contains(stages, "relationships") && len(entities) > 0 {
 		rels, err := p.extractRelationships(ctx, eng, entities)
 		if err != nil {
 			if shouldAbortPipeline(err) {
@@ -166,7 +166,7 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram) (resu
 	}
 
 	// Call 3: Classification
-	if p.stageEnabled("classification") && !engramHasClassification(eng) {
+	if slices.Contains(stages, "classification") && !engramHasClassification(eng) {
 		memType, typeLabel, category, subcategory, tags, err := p.classify(ctx, eng)
 		if err != nil {
 			if shouldAbortPipeline(err) {
@@ -186,7 +186,7 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram) (resu
 	}
 
 	// Call 4: Summarization
-	if p.stageEnabled("summary") && !engramHasSummary(eng) {
+	if slices.Contains(stages, "summary") && !engramHasSummary(eng) {
 		summary, keyPoints, err := p.summarize(ctx, eng)
 		if err != nil {
 			if shouldAbortPipeline(err) {
