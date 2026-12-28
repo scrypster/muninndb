@@ -11,62 +11,6 @@ import (
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
-// mockPluginStore records calls to PluginStore methods used by RetryEnrich.
-type mockPluginStore struct {
-	updateDigestCalls          int
-	upsertEntityCalls          int
-	linkEngramToEntityCalls    int
-	setDigestFlagCalls         int
-	upsertRelationshipCalls    int
-	incrementCoOccurrenceCalls int
-}
-
-func (m *mockPluginStore) CountWithoutFlag(_ context.Context, _, _ uint16) (int64, error) {
-	return 0, nil
-}
-func (m *mockPluginStore) ScanWithoutFlag(_ context.Context, _, _ uint16) plugin.EngramIterator {
-	return nil
-}
-func (m *mockPluginStore) SetDigestFlag(_ context.Context, _ plugin.ULID, _ uint16) error {
-	m.setDigestFlagCalls++
-	return nil
-}
-func (m *mockPluginStore) GetDigestFlags(_ context.Context, _ plugin.ULID) (uint16, error) {
-	return 0, nil
-}
-func (m *mockPluginStore) UpdateEmbedding(_ context.Context, _ plugin.ULID, _ []float32) error {
-	return nil
-}
-func (m *mockPluginStore) UpdateDigest(_ context.Context, _ plugin.ULID, _ *plugin.EnrichmentResult) error {
-	m.updateDigestCalls++
-	return nil
-}
-func (m *mockPluginStore) UpsertEntity(_ context.Context, _ plugin.ULID, _ plugin.ExtractedEntity) error {
-	m.upsertEntityCalls++
-	return nil
-}
-func (m *mockPluginStore) LinkEngramToEntity(_ context.Context, _ plugin.ULID, _ string) error {
-	m.linkEngramToEntityCalls++
-	return nil
-}
-func (m *mockPluginStore) IncrementEntityCoOccurrence(_ context.Context, _ plugin.ULID, _, _ string) error {
-	m.incrementCoOccurrenceCalls++
-	return nil
-}
-func (m *mockPluginStore) UpsertRelationship(_ context.Context, _ plugin.ULID, _ plugin.ExtractedRelation) error {
-	m.upsertRelationshipCalls++
-	return nil
-}
-func (m *mockPluginStore) HNSWInsert(_ context.Context, _ plugin.ULID, _ []float32) error {
-	return nil
-}
-func (m *mockPluginStore) CheckEmbedDim(_ context.Context, _ plugin.ULID, _ int) error {
-	return nil
-}
-func (m *mockPluginStore) AutoLinkByEmbedding(_ context.Context, _ plugin.ULID, _ []float32) error {
-	return nil
-}
-
 // TestMCPEngineAdapterRetryEnrichNoPlugin verifies that RetryEnrich returns
 // "no enrich plugin configured" when the adapter has no enricher set.
 func TestMCPEngineAdapterRetryEnrichNoPlugin(t *testing.T) {
@@ -178,110 +122,74 @@ func TestAdapterImplementsEngineInterface(t *testing.T) {
 	var _ EngineInterface = (*mcpEngineAdapter)(nil)
 }
 
-// TestMockPluginStoreImplementsPluginStore is a compile-time check that
-// mockPluginStore satisfies plugin.PluginStore — validates our test mock.
-func TestMockPluginStoreImplementsPluginStore(t *testing.T) {
-	var _ plugin.PluginStore = (*mockPluginStore)(nil)
+type retryEnricher struct{}
+
+func (retryEnricher) Name() string                                    { return "retry" }
+func (retryEnricher) Tier() plugin.PluginTier                         { return plugin.TierEnrich }
+func (retryEnricher) Init(context.Context, plugin.PluginConfig) error { return nil }
+func (retryEnricher) Close() error                                    { return nil }
+func (retryEnricher) Enrich(_ context.Context, eng *plugin.Engram) (*plugin.EnrichmentResult, error) {
+	return &plugin.EnrichmentResult{
+		Summary:       eng.Concept,
+		Entities:      []plugin.ExtractedEntity{{Name: "queue"}, {Name: "database"}},
+		Relationships: []plugin.ExtractedRelation{{FromEntity: "queue", ToEntity: "database", RelType: "uses"}},
+	}, nil
 }
 
-// TestRetryEnrich_UsesPluginStore verifies that a pStore is wired into the adapter
-// and that RetryEnrich does not use the old WriteEngram path for entity persistence
-// (regression guard for issue #113 bug 2).
-//
-// Full end-to-end persistence is covered by the retroactive processor tests;
-// this test ensures the adapter struct carries pStore correctly.
-func TestRetryEnrich_UsesPluginStore(t *testing.T) {
-	pStore := &mockPluginStore{}
-	a := &mcpEngineAdapter{eng: nil, enricher: nil, pStore: pStore}
-	// With no enricher, RetryEnrich returns early before touching pStore.
-	// This is a structural test: verify pStore is stored on the adapter.
-	if a.pStore != pStore {
-		t.Error("pStore not correctly stored on adapter")
+func TestRetryEnrich_PersistsInRequestedVault(t *testing.T) {
+	eng, _, cleanup := newRealEngineAdapter(t)
+	defer cleanup()
+	ctx := t.Context()
+	store := eng.Store()
+	other, target := [8]byte{1}, [8]byte{2}
+	if err := store.WriteVaultName(target, "target"); err != nil {
+		t.Fatal(err)
 	}
-	_, err := a.RetryEnrich(context.Background(), "default", "01234567890123456789012345")
-	if err == nil || err.Error() != "no enrich plugin configured" {
-		t.Errorf("unexpected error: %v", err)
+	id, err := store.WriteEngram(ctx, other, &storage.Engram{Concept: "other"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	// pStore should not have been touched (no enricher path exits early).
-	if pStore.updateDigestCalls != 0 {
-		t.Errorf("UpdateDigest called unexpectedly: %d times", pStore.updateDigestCalls)
-	}
-}
-
-// TestRetryEnrich_PersistenceCallSequence verifies that the RetryEnrich persistence
-// sequence produces the correct pStore calls: UpdateDigest (×1), UpsertEntity (×2),
-// LinkEngramToEntity (×2), IncrementEntityCoOccurrence (1 pair from 2 entities),
-// SetDigestFlag (×2 — DigestEntities + DigestRelationships), UpsertRelationship (×1).
-//
-// NOTE: this test exercises the persistence logic inline rather than through
-// RetryEnrich itself, because RetryEnrich calls a.eng.Store() / store.GetEngram()
-// on a concrete *engine.Engine — mocking that without a full storage backend is
-// integration territory. End-to-end coverage is provided by the retroactive
-// processor tests in internal/plugin. This test documents the expected call sequence
-// and catches regressions in the persistence constants (e.g., DigestRelationships).
-func TestRetryEnrich_PersistenceCallSequence(t *testing.T) {
-	pStore := &mockPluginStore{}
-	result := &plugin.EnrichmentResult{
-		Summary: "test summary",
-		Entities: []plugin.ExtractedEntity{
-			{Name: "Alice", Type: "person", Confidence: 0.9},
-			{Name: "Bob", Type: "person", Confidence: 0.8},
-		},
-		Relationships: []plugin.ExtractedRelation{
-			{FromEntity: "Alice", ToEntity: "Bob", RelType: "knows"},
-		},
-	}
-	ulid := storage.ULID{1}
-	ctx := context.Background()
-
-	// Replicate the RetryEnrich persistence sequence.
-	if err := pStore.UpdateDigest(ctx, plugin.ULID(ulid), result); err != nil {
-		t.Fatalf("UpdateDigest: %v", err)
-	}
-	var linkedEntityNames []string
-	for _, entity := range result.Entities {
-		if err := pStore.UpsertEntity(ctx, plugin.ULID(ulid), entity); err != nil {
-			continue
-		}
-		if err := pStore.LinkEngramToEntity(ctx, plugin.ULID(ulid), entity.Name); err != nil {
-			continue
-		}
-		linkedEntityNames = append(linkedEntityNames, entity.Name)
-	}
-	for i := 0; i < len(linkedEntityNames); i++ {
-		for j := i + 1; j < len(linkedEntityNames); j++ {
-			_ = pStore.IncrementEntityCoOccurrence(ctx, plugin.ULID(ulid), linkedEntityNames[i], linkedEntityNames[j])
-		}
-	}
-	if len(result.Entities) > 0 {
-		_ = pStore.SetDigestFlag(ctx, plugin.ULID(ulid), plugin.DigestEntities)
-	}
-	for _, rel := range result.Relationships {
-		if err := pStore.UpsertRelationship(ctx, plugin.ULID(ulid), rel); err != nil {
-			t.Errorf("UpsertRelationship: %v", err)
-		}
-	}
-	if len(result.Relationships) > 0 {
-		_ = pStore.SetDigestFlag(ctx, plugin.ULID(ulid), plugin.DigestRelationships)
+	if _, err := store.WriteEngram(ctx, target, &storage.Engram{ID: id, Concept: "requested"}); err != nil {
+		t.Fatal(err)
 	}
 
-	if pStore.updateDigestCalls != 1 {
-		t.Errorf("UpdateDigest calls = %d, want 1", pStore.updateDigestCalls)
+	adapter := NewEngineAdapter(eng, retryEnricher{}, plugin.NewStoreAdapter(store, nil))
+	if _, err := adapter.RetryEnrich(ctx, "target", id.String()); err != nil {
+		t.Fatal(err)
 	}
-	if pStore.upsertEntityCalls != 2 {
-		t.Errorf("UpsertEntity calls = %d, want 2", pStore.upsertEntityCalls)
+	for ws, want := range map[[8]byte]string{target: "requested", other: ""} {
+		got, err := store.GetEngramUncached(ctx, ws, id)
+		if err != nil || got.Summary != want {
+			t.Fatalf("vault %x: got %+v, want summary %q: %v", ws, got, want, err)
+		}
 	}
-	if pStore.linkEngramToEntityCalls != 2 {
-		t.Errorf("LinkEngramToEntity calls = %d, want 2", pStore.linkEngramToEntityCalls)
+	flags, err := store.GetDigestFlags(ctx, id)
+	if err != nil || flags != plugin.DigestEntities|plugin.DigestRelationships|plugin.DigestSummarized {
+		t.Fatalf("digest flags=%x: %v", flags, err)
 	}
-	if pStore.incrementCoOccurrenceCalls != 1 {
-		t.Errorf("IncrementEntityCoOccurrence calls = %d, want 1 (1 pair from 2 entities)", pStore.incrementCoOccurrenceCalls)
+	var links, pairs, relationships int
+	if err := store.ScanEngramEntities(ctx, target, id, func(string) error {
+		links++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if pStore.setDigestFlagCalls != 2 {
-		t.Errorf("SetDigestFlag calls = %d, want 2 (DigestEntities + DigestRelationships)", pStore.setDigestFlagCalls)
+	if err := store.ScanEntityClusters(ctx, target, 1, func(_, _ string, count int) error {
+		pairs += count
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if pStore.upsertRelationshipCalls != 1 {
-		t.Errorf("UpsertRelationship calls = %d, want 1", pStore.upsertRelationshipCalls)
+	if err := store.ScanEngramRelationships(ctx, target, id, func(rel storage.RelationshipRecord) error {
+		if rel.FromEntity == "queue" && rel.ToEntity == "database" && rel.RelType == "uses" {
+			relationships++
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if links != 2 || pairs != 1 || relationships != 1 {
+		t.Fatalf("target has %d links, %d co-occurrences and %d relationships", links, pairs, relationships)
 	}
 }
 

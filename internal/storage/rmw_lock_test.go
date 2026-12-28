@@ -115,7 +115,7 @@ func TestUpdateDigest_ConcurrentForgetStaysForgotten(t *testing.T) {
 			t.Errorf("SoftDelete: %v", err)
 		}
 	})
-	if err := ps.UpdateDigest(ctx, id, "culvert needs clearing before the summer crews", nil, "", ""); err != nil {
+	if err := ps.UpdateDigest(ctx, ws, id, "culvert needs clearing before the summer crews", nil, "", ""); err != nil {
 		t.Fatalf("UpdateDigest: %v", err)
 	}
 	restore()

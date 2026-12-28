@@ -88,7 +88,7 @@ func TestProcessEnrichEngram_RetryableWrappingPreservesMetadata(t *testing.T) {
 		enrichErr:  fmt.Errorf("service: %w", providerErr),
 	}, DigestEnrich)
 
-	err := rp.processEnrichEngram(context.Background(), &Engram{})
+	err := rp.processEnrichEngram(context.Background(), EngramRef{}, &Engram{})
 	var got *ProviderError
 	if !errors.As(err, &got) || got != providerErr {
 		t.Fatalf("retryability metadata was not preserved: %v", err)
@@ -103,7 +103,7 @@ func TestProcessEnrichEngram_PermanentProviderWrappingPreservesMetadata(t *testi
 		enrichErr:  fmt.Errorf("pipeline: %w", providerErr),
 	}, DigestEnrich)
 
-	err := rp.processEnrichEngram(context.Background(), &Engram{})
+	err := rp.processEnrichEngram(context.Background(), EngramRef{}, &Engram{})
 	if errors.Is(err, errLLMFailed) {
 		t.Fatalf("systemic authentication error became per-engram failure: %v", err)
 	}
@@ -640,7 +640,7 @@ func TestRetroactiveProcessor_ProcessEnrichEngramPlainPlugin(t *testing.T) {
 	rp := NewRetroactiveProcessor(store, p, DigestEmbed)
 
 	eng := &Engram{Concept: "x", Content: "y"}
-	err := rp.processEnrichEngram(context.Background(), eng)
+	err := rp.processEnrichEngram(context.Background(), EngramRef{ID: eng.ID}, eng)
 	if err != nil {
 		t.Errorf("processEnrichEngram plain should return nil, got %v", err)
 	}
@@ -659,7 +659,7 @@ func TestRetroactiveProcessor_ProcessEnrichEngramEnrich(t *testing.T) {
 	rp := NewRetroactiveProcessor(store, p, DigestEnrich)
 
 	eng := &Engram{Concept: "hello", Content: "world"}
-	err := rp.processEnrichEngram(context.Background(), eng)
+	err := rp.processEnrichEngram(context.Background(), EngramRef{ID: eng.ID}, eng)
 	if err != nil {
 		t.Errorf("processEnrichEngram enrich should succeed, got %v", err)
 	}
@@ -763,7 +763,7 @@ func TestRetroactiveProcessor_DigestEntitiesFlagSkipsUpsert(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
 
-	err := rp.processEnrichEngram(context.Background(), eng)
+	err := rp.processEnrichEngram(context.Background(), EngramRef{ID: eng.ID}, eng)
 	if err != nil {
 		t.Fatalf("processEnrichEngram should succeed, got %v", err)
 	}
@@ -802,7 +802,7 @@ func TestRetroactiveProcessor_NoDigestEntitiesFlagCallsUpsert(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
 
-	err := rp.processEnrichEngram(context.Background(), eng)
+	err := rp.processEnrichEngram(context.Background(), EngramRef{ID: eng.ID}, eng)
 	if err != nil {
 		t.Fatalf("processEnrichEngram should succeed, got %v", err)
 	}
@@ -842,7 +842,7 @@ func TestRetroactiveProcessor_KeyPointsAloneDoNotSkipEntities(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
 
-	err := rp.processEnrichEngram(context.Background(), eng)
+	err := rp.processEnrichEngram(context.Background(), EngramRef{ID: eng.ID}, eng)
 	if err != nil {
 		t.Fatalf("processEnrichEngram should succeed, got %v", err)
 	}
@@ -873,7 +873,7 @@ func TestRetroactiveProcessor_MissingDigestFlagsDoNotSkipEngram(t *testing.T) {
 	}
 	rp := NewRetroactiveProcessor(store, enrichPlugin, DigestEnrich)
 
-	if err := rp.processEnrichEngram(context.Background(), eng); err != nil {
+	if err := rp.processEnrichEngram(context.Background(), EngramRef{ID: eng.ID}, eng); err != nil {
 		t.Fatalf("processEnrichEngram should succeed when digest flags are missing: %v", err)
 	}
 	if enrichPlugin.callCount != 1 {

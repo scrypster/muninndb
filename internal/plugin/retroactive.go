@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -70,7 +71,7 @@ type RetroactiveProcessor struct {
 	// onEmbed, when set, is called after an engram's embedding is computed and
 	// inserted into HNSW. The engine uses it to re-evaluate push subscriptions
 	// with the now-available vector (#512). Only set on the embed processor.
-	onEmbed func(eng *Engram, vec []float32)
+	onEmbed func(ws [8]byte, eng *Engram, vec []float32)
 
 	// onEmbedded, when set, is called after an engram's embedding is stored
 	// and inserted into HNSW, with the vault prefix the processor already
@@ -108,7 +109,7 @@ type retroactiveVaultGuard struct {
 
 // SetOnEmbed registers a callback invoked after each engram's embedding is
 // computed and inserted into the index. Must be called before Start.
-func (rp *RetroactiveProcessor) SetOnEmbed(fn func(eng *Engram, vec []float32)) {
+func (rp *RetroactiveProcessor) SetOnEmbed(fn func(ws [8]byte, eng *Engram, vec []float32)) {
 	rp.onEmbed = fn
 }
 
@@ -487,19 +488,22 @@ func (rp *RetroactiveProcessor) processBatch(ctx context.Context) bool {
 	if isEmbedPlugin {
 		microBatchSize = embedPlugin.MaxBatchSize()
 	}
-	microEngrams := make([]*Engram, 0, microBatchSize)
+	type embedItem struct {
+		ref EngramRef
+		eng *Engram
+	}
+	microBatch := make([]embedItem, 0, microBatchSize)
 	microTexts := make([]string, 0, microBatchSize)
-	microVaults := make([][8]byte, 0, microBatchSize)
 	passInvalidated := false
 
 	flushMicroBatch := func() {
-		if !isEmbedPlugin || len(microEngrams) == 0 {
+		if !isEmbedPlugin || len(microBatch) == 0 {
 			return
 		}
 
-		vaultSet := make(map[[8]byte]struct{}, len(microVaults))
-		for _, ws := range microVaults {
-			vaultSet[ws] = struct{}{}
+		vaultSet := make(map[[8]byte]struct{}, len(microBatch))
+		for _, item := range microBatch {
+			vaultSet[item.ref.WS] = struct{}{}
 		}
 		vaults := make([][8]byte, 0, len(vaultSet))
 		for ws := range vaultSet {
@@ -527,57 +531,49 @@ func (rp *RetroactiveProcessor) processBatch(ctx context.Context) bool {
 		}()
 
 		if len(stale) > 0 {
-			liveEngrams := microEngrams[:0]
-			liveTexts := microTexts[:0]
-			liveVaults := microVaults[:0]
-			for i, ws := range microVaults {
-				if stale[ws] {
-					continue
-				}
-				liveEngrams = append(liveEngrams, microEngrams[i])
-				liveTexts = append(liveTexts, microTexts[i])
-				liveVaults = append(liveVaults, ws)
-			}
-			microEngrams = liveEngrams
-			microTexts = liveTexts
-			microVaults = liveVaults
-			if len(microEngrams) == 0 {
+			microBatch = slices.DeleteFunc(microBatch, func(item embedItem) bool {
+				return stale[item.ref.WS]
+			})
+			if len(microBatch) == 0 {
 				return
 			}
 		}
 
+		microTexts = microTexts[:0]
+		for _, item := range microBatch {
+			microTexts = append(microTexts, item.eng.Concept+" "+item.eng.Content)
+		}
 		vecs, embedErr := embedPlugin.Embed(ctx, microTexts)
 		if embedErr != nil {
-			ids := make([]string, len(microEngrams))
-			for i, e := range microEngrams {
-				ids[i] = e.ID.String()
+			ids := make([]string, len(microBatch))
+			for i, item := range microBatch {
+				ids[i] = item.ref.ID.String()
 			}
 			slog.Warn("retroactive processor: embed batch failed",
 				"plugin", rp.plugin.Name(),
-				"batch_size", len(microEngrams),
+				"batch_size", len(microBatch),
 				"engram_ids", ids,
 				"error", embedErr)
 			// Mark each engram with DigestEmbedFailed so the processor does not
 			// retry them indefinitely. If the underlying provider recovers, an
 			// operator can clear the flag manually or via the admin API.
-			for _, e := range microEngrams {
-				if flagErr := rp.store.SetDigestFlag(ctx, e.ID, DigestEmbedFailed); flagErr != nil {
+			for _, item := range microBatch {
+				if flagErr := rp.store.SetDigestFlag(ctx, item.ref.ID, DigestEmbedFailed); flagErr != nil {
 					slog.Warn("retroactive processor: failed to set DigestEmbedFailed",
-						"plugin", rp.plugin.Name(), "engram_id", e.ID.String(), "error", flagErr)
+						"plugin", rp.plugin.Name(), "engram_id", item.ref.ID.String(), "error", flagErr)
 				}
 			}
 			rp.statsMu.Lock()
-			rp.stats.Errors += int64(len(microEngrams))
+			rp.stats.Errors += int64(len(microBatch))
 			rp.statsMu.Unlock()
-			microEngrams = microEngrams[:0]
-			microTexts = microTexts[:0]
-			microVaults = microVaults[:0]
+			microBatch = microBatch[:0]
 			return
 		}
-		dim := len(vecs) / len(microEngrams)
-		for i, eng := range microEngrams {
+		dim := len(vecs) / len(microBatch)
+		for i, item := range microBatch {
+			ref := item.ref
 			vec := vecs[i*dim : (i+1)*dim]
-			if storeErr := rp.store.UpdateEmbedding(ctx, eng.ID, vec); storeErr != nil {
+			if storeErr := rp.store.UpdateEmbedding(ctx, ref, vec); storeErr != nil {
 				var dimErr *hnswpkg.DimMismatchError
 				if errors.As(storeErr, &dimErr) {
 					// Vault-level condition (#582), not an engram failure: leave
@@ -588,18 +584,18 @@ func (rp *RetroactiveProcessor) processBatch(ctx context.Context) bool {
 					// enrichment.) The pre-scan CheckEmbedDim makes this branch a
 					// rare race, not the steady state.
 					slog.Warn("retroactive processor: embedding dimension mismatch — engram left pending until the vault is re-embedded (`muninn vault reembed`)",
-						"plugin", rp.plugin.Name(), "engram_id", eng.ID.String(),
+						"plugin", rp.plugin.Name(), "engram_id", ref.ID.String(),
 						"embedder_dim", dimErr.Got, "vault_dim", dimErr.Want)
 				} else {
 					slog.Warn("retroactive processor: UpdateEmbedding failed",
-						"plugin", rp.plugin.Name(), "engram_id", eng.ID.String(), "error", storeErr)
+						"plugin", rp.plugin.Name(), "engram_id", ref.ID.String(), "error", storeErr)
 				}
 				rp.statsMu.Lock()
 				rp.stats.Errors++
 				rp.statsMu.Unlock()
 				continue
 			}
-			if storeErr := rp.store.HNSWInsert(ctx, eng.ID, vec); storeErr != nil {
+			if storeErr := rp.store.HNSWInsert(ctx, ref, vec); storeErr != nil {
 				var dimErr *hnswpkg.DimMismatchError
 				if errors.As(storeErr, &dimErr) {
 					// Refused by the registry's atomic guard (#582) — e.g. a
@@ -608,7 +604,7 @@ func (rp *RetroactiveProcessor) processBatch(ctx context.Context) bool {
 					// engram pending (no processed flag, no push notification):
 					// the next pass re-evaluates it against the settled vault.
 					slog.Warn("retroactive processor: HNSW refused embedding dimension — engram left pending",
-						"plugin", rp.plugin.Name(), "engram_id", eng.ID.String(),
+						"plugin", rp.plugin.Name(), "engram_id", ref.ID.String(),
 						"embedder_dim", dimErr.Got, "vault_dim", dimErr.Want)
 					rp.statsMu.Lock()
 					rp.stats.Errors++
@@ -616,28 +612,28 @@ func (rp *RetroactiveProcessor) processBatch(ctx context.Context) bool {
 					continue
 				}
 				slog.Warn("retroactive processor: HNSWInsert failed",
-					"plugin", rp.plugin.Name(), "engram_id", eng.ID.String(), "error", storeErr)
+					"plugin", rp.plugin.Name(), "engram_id", ref.ID.String(), "error", storeErr)
 			} else {
 				if rp.onEmbed != nil {
 					// The vector is now searchable — let the engine re-evaluate push
 					// subscriptions with it (#512). Copy first: vec is a sub-slice of
 					// the batch result and the callback hands it to an async consumer.
-					rp.onEmbed(eng, append([]float32(nil), vec...))
+					rp.onEmbed(ref.WS, item.eng, append([]float32(nil), vec...))
 				}
 				if rp.onEmbedded != nil {
 					// The exact vector just stored and indexed — same text
 					// (Concept+" "+Content), same batch composition. Copied for
 					// the same reason as above.
-					rp.onEmbedded(microVaults[i], eng, append([]float32(nil), vec...))
+					rp.onEmbedded(ref.WS, item.eng, append([]float32(nil), vec...))
 				}
 			}
-			if storeErr := rp.store.AutoLinkByEmbedding(ctx, eng.ID, vec); storeErr != nil {
+			if storeErr := rp.store.AutoLinkByEmbedding(ctx, ref, vec); storeErr != nil {
 				slog.Warn("retroactive processor: AutoLinkByEmbedding failed",
-					"plugin", rp.plugin.Name(), "engram_id", eng.ID.String(), "error", storeErr)
+					"plugin", rp.plugin.Name(), "engram_id", ref.ID.String(), "error", storeErr)
 			}
-			if storeErr := rp.store.SetDigestFlag(ctx, eng.ID, rp.flagBit); storeErr != nil {
+			if storeErr := rp.store.SetDigestFlag(ctx, ref.ID, rp.flagBit); storeErr != nil {
 				slog.Warn("retroactive processor: failed to set digest flag",
-					"plugin", rp.plugin.Name(), "engram_id", eng.ID.String(), "error", storeErr)
+					"plugin", rp.plugin.Name(), "engram_id", ref.ID.String(), "error", storeErr)
 				rp.statsMu.Lock()
 				rp.stats.Errors++
 				rp.statsMu.Unlock()
@@ -647,9 +643,7 @@ func (rp *RetroactiveProcessor) processBatch(ctx context.Context) bool {
 			rp.stats.Processed++
 			rp.statsMu.Unlock()
 		}
-		microEngrams = microEngrams[:0]
-		microTexts = microTexts[:0]
-		microVaults = microVaults[:0]
+		microBatch = microBatch[:0]
 
 		// Rate/ETA fires after every micro-batch (not gated on %100 — always update).
 		// Use pass-local count (flushedProcessed - passStart) so rate reflects this
@@ -710,7 +704,7 @@ engramLoop:
 		if eng == nil {
 			continue
 		}
-		ws := iter.CurrentWS()
+		ref := EngramRef{WS: iter.CurrentWS(), ID: eng.ID}
 
 		if isEmbedPlugin {
 			// Skip engrams of a vault whose established dimension does not
@@ -721,17 +715,15 @@ engramLoop:
 			// Skips do not count toward the per-pass cap — one cheap check
 			// per engram per pass, no inference, no hot re-notify loop.
 			if dim := embedPlugin.Dimension(); dim > 0 {
-				if dimErr := rp.store.CheckEmbedDim(ctx, eng.ID, dim); dimErr != nil {
+				if dimErr := rp.store.CheckEmbedDim(ctx, ref, dim); dimErr != nil {
 					dimSkipped++
 					continue
 				}
 			}
 			// Accumulate into micro-batch; flush when full.
-			microEngrams = append(microEngrams, eng)
-			microTexts = append(microTexts, eng.Concept+" "+eng.Content)
-			microVaults = append(microVaults, ws)
+			microBatch = append(microBatch, embedItem{ref: ref, eng: eng})
 			batchCount++
-			if len(microEngrams) >= microBatchSize {
+			if len(microBatch) >= microBatchSize {
 				flushMicroBatch()
 				if passInvalidated {
 					// No self-notify: the clear that invalidated this pass owns
@@ -754,23 +746,23 @@ engramLoop:
 		// and its deferred release in this per-engram closure so every return
 		// path—including provider failures and cancellation—releases it.
 		action, processed := func() (enrichAction, int64) {
-			guard, current := rp.lockCurrentVault(ws, scanGenerations)
+			guard, current := rp.lockCurrentVault(ref.WS, scanGenerations)
 			if !current {
 				return enrichInvalidatePass, 0
 			}
 			defer guard.release()
 
-			if err := rp.processEnrichEngram(ctx, eng); err != nil {
+			if err := rp.processEnrichEngram(ctx, ref, eng); err != nil {
 				if errors.Is(err, ErrNothingToEnrich) {
 					// Nothing to enrich is not a failure — mark the engram as
 					// enrichment-complete so it is not retried on the next scan.
 					slog.Debug("retroactive processor: nothing to enrich, marking complete",
 						"plugin", rp.plugin.Name(),
-						"engram_id", eng.ID.String())
-					if flagErr := rp.store.SetDigestFlag(ctx, eng.ID, rp.flagBit); flagErr != nil {
+						"engram_id", ref.ID.String())
+					if flagErr := rp.store.SetDigestFlag(ctx, ref.ID, rp.flagBit); flagErr != nil {
 						slog.Warn("retroactive processor: failed to set digest flag after nothing-to-enrich",
 							"plugin", rp.plugin.Name(),
-							"engram_id", eng.ID.String(),
+							"engram_id", ref.ID.String(),
 							"error", flagErr)
 					}
 					rp.statsMu.Lock()
@@ -781,7 +773,7 @@ engramLoop:
 				}
 				slog.Warn("retroactive processor: failed to process engram",
 					"plugin", rp.plugin.Name(),
-					"engram_id", eng.ID.String(),
+					"engram_id", ref.ID.String(),
 					"error", err)
 				rp.statsMu.Lock()
 				rp.stats.Errors++
@@ -799,9 +791,9 @@ engramLoop:
 				// Storage/persistence errors are NOT latched — they are transient and
 				// retried once storage recovers.
 				if errors.Is(err, errLLMFailed) {
-					if flagErr := rp.store.SetDigestFlag(ctx, eng.ID, DigestEnrichFailed); flagErr != nil {
+					if flagErr := rp.store.SetDigestFlag(ctx, ref.ID, DigestEnrichFailed); flagErr != nil {
 						slog.Warn("retroactive processor: failed to set DigestEnrichFailed",
-							"plugin", rp.plugin.Name(), "engram_id", eng.ID.String(), "error", flagErr)
+							"plugin", rp.plugin.Name(), "engram_id", ref.ID.String(), "error", flagErr)
 					}
 					return enrichContinue, 0
 				}
@@ -815,10 +807,10 @@ engramLoop:
 				return enrichContinue, 0
 			}
 
-			if err := rp.store.SetDigestFlag(ctx, eng.ID, rp.flagBit); err != nil {
+			if err := rp.store.SetDigestFlag(ctx, ref.ID, rp.flagBit); err != nil {
 				slog.Warn("retroactive processor: failed to set digest flag",
 					"plugin", rp.plugin.Name(),
-					"engram_id", eng.ID.String(),
+					"engram_id", ref.ID.String(),
 					"error", err)
 				rp.statsMu.Lock()
 				rp.stats.Errors++
@@ -908,18 +900,18 @@ engramLoop:
 	return true
 }
 
-func (rp *RetroactiveProcessor) processEnrichEngram(ctx context.Context, eng *Engram) error {
+func (rp *RetroactiveProcessor) processEnrichEngram(ctx context.Context, ref EngramRef, eng *Engram) error {
 	// Check if this is an enrich plugin
 	if enrich, ok := rp.plugin.(EnrichPlugin); ok {
 		// Read per-stage digest flags so we don't re-run stages the caller already provided.
 		// engramHasEntities previously used len(eng.KeyPoints) > 0, which incorrectly
 		// conflated summarization keypoints with entity extraction. Flags are authoritative.
-		flags, err := rp.store.GetDigestFlags(ctx, eng.ID)
+		flags, err := rp.store.GetDigestFlags(ctx, ref.ID)
 		if err != nil {
 			if errors.Is(err, pebble.ErrNotFound) {
 				flags = 0
 			} else {
-				slog.Warn("enrich: failed to read digest flags, skipping engram", "id", eng.ID.String(), "err", err)
+				slog.Warn("enrich: failed to read digest flags, skipping engram", "id", ref.ID.String(), "err", err)
 				return nil
 			}
 		}
@@ -979,7 +971,7 @@ func (rp *RetroactiveProcessor) processEnrichEngram(ctx context.Context, eng *En
 			result.Relationships = nil
 		}
 
-		if err := PersistEnrichmentResult(ctx, rp.store, eng.ID, result); err != nil {
+		if err := PersistEnrichmentResult(ctx, rp.store, ref, result); err != nil {
 			return err
 		}
 

@@ -97,8 +97,7 @@ func TestUpdateDigest_PersistsValue(t *testing.T) {
 	newSummary := "updated summary after enrichment"
 	newKeyPoints := []string{"point A", "point B", "point C"}
 
-	// UpdateDigest resolves the vault prefix internally via FindVaultPrefix.
-	require.NoError(t, store.UpdateDigest(ctx, id, newSummary, newKeyPoints, "", ""))
+	require.NoError(t, store.UpdateDigest(ctx, ws, id, newSummary, newKeyPoints, "", ""))
 
 	// Read the engram back (cache was invalidated by UpdateDigest).
 	got, err := store.GetEngram(ctx, ws, id)
@@ -123,7 +122,7 @@ func TestUpdateDigest_PreservesUnchangedFields(t *testing.T) {
 	id, err := store.WriteEngram(ctx, ws, eng)
 	require.NoError(t, err)
 
-	require.NoError(t, store.UpdateDigest(ctx, id, "new summary", nil, "", ""))
+	require.NoError(t, store.UpdateDigest(ctx, ws, id, "new summary", nil, "", ""))
 
 	got, err := store.GetEngram(ctx, ws, id)
 	require.NoError(t, err)
@@ -145,8 +144,8 @@ func TestUpdateDigest_Idempotent(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	require.NoError(t, store.UpdateDigest(ctx, id, "first", []string{"k1"}, "", ""))
-	require.NoError(t, store.UpdateDigest(ctx, id, "second", []string{"k2"}, "", ""))
+	require.NoError(t, store.UpdateDigest(ctx, ws, id, "first", []string{"k1"}, "", ""))
+	require.NoError(t, store.UpdateDigest(ctx, ws, id, "second", []string{"k2"}, "", ""))
 
 	got, err := store.GetEngram(ctx, ws, id)
 	require.NoError(t, err)
@@ -175,7 +174,7 @@ func TestUpdateDigest_PreservesEmbedDim(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, EmbedDimension(255), before.EmbedDim, "precondition: EmbedDim should reflect EmbedOther before digest update")
 
-	require.NoError(t, store.UpdateDigest(ctx, id, "summary", []string{"kp"}, "", ""))
+	require.NoError(t, store.UpdateDigest(ctx, ws, id, "summary", []string{"kp"}, "", ""))
 
 	after, err := store.GetEngram(ctx, ws, id)
 	require.NoError(t, err)
@@ -189,7 +188,7 @@ func TestUpdateDigest_NotFound(t *testing.T) {
 	ctx := context.Background()
 
 	ghost := NewULID()
-	err := store.UpdateDigest(ctx, ghost, "summary", []string{"kp"}, "", "")
+	err := store.UpdateDigest(ctx, [8]byte{}, ghost, "summary", []string{"kp"}, "", "")
 	require.Error(t, err, "UpdateDigest must return an error for a non-existent engram ID")
 }
 

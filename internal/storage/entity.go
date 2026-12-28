@@ -795,8 +795,7 @@ const (
 )
 
 // UpdateDigest updates the summary, key points, memory type, and type label on an
-// existing engram identified by id. The engram's vault prefix is resolved via
-// FindVaultPrefix. Both 0x01 (full engram) and 0x02 (meta slice) keys are
+// existing engram. Both 0x01 (full engram) and 0x02 (meta slice) keys are
 // updated atomically, and the L1/meta caches are invalidated.
 //
 // It owns Summary, KeyPoints, MemoryType, TypeLabel (and UpdatedAt) and the
@@ -809,12 +808,7 @@ const (
 // while 0x0B said soft-deleted (TestUpdateDigest_ConcurrentForgetStaysForgotten).
 // The same lock makes the 0x11 flags read-modify-write atomic with
 // RepairEvolveEntityCarry's, which takes the same stripe.
-func (ps *PebbleStore) UpdateDigest(ctx context.Context, id ULID, summary string, keyPoints []string, memoryType string, typeLabel string) error {
-	ws, ok := ps.FindVaultPrefix(id)
-	if !ok {
-		return fmt.Errorf("UpdateDigest: engram %s not found", id.String())
-	}
-
+func (ps *PebbleStore) UpdateDigest(ctx context.Context, ws [8]byte, id ULID, summary string, keyPoints []string, memoryType string, typeLabel string) error {
 	unlock := ps.LockEngram(id)
 	defer unlock()
 

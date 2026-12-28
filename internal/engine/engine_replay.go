@@ -251,7 +251,7 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 		e.replayFailMu.Unlock()
 
 		// Persist enrichment results (summary, key_points, memory_type, type_label).
-		if updateErr := e.store.UpdateDigest(ctx, eng.ID, result.Summary, result.KeyPoints, result.MemoryType, result.TypeLabel); updateErr != nil {
+		if updateErr := e.store.UpdateDigest(ctx, ws, eng.ID, result.Summary, result.KeyPoints, result.MemoryType, result.TypeLabel); updateErr != nil {
 			slog.Warn("replay enrichment: UpdateDigest failed",
 				"id", eng.ID.String(), "err", updateErr)
 			failed++
@@ -468,7 +468,8 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 	if err != nil {
 		return nil, fmt.Errorf("apply enrichment: parse id: %w", err)
 	}
-	eng, err := e.GetEngram(ctx, vault, id)
+	ws := e.store.ResolveVaultPrefix(vault)
+	eng, err := e.store.GetEngram(ctx, ws, id)
 	if err != nil {
 		return nil, fmt.Errorf("apply enrichment: get engram: %w", err)
 	}
@@ -501,12 +502,11 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 	}
 
 	if req.Summary != "" || req.MemoryType != "" || req.TypeLabel != "" {
-		if err := e.store.UpdateDigest(ctx, id, req.Summary, nil, req.MemoryType, req.TypeLabel); err != nil {
+		if err := e.store.UpdateDigest(ctx, ws, id, req.Summary, nil, req.MemoryType, req.TypeLabel); err != nil {
 			return nil, fmt.Errorf("apply enrichment: update digest: %w", err)
 		}
 	}
 
-	ws := e.store.ResolveVaultPrefix(vault)
 	source := req.Source
 	if source == "" {
 		source = "mcp_agent"

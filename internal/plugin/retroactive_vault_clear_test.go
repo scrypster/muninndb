@@ -497,3 +497,64 @@ func TestRetroactiveProcessor_InvalidatedPassDoesNotSelfNotify(t *testing.T) {
 		t.Fatalf("processor ran %d scan passes in 300ms with a clear boundary held — an invalidated pass is waking itself (want <= 5: the initial pass, the explicit notify, and margin)", scans)
 	}
 }
+
+func TestRetroactiveProcessor_SameIDInAnotherVault(t *testing.T) {
+	ctx := t.Context()
+	store, registry, _ := openTestStoreWithHNSW(t)
+	t.Cleanup(registry.Close)
+	archived, active := [8]byte{1}, [8]byte{2}
+	id, err := store.WriteEngram(ctx, archived, &Engram{Concept: "retired", State: storage.StateArchived})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.WriteEngram(ctx, active, &Engram{ID: id, Concept: "current"}); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := NewStoreAdapter(store, registry)
+	embed := &passProbeEmbedder{mockPlugin: mockPlugin{name: "embed", tier: TierEmbed}}
+	embed.rp = NewRetroactiveProcessor(adapter, embed, DigestEmbed)
+	var pushed EngramRef
+	embed.rp.SetOnEmbed(func(ws [8]byte, eng *Engram, _ []float32) {
+		pushed = EngramRef{WS: ws, ID: eng.ID}
+	})
+	enrich := &enrichMockForRetro{
+		mockPlugin: mockPlugin{name: "enrich", tier: TierEnrich},
+		enrichResult: &EnrichmentResult{
+			Summary:       "current summary",
+			Entities:      []ExtractedEntity{{Name: "queue"}, {Name: "database"}},
+			Relationships: []ExtractedRelation{{FromEntity: "queue", ToEntity: "database", RelType: "uses"}},
+		},
+	}
+	for _, rp := range []*RetroactiveProcessor{embed.rp, NewRetroactiveProcessor(adapter, enrich, DigestEnrich)} {
+		if !rp.processBatch(ctx) || rp.Stats().Processed != 1 || rp.Stats().Errors != 0 {
+			t.Fatalf("processing failed: %+v", rp.Stats())
+		}
+	}
+	registry.WaitPersisted()
+	if pushed.WS != active || pushed.ID != id {
+		t.Errorf("push received %+v, want vault %x and ID %s", pushed, active, id)
+	}
+
+	for _, ws := range [][8]byte{archived, active} {
+		eng, err := store.GetEngramUncached(ctx, ws, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vec, err := store.GetEmbedding(ctx, ws, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entity, err := store.GetEntityRecord(ctx, ws, "queue")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ws == active {
+			if len(vec) != embed.Dimension() || registry.VaultVectors(ws) != 1 || eng.Summary != "current summary" || entity == nil {
+				t.Errorf("active vault: vector length %d, indexed %d, summary %q, entity %v", len(vec), registry.VaultVectors(ws), eng.Summary, entity)
+			}
+		} else if len(vec) != 0 || registry.VaultVectors(ws) != 0 || eng.Summary != "" || entity != nil {
+			t.Errorf("archived vault received results: vector length %d, indexed %d, summary %q, entity %v", len(vec), registry.VaultVectors(ws), eng.Summary, entity)
+		}
+	}
+}

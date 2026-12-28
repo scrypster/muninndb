@@ -77,10 +77,10 @@ func BenchmarkRMWWriters(b *testing.B) {
 		}
 	})
 	b.Run("UpdateDigest", func(b *testing.B) {
-		ps, _, id := setup(b)
+		ps, ws, id := setup(b)
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			if err := ps.UpdateDigest(ctx, id, "segment summary", nil, "", ""); err != nil {
+			if err := ps.UpdateDigest(ctx, ws, id, "segment summary", nil, "", ""); err != nil {
 				b.Fatal(err)
 			}
 		}

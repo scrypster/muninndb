@@ -453,7 +453,9 @@ func (w *RESTEngineWrapper) RetryEnrich(ctx context.Context, vault, engramID str
 	if err != nil {
 		return nil, fmt.Errorf("invalid engram id: %w", err)
 	}
-	eng, err := w.engine.GetEngram(ctx, vault, ulid)
+	store := w.engine.Store()
+	ref := plugin.EngramRef{WS: store.ResolveVaultPrefix(vault), ID: ulid}
+	eng, err := store.GetEngram(ctx, ref.WS, ref.ID)
 	if err != nil {
 		return nil, fmt.Errorf("get engram: %w", err)
 	}
@@ -465,8 +467,8 @@ func (w *RESTEngineWrapper) RetryEnrich(ctx context.Context, vault, engramID str
 		return nil, fmt.Errorf("enrich returned nil result")
 	}
 
-	pStore := plugin.NewStoreAdapter(w.engine.Store(), w.hnswReg)
-	if err := plugin.PersistEnrichmentResult(ctx, pStore, plugin.ULID(ulid), result); err != nil {
+	pStore := plugin.NewStoreAdapter(store, w.hnswReg)
+	if err := plugin.PersistEnrichmentResult(ctx, pStore, ref, result); err != nil {
 		return nil, err
 	}
 	return &RetryEnrichResponse{

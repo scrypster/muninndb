@@ -10,7 +10,7 @@ import (
 func TestPersistEnrichmentResult_NilResult(t *testing.T) {
 	store := &mockPluginStore{}
 
-	err := PersistEnrichmentResult(context.Background(), store, ULID{}, nil)
+	err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, nil)
 	if err == nil {
 		t.Fatal("expected error for nil enrichment result")
 	}
@@ -30,7 +30,7 @@ func TestPersistEnrichmentResult_EntityFailureDoesNotSetDigestEntities(t *testin
 		},
 	}
 
-	err := PersistEnrichmentResult(context.Background(), store, ULID{}, result)
+	err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, result)
 	if err == nil {
 		t.Fatal("expected entity persistence error")
 	}
@@ -53,7 +53,7 @@ func TestPersistEnrichmentResult_CoOccurrenceFailureDoesNotSetDigestEntities(t *
 		},
 	}
 
-	err := PersistEnrichmentResult(context.Background(), store, ULID{}, result)
+	err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, result)
 	if err == nil {
 		t.Fatal("expected co-occurrence persistence error")
 	}
@@ -75,7 +75,7 @@ func TestPersistEnrichmentResult_RelationshipFailureDoesNotSetDigestRelationship
 		},
 	}
 
-	err := PersistEnrichmentResult(context.Background(), store, ULID{}, result)
+	err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, result)
 	if err == nil {
 		t.Fatal("expected relationship persistence error")
 	}
@@ -93,7 +93,7 @@ func TestPersistEnrichmentResult_EmptyEntityStageMarksEntityAndRelationshipFlags
 		Entities: []ExtractedEntity{},
 	}
 
-	if err := PersistEnrichmentResult(context.Background(), store, ULID{}, result); err != nil {
+	if err := PersistEnrichmentResult(context.Background(), store, EngramRef{}, result); err != nil {
 		t.Fatalf("PersistEnrichmentResult: %v", err)
 	}
 	if !hasSetFlag(store, DigestEntities) {

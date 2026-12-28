@@ -61,46 +61,46 @@ func (m *mockPluginStore) GetDigestFlags(_ context.Context, _ ULID) (uint16, err
 	return m.getFlagsResult, m.getFlagsErr
 }
 
-func (m *mockPluginStore) UpdateEmbedding(_ context.Context, _ ULID, _ []float32) error {
+func (m *mockPluginStore) UpdateEmbedding(_ context.Context, _ EngramRef, _ []float32) error {
 	m.updateEmbedCalls++
 	return m.updateEmbedErr
 }
 
-func (m *mockPluginStore) UpdateDigest(_ context.Context, _ ULID, _ *EnrichmentResult) error {
+func (m *mockPluginStore) UpdateDigest(_ context.Context, _ EngramRef, _ *EnrichmentResult) error {
 	return m.updateDigestErr
 }
 
-func (m *mockPluginStore) UpsertEntity(_ context.Context, _ ULID, _ ExtractedEntity) error {
+func (m *mockPluginStore) UpsertEntity(_ context.Context, _ EngramRef, _ ExtractedEntity) error {
 	m.upsertEntityCalls++
 	return m.upsertEntityErr
 }
 
-func (m *mockPluginStore) LinkEngramToEntity(_ context.Context, _ ULID, _ string) error {
+func (m *mockPluginStore) LinkEngramToEntity(_ context.Context, _ EngramRef, _ string) error {
 	m.linkCalls++
 	return m.linkErr
 }
 
-func (m *mockPluginStore) UpsertRelationship(_ context.Context, _ ULID, _ ExtractedRelation) error {
+func (m *mockPluginStore) UpsertRelationship(_ context.Context, _ EngramRef, _ ExtractedRelation) error {
 	m.upsertRelCalls++
 	return m.upsertRelErr
 }
 
-func (m *mockPluginStore) HNSWInsert(_ context.Context, _ ULID, _ []float32) error {
+func (m *mockPluginStore) HNSWInsert(_ context.Context, _ EngramRef, _ []float32) error {
 	m.hnswInsertCalls++
 	return m.hnswInsertErr
 }
 
-func (m *mockPluginStore) CheckEmbedDim(_ context.Context, _ ULID, _ int) error {
+func (m *mockPluginStore) CheckEmbedDim(_ context.Context, _ EngramRef, _ int) error {
 	m.checkDimCalls++
 	return m.checkDimErr
 }
 
-func (m *mockPluginStore) AutoLinkByEmbedding(_ context.Context, _ ULID, _ []float32) error {
+func (m *mockPluginStore) AutoLinkByEmbedding(_ context.Context, _ EngramRef, _ []float32) error {
 	m.autoLinkCalls++
 	return m.autoLinkErr
 }
 
-func (m *mockPluginStore) IncrementEntityCoOccurrence(_ context.Context, _ ULID, _, _ string) error {
+func (m *mockPluginStore) IncrementEntityCoOccurrence(_ context.Context, _ EngramRef, _, _ string) error {
 	m.coOccurCalls++
 	return m.coOccurErr
 }

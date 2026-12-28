@@ -149,30 +149,6 @@ func TestCountEmbeddedInVault(t *testing.T) {
 	}
 }
 
-// TestFindVaultPrefix writes an engram in a known vault, then calls
-// FindVaultPrefix with the engram's ULID and verifies the correct ws is returned.
-func TestFindVaultPrefix(t *testing.T) {
-	store := newTestStore(t)
-	ctx := context.Background()
-	ws := store.VaultPrefix("find-vault-prefix-vault")
-
-	id, err := store.WriteEngram(ctx, ws, &Engram{
-		Concept: "find-me",
-		Content: "some content",
-	})
-	if err != nil {
-		t.Fatalf("WriteEngram: %v", err)
-	}
-
-	gotWS, ok := store.FindVaultPrefix(id)
-	if !ok {
-		t.Fatal("FindVaultPrefix: expected ok=true, got false")
-	}
-	if gotWS != ws {
-		t.Errorf("FindVaultPrefix: got ws %x, want %x", gotWS, ws)
-	}
-}
-
 func TestDimFromLen(t *testing.T) {
 	cases := []struct {
 		n    int
@@ -191,18 +167,6 @@ func TestDimFromLen(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("DimFromLen(%d) = %d, want %d", tc.n, got, tc.want)
 		}
-	}
-}
-
-// TestFindVaultPrefix_NotFound verifies that FindVaultPrefix returns ok=false
-// for a ULID that was never written to any vault.
-func TestFindVaultPrefix_NotFound(t *testing.T) {
-	store := newTestStore(t)
-
-	ghost := NewULID()
-	_, ok := store.FindVaultPrefix(ghost)
-	if ok {
-		t.Error("FindVaultPrefix: expected ok=false for unwritten ULID, got true")
 	}
 }
 

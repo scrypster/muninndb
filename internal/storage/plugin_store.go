@@ -141,10 +141,7 @@ func (ps *PebbleStore) ScanWithoutFlag(ctx context.Context, flag, skipFlags uint
 		UpperBound: upperBound,
 	})
 	if err != nil {
-		return &PluginEngramIterator{
-			iterErr: err,
-			wsCache: make(map[ULID][8]byte),
-		}
+		return &PluginEngramIterator{iterErr: err}
 	}
 
 	return &PluginEngramIterator{
@@ -152,9 +149,6 @@ func (ps *PebbleStore) ScanWithoutFlag(ctx context.Context, flag, skipFlags uint
 		iter:      iter,
 		flag:      flag,
 		skipFlags: skipFlags,
-		started:   false,
-		current:   nil,
-		wsCache:   make(map[ULID][8]byte),
 	}
 }
 
@@ -231,7 +225,6 @@ func encodeDigestFlags(flags uint16) []byte {
 }
 
 // UpdateEmbedding stores an embedding vector for an engram.
-// The wsPrefix is looked up from the engram's key scan.
 // For ERF v2, only the 0x18 embedding key is written; the full engram is not re-encoded.
 // It also patches EmbedDim in the ERF record so the UI reflects embedding status.
 func (ps *PebbleStore) UpdateEmbedding(ctx context.Context, wsPrefix [8]byte, id ULID, vec []float32) error {
@@ -321,37 +314,15 @@ func (ps *PebbleStore) UpdateEmbedding(ctx context.Context, wsPrefix [8]byte, id
 	return nil
 }
 
-// FindVaultPrefix scans the 0x01 key space to find the vault prefix for an engram ID.
-// Returns the first matching vault prefix, or zero if not found.
-func (ps *PebbleStore) FindVaultPrefix(id ULID) ([8]byte, bool) {
-	// Build a scan: look for any key 0x01 | * | id(16)
-	// We scan the full 0x01 range and look for the id suffix.
-	lowerBound := []byte{prefix.Engram}
-	upperBound := []byte{prefix.Meta}
-
-	iter, err := ps.db.NewIter(&pebble.IterOptions{
-		LowerBound: lowerBound,
-		UpperBound: upperBound,
-	})
+func (ps *PebbleStore) RequireEngram(ws [8]byte, id ULID) error {
+	_, closer, err := ps.db.Get(keys.EngramKey(ws, id))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return fmt.Errorf("engram %s: %w", id, ErrNotFound)
+	}
 	if err != nil {
-		return [8]byte{}, false
+		return fmt.Errorf("check engram %s: %w", id, err)
 	}
-	defer iter.Close()
-
-	for valid := iter.First(); valid; valid = iter.Next() {
-		k := iter.Key()
-		if len(k) < 25 {
-			continue
-		}
-		var keyID [16]byte
-		copy(keyID[:], k[9:25])
-		if keyID == [16]byte(id) {
-			var ws [8]byte
-			copy(ws[:], k[1:9])
-			return ws, true
-		}
-	}
-	return [8]byte{}, false
+	return closer.Close()
 }
 
 // PluginEngramIterator is a forward-only iterator over engrams missing a digest flag.
@@ -364,8 +335,6 @@ type PluginEngramIterator struct {
 	skipFlags uint16 // skip engrams that have any of these bits set (e.g. DigestEmbedFailed)
 	started   bool
 	current   *Engram
-	// wsCache maps ULID -> vault prefix so callers can retrieve it.
-	wsCache   map[ULID][8]byte
 	currentWS [8]byte
 }
 
@@ -426,7 +395,6 @@ func (it *PluginEngramIterator) Next() bool {
 
 		it.current = eng
 		it.currentWS = ws
-		it.wsCache[ULID(id)] = ws
 		return true
 	}
 }
@@ -439,12 +407,6 @@ func (it *PluginEngramIterator) Engram() *Engram {
 // CurrentWS returns the vault workspace prefix of the current engram.
 func (it *PluginEngramIterator) CurrentWS() [8]byte {
 	return it.currentWS
-}
-
-// WS returns the vault workspace prefix for the given engram ID, if it was seen.
-func (it *PluginEngramIterator) WS(id ULID) ([8]byte, bool) {
-	ws, ok := it.wsCache[id]
-	return ws, ok
 }
 
 // Close releases the underlying Pebble iterator.

@@ -492,16 +492,14 @@ func (e *Engine) SetLatencyTracker(t *latency.Tracker) {
 }
 
 // ReevaluatePushOnEmbed re-evaluates push subscriptions for an engram whose
-// embedding just finished computing asynchronously (#512). It resolves the
-// engram's vault and forwards to the trigger system, which pushes the engram to
+// embedding just finished computing asynchronously (#512). The trigger system pushes it to
 // any subscription it now matches semantically but was not already delivered to
 // at write time. Wired to the embed retroactive processor's OnEmbed callback.
-func (e *Engine) ReevaluatePushOnEmbed(eng *storage.Engram, vec []float32) {
+func (e *Engine) ReevaluatePushOnEmbed(ws [8]byte, eng *storage.Engram, vec []float32) {
 	if e.triggers == nil || eng == nil || len(vec) == 0 {
 		return
 	}
-	ws, ok := e.store.FindVaultPrefix(eng.ID)
-	if !ok {
+	if err := e.store.RequireEngram(ws, eng.ID); err != nil {
 		return
 	}
 	e.triggers.NotifyEmbed(wsVaultID(ws), eng, vec)
@@ -1860,7 +1858,6 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 
 	// Store caller-provided inline entities in the entity table (not as KeyPoints).
 	if len(callerEntities) > 0 {
-		ws, _ := e.store.FindVaultPrefix(id)
 		var linkedEntityNames []string
 		for _, ent := range callerEntities {
 			typ := strings.ToLower(strings.TrimSpace(ent.Type))
@@ -1872,11 +1869,11 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 				Type:       typ,
 				Confidence: 1.0,
 			}
-			if err := e.store.UpsertEntityRecord(ctx, ws, record, "inline"); err != nil {
+			if err := e.store.UpsertEntityRecord(ctx, wsPrefix, record, "inline"); err != nil {
 				slog.Warn("engine: failed to store inline entity", "name", ent.Name, "err", err)
 				continue
 			}
-			if err := e.store.WriteEntityEngramLink(ctx, ws, id, ent.Name); err != nil {
+			if err := e.store.WriteEntityEngramLink(ctx, wsPrefix, id, ent.Name); err != nil {
 				slog.Warn("engine: failed to link inline entity", "name", ent.Name, "err", err)
 				continue
 			}
@@ -1885,10 +1882,10 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 		// Write co-occurrence pairs for entities co-appearing in this engram.
 		for i := 0; i < len(linkedEntityNames); i++ {
 			for j := i + 1; j < len(linkedEntityNames); j++ {
-				if err := e.store.IncrementEntityCoOccurrence(ctx, ws, linkedEntityNames[i], linkedEntityNames[j]); err != nil {
+				if err := e.store.IncrementEntityCoOccurrence(ctx, wsPrefix, linkedEntityNames[i], linkedEntityNames[j]); err != nil {
 					slog.Warn("engine: failed to increment co-occurrence", "vault", req.Vault, "engram", id.String(), "entity_a", linkedEntityNames[i], "entity_b", linkedEntityNames[j], "err", err)
 				}
-				if err := e.store.UpsertRelationshipRecord(ctx, ws, id, storage.RelationshipRecord{
+				if err := e.store.UpsertRelationshipRecord(ctx, wsPrefix, id, storage.RelationshipRecord{
 					FromEntity: linkedEntityNames[i],
 					ToEntity:   linkedEntityNames[j],
 					RelType:    "co_occurs_with",
@@ -1912,7 +1909,6 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 	// Store caller-provided entity-to-entity relationships in the 0x21 relationship index.
 	wroteEntityRelationships := false
 	if len(req.EntityRelationships) > 0 {
-		wsER, _ := e.store.FindVaultPrefix(id)
 		for _, er := range req.EntityRelationships {
 			if er.FromEntity == "" || er.ToEntity == "" || er.RelType == "" {
 				continue
@@ -1921,7 +1917,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 			if weight <= 0 {
 				weight = 0.9
 			}
-			if err := e.store.UpsertRelationshipRecord(ctx, wsER, id, storage.RelationshipRecord{
+			if err := e.store.UpsertRelationshipRecord(ctx, wsPrefix, id, storage.RelationshipRecord{
 				FromEntity: er.FromEntity,
 				ToEntity:   er.ToEntity,
 				RelType:    er.RelType,
@@ -2783,7 +2779,6 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 
 		// Store caller-provided inline entities in the entity table (not as KeyPoints).
 		if len(p.callerEntities) > 0 {
-			ws, _ := e.store.FindVaultPrefix(id)
 			var linkedEntityNames []string
 			for _, ent := range p.callerEntities {
 				typ := strings.ToLower(strings.TrimSpace(ent.Type))
@@ -2795,11 +2790,11 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 					Type:       typ,
 					Confidence: 1.0,
 				}
-				if err := e.store.UpsertEntityRecord(ctx, ws, record, "inline"); err != nil {
+				if err := e.store.UpsertEntityRecord(ctx, p.wsPrefix, record, "inline"); err != nil {
 					slog.Warn("engine: batch: failed to store inline entity", "name", ent.Name, "err", err)
 					continue
 				}
-				if err := e.store.WriteEntityEngramLink(ctx, ws, id, ent.Name); err != nil {
+				if err := e.store.WriteEntityEngramLink(ctx, p.wsPrefix, id, ent.Name); err != nil {
 					slog.Warn("engine: batch: failed to link inline entity", "name", ent.Name, "err", err)
 					continue
 				}
@@ -2808,10 +2803,10 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 			// Write co-occurrence pairs for entities co-appearing in this engram.
 			for i := 0; i < len(linkedEntityNames); i++ {
 				for j := i + 1; j < len(linkedEntityNames); j++ {
-					if err := e.store.IncrementEntityCoOccurrence(ctx, ws, linkedEntityNames[i], linkedEntityNames[j]); err != nil {
+					if err := e.store.IncrementEntityCoOccurrence(ctx, p.wsPrefix, linkedEntityNames[i], linkedEntityNames[j]); err != nil {
 						slog.Warn("engine: batch: failed to increment co-occurrence", "vault", p.vaultName, "engram", id.String(), "entity_a", linkedEntityNames[i], "entity_b", linkedEntityNames[j], "err", err)
 					}
-					if err := e.store.UpsertRelationshipRecord(ctx, ws, id, storage.RelationshipRecord{
+					if err := e.store.UpsertRelationshipRecord(ctx, p.wsPrefix, id, storage.RelationshipRecord{
 						FromEntity: linkedEntityNames[i],
 						ToEntity:   linkedEntityNames[j],
 						RelType:    "co_occurs_with",
@@ -2834,9 +2829,8 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 		// Store caller-provided entity-to-entity relationships in the 0x21 relationship index.
 		wroteEntityRelationships := false
 		if len(p.callerEntityRelationships) > 0 {
-			wsER, ok := e.store.FindVaultPrefix(id)
-			if !ok {
-				slog.Warn("engine: batch: failed to find vault prefix for entity relationships", "vault", p.vaultName, "engram", id.String())
+			if err := e.store.RequireEngram(p.wsPrefix, id); err != nil {
+				slog.Warn("engine: batch: missing engram for entity relationships", "vault", p.vaultName, "engram", id.String(), "err", err)
 			} else {
 				for _, er := range p.callerEntityRelationships {
 					if er.FromEntity == "" || er.ToEntity == "" || er.RelType == "" {
@@ -2846,7 +2840,7 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 					if weight <= 0 {
 						weight = 0.9
 					}
-					if err := e.store.UpsertRelationshipRecord(ctx, wsER, id, storage.RelationshipRecord{
+					if err := e.store.UpsertRelationshipRecord(ctx, p.wsPrefix, id, storage.RelationshipRecord{
 						FromEntity: er.FromEntity,
 						ToEntity:   er.ToEntity,
 						RelType:    er.RelType,

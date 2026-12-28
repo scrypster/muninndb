@@ -107,7 +107,7 @@ func TestRMWWriters_RandomizedNoFieldRegresses(t *testing.T) {
 		},
 		"digest": func(r *rand.Rand, i, op int) error {
 			v := fmt.Sprintf("survey note %d", op)
-			if err := ps.UpdateDigest(ctx, ids[i], v, nil, "", ""); err != nil {
+			if err := ps.UpdateDigest(ctx, ws, ids[i], v, nil, "", ""); err != nil {
 				return err
 			}
 			record(i, func(l *last) { l.summary = v })

@@ -35,91 +35,74 @@ func (a *pluginStoreAdapter) ScanWithoutFlag(ctx context.Context, flag, skipFlag
 }
 
 func (a *pluginStoreAdapter) SetDigestFlag(ctx context.Context, id ULID, flag uint16) error {
-	return a.store.SetDigestFlag(ctx, storage.ULID(id), flag)
+	return a.store.SetDigestFlag(ctx, id, flag)
 }
 
 func (a *pluginStoreAdapter) GetDigestFlags(ctx context.Context, id ULID) (uint16, error) {
-	return a.store.GetDigestFlags(ctx, storage.ULID(id))
+	return a.store.GetDigestFlags(ctx, id)
 }
 
-func (a *pluginStoreAdapter) UpdateEmbedding(ctx context.Context, id ULID, vec []float32) error {
-	ws, ok := a.store.FindVaultPrefix(storage.ULID(id))
-	if !ok {
-		return fmt.Errorf("UpdateEmbedding: engram %s not found", id.String())
-	}
+func (a *pluginStoreAdapter) UpdateEmbedding(ctx context.Context, ref EngramRef, vec []float32) error {
 	// Refuse an embedding whose dimension differs from the vault's established
 	// dimension (issue #582) — checked before the embedding is persisted, so a
 	// mismatched vector is never stranded in storage. HNSWInsert has the same
 	// guard, but by then the 0x18 embedding key would already be written.
-	if err := a.checkVaultDim(ws, len(vec)); err != nil {
+	if err := a.CheckEmbedDim(ctx, ref, len(vec)); err != nil {
 		return err
 	}
-	return a.store.UpdateEmbedding(ctx, ws, storage.ULID(id), vec)
+	return a.store.UpdateEmbedding(ctx, ref.WS, ref.ID, vec)
 }
 
 // CheckEmbedDim implements PluginStore (issue #582).
-func (a *pluginStoreAdapter) CheckEmbedDim(_ context.Context, id ULID, dim int) error {
-	ws, ok := a.store.FindVaultPrefix(storage.ULID(id))
-	if !ok {
-		return fmt.Errorf("CheckEmbedDim: engram %s not found", id.String())
+func (a *pluginStoreAdapter) CheckEmbedDim(_ context.Context, ref EngramRef, dim int) error {
+	if err := a.store.RequireEngram(ref.WS, ref.ID); err != nil {
+		return err
 	}
-	return a.checkVaultDim(ws, dim)
-}
-
-// checkVaultDim compares dim against the vault's established dimension. The
-// peek deliberately avoids Registry.VaultEmbedDim: that would lazy-load and
-// pin the whole graph of a vault the caller may be about to refuse. Prefer
-// the cached index; fall back to one Pebble seek.
-func (a *pluginStoreAdapter) checkVaultDim(ws [8]byte, dim int) error {
-	want := a.hnsw.CachedVaultDim(ws)
+	want := a.hnsw.CachedVaultDim(ref.WS)
 	if want == 0 {
 		// Best-effort: an error here just skips the pre-check; the
 		// Registry.Insert backstop still enforces the invariant.
-		want, _ = a.store.VaultEmbedDimOnDisk(ws)
+		want, _ = a.store.VaultEmbedDimOnDisk(ref.WS)
 	}
 	return hnswpkg.CheckDim(want, dim)
 }
 
-func (a *pluginStoreAdapter) UpdateDigest(ctx context.Context, id ULID, result *EnrichmentResult) error {
+func (a *pluginStoreAdapter) UpdateDigest(ctx context.Context, ref EngramRef, result *EnrichmentResult) error {
 	if result == nil {
 		return fmt.Errorf("UpdateDigest: nil enrichment result")
 	}
-	return a.store.UpdateDigest(ctx, storage.ULID(id), result.Summary, result.KeyPoints, result.MemoryType, result.TypeLabel)
+	return a.store.UpdateDigest(ctx, ref.WS, ref.ID, result.Summary, result.KeyPoints, result.MemoryType, result.TypeLabel)
 }
 
-func (a *pluginStoreAdapter) UpsertEntity(ctx context.Context, engramID ULID, entity ExtractedEntity) error {
-	ws, ok := a.store.FindVaultPrefix(storage.ULID(engramID))
-	if !ok {
-		return fmt.Errorf("UpsertEntity: engram %s not found", engramID.String())
+func (a *pluginStoreAdapter) UpsertEntity(ctx context.Context, ref EngramRef, entity ExtractedEntity) error {
+	if err := a.store.RequireEngram(ref.WS, ref.ID); err != nil {
+		return err
 	}
 	record := storage.EntityRecord{
 		Name:       entity.Name,
 		Type:       entity.Type,
 		Confidence: entity.Confidence,
 	}
-	return a.store.UpsertEntityRecord(ctx, ws, record, "plugin:enrich")
+	return a.store.UpsertEntityRecord(ctx, ref.WS, record, "plugin:enrich")
 }
 
-func (a *pluginStoreAdapter) LinkEngramToEntity(ctx context.Context, engramID ULID, entityName string) error {
-	ws, ok := a.store.FindVaultPrefix(storage.ULID(engramID))
-	if !ok {
-		return fmt.Errorf("LinkEngramToEntity: engram %s not found", engramID.String())
+func (a *pluginStoreAdapter) LinkEngramToEntity(ctx context.Context, ref EngramRef, entityName string) error {
+	if err := a.store.RequireEngram(ref.WS, ref.ID); err != nil {
+		return err
 	}
-	return a.store.WriteEntityEngramLink(ctx, ws, storage.ULID(engramID), entityName)
+	return a.store.WriteEntityEngramLink(ctx, ref.WS, ref.ID, entityName)
 }
 
-func (a *pluginStoreAdapter) IncrementEntityCoOccurrence(ctx context.Context, engramID ULID, nameA, nameB string) error {
-	ws, ok := a.store.FindVaultPrefix(storage.ULID(engramID))
-	if !ok {
-		return fmt.Errorf("IncrementEntityCoOccurrence: engram %s not found", engramID.String())
+func (a *pluginStoreAdapter) IncrementEntityCoOccurrence(ctx context.Context, ref EngramRef, nameA, nameB string) error {
+	if err := a.store.RequireEngram(ref.WS, ref.ID); err != nil {
+		return err
 	}
-	return a.store.IncrementEntityCoOccurrence(ctx, ws, nameA, nameB)
+	return a.store.IncrementEntityCoOccurrence(ctx, ref.WS, nameA, nameB)
 }
 
-func (a *pluginStoreAdapter) UpsertRelationship(ctx context.Context, engramID ULID, rel ExtractedRelation) error {
-	ws, ok := a.store.FindVaultPrefix(storage.ULID(engramID))
-	if !ok {
-		return fmt.Errorf("UpsertRelationship: engram %s not found", engramID.String())
+func (a *pluginStoreAdapter) UpsertRelationship(ctx context.Context, ref EngramRef, rel ExtractedRelation) error {
+	if err := a.store.RequireEngram(ref.WS, ref.ID); err != nil {
+		return err
 	}
 	record := storage.RelationshipRecord{
 		FromEntity: rel.FromEntity,
@@ -128,28 +111,26 @@ func (a *pluginStoreAdapter) UpsertRelationship(ctx context.Context, engramID UL
 		Weight:     rel.Weight,
 		Source:     "plugin:enrich",
 	}
-	return a.store.UpsertRelationshipRecord(ctx, ws, storage.ULID(engramID), record)
+	return a.store.UpsertRelationshipRecord(ctx, ref.WS, ref.ID, record)
 }
 
-func (a *pluginStoreAdapter) HNSWInsert(ctx context.Context, id ULID, vec []float32) error {
-	ws, ok := a.store.FindVaultPrefix(storage.ULID(id))
-	if !ok {
-		return fmt.Errorf("HNSWInsert: engram %s not found", id.String())
+func (a *pluginStoreAdapter) HNSWInsert(ctx context.Context, ref EngramRef, vec []float32) error {
+	if err := a.store.RequireEngram(ref.WS, ref.ID); err != nil {
+		return err
 	}
-	return a.hnsw.Insert(ctx, ws, [16]byte(id), vec)
+	return a.hnsw.Insert(ctx, ref.WS, ref.ID, vec)
 }
 
-func (a *pluginStoreAdapter) AutoLinkByEmbedding(ctx context.Context, id ULID, vec []float32) error {
-	ws, ok := a.store.FindVaultPrefix(storage.ULID(id))
-	if !ok {
+func (a *pluginStoreAdapter) AutoLinkByEmbedding(ctx context.Context, ref EngramRef, vec []float32) error {
+	if err := a.store.RequireEngram(ref.WS, ref.ID); err != nil {
 		return nil // not a fatal error
 	}
-	results, err := a.hnsw.Search(ctx, ws, vec, 5)
+	results, err := a.hnsw.Search(ctx, ref.WS, vec, 5)
 	if err != nil || len(results) == 0 {
 		return nil
 	}
 	for _, r := range results {
-		if r.ID == [16]byte(id) {
+		if r.ID == ref.ID {
 			continue // skip self
 		}
 		// Write a RELATES_TO association with weight = similarity * 0.8
@@ -162,7 +143,7 @@ func (a *pluginStoreAdapter) AutoLinkByEmbedding(ctx context.Context, id ULID, v
 			RelType:  storage.RelRelatesTo,
 			Weight:   weight,
 		}
-		_ = a.store.WriteAssociation(ctx, ws, storage.ULID(id), storage.ULID(r.ID), assoc)
+		_ = a.store.WriteAssociation(ctx, ref.WS, ref.ID, storage.ULID(r.ID), assoc)
 	}
 	return nil
 }

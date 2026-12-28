@@ -270,7 +270,7 @@ func TestRetiredSet_DigestRewriteRacingForget(t *testing.T) {
 		go func(off int) {
 			defer wg.Done()
 			for i := range ids {
-				_ = ps.UpdateDigest(ctx, ids[(i+off*n/4)%n], "summary", []string{"point"}, "fact", "")
+				_ = ps.UpdateDigest(ctx, ws, ids[(i+off*n/4)%n], "summary", []string{"point"}, "fact", "")
 			}
 		}(g)
 	}

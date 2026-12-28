@@ -204,7 +204,7 @@ var rmwWriters = []struct {
 		return err
 	}},
 	{"UpdateDigest", func(_ *testing.T, ctx context.Context, store *PebbleStore, ws [8]byte, id ULID) error {
-		return store.UpdateDigest(ctx, id, "a one-line digest", []string{"first point"}, "", "")
+		return store.UpdateDigest(ctx, ws, id, "a one-line digest", []string{"first point"}, "", "")
 	}},
 	{"mutateEngram/UpdateEngramState", func(t *testing.T, ctx context.Context, store *PebbleStore, ws [8]byte, id ULID) error {
 		b := store.NewBatch()

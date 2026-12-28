@@ -204,7 +204,7 @@ func TestRetiredSet_RandomizedLifecycleDifferential(t *testing.T) {
 							}
 						case 8:
 							if u, err := storage.ParseULID(id); err == nil {
-								_ = env.store.UpdateDigest(ctx, u, "digest", []string{"point"}, "fact", "")
+								_ = env.store.UpdateDigest(ctx, env.ws, u, "digest", []string{"point"}, "fact", "")
 							}
 						}
 					}
