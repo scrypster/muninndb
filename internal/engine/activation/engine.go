@@ -3395,13 +3395,15 @@ func PassesMetaFilter(eng *storage.Engram, filters []Filter) bool {
 			}
 		case "created_after":
 			if t, ok := f.Value.(time.Time); ok {
-				if !eng.CreatedAt.After(t) {
+				inclusive := f.Op == ">=" || f.Op == "gte"
+				if eng.CreatedAt.Before(t) || (!inclusive && eng.CreatedAt.Equal(t)) {
 					return false
 				}
 			}
 		case "created_before":
 			if t, ok := f.Value.(time.Time); ok {
-				if !eng.CreatedAt.Before(t) {
+				inclusive := f.Op == "<=" || f.Op == "lte"
+				if eng.CreatedAt.After(t) || (!inclusive && eng.CreatedAt.Equal(t)) {
 					return false
 				}
 			}

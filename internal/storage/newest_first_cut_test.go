@@ -105,7 +105,7 @@ func TestEngramIDsByCreatedRangeNewestFirst(t *testing.T) {
 	store := openTestStore(t)
 	ws := store.VaultPrefix("created-range-desc")
 	ctx := context.Background()
-	now := time.Now()
+	now := time.Date(2024, 1, 12, 0, 0, 0, 0, time.UTC)
 	var ids []ULID
 	for i := 0; i < 20; i++ {
 		created := now.Add(-time.Duration(20-i) * time.Hour)
@@ -121,6 +121,10 @@ func TestEngramIDsByCreatedRangeNewestFirst(t *testing.T) {
 	}
 	if want := ulidDesc(ids)[:6]; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("newest-first range kept\n%v\nwant\n%v", got, want)
+	}
+	beforeOnly, err := store.EngramIDsByCreatedRangeNewestFirst(ctx, ws, time.Time{}, now.Add(-19*time.Hour), 2)
+	if err != nil || len(beforeOnly) != 2 || beforeOnly[0] != ids[1] || beforeOnly[1] != ids[0] {
+		t.Errorf("open lower bound: want the two earliest records in reverse order, got %v, err=%v", beforeOnly, err)
 	}
 	asc, err := store.EngramIDsByCreatedRange(ctx, ws, now.Add(-48*time.Hour), now, 6)
 	if err != nil {

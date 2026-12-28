@@ -129,10 +129,10 @@ The ACTIVATE pipeline has **6 phases**:
 - `deep` — lowest threshold (0.1), 4 hops (hop count has no effect today, #801)
 
 #### Filtering
-- `created_after` / `created_before` — time bounds
-- `tag` — filter by tag
-- `state` — filter by lifecycle state
-- `memory_type` — filter by type (fact, decision, etc.)
+
+`POST /api/activate` returns up to 20 matches by default, plus any required contradiction partners. Set `max_results` to change the limit. Use `since` and `before` with RFC 3339 timestamps to select a creation window that includes the start and excludes the end. Use `as_of` to select the facts valid at a particular instant.
+
+The `filters` array accepts `created_after`, `created_before`, `tags_all`, `tags_any`, `tag_prefix` and `state`. Unknown request keys and invalid filter values return HTTP 400. A read-only audit can use `GET /api/engrams/{id}?read_only=true` without changing access counts, recency or feedback.
 
 ---
 

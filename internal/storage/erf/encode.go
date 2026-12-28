@@ -8,6 +8,29 @@ import (
 	"github.com/vmihailenco/msgpack/v5"
 )
 
+type FieldSizeError struct {
+	field  string
+	limit  int
+	actual int
+}
+
+func (e *FieldSizeError) Error() string {
+	return fmt.Sprintf("%s exceeds the limit of %d bytes (got %d bytes)", e.field, e.limit, e.actual)
+}
+
+func validateFieldSizes(eng *Engram) error {
+	if len(eng.Concept) > MaxConceptBytes {
+		return &FieldSizeError{"concept", MaxConceptBytes, len(eng.Concept)}
+	}
+	if len(eng.CreatedBy) > MaxCreatedByBytes {
+		return &FieldSizeError{"created_by", MaxCreatedByBytes, len(eng.CreatedBy)}
+	}
+	if len(eng.Content) > MaxContentBytes {
+		return &FieldSizeError{"content", MaxContentBytes, len(eng.Content)}
+	}
+	return nil
+}
+
 // Encode serializes an Engram into ERF v1 binary format.
 func Encode(eng *Engram) ([]byte, error) {
 	b := GetBuffer()
@@ -23,15 +46,8 @@ func Encode(eng *Engram) ([]byte, error) {
 }
 
 func encodeInto(b *erfBuffer, eng *Engram) error {
-	// Validate field size limits
-	if len(eng.Concept) > MaxConceptBytes {
-		return fmt.Errorf("erf: concept exceeds max length %d (got %d)", MaxConceptBytes, len(eng.Concept))
-	}
-	if len(eng.CreatedBy) > MaxCreatedByBytes {
-		return fmt.Errorf("erf: created_by exceeds max length %d (got %d)", MaxCreatedByBytes, len(eng.CreatedBy))
-	}
-	if len(eng.Content) > MaxContentBytes {
-		return fmt.Errorf("erf: content exceeds max length %d (got %d)", MaxContentBytes, len(eng.Content))
+	if err := validateFieldSizes(eng); err != nil {
+		return err
 	}
 
 	b.buf = append(b.buf, make([]byte, FixedOverhead)...)
@@ -197,14 +213,8 @@ func EncodeV2(eng *Engram) ([]byte, error) {
 }
 
 func encodeV2Into(b *erfBuffer, eng *Engram) error {
-	if len(eng.Concept) > MaxConceptBytes {
-		return fmt.Errorf("erf: concept exceeds max length %d (got %d)", MaxConceptBytes, len(eng.Concept))
-	}
-	if len(eng.CreatedBy) > MaxCreatedByBytes {
-		return fmt.Errorf("erf: created_by exceeds max length %d (got %d)", MaxCreatedByBytes, len(eng.CreatedBy))
-	}
-	if len(eng.Content) > MaxContentBytes {
-		return fmt.Errorf("erf: content exceeds max length %d (got %d)", MaxContentBytes, len(eng.Content))
+	if err := validateFieldSizes(eng); err != nil {
+		return err
 	}
 
 	b.buf = append(b.buf, make([]byte, FixedOverhead)...)

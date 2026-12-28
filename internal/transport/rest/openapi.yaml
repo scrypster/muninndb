@@ -88,14 +88,17 @@ components:
 
     WriteRequest:
       type: object
+      additionalProperties: false
       required: [concept, content]
       properties:
         concept:
           type: string
-          description: "Short label / title for the engram."
+          maxLength: 512
+          description: "Short label, at most 512 UTF-8 bytes. Multibyte characters count toward the byte limit."
         content:
           type: string
-          description: "Full textual content to store."
+          maxLength: 16384
+          description: "Full text, at most 16384 UTF-8 bytes."
         tags:
           type: array
           items:
@@ -121,6 +124,32 @@ components:
         vault:
           type: string
           default: "default"
+        valid_from:
+          type: string
+          format: date-time
+        valid_until:
+          type: string
+          format: date-time
+        embedding:
+          type: array
+          items:
+            type: number
+            format: float
+        entity_relationships:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              from_entity:
+                type: string
+              to_entity:
+                type: string
+              rel_type:
+                type: string
+              weight:
+                type: number
+                format: float
         idempotent_id:
           type: string
           description: "Caller-assigned deduplication key."
@@ -157,6 +186,7 @@ components:
 
     InlineEntity:
       type: object
+      additionalProperties: false
       properties:
         name:
           type: string
@@ -165,6 +195,7 @@ components:
 
     InlineRelationship:
       type: object
+      additionalProperties: false
       properties:
         target_id:
           type: string
@@ -176,6 +207,7 @@ components:
 
     InlineAssociation:
       type: object
+      additionalProperties: false
       properties:
         target_id:
           type: string
@@ -189,6 +221,17 @@ components:
         confidence:
           type: number
           format: float
+        created_at:
+          type: integer
+          format: int64
+          description: "Unix timestamp in nanoseconds."
+        last_activated:
+          type: integer
+          format: int32
+        co_activation_count:
+          type: integer
+          readOnly: true
+          description: "The server tracks co-activations."
 
     WriteResponse:
       type: object
@@ -202,9 +245,16 @@ components:
           description: "Unix timestamp (nanoseconds)."
 
     BatchWriteRequest:
-      type: array
-      items:
-        $ref: "#/components/schemas/WriteRequest"
+      type: object
+      additionalProperties: false
+      required: [engrams]
+      properties:
+        engrams:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/WriteRequest"
 
     BatchWriteResponse:
       type: object
@@ -299,6 +349,7 @@ components:
 
     Weights:
       type: object
+      additionalProperties: false
       properties:
         semantic_similarity:
           type: number
@@ -345,15 +396,26 @@ components:
 
     Filter:
       type: object
+      additionalProperties: false
       properties:
         field:
           type: string
+          enum: [created_after, created_before, state, tags_all, tags_any, tag_prefix]
         op:
           type: string
-        value: {}
+          description: >-
+            Time bounds are strict by default. Use gte or >= for an inclusive
+            start and lte or <= for an inclusive end. State accepts eq or neq.
+            A tag prefix accepts eq, gt, gte, lt or lte.
+        value:
+          description: >-
+            Use an RFC 3339 timestamp or YYYY-MM-DD for time bounds, a lifecycle
+            state name for state, an array of strings for tags_all or tags_any,
+            and a pair of strings [prefix, bound] for tag_prefix.
 
     ActivateRequest:
       type: object
+      additionalProperties: false
       required: [context]
       properties:
         context:
@@ -361,13 +423,36 @@ components:
           items:
             type: string
           description: "Query terms / phrases for semantic recall."
+        since:
+          type: string
+          format: date-time
+          description: "Include memories created at or after this instant."
+        before:
+          type: string
+          format: date-time
+          description: "Include memories created strictly before this instant."
+        as_of:
+          type: string
+          format: date-time
+          description: "Evaluate validity at this instant."
+        include_invalid:
+          type: boolean
+        caller_owner:
+          type: string
+        include_leased:
+          type: boolean
+        embedding:
+          type: array
+          items:
+            type: number
+            format: float
         threshold:
           type: number
           format: float
           description: "Minimum relevance score 0.0-1.0. Omitted/0 resolves to a mode-aware default: ~0.1 for the normal (ACT-R) scoring vault, or a near-zero rank-based floor (~0.001) for a vault configured with scoring_fusion='rrf' — RRF scores rarely exceed ~0.15, so an explicit threshold above ~0.01 there can filter out everything. An explicit non-zero value is never modified."
         max_results:
           type: integer
-          default: 10
+          default: 20
           description: >-
             Maximum rows returned. The first N rows do not depend on it on
             default (ACT-R) vaults. The response can exceed it in exactly one
@@ -2426,7 +2511,7 @@ paths:
   /api/engrams/batch:
     post:
       tags: [engrams]
-      summary: "Batch-write multiple engrams atomically."
+      summary: "Write up to 50 engrams and return one result per item."
       security:
         - BearerAuth: []
       requestBody:
@@ -2436,7 +2521,7 @@ paths:
             schema:
               $ref: "#/components/schemas/BatchWriteRequest"
       responses:
-        "200":
+        "201":
           description: "Batch results (per-item success or error)."
           content:
             application/json:
@@ -2470,6 +2555,12 @@ paths:
           schema:
             type: string
             default: "default"
+        - name: read_only
+          in: query
+          description: "Skip access counts, recency changes and implicit feedback. Observe credentials always read this way."
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: "Engram data."
@@ -2477,6 +2568,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ReadResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":

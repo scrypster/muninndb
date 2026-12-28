@@ -1,5 +1,11 @@
 package mcp
 
+import (
+	"fmt"
+
+	"github.com/scrypster/muninndb/internal/storage/erf"
+)
+
 // entitiesArrayDescription and entityItemsSchema define THE MIDDLE GEAR between
 // a bare muninn_remember(content) — ~20 tokens, no concept, no entities, and
 // invisible to every entity-based tool — and a fully-declared write, which costs
@@ -71,6 +77,8 @@ const inlineSupersedesBatchNote = "A `supersedes` relationship on a new memory r
 	"an item whose target is missing, forgotten, or already superseded fails alone (the error names the current version) and the rest of the batch is stored."
 
 func allToolDefinitions() []ToolDefinition {
+	contentDescription := fmt.Sprintf("The information to remember, up to %d UTF-8 bytes.", erf.MaxContentBytes) + contentMarkupTip
+	conceptDescription := fmt.Sprintf("Short label for this memory, up to %d UTF-8 bytes.", erf.MaxConceptBytes)
 	vaultProp := map[string]any{
 		"type":        "string",
 		"description": "Vault name to scope the operation (default: 'default'). Optional when authenticating via a vault-pinned mk_ key.",
@@ -115,8 +123,8 @@ func allToolDefinitions() []ToolDefinition {
 				"type": "object",
 				"properties": map[string]any{
 					"vault":       vaultProp,
-					"content":     map[string]any{"type": "string", "description": "The information to remember." + contentMarkupTip},
-					"concept":     map[string]any{"type": "string", "description": "Short label for this memory."},
+					"content":     map[string]any{"type": "string", "description": contentDescription},
+					"concept":     map[string]any{"type": "string", "description": conceptDescription},
 					"tags":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional topic tags."},
 					"confidence":  map[string]any{"type": "number", "description": "Confidence in (0,1] (default 1.0). A value above 1 is stored as 1; 0 or less means not supplied, so a write cannot store 0."},
 					"importance":  map[string]any{"type": "number", "description": "Importance 0.0-1.0 — how much this memory matters (priority axis, orthogonal to confidence/truth). Memories with effective importance >= 0.7 are protected from capacity (max_engrams) pruning; importance does not affect decay or recall ranking. Omit to use a default derived from the memory type (decisions/goals/constraints rank higher than observations/events)."},
@@ -190,8 +198,8 @@ func allToolDefinitions() []ToolDefinition {
 						"items": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"content":     map[string]any{"type": "string", "description": "The information to remember." + contentMarkupTip},
-								"concept":     map[string]any{"type": "string", "description": "Short label for this memory."},
+								"content":     map[string]any{"type": "string", "description": contentDescription},
+								"concept":     map[string]any{"type": "string", "description": conceptDescription},
 								"tags":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional topic tags."},
 								"confidence":  map[string]any{"type": "number", "description": "Confidence in (0,1] (default 1.0). A value above 1 is stored as 1; 0 or less means not supplied, so a write cannot store 0."},
 								"importance":  map[string]any{"type": "number", "description": "Importance 0.0-1.0 (priority axis; >= 0.7 is protected from capacity pruning; does not affect decay or ranking). Omit for a type-derived default."},

@@ -50,43 +50,7 @@ func (w *RESTEngineWrapper) Read(ctx context.Context, req *ReadRequest) (*ReadRe
 	return w.engine.Read(ctx, req)
 }
 
-// coerceFilterValues returns a new slice of filters where string values for
-// temporal fields ("created_after", "created_before") are parsed into time.Time.
-// Values that are already time.Time are left unchanged. If parsing fails the
-// value is left as-is so the engine can handle or ignore it gracefully.
-// The original slice is never mutated.
-func coerceFilterValues(filters []mbp.Filter) []mbp.Filter {
-	out := make([]mbp.Filter, len(filters))
-	copy(out, filters)
-	for i, f := range out {
-		if f.Field != "created_after" && f.Field != "created_before" {
-			continue
-		}
-		if _, ok := f.Value.(time.Time); ok {
-			continue
-		}
-		s, ok := f.Value.(string)
-		if !ok {
-			continue
-		}
-		if t, err := time.Parse(time.RFC3339, s); err == nil {
-			out[i].Value = t
-			continue
-		}
-		if t, err := time.Parse("2006-01-02", s); err == nil {
-			out[i].Value = t
-		}
-	}
-	return out
-}
-
 func (w *RESTEngineWrapper) Activate(ctx context.Context, req *ActivateRequest) (*ActivateResponse, error) {
-	if len(req.Filters) > 0 {
-		// Make a shallow copy to avoid mutating the caller's request.
-		reqCopy := *req
-		reqCopy.Filters = coerceFilterValues(req.Filters)
-		req = &reqCopy
-	}
 	return w.engine.Activate(ctx, req)
 }
 

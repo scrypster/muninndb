@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime/debug"
 	"strconv"
@@ -763,9 +764,9 @@ func (s *Server) helloVault(r *http.Request, named string) (string, int, error) 
 }
 
 func (s *Server) handleCreateEngram(w http.ResponseWriter, r *http.Request) {
-	var req WriteRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid request body")
+	req, err := decodeRequest[WriteRequest](r.Body)
+	if err != nil {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, err.Error())
 		return
 	}
 	vault, resolveErr := resolveHandlerVault(r, req.Vault)
@@ -774,57 +775,21 @@ func (s *Server) handleCreateEngram(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Vault = vault
-	resp, err := s.engine.Write(r.Context(), &req)
+	resp, err := s.engine.Write(r.Context(), req)
 	if err != nil {
-		if errors.Is(err, engine.ErrInvalidID) {
-			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, err.Error())
-			return
-		}
-		if errors.Is(err, engine.ErrInvalidRequest) {
-			s.sendError(r, w, http.StatusUnprocessableEntity, ErrInvalidEngram, err.Error())
-			return
-		}
-		if status, code, ok := inlineSupersedesRefusal(err); ok {
-			s.sendError(r, w, status, code, err.Error())
-			return
-		}
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendEngramWriteError(r, w, err)
 		return
 	}
 	s.sendJSON(w, http.StatusCreated, resp)
 }
 
-// inlineSupersedesRefusal classifies a write the engine refused because of the
-// supersedes declaration it carries inline (COG-38). These are the caller's to
-// act on, and the message is the whole point — it says what was and was not
-// stored, why, and for a target that already has a successor, which memory is
-// the current one. REST has no hint channel to report a partial result, so the
-// write is refused; and it must not fall through to the 500 branch, because
-// sendError replaces every 5xx message with "an internal error occurred".
-//
-//	403  an append-mode credential (retiring a memory modifies existing state)
-//	409  the target already has a successor, or is forgotten/archived
-//
-// A missing or malformed target is ErrInvalidID (400) and a declaration that is
-// self-contradictory is ErrInvalidRequest (422); both are matched before this.
-func inlineSupersedesRefusal(err error) (status int, code ErrorCode, ok bool) {
-	switch {
-	case errors.Is(err, engine.ErrAppendForbidden):
-		return http.StatusForbidden, ErrVaultForbidden, true
-	case errors.Is(err, engine.ErrEvolveTargetSuperseded),
-		errors.Is(err, engine.ErrEngramSoftDeleted),
-		errors.Is(err, engine.ErrEngramArchived):
-		return http.StatusConflict, ErrInvalidAssociation, true
-	}
-	return 0, 0, false
-}
-
 func (s *Server) handleBatchCreate(w http.ResponseWriter, r *http.Request) {
-	var body struct {
+	type batchRequest struct {
 		Engrams []WriteRequest `json:"engrams"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid request body")
+	body, err := decodeRequest[batchRequest](r.Body)
+	if err != nil {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, err.Error())
 		return
 	}
 	if len(body.Engrams) == 0 {
@@ -877,7 +842,20 @@ func (s *Server) handleGetEngram(w http.ResponseWriter, r *http.Request) {
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid engram id format")
 		return
 	}
-	resp, err := s.engine.Read(r.Context(), &ReadRequest{ID: id, Vault: ctxVault(r)})
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid query string")
+		return
+	}
+	var readOnly bool
+	if values, ok := query["read_only"]; ok {
+		readOnly, err = strconv.ParseBool(values[0])
+		if len(values) != 1 || err != nil {
+			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "read_only must be a single boolean")
+			return
+		}
+	}
+	resp, err := s.engine.Read(r.Context(), &ReadRequest{ID: id, Vault: ctxVault(r), ReadOnly: readOnly})
 	if err != nil {
 		if errors.Is(err, engine.ErrEngramNotFound) {
 			s.sendError(r, w, http.StatusNotFound, ErrEngramNotFound, err.Error())
@@ -919,9 +897,9 @@ var activateTimeout = func() time.Duration {
 }()
 
 func (s *Server) handleActivate(w http.ResponseWriter, r *http.Request) {
-	var req ActivateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid request body")
+	req, err := decodeActivation(r.Body)
+	if err != nil {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, err.Error())
 		return
 	}
 	vault, resolveErr := resolveHandlerVault(r, req.Vault)
@@ -957,7 +935,7 @@ func (s *Server) handleActivate(w http.ResponseWriter, r *http.Request) {
 	// The response is mbp.ActivateResponse verbatim (sendJSON), so it carries
 	// the COG-35 associated block: the engine may build it and record its
 	// ids as served.
-	resp, err := s.engine.Activate(mbp.WithAssociatedRendered(ctx), &req)
+	resp, err := s.engine.Activate(mbp.WithAssociatedRendered(ctx), req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			s.sendError(r, w, http.StatusGatewayTimeout, ErrIndexError, "activation timeout: query took too long")
@@ -1597,14 +1575,7 @@ func (s *Server) handleEvolve(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.engine.Evolve(r.Context(), ctxVault(r), id, body.NewContent, body.Reason)
 	if err != nil {
-		// A request the engine refuses as invalid is the caller's to fix, not a
-		// storage failure: answer it the way POST /api/engrams answers the same
-		// error. An invalid request must never surface as a 500.
-		if errors.Is(err, engine.ErrInvalidRequest) {
-			s.sendError(r, w, http.StatusUnprocessableEntity, ErrInvalidEngram, err.Error())
-			return
-		}
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendEngramWriteError(r, w, err)
 		return
 	}
 	s.sendJSON(w, http.StatusOK, resp)
@@ -1635,7 +1606,7 @@ func (s *Server) handleConsolidateEngrams(w http.ResponseWriter, r *http.Request
 	}
 	resp, err := s.engine.Consolidate(r.Context(), vault, body.IDs, body.MergedContent)
 	if err != nil {
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendEngramWriteError(r, w, err)
 		return
 	}
 	s.sendJSON(w, http.StatusOK, resp)
@@ -1658,7 +1629,7 @@ func (s *Server) handleDecide(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.engine.Decide(r.Context(), vault, body.Decision, body.Rationale, body.Alternatives, body.EvidenceIDs)
 	if err != nil {
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+		s.sendEngramWriteError(r, w, err)
 		return
 	}
 	s.sendJSON(w, http.StatusCreated, resp)

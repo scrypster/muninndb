@@ -189,6 +189,9 @@ func (ps *PebbleStore) ListByStateFrom(ctx context.Context, wsPrefix [8]byte, st
 // ulidMinFromTime builds the minimum possible ULID for a given timestamp.
 // Random bits all zero — smallest ULID at that millisecond.
 func ulidMinFromTime(t time.Time) [16]byte {
+	if t.UnixMilli() <= 0 {
+		return [16]byte{}
+	}
 	ms := ulid.Timestamp(t)
 	var id ulid.ULID
 	binary.BigEndian.PutUint32(id[0:4], uint32(ms>>16))
