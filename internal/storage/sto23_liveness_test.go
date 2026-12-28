@@ -204,7 +204,7 @@ func TestSTO22_RangeDeleteReprInvalidatesFollowerCache(t *testing.T) {
 	if _, err := s.GetEngram(ctx, ws, id); err != nil { // cached
 		t.Fatal(err)
 	}
-	next, _ := incrementWS(ws)
+	next, _ := keys.IncrementWSPrefix(ws)
 	b := s.db.NewBatch()
 	for _, p := range []byte{0x01, 0x02} {
 		lo := append([]byte{p}, ws[:]...)

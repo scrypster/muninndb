@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/cockroachdb/pebble"
@@ -127,4 +128,16 @@ func MultiGet(db *pebble.DB, keys [][]byte) ([][]byte, error) {
 	}
 
 	return results, nil
+}
+
+func (ps *PebbleStore) keyExists(key []byte) (bool, error) {
+	_, closer, err := ps.db.Get(key)
+	if err != nil {
+		if errors.Is(err, pebble.ErrNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("probe key: %w", err)
+	}
+	_ = closer.Close()
+	return true, nil
 }

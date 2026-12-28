@@ -3,10 +3,14 @@ package storage
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/episodic"
+	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/stretchr/testify/require"
 )
 
 // TestCloneVaultData_AllPrefixesCopied writes an engram to the source vault,
@@ -64,7 +68,7 @@ func TestCloneVaultData_AccessCountReset(t *testing.T) {
 	wsSource := store.VaultPrefix("src-ac")
 	wsTarget := store.VaultPrefix("dst-ac")
 
-	now := time.Now()
+	now := time.Date(2026, 2, 17, 15, 0, 0, 0, time.UTC)
 	created := now.Add(-48 * time.Hour)
 	eng := &Engram{
 		Concept:     "access count test",
@@ -85,6 +89,12 @@ func TestCloneVaultData_AccessCountReset(t *testing.T) {
 	if _, err := store.CloneVaultData(ctx, wsSource, wsTarget, nil); err != nil {
 		t.Fatalf("CloneVaultData: %v", err)
 	}
+
+	meta, err := store.GetMetadata(ctx, wsTarget, []ULID{id})
+	require.NoError(t, err)
+	require.NotNil(t, meta[0])
+	require.Zero(t, meta[0].AccessCount)
+	require.True(t, meta[0].LastAccess.Equal(now))
 
 	got, err := store.GetEngram(ctx, wsTarget, id)
 	if err != nil {
@@ -322,8 +332,10 @@ func TestMergeVaultData_ULIDCollisionSkipsSource(t *testing.T) {
 
 	// Write the collision engram to source with a specific concept.
 	srcEng := &Engram{
-		Concept: "SOURCE concept",
-		Content: "source content",
+		Concept:   "SOURCE concept",
+		Content:   "source content",
+		Tags:      []string{"source-only"},
+		Embedding: []float32{1, 0, 0},
 	}
 	id, err := store.WriteEngram(ctx, wsSrc, srcEng)
 	if err != nil {
@@ -333,9 +345,10 @@ func TestMergeVaultData_ULIDCollisionSkipsSource(t *testing.T) {
 	// Write the same ULID to target with a different concept.
 	// We do this by writing to the target vault using the same ID.
 	dstEng := &Engram{
-		ID:      id,
-		Concept: "TARGET concept",
-		Content: "target content",
+		ID:        id,
+		Concept:   "TARGET concept",
+		Content:   "target content",
+		Embedding: []float32{0, 1, 0},
 	}
 	_, err = store.WriteEngram(ctx, wsDst, dstEng)
 	if err != nil {
@@ -360,6 +373,12 @@ func TestMergeVaultData_ULIDCollisionSkipsSource(t *testing.T) {
 	if got.Concept != "TARGET concept" {
 		t.Errorf("expected target concept to be preserved, got %q", got.Concept)
 	}
+	vector, err := store.GetEmbedding(ctx, wsDst, id)
+	require.NoError(t, err)
+	require.Equal(t, dstEng.Embedding, vector)
+	ids, err := store.ListByTagInRange(ctx, wsDst, "source-only", time.Time{}, time.Time{}, 10)
+	require.NoError(t, err)
+	require.Empty(t, ids)
 }
 
 // TestCloneVaultData_CrossVaultIsolation verifies that after a clone the source
@@ -408,5 +427,82 @@ func TestCloneVaultData_CrossVaultIsolation(t *testing.T) {
 	srcCountAfter := store.GetVaultCount(ctx, wsSrc)
 	if srcCountAfter != srcCountBefore {
 		t.Errorf("source vault count changed from %d to %d after clone", srcCountBefore, srcCountAfter)
+	}
+}
+
+func TestVaultCopyCarriesVectorsAndOrder(t *testing.T) {
+	ctx := t.Context()
+	store := newTestStore(t)
+	src := store.VaultPrefix("library")
+	parent, err := store.WriteEngram(ctx, src, &Engram{Concept: "atlas", Content: "seas", Summary: "ocean maps", Embedding: []float32{1, 0, 0}})
+	require.NoError(t, err)
+	child, err := store.WriteEngram(ctx, src, &Engram{Concept: "chart", Content: "soundings"})
+	require.NoError(t, err)
+	require.NoError(t, store.WriteOrdinal(ctx, src, parent, child, 8))
+	require.NoError(t, store.SetEmbedModel(src, "atlas-v1"))
+	episodes := episodic.NewPebbleEpisodicStore(store.db)
+	ep, err := episodes.CreateEpisode(ctx, src, "sailing")
+	require.NoError(t, err)
+	_, err = episodes.AppendFrame(ctx, src, ep.ID, parent, "reference")
+	require.NoError(t, err)
+	for _, name := range []string{"clone", "merge"} {
+		t.Run(name, func(t *testing.T) {
+			dst := store.VaultPrefix(name)
+			copyData := store.CloneVaultData
+			if name == "merge" {
+				copyData = store.MergeVaultData
+			}
+			n, err := copyData(ctx, src, dst, nil)
+			require.NoError(t, err)
+			require.EqualValues(t, 2, n)
+			vector, err := store.GetEmbedding(ctx, dst, parent)
+			require.NoError(t, err)
+			require.Equal(t, []float32{1, 0, 0}, vector)
+			model, err := store.GetEmbedModel(dst)
+			require.NoError(t, err)
+			require.Equal(t, "atlas-v1", model)
+			got, err := store.GetEngram(ctx, dst, parent)
+			require.NoError(t, err)
+			require.Equal(t, "ocean maps", got.Summary)
+			order, ok, err := store.ReadOrdinal(ctx, dst, parent, child)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.EqualValues(t, 8, order)
+			frames, err := episodes.ListFrames(ctx, dst, ep.ID)
+			require.NoError(t, err)
+			require.Len(t, frames, 1)
+			require.Equal(t, parent, frames[0].EngramID)
+		})
+	}
+}
+
+func TestMergeVaultData_RetryAfterScanFailure(t *testing.T) {
+	for _, kind := range []byte{prefix.Engram, prefix.Embedding, prefix.TagIndex} {
+		t.Run(fmt.Sprintf("%02x", kind), func(t *testing.T) {
+			store := newTestStore(t)
+			ctx := t.Context()
+			a, b := store.VaultPrefix("day"), store.VaultPrefix("year")
+			var want []ULID
+			for _, item := range []string{"first", "second"} {
+				id, err := store.WriteEngram(ctx, a, &Engram{Concept: item, Content: "survey", Tags: []string{"coast"}, Embedding: []float32{1, 2, 3}})
+				require.NoError(t, err)
+				want = append(want, id)
+			}
+			store.DrainProvenance()
+			store.iterFault = func(p []byte, it scanIterator) scanIterator {
+				if len(p) >= 9 && p[0] == kind && [8]byte(p[1:]) == a {
+					return &truncatingIter{scanIterator: it, remaining: 1}
+				}
+				return nil
+			}
+			_, err := store.MergeVaultData(ctx, a, b, nil)
+			store.iterFault = nil
+			require.ErrorIs(t, err, errInjectedScan)
+			_, err = store.MergeVaultData(ctx, a, b, nil)
+			require.NoError(t, err)
+			got, err := store.ListByTagInRange(ctx, b, "coast", time.Time{}, time.Time{}, 10)
+			require.NoError(t, err)
+			require.ElementsMatch(t, want, got)
+		})
 	}
 }

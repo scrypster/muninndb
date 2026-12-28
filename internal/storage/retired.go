@@ -292,7 +292,7 @@ func (ps *PebbleStore) noteCommittedBatch(b *pebble.Batch) {
 				if len(k) >= 9 && len(v) >= 9 && k[0] == v[0] && (k[0] == prefix.Engram || k[0] == prefix.Meta) {
 					var ws [8]byte
 					copy(ws[:], k[1:9])
-					if next, err := incrementWS(ws); err == nil && bytes.Equal(v[1:9], next[:]) {
+					if next, err := keys.IncrementWSPrefix(ws); err == nil && bytes.Equal(v[1:9], next[:]) {
 						ps.resetRetired(ws)
 						continue
 					}

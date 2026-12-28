@@ -1,575 +1,358 @@
 package storage
 
 import (
+	"bytes"
 	"context"
-	"errors"
+	"encoding/binary"
 	"fmt"
 	"log/slog"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage/erf"
+	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/types"
 )
 
-// incrementWS returns a copy of ws with the value incremented by 1 (big-endian),
-// suitable for use as an exclusive upper bound in Pebble iterator range scans.
-// Returns an error if ws is all 0xFF, since incrementing would wrap to all zeros
-// and a DeleteRange/scan would cover the wrong keyspace.
-func incrementWS(ws [8]byte) ([8]byte, error) {
-	var allFF [8]byte
-	for i := range allFF {
-		allFF[i] = 0xFF
-	}
-	if ws == allFF {
-		return [8]byte{}, fmt.Errorf("vault workspace prefix overflow: all-0xFF is unsupported")
-	}
-	out := ws
-	for i := 7; i >= 0; i-- {
-		out[i]++
-		if out[i] != 0 {
-			break
-		}
-	}
-	return out, nil
-}
-
-// vaultScopedPrefixes lists every prefix that is scoped by a vault workspace.
-// 0x01 (engrams) is handled separately with ERF decode/modify/encode.
-// 0x0E (VaultMetaKey), 0x0F (VaultNameIndexKey), 0x11 (DigestFlagsKey) are
-// global or handled explicitly; skip them here.
-// 0x12 (CoherenceKey) is handled separately (reset for clone; merged for merge).
-// 0x13 (VaultWeightsKey) is intentionally omitted — weights are vault-specific
-// and must not be inherited from the source.
 var vaultScopedSwapPrefixes = []byte{
-	prefix.Meta, prefix.AssocFwd, prefix.AssocRev, prefix.FTSPosting,
-	prefix.Trigram, prefix.HNSWNode, prefix.FTSStats, prefix.TermStats,
+	prefix.AssocFwd, prefix.AssocRev, prefix.FTSPosting, prefix.Trigram, prefix.FTSStats, prefix.TermStats,
 	prefix.Contradiction, prefix.StateIndex, prefix.TagIndex, prefix.CreatorIndex,
 	prefix.RelevanceBucket, prefix.AssocWeightIndex, prefix.VaultCount, prefix.Provenance,
-	prefix.BucketMigration, prefix.ContentHash, prefix.RawTagRange, prefix.UpsertKey,
+	prefix.BucketMigration, prefix.Episode, prefix.Ordinal, prefix.ContentHash, prefix.RawTagRange, prefix.UpsertKey,
 }
 
-const cloneBatchSize = 512
+const (
+	cloneBatchSize = 512
+	bulkBatchBytes = 8 << 20
+)
 
-// CloneVaultData copies all engrams and index data from wsSource to wsTarget.
-//
-// For engrams (0x01 prefix), the ERF blob is decoded, AccessCount is reset to 0
-// and LastAccess is CARRIED OVER from the source (falling back to CreatedAt only
-// when the source's own LastAccess is unset, via normalizeEngramTimes) — then
-// re-encoded before writing. See the block comment at the reset for why the
-// counter is reset but the timestamp is not (#810).
-// For all other vault-scoped prefixes the key prefix bytes (bytes 1–8) are
-// replaced with wsTarget bytes.  The 9-byte VaultCountKey (0x15 | ws) is
-// skipped and written at the end with the computed count.
-//
-// After copy:
-//   - VaultCountKey[wsTarget] is written with the number of engrams copied.
-//   - CoherenceKey[wsTarget] is written with zeroed [7]int64 counters.
-//
-// onCopy is called after every batch commit with the running engram total.
-// Returns the number of engrams copied.
-func (ps *PebbleStore) CloneVaultData(
-	ctx context.Context,
-	wsSource, wsTarget [8]byte,
-	onCopy func(copied int64),
-) (int64, error) {
-	// Bulk raw-KV copy bypasses the per-engram lifecycle hooks: drop the
-	// target's retired set so its next reader rebuilds it (retired.go).
-	defer ps.resetRetired(wsTarget)
-	// The target's count is reset on EVERY exit. A bulk copy never computes a
-	// count, and it commits batches as it goes, so a copy that stops part way
-	// (a cancelled context at engine Stop, an I/O error) has still changed what
-	// is stored. Returning before the reset left the old count in place, the
-	// raw batches never mark the vault changed, Close wrote the clean marker,
-	// and the next start trusted it (5 for 517 measured).
+type vaultCopy struct {
+	source, target [8]byte
+	merge          bool
+	skipped        map[ULID]bool
+	width          int
+	model          []byte
+}
+
+func (ps *PebbleStore) CloneVaultData(ctx context.Context, source, target [8]byte, onCopy func(int64)) (int64, error) {
+	return ps.copyVault(ctx, vaultCopy{source: source, target: target}, onCopy)
+}
+
+func (ps *PebbleStore) MergeVaultData(ctx context.Context, source, target [8]byte, onCopy func(int64)) (int64, error) {
+	return ps.copyVault(ctx, vaultCopy{source: source, target: target, merge: true, skipped: make(map[ULID]bool)}, onCopy)
+}
+
+func (ps *PebbleStore) copyVault(ctx context.Context, plan vaultCopy, onCopy func(int64)) (int64, error) {
+	if plan.source == plan.target {
+		return 0, fmt.Errorf("source and target vault must be different")
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	ctx, snap := ps.NewSnapshotContext(ctx)
+	defer snap.Close()
+	scan, err := ps.NewEngramScan(ctx, plan.source)
+	if err != nil {
+		return 0, err
+	}
+	defer scan.Close()
+	plan.width, err = scan.embeddingWidth()
+	if err != nil {
+		return 0, err
+	}
+	plan.model, err = getFromReader(snap, keys.EmbedModelKey(plan.source))
+	if err != nil {
+		return 0, fmt.Errorf("read source embedding model: %w", err)
+	}
+	if plan.width > 0 {
+		if err := ps.CheckEmbeddingDim(plan.target, 0, plan.width); err != nil {
+			return 0, err
+		}
+		targetModel, err := ps.GetEmbedModel(plan.target)
+		if err != nil {
+			return 0, err
+		}
+		if len(plan.model) > 0 && targetModel != "" && targetModel != string(plan.model) {
+			return 0, fmt.Errorf("embedding model mismatch: source %q, target %q", plan.model, targetModel)
+		}
+	}
+	defer ps.resetRetired(plan.target)
 	defer func() {
-		if err := ps.resetVaultCount(wsTarget); err != nil {
+		if err := ps.resetVaultCount(plan.target); err != nil {
 			slog.Warn("vault count reset failed after a bulk copy", "err", err)
 		}
 	}()
-	wsSourceNext, err := incrementWS(wsSource)
+	copied, err := ps.copyRecords(ctx, plan, scan, onCopy)
 	if err != nil {
-		return 0, fmt.Errorf("clone: %w", err)
+		return copied, err
 	}
-
-	// Every pass reads the SOURCE from one snapshot (STO-23). Reading each
-	// prefix live let a forget/evolve/archive between the 0x01 pass and the
-	// 0x02 pass leave the copy disagreeing with itself — engram record active,
-	// metadata record soft-deleted — which hid a live memory in the copy.
-	// Target-side existence checks still read the live DB.
-	snap := ps.db.NewSnapshot()
-	defer snap.Close()
-
-	var copiedEngrams int64
-
-	// ---- Phase 1: Copy engrams (0x01) with ERF decode → reset → re-encode ----
-	{
-		lo := make([]byte, 9)
-		lo[0] = prefix.Engram
-		copy(lo[1:], wsSource[:])
-		hi := make([]byte, 9)
-		hi[0] = prefix.Engram
-		copy(hi[1:], wsSourceNext[:])
-
-		iter, err := snap.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: hi})
-		if err != nil {
-			return 0, fmt.Errorf("clone: create engram iter: %w", err)
-		}
-
-		batch := ps.db.NewBatch()
-		batchCount := 0
-
-		for valid := iter.First(); valid; valid = iter.Next() {
-			// I1: Check for engine shutdown / context cancellation.
-			select {
-			case <-ctx.Done():
-				batch.Close()
-				iter.Close()
-				return copiedEngrams, ctx.Err()
-			default:
-			}
-
-			k := iter.Key()
-			if len(k) < 25 { // 1 prefix + 8 ws + 16 ULID minimum
-				continue
-			}
-
-			rawVal := make([]byte, len(iter.Value()))
-			copy(rawVal, iter.Value())
-
-			erfEng, decErr := erf.Decode(rawVal)
-			if decErr != nil {
-				// Skip corrupt entries — do not abort the entire clone.
-				slog.Warn("clone: skipping corrupt engram", "key", fmt.Sprintf("%x", k), "err", decErr)
-				continue
-			}
-
-			// Access metadata for the clone: the COUNTER is reset, the
-			// TIMESTAMP is carried over. The two are not the same kind of
-			// thing, and #810 is the proof.
-			//
-			// AccessCount has a meaningful zero — 0 genuinely means "no reads
-			// in this vault yet" — it degrades gracefully (ACT-R consumes
-			// ln(n+1), bounded by the base-level cap) and it recovers, because
-			// the first read of each engram in the clone starts rebuilding it.
-			//
-			// LastAccess has NO representation for "never", which is the whole
-			// of #810: the format stores uint64(t.UnixNano()), so time.Time{}
-			// round-trips to 1754-08-30, whose IsZero() is false. Any value
-			// invented here is therefore a false statement about WHEN, it never
-			// recovers (an engram never read in the clone carries it forever),
-			// and it is re-consumed on every recall. The first attempt stored
-			// the zero time directly: recency pinned to 0, the decay factor
-			// pinned to its 0.05 floor, and the first recall on a fresh
-			// weighted_sum clone returned nothing, silently. The second
-			// attempt (LastAccess := CreatedAt, via normalizeEngramTimes)
-			// removed the sentinel but reached the SAME arithmetic by another
-			// route on any vault that is actually used: #682's ReinforceOnRead
-			// keeps LastAccess fresh on old memories, and rewinding it to a
-			// CreatedAt months back is an equally large daysSince. Measured
-			// break points on a one-recall cold-cache clone: DEFAULT ACT-R at 7
-			// days of source age, weighted_sum at ~45, rrf unaffected.
-			//
-			// So: carry the source's LastAccess. It keeps the clone
-			// recall-equivalent to its source, and it preserves the RELATIVE
-			// recency ordering across the vault, which is what recency actually
-			// consumes. normalizeEngramTimes still runs, and still supplies
-			// CreatedAt when the SOURCE record's own LastAccess is unset —
-			// which is how a vault cloned before #810 heals as it is copied.
-			erfEng.AccessCount = 0
-			erfEng.CreatedAt, erfEng.UpdatedAt, erfEng.LastAccess =
-				normalizeEngramTimes(erfEng.CreatedAt, erfEng.UpdatedAt, erfEng.LastAccess)
-
-			encoded, encErr := erf.Encode(erfEng)
-			if encErr != nil {
-				slog.Warn("clone: skipping engram re-encode failed", "key", fmt.Sprintf("%x", k), "err", encErr)
-				continue
-			}
-
-			// Build target engram key: swap ws bytes.
-			newKey := make([]byte, len(k))
-			newKey[0] = k[0]
-			copy(newKey[1:9], wsTarget[:])
-			copy(newKey[9:], k[9:])
-
-			batch.Set(newKey, encoded, nil)
-			copiedEngrams++
-			batchCount++
-
-			if batchCount >= cloneBatchSize {
-				if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-					batch.Close()
-					iter.Close()
-					return copiedEngrams, fmt.Errorf("clone: commit engram batch: %w", err)
-				}
-				batch.Close()
-				batch = ps.db.NewBatch()
-				batchCount = 0
-				if onCopy != nil {
-					onCopy(copiedEngrams)
-				}
-			}
-		}
-		iter.Close()
-
-		if batchCount > 0 {
-			if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-				batch.Close()
-				return copiedEngrams, fmt.Errorf("clone: commit final engram batch: %w", err)
-			}
-		}
-		batch.Close()
-		if onCopy != nil {
-			onCopy(copiedEngrams)
-		}
+	if len(plan.skipped) > 0 {
+		slog.Warn("merge: kept target versions of existing engrams", "count", len(plan.skipped))
 	}
-
-	// ---- Phase 2: Copy other vault-scoped prefixes with key-prefix swap ----
 	for _, p := range vaultScopedSwapPrefixes {
-		lo := make([]byte, 9)
-		lo[0] = p
-		copy(lo[1:], wsSource[:])
-		hi := make([]byte, 9)
-		hi[0] = p
-		copy(hi[1:], wsSourceNext[:])
-
-		iter, err := snap.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: hi})
-		if err != nil {
-			return copiedEngrams, fmt.Errorf("clone: iter prefix 0x%02X: %w", p, err)
-		}
-
-		batch := ps.db.NewBatch()
-		batchCount := 0
-
-		for valid := iter.First(); valid; valid = iter.Next() {
-			// I1: Check for engine shutdown / context cancellation.
-			select {
-			case <-ctx.Done():
-				batch.Close()
-				iter.Close()
-				return copiedEngrams, ctx.Err()
-			default:
-			}
-
-			k := iter.Key()
-
-			// Skip the 9-byte VaultCountKey (prefix.VaultCount | ws[8]) — written separately.
-			if p == prefix.VaultCount && len(k) == 9 {
-				continue
-			}
-
-			newKey := make([]byte, len(k))
-			newKey[0] = k[0]
-			copy(newKey[1:9], wsTarget[:])
-			copy(newKey[9:], k[9:])
-
-			rawVal := make([]byte, len(iter.Value()))
-			copy(rawVal, iter.Value())
-
-			batch.Set(newKey, rawVal, nil)
-			batchCount++
-
-			if batchCount >= cloneBatchSize {
-				if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-					batch.Close()
-					iter.Close()
-					return copiedEngrams, fmt.Errorf("clone: commit batch prefix 0x%02X: %w", p, err)
-				}
-				batch.Close()
-				batch = ps.db.NewBatch()
-				batchCount = 0
-			}
-		}
-		iter.Close()
-
-		if batchCount > 0 {
-			if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-				batch.Close()
-				return copiedEngrams, fmt.Errorf("clone: commit final prefix 0x%02X: %w", p, err)
-			}
-		}
-		batch.Close()
-	}
-
-	// ---- Phase 4: the target's count ----
-	// Reset by the defer at the top of this function (vault_count.go).
-
-	// ---- Phase 5: Reset coherence for target (write zeroed [7]int64) ----
-	if err := ps.WriteCoherence(wsTarget, [7]int64{}); err != nil {
-		return copiedEngrams, fmt.Errorf("clone: reset coherence: %w", err)
-	}
-
-	return copiedEngrams, nil
-}
-
-// MergeVaultData copies all engrams and index data from wsSource into wsTarget.
-//
-// Unlike CloneVaultData, engram access metadata (AccessCount, LastAccess) is
-// preserved as-is.  Before writing a 0x01 engram key the target is checked for
-// an existing entry: if one is found the source engram is skipped (ULID
-// collision) and a WARN is logged.
-//
-// After copy, the coherence counters from both vaults are summed field-by-field
-// and written back to the target.
-//
-// VaultCountKey for the target is updated with the post-merge count.
-// onCopy is called after every batch commit with the running engram total.
-// Returns the number of engrams merged (collision-skipped engrams not counted).
-func (ps *PebbleStore) MergeVaultData(
-	ctx context.Context,
-	wsSource, wsTarget [8]byte,
-	onCopy func(copied int64),
-) (int64, error) {
-	// Bulk raw-KV copy bypasses the per-engram lifecycle hooks: drop the
-	// target's retired set so its next reader rebuilds it (retired.go).
-	defer ps.resetRetired(wsTarget)
-	// The target's count is reset on EVERY exit. A bulk copy never computes a
-	// count, and it commits batches as it goes, so a copy that stops part way
-	// (a cancelled context at engine Stop, an I/O error) has still changed what
-	// is stored. Returning before the reset left the old count in place, the
-	// raw batches never mark the vault changed, Close wrote the clean marker,
-	// and the next start trusted it (5 for 517 measured).
-	defer func() {
-		if err := ps.resetVaultCount(wsTarget); err != nil {
-			slog.Warn("vault count reset failed after a bulk copy", "err", err)
-		}
-	}()
-	wsSourceNext, err := incrementWS(wsSource)
-	if err != nil {
-		return 0, fmt.Errorf("merge: %w", err)
-	}
-
-	// Every pass reads the SOURCE from one snapshot (STO-23). Reading each
-	// prefix live let a forget/evolve/archive between the 0x01 pass and the
-	// 0x02 pass leave the copy disagreeing with itself — engram record active,
-	// metadata record soft-deleted — which hid a live memory in the copy.
-	// Target-side existence checks still read the live DB.
-	snap := ps.db.NewSnapshot()
-	defer snap.Close()
-
-	var mergedEngrams int64
-
-	// ---- Phase 1: Merge engrams (0x01) with collision detection ----
-	{
-		lo := make([]byte, 9)
-		lo[0] = prefix.Engram
-		copy(lo[1:], wsSource[:])
-		hi := make([]byte, 9)
-		hi[0] = prefix.Engram
-		copy(hi[1:], wsSourceNext[:])
-
-		iter, err := snap.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: hi})
-		if err != nil {
-			return 0, fmt.Errorf("merge: create engram iter: %w", err)
-		}
-
-		batch := ps.db.NewBatch()
-		batchCount := 0
-
-		for valid := iter.First(); valid; valid = iter.Next() {
-			// I1: Check for engine shutdown / context cancellation.
-			select {
-			case <-ctx.Done():
-				batch.Close()
-				iter.Close()
-				return mergedEngrams, ctx.Err()
-			default:
-			}
-
-			k := iter.Key()
-			if len(k) < 25 {
-				continue
-			}
-
-			// Build target key.
-			newKey := make([]byte, len(k))
-			newKey[0] = k[0]
-			copy(newKey[1:9], wsTarget[:])
-			copy(newKey[9:], k[9:])
-
-			// ULID collision check: does the target already have this engram?
-			existing, closer, getErr := ps.db.Get(newKey)
-			if getErr == nil {
-				closer.Close()
-				_ = existing
-				// Target already has this ULID — keep target version.
-				if len(k) >= 25 {
-					var id [16]byte
-					copy(id[:], k[9:25])
-					slog.Warn("merge: ULID collision, keeping target version",
-						"vault_source", fmt.Sprintf("%x", wsSource[:]),
-						"vault_target", fmt.Sprintf("%x", wsTarget[:]),
-						"ulid", fmt.Sprintf("%x", id[:]),
-					)
-				}
-				continue
-			} else if !errors.Is(getErr, pebble.ErrNotFound) {
-				// Real I/O error — abort the merge.
-				batch.Close()
-				iter.Close()
-				return mergedEngrams, fmt.Errorf("merge: check target engram: %w", getErr)
-			}
-
-			rawVal := make([]byte, len(iter.Value()))
-			copy(rawVal, iter.Value())
-
-			batch.Set(newKey, rawVal, nil)
-			mergedEngrams++
-			batchCount++
-
-			if batchCount >= cloneBatchSize {
-				if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-					batch.Close()
-					iter.Close()
-					return mergedEngrams, fmt.Errorf("merge: commit engram batch: %w", err)
-				}
-				batch.Close()
-				batch = ps.db.NewBatch()
-				batchCount = 0
-				if onCopy != nil {
-					onCopy(mergedEngrams)
-				}
-			}
-		}
-		iter.Close()
-
-		if batchCount > 0 {
-			if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-				batch.Close()
-				return mergedEngrams, fmt.Errorf("merge: commit final engram batch: %w", err)
-			}
-		}
-		batch.Close()
-		if onCopy != nil {
-			onCopy(mergedEngrams)
-		}
-	}
-
-	// ---- Phase 2: Copy other vault-scoped prefixes with per-prefix strategy ----
-	//
-	// Per-prefix strategy (I4):
-	//   0x08, 0x09  — FTS global/per-term stats: SKIP (rebuilt by reindexVault).
-	//   0x13        — Vault scoring weights: KEEP_TARGET (skip source).
-	//   0x17        — Bucket migration state: KEEP_TARGET (skip source).
-	//   0x15        — VaultCountKey (len==9): SKIP (recomputed in Phase 4).
-	//                 Episode keys (len>9): UNION — write if target doesn't have it.
-	//   default     — UNION: write source key only if target doesn't already have it.
-	for _, p := range vaultScopedSwapPrefixes {
-		// Prefix-level skip: FTS stats and keeper-target prefixes.
-		switch p {
-		case prefix.FTSStats, prefix.TermStats:
-			// FTS global stats / per-term stats — rebuilt by reindexVault after merge.
-			continue
-		case prefix.VaultWeights:
-			// Vault scoring weights — keep target's weights, don't overwrite with source.
-			continue
-		case prefix.BucketMigration:
-			// Bucket migration state — keep target state, don't overwrite.
-			continue
-		}
-
-		lo := make([]byte, 9)
-		lo[0] = p
-		copy(lo[1:], wsSource[:])
-		hi := make([]byte, 9)
-		hi[0] = p
-		copy(hi[1:], wsSourceNext[:])
-
-		iter, err := snap.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: hi})
-		if err != nil {
-			return mergedEngrams, fmt.Errorf("merge: iter prefix 0x%02X: %w", p, err)
-		}
-
-		batch := ps.db.NewBatch()
-		batchCount := 0
-
-		for valid := iter.First(); valid; valid = iter.Next() {
-			// I1: Check for engine shutdown / context cancellation.
-			select {
-			case <-ctx.Done():
-				batch.Close()
-				iter.Close()
-				return mergedEngrams, ctx.Err()
-			default:
-			}
-
-			k := iter.Key()
-
-			// Build target key first (needed for existence checks below).
-			newKey := make([]byte, len(k))
-			newKey[0] = k[0]
-			copy(newKey[1:9], wsTarget[:])
-			copy(newKey[9:], k[9:])
-
-			// Per-key strategy based on prefix.
+		if plan.merge {
 			switch p {
-			case prefix.VaultCount:
-				// VaultCountKey (9 bytes): skip — recomputed in Phase 4.
-				// Episode keys (>9 bytes): UNION.
-				if len(k) == 9 {
-					continue
-				}
-				// Fall through to UNION check below.
-			}
-
-			// UNION: write source value only if target does not already have this key.
-			_, closer, checkErr := ps.db.Get(newKey)
-			if checkErr == nil {
-				closer.Close()
-				continue // target already has this key — keep target value
-			} else if !errors.Is(checkErr, pebble.ErrNotFound) {
-				// Real I/O error — abort the merge.
-				batch.Close()
-				iter.Close()
-				return mergedEngrams, fmt.Errorf("merge: check target key 0x%02X: %w", p, checkErr)
-			}
-
-			rawVal := make([]byte, len(iter.Value()))
-			copy(rawVal, iter.Value())
-
-			batch.Set(newKey, rawVal, nil)
-			batchCount++
-
-			if batchCount >= cloneBatchSize {
-				if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-					batch.Close()
-					iter.Close()
-					return mergedEngrams, fmt.Errorf("merge: commit batch prefix 0x%02X: %w", p, err)
-				}
-				batch.Close()
-				batch = ps.db.NewBatch()
-				batchCount = 0
+			case prefix.FTSPosting, prefix.Trigram, prefix.FTSStats, prefix.TermStats, prefix.BucketMigration:
+				continue
 			}
 		}
-		iter.Close()
+		if err := ps.copyIndex(ctx, plan, snap, p); err != nil {
+			return copied, fmt.Errorf("copy prefix 0x%02x: %w", p, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return copied, err
+	}
+	if plan.merge && copied == 0 {
+		return 0, nil
+	}
+	var counters [7]int64
+	if plan.merge {
+		source, _, err := ps.ReadCoherence(plan.source)
+		if err != nil {
+			return copied, err
+		}
+		target, _, err := ps.ReadCoherence(plan.target)
+		if err != nil {
+			return copied, err
+		}
+		for i := range counters {
+			counters[i] = source[i] + target[i]
+		}
+	}
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	if err := batch.Set(keys.CoherenceKey(plan.target), encodeCoherence(counters), nil); err != nil {
+		return copied, err
+	}
+	return copied, ps.commitBulkBatch(batch)
+}
 
-		if batchCount > 0 {
-			if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-				batch.Close()
-				return mergedEngrams, fmt.Errorf("merge: commit final prefix 0x%02X: %w", p, err)
+func (s *EngramScan) embeddingWidth() (int, error) {
+	var width int
+	for ok := s.embeddings.First(); ok; ok = s.embeddings.Next() {
+		if err := s.ctx.Err(); err != nil {
+			return 0, err
+		}
+		v, err := s.embeddings.ValueAndErr()
+		if err != nil {
+			return 0, err
+		}
+		size, err := storedEmbeddingWidth(v)
+		if err != nil {
+			return 0, err
+		}
+		if err := types.CheckDim(width, size); err != nil {
+			return 0, err
+		}
+		width = size
+	}
+	return width, s.embeddings.Error()
+}
+
+func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan *EngramScan, onCopy func(int64)) (int64, error) {
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	var copied, pending int64
+	var decoder erf.ScanDecoder
+	var pendingWidth int
+	flush := func() error {
+		if pending == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := ps.commitCopyBatch(batch, plan.target, pendingWidth, plan.model); err != nil {
+			return err
+		}
+		copied += pending
+		pending = 0
+		pendingWidth = 0
+		batch.Reset()
+		if onCopy != nil {
+			onCopy(copied)
+		}
+		return ctx.Err()
+	}
+	scan.embeddings.First()
+	if err := scan.embeddings.Error(); err != nil {
+		return 0, err
+	}
+	err := scan.forEachRecord(func(id ULID, raw []byte) error {
+		key := keys.EngramKey(plan.target, id)
+		if plan.merge {
+			existing, err := getFromReader(ps.db, key)
+			if err != nil {
+				return err
+			}
+			if existing != nil {
+				if !bytes.Equal(existing, raw) {
+					plan.skipped[id] = true
+				}
+				return nil
 			}
 		}
-		batch.Close()
+		meta, _, err := decoder.Decode(raw)
+		if err != nil {
+			return fmt.Errorf("copy engram %s: %w", id, err)
+		}
+		if meta.ID != id {
+			return fmt.Errorf("copy engram %s: record ID mismatch", id)
+		}
+		vector, err := scan.advanceEmbedding(id)
+		if err != nil {
+			return err
+		}
+		if len(vector) == 0 && raw[4] == erf.Version && raw[5]&erf.FlagHasEmbedding != 0 {
+			legacy, err := erf.Decode(raw)
+			if err != nil {
+				return err
+			}
+			if err := types.CheckDim(plan.width, len(legacy.Embedding)); err != nil {
+				return err
+			}
+			plan.width = len(legacy.Embedding)
+			vector = encodeEmbedding(legacy.Embedding)
+		}
+		last := meta.LastAccess
+		if !plan.merge {
+			raw = bytes.Clone(raw)
+			created, updated, access := normalizeEngramTimes(meta.CreatedAt, meta.UpdatedAt, meta.LastAccess)
+			last = access
+			binary.BigEndian.PutUint64(raw[erf.OffsetCreatedAt:], uint64(created.UnixNano()))
+			if err := erf.PatchAllMeta(raw, updated, last, meta.Confidence, meta.Relevance, meta.Stability, 0, meta.State); err != nil {
+				return err
+			}
+		}
+		if err := batch.Set(key, raw, nil); err != nil {
+			return err
+		}
+		if err := batch.Set(keys.MetaKey(plan.target, id), erf.MetaKeySlice(raw), nil); err != nil {
+			return err
+		}
+		if !last.IsZero() {
+			if err := batch.Set(keys.LastAccessIndexKey(plan.target, last.UnixMilli(), id), nil, nil); err != nil {
+				return err
+			}
+		}
+		if len(vector) > 0 {
+			if err := batch.Set(keys.EmbeddingKey(plan.target, id), vector, nil); err != nil {
+				return err
+			}
+			pendingWidth = plan.width
+		}
+		pending++
+		if pending == cloneBatchSize || batch.Len() >= bulkBatchBytes {
+			return flush()
+		}
+		return nil
+	})
+	if err != nil {
+		return copied, err
 	}
+	err = flush()
+	return copied, err
+}
 
-	// ---- Phase 3: Merge coherence counters (sum source + target) ----
-	srcCoh, _, srcErr := ps.ReadCoherence(wsSource)
-	if srcErr != nil {
-		return mergedEngrams, fmt.Errorf("merge: read source coherence: %w", srcErr)
+func (ps *PebbleStore) commitCopyBatch(batch *pebble.Batch, ws [8]byte, width int, model []byte) error {
+	if width != 0 {
+		dim := ps.holdEmbeddingDim(ws)
+		defer dim.release()
+		if err := dim.check(width); err != nil {
+			return err
+		}
+		if dim.size == 0 && len(model) > 0 {
+			if err := batch.Set(keys.EmbedModelKey(ws), model, nil); err != nil {
+				return err
+			}
+		}
 	}
-	dstCoh, _, dstErr := ps.ReadCoherence(wsTarget)
-	if dstErr != nil {
-		return mergedEngrams, fmt.Errorf("merge: read target coherence: %w", dstErr)
-	}
-	var merged [7]int64
-	for i := range merged {
-		merged[i] = srcCoh[i] + dstCoh[i]
-	}
-	if err := ps.WriteCoherence(wsTarget, merged); err != nil {
-		return mergedEngrams, fmt.Errorf("merge: write merged coherence: %w", err)
-	}
+	return ps.commitBulkBatch(batch)
+}
 
-	// ---- Phase 4: the target's count ----
-	// Reset by the defer at the top of this function (vault_count.go).
+func (ps *PebbleStore) copyIndex(ctx context.Context, plan vaultCopy, snap *pebble.Snapshot, p byte) error {
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	err := ps.scanVaultPrefix(ctx, snap, plan.source, p, func(k, value []byte) error {
+		if p == prefix.VaultCount && len(k) == 9 {
+			return nil
+		}
+		if len(plan.skipped) > 0 && skipCopiedIndex(plan.skipped, k, value) {
+			return nil
+		}
+		key := bytes.Clone(k)
+		copy(key[1:9], plan.target[:])
+		if plan.merge {
+			exists, err := ps.keyExists(key)
+			if err != nil || exists {
+				return err
+			}
+		}
+		if err := batch.Set(key, value, nil); err != nil {
+			return err
+		}
+		if batch.Count() == cloneBatchSize || batch.Len() >= bulkBatchBytes {
+			if err := ps.commitBulkBatch(batch); err != nil {
+				return err
+			}
+			batch.Reset()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if batch.Empty() {
+		return nil
+	}
+	return ps.commitBulkBatch(batch)
+}
 
-	return mergedEngrams, nil
+func skipCopiedIndex(skipped map[ULID]bool, key, value []byte) bool {
+	if len(key) < 25 {
+		return false
+	}
+	switch key[0] {
+	case prefix.Meta, prefix.Embedding, prefix.Provenance, prefix.HNSWNode, prefix.AssocFwd, prefix.AssocWeightIndex, prefix.Ordinal:
+		return skipped[ULID(key[9:])]
+	case prefix.AssocRev, prefix.RelevanceBucket, prefix.CreatorIndex, prefix.TagIndex, prefix.StateIndex, prefix.RawTagRange, prefix.Contradiction, prefix.FTSPosting, prefix.Trigram, prefix.LastAccess:
+		return skipped[ULID(key[len(key)-16:])]
+	case prefix.ContentHash, prefix.UpsertKey:
+		return len(value) == 16 && skipped[ULID(value)]
+	}
+	return false
+}
+
+func (ps *PebbleStore) scanVaultPrefix(ctx context.Context, reader pebble.Reader, ws [8]byte, p byte, visit func(key, value []byte) error) error {
+	lo := append([]byte{p}, ws[:]...)
+	it, err := PrefixIterator(reader, lo)
+	if err != nil {
+		return err
+	}
+	iter := ps.scanIter(lo, it)
+	defer iter.Close()
+	for ok := iter.First(); ok; ok = iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		value, err := iter.ValueAndErr()
+		if err != nil {
+			return err
+		}
+		if err := visit(iter.Key(), value); err != nil {
+			return err
+		}
+	}
+	return iter.Error()
+}
+
+func (ps *PebbleStore) commitBulkBatch(batch *pebble.Batch) error {
+	if ps.repLogCommit != nil {
+		return ps.repLogCommit(batch, func() error { return ps.commitBatch(batch, pebble.Sync) })
+	}
+	if ps.repLogAppend != nil {
+		return fmt.Errorf("replicated vault copies require RepLogCommit to record each batch atomically")
+	}
+	return ps.commitBatch(batch, pebble.NoSync)
 }

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
@@ -17,9 +18,16 @@ func vaultPeers(t *testing.T) (*storage.PebbleStore, *auth.Store, *storage.Pebbl
 		db, err := storage.OpenPebble(t.TempDir(), storage.DefaultOptions())
 		require.NoError(t, err)
 		var peer *Applier
+		apply := func(op uint8, key, value []byte) error {
+			return peer.Apply(ReplicationEntry{Seq: peer.LastApplied() + 1, Op: WALOp(op), Key: bytes.Clone(key), Value: bytes.Clone(value)})
+		}
 		ps := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100,
-			RepLogAppend: func(op uint8, key, value []byte) error {
-				return peer.Apply(ReplicationEntry{Seq: peer.LastApplied() + 1, Op: WALOp(op), Key: bytes.Clone(key), Value: bytes.Clone(value)})
+			RepLogAppend: apply,
+			RepLogCommit: func(batch *pebble.Batch, commit func() error) error {
+				if err := commit(); err != nil {
+					return err
+				}
+				return apply(uint8(OpBatch), nil, batch.Repr())
 			},
 		})
 		t.Cleanup(func() { require.NoError(t, ps.Close()) })
@@ -113,4 +121,55 @@ func TestApplierVaultNameResolutionAfterReplacement(t *testing.T) {
 	require.Equal(t, ps.VaultPrefix(name), ps.ResolveVaultPrefix(name))
 	require.NoError(t, ps.WriteVaultName(ws, "source"))
 	require.True(t, ps.VaultNameExists("source"))
+}
+
+func TestVaultCopySurvivesLogFailureAndSourceRemoval(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
+	require.NoError(t, err)
+	seed := storage.NewPebbleStore(db, storage.PebbleStoreConfig{})
+	a, b := seed.VaultPrefix("cedar"), seed.VaultPrefix("lake")
+	id, err := seed.WriteEngram(ctx, a, &storage.Engram{Concept: "survey", Content: "path", Embedding: []float32{0, 1, 0}})
+	require.NoError(t, err)
+	require.NoError(t, seed.Close())
+
+	db, err = storage.OpenPebble(dir, storage.DefaultOptions())
+	require.NoError(t, err)
+	log := NewReplicationLog(db)
+	leader := storage.NewPebbleStore(db, storage.PebbleStoreConfig{
+		RepLogAppend: LocalAppendFunc(nil, log),
+		RepLogCommit: LocalCommitFunc(nil, log),
+	})
+	defer leader.Close()
+	require.NoError(t, db.Set(seqCounterKey(), []byte{0}, pebble.Sync))
+	_, err = leader.MergeVaultData(ctx, a, b, nil)
+	require.Error(t, err)
+	require.Zero(t, leader.GetVaultCount(ctx, b))
+	require.NoError(t, db.Delete(seqCounterKey(), pebble.Sync))
+	n, err := leader.MergeVaultData(ctx, a, b, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	_, err = leader.ClearVault(ctx, a)
+	require.NoError(t, err)
+
+	followerDB := newTestDB(t)
+	follower := NewApplier(followerDB)
+	entries, err := log.ReadSince(0, 100)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		require.NoError(t, follower.Apply(entry))
+	}
+	for _, key := range [][]byte{keys.EngramKey(b, id), keys.MetaKey(b, id), keys.EmbeddingKey(b, id)} {
+		want, err := storage.Get(db, key)
+		require.NoError(t, err)
+		require.NotEmpty(t, want)
+		got, err := storage.Get(followerDB, key)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	localLog := NewReplicationLog(followerDB)
+	seq, err := localLog.Head()
+	require.NoError(t, err)
+	require.Zero(t, seq)
 }

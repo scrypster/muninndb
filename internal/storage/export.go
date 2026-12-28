@@ -16,6 +16,7 @@ import (
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/prefix"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 )
 
 // vaultScopedExportPrefixes lists every prefix scoped by a vault workspace
@@ -51,7 +52,7 @@ func (ps *PebbleStore) ExportVaultData(
 	opts ExportOpts,
 	w io.Writer,
 ) (*ExportResult, error) {
-	wsNext, err := incrementWS(ws)
+	wsNext, err := keys.IncrementWSPrefix(ws)
 	if err != nil {
 		return nil, fmt.Errorf("export: %w", err)
 	}

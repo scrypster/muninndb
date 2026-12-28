@@ -36,6 +36,7 @@ type PebbleStoreConfig struct {
 	// all keys atomically. Non-fatal: errors are logged, not returned.
 	// Only populated when cluster mode is enabled.
 	RepLogAppend func(op uint8, key, value []byte) error
+	RepLogCommit func(*pebble.Batch, func() error) error
 }
 
 // PebbleStore is the concrete Pebble-backed implementation of EngineStore.
@@ -139,6 +140,7 @@ type PebbleStore struct {
 	archiveBloom *archiveBloom
 	// repLogAppend is the cluster replication callback. nil in non-cluster mode.
 	repLogAppend func(op uint8, key, value []byte) error
+	repLogCommit func(*pebble.Batch, func() error) error
 	// decayNow is the clock used by DecayAssocWeights. nil = time.Now.
 	// Association decay is a pure function of elapsed wall-clock time since an
 	// edge's lastActivated (COG-27), so it needs an injectable clock to be
@@ -409,6 +411,7 @@ func NewPebbleStore(db *pebble.DB, cfg PebbleStoreConfig) *PebbleStore {
 	ps.transCache = NewTransitionCache(ps, time.Now)
 	ps.archiveBloom = ps.RebuildArchiveBloom()
 	ps.repLogAppend = cfg.RepLogAppend
+	ps.repLogCommit = cfg.RepLogCommit
 	return ps
 }
 
@@ -429,23 +432,10 @@ func (ps *PebbleStore) SetWAL(mol *wal.MOL, gc *wal.GroupCommitter) {
 // valid after Commit() and before Close(). Non-fatal: logs errors.
 // Must be called after a successful batch.Commit() and before batch.Close().
 func (ps *PebbleStore) replicateBatch(b *pebble.Batch) {
-	if ps.repLogAppend == nil {
+	if ps.repLogAppend == nil || b.Empty() {
 		return
 	}
-	// A batch with no records replicates nothing. The len(repr) check alone does
-	// not cover it: an EMPTY Pebble batch's Repr() is still a 12-byte header, so
-	// it is non-zero-length and would ship a zero-op OpBatch to every follower.
-	// Applying one is harmless, but it is log volume and a red herring in a
-	// divergence investigation. Newly reachable since UpdateAssocWeightBatch can
-	// skip every update in a batch (see AssocBatchSkipError).
-	if b.Empty() {
-		return
-	}
-	repr := b.Repr()
-	if len(repr) == 0 {
-		return
-	}
-	if err := ps.repLogAppend(3, nil, repr); err != nil { // 3 = OpBatch
+	if err := ps.repLogAppend(3, nil, b.Repr()); err != nil {
 		slog.Warn("storage: replication log batch append failed", "err", err)
 	}
 }
@@ -653,11 +643,15 @@ func (ps *PebbleStore) commitEngrams(items []EngramBatchItem, ids []ULID, errs [
 // WriteCoherence persists vault coherence counters to Pebble.
 // Value is 56 bytes: 7 × BigEndian int64.
 func (ps *PebbleStore) WriteCoherence(vaultPrefix [8]byte, data [7]int64) error {
+	return ps.db.Set(keys.CoherenceKey(vaultPrefix), encodeCoherence(data), pebble.NoSync)
+}
+
+func encodeCoherence(data [7]int64) []byte {
 	buf := make([]byte, 56)
 	for i, v := range data {
 		binary.BigEndian.PutUint64(buf[i*8:], uint64(v))
 	}
-	return ps.db.Set(keys.CoherenceKey(vaultPrefix), buf, pebble.NoSync)
+	return buf
 }
 
 // ReadCoherence loads vault coherence counters from Pebble.

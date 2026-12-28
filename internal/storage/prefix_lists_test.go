@@ -27,20 +27,11 @@ import (
 //   - clearFTSKeysPrefixes        (impl.go)    — ClearFTSKeys
 
 func TestVaultScopedSwapPrefixes_Scope(t *testing.T) {
-	// clone.go's swap list: vault-scoped data prefixes CloneVaultData/MergeVaultData
-	// walk to rebuild the target vault. Omits engrams (handled separately with ERF
-	// decode/modify/encode), VaultMeta/NameIndex/DigestFlags (global), Coherence
-	// (handled separately), VaultWeights (vault-specific), Embedding/Episode/
-	// FTSVersion (added later for export-only flows), entity-graph prefixes
-	// (EntityEngramLink/Relationship/LastAccess/CoOccurrence/ArchiveAssoc/
-	// RelEntityIndex/DreamState/Lease — not part of clone's swap), and EntityReverseIndex
-	// (global by name hash).
 	want := []byte{
-		prefix.Meta, prefix.AssocFwd, prefix.AssocRev, prefix.FTSPosting,
-		prefix.Trigram, prefix.HNSWNode, prefix.FTSStats, prefix.TermStats,
-		prefix.Contradiction, prefix.StateIndex, prefix.TagIndex, prefix.CreatorIndex,
-		prefix.RelevanceBucket, prefix.AssocWeightIndex, prefix.VaultCount, prefix.Provenance,
-		prefix.BucketMigration, prefix.ContentHash, prefix.RawTagRange, prefix.UpsertKey,
+		prefix.AssocFwd, prefix.AssocRev, prefix.FTSPosting, prefix.Trigram, prefix.FTSStats, prefix.TermStats,
+		prefix.Contradiction, prefix.StateIndex, prefix.TagIndex, prefix.CreatorIndex, prefix.RelevanceBucket,
+		prefix.AssocWeightIndex, prefix.VaultCount, prefix.Provenance, prefix.BucketMigration, prefix.Episode,
+		prefix.Ordinal, prefix.ContentHash, prefix.RawTagRange, prefix.UpsertKey,
 	}
 	assertPrefixListEqual(t, "vaultScopedSwapPrefixes", vaultScopedSwapPrefixes, want)
 }

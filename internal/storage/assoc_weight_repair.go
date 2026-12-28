@@ -393,16 +393,3 @@ func (ps *PebbleStore) readKey(key []byte) ([]byte, bool, error) {
 	_ = closer.Close()
 	return out, true, nil
 }
-
-// keyExists reports whether a key is present, propagating real read errors.
-func (ps *PebbleStore) keyExists(key []byte) (bool, error) {
-	_, closer, err := ps.db.Get(key)
-	if err != nil {
-		if errors.Is(err, pebble.ErrNotFound) {
-			return false, nil
-		}
-		return false, fmt.Errorf("assoc weight repair: probe key: %w", err)
-	}
-	_ = closer.Close()
-	return true, nil
-}

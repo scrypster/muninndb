@@ -1320,6 +1320,7 @@ func runServer() {
 		// positively established itself as a Lobe/Observer — nothing reads a
 		// follower's log and nothing prunes it. Fail-open on RoleUnknown.
 		storeCfg.RepLogAppend = replication.LocalAppendFunc(coordinator, repLog)
+		storeCfg.RepLogCommit = replication.LocalCommitFunc(coordinator, repLog)
 	}
 	store := storage.NewPebbleStore(db, storeCfg)
 	if applier != nil {

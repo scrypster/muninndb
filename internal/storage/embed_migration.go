@@ -243,6 +243,10 @@ func (ps *PebbleStore) VaultEmbedDimOnDisk(ws [8]byte) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("vault embed dim: read value: %w", err)
 	}
+	return storedEmbeddingWidth(val)
+}
+
+func storedEmbeddingWidth(val []byte) (int, error) {
 	if len(val) <= 8 {
 		return 0, fmt.Errorf("vault embed dim: invalid vector length %d", len(val))
 	}

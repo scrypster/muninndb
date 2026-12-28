@@ -297,9 +297,9 @@ func TestDeleteVault_0x11OrphansNotDeleted(t *testing.T) {
 
 func assertNoVaultPrefixKeys(t *testing.T, store *PebbleStore, prefix byte, ws [8]byte) {
 	t.Helper()
-	wsPlus, err := incrementWS(ws)
+	wsPlus, err := keys.IncrementWSPrefix(ws)
 	if err != nil {
-		t.Fatalf("incrementWS: %v", err)
+		t.Fatalf("IncrementWSPrefix: %v", err)
 	}
 	lo := make([]byte, 9)
 	lo[0] = prefix
@@ -346,9 +346,9 @@ func TestClearVault_ClearsLastAccessArchiveAssocDreamState(t *testing.T) {
 	ws := store.VaultPrefix("test-missing-prefixes")
 	_ = ctx
 
-	wsPlus, err := incrementWS(ws)
+	wsPlus, err := keys.IncrementWSPrefix(ws)
 	if err != nil {
-		t.Fatalf("incrementWS: %v", err)
+		t.Fatalf("IncrementWSPrefix: %v", err)
 	}
 
 	// Plant a 0x22 last-access key
@@ -420,9 +420,9 @@ func TestClearVault_ClearsLeaseSidecar(t *testing.T) {
 		t.Fatalf("ClearVault: %v", err)
 	}
 
-	wsPlus, err := incrementWS(ws)
+	wsPlus, err := keys.IncrementWSPrefix(ws)
 	if err != nil {
-		t.Fatalf("incrementWS: %v", err)
+		t.Fatalf("IncrementWSPrefix: %v", err)
 	}
 	lo := make([]byte, 9)
 	lo[0] = 0x2A

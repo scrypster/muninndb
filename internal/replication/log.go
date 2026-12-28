@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
@@ -65,52 +66,49 @@ func (l *ReplicationLog) persistSeq() error {
 // The entry is serialized using msgpack and stored under key 0x2F|0x01|seq_be64.
 // Thread-safe.
 func (l *ReplicationLog) Append(op WALOp, key, value []byte) (uint64, error) {
+	batch := l.db.NewBatch()
+	defer batch.Close()
+	return l.appendWith(batch, ReplicationEntry{Op: op, Key: key, Value: value}, func() error {
+		return batch.Commit(pebble.Sync)
+	})
+}
+
+func (l *ReplicationLog) CommitBatch(batch *pebble.Batch, commit func() error) error {
+	_, err := l.appendWith(batch, ReplicationEntry{Op: OpBatch, Value: batch.Repr()}, commit)
+	return err
+}
+
+func (l *ReplicationLog) appendWith(batch *pebble.Batch, entry ReplicationEntry, commit func() error) (uint64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	if err := l.ensureSeqInit(); err != nil {
 		return 0, err
 	}
-
-	l.seq++
-
-	entry := ReplicationEntry{
-		Seq:         l.seq,
-		Op:          op,
-		Key:         key,
-		Value:       value,
-		TimestampNS: timeNowNanos(),
-	}
-
+	entry.Seq = l.seq + 1
+	entry.TimestampNS = timeNowNanos()
 	data, err := msgpack.Marshal(&entry)
 	if err != nil {
-		l.seq-- // rollback
 		return 0, err
 	}
-
-	batch := l.db.NewBatch()
-	defer batch.Close()
-
-	if err := batch.Set(replicationEntryKey(l.seq), data, nil); err != nil {
-		l.seq--
+	if !batch.Empty() && len(data) > mbp.MaxPayloadSize {
+		return 0, fmt.Errorf("replication entry is %d bytes, exceeds the %d byte frame limit", len(data), mbp.MaxPayloadSize)
+	}
+	if err := batch.Set(replicationEntryKey(entry.Seq), data, nil); err != nil {
 		return 0, err
 	}
-
-	seqBuf := make([]byte, 8)
-	binary.BigEndian.PutUint64(seqBuf, l.seq)
-	if err := batch.Set(seqCounterKey(), seqBuf, nil); err != nil {
-		l.seq--
+	var seq [8]byte
+	binary.BigEndian.PutUint64(seq[:], entry.Seq)
+	if err := batch.Set(seqCounterKey(), seq[:], nil); err != nil {
 		return 0, err
 	}
-
-	if err := batch.Commit(pebble.Sync); err != nil {
-		l.seq--
+	if err := commit(); err != nil {
+		l.init = false
 		return 0, err
 	}
-
-	seq := l.seq
+	l.seq = entry.Seq
 	l.notifySubscribers()
-	return seq, nil
+	return l.seq, nil
 }
 
 // ReadSince returns all entries with seq > afterSeq, up to limit entries.

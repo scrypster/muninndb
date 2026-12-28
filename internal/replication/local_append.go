@@ -1,5 +1,10 @@
 package replication
 
+import (
+	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/transport/mbp"
+)
+
 // IsFollower reports whether this node is DEFINITIVELY a follower — a Lobe
 // (RoleReplica) or an Observer. RolePrimary, RoleSentinel and RoleUnknown all
 // report false.
@@ -53,5 +58,14 @@ func LocalAppendFunc(coordinator *ClusterCoordinator, log *ReplicationLog) func(
 		}
 		_, err := log.Append(WALOp(op), key, value)
 		return err
+	}
+}
+
+func LocalCommitFunc(coordinator *ClusterCoordinator, log *ReplicationLog) func(*pebble.Batch, func() error) error {
+	return func(batch *pebble.Batch, commit func() error) error {
+		if coordinator != nil && coordinator.IsFollower() {
+			return mbp.ErrNotLeader
+		}
+		return log.CommitBatch(batch, commit)
 	}
 }
