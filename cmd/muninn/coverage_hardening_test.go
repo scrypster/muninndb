@@ -16,6 +16,7 @@ import (
 
 	plugincfg "github.com/scrypster/muninndb/internal/config"
 	"github.com/scrypster/muninndb/internal/engine/activation"
+	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 )
 
 // storage import is intentionally omitted — PebbleStore requires *pebble.DB.
@@ -92,7 +93,7 @@ func TestSubcommandHelpEntries(t *testing.T) {
 func withMockVaultServer(t *testing.T, handler http.HandlerFunc) (cleanup func()) {
 	t.Helper()
 	ts := httptest.NewServer(handler)
-	oldAdmin, oldUI, oldCookie := vaultAdminBase, vaultUIBase, vaultCookie
+	oldAdmin, oldUI, oldCookie, oldHost := vaultAdminBase, vaultUIBase, vaultCookie, vaultCookieHost
 	vaultAdminBase = ts.URL
 	vaultUIBase = ts.URL
 	vaultCookie = "test-session"
@@ -101,6 +102,7 @@ func withMockVaultServer(t *testing.T, handler http.HandlerFunc) (cleanup func()
 		vaultAdminBase = oldAdmin
 		vaultUIBase = oldUI
 		vaultCookie = oldCookie
+		vaultCookieHost = oldHost
 	}
 }
 
@@ -228,7 +230,7 @@ func TestRunVaultClone_Success(t *testing.T) {
 			return
 		}
 		if strings.Contains(r.URL.Path, "/job-status") {
-			json.NewEncoder(w).Encode(statusSnap{Status: "done", Pct: 100})
+			json.NewEncoder(w).Encode(vaultjob.StatusSnapshot{Status: "done", Pct: 100})
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -236,19 +238,12 @@ func TestRunVaultClone_Success(t *testing.T) {
 	defer cleanup()
 
 	out := captureStdout(func() {
-		runVaultClone([]string{"src", "dst"})
+		if err := runVaultClone([]string{"src", "dst"}); err != nil {
+			t.Error(err)
+		}
 	})
 	if !strings.Contains(out, "Cloning") {
 		t.Errorf("expected 'Cloning' in output: %s", out)
-	}
-}
-
-func TestRunVaultClone_MissingArgs(t *testing.T) {
-	out := captureStdout(func() {
-		runVaultClone([]string{"only-one"})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected usage: %s", out)
 	}
 }
 
@@ -259,11 +254,8 @@ func TestRunVaultClone_ServerError(t *testing.T) {
 	})
 	defer cleanup()
 
-	out := captureStdout(func() {
-		runVaultClone([]string{"src", "dst"})
-	})
-	if !strings.Contains(out, "Error") {
-		t.Errorf("expected error in output: %s", out)
+	if err := runVaultClone([]string{"src", "dst"}); err == nil || !strings.Contains(err.Error(), "internal error") {
+		t.Errorf("want error containing %q, got %v", "internal error", err)
 	}
 }
 
@@ -279,43 +271,35 @@ func TestRunVaultMerge_Success(t *testing.T) {
 			return
 		}
 		if strings.Contains(r.URL.Path, "/job-status") {
-			json.NewEncoder(w).Encode(statusSnap{Status: "done", Pct: 100})
+			json.NewEncoder(w).Encode(vaultjob.StatusSnapshot{Status: "done", Pct: 100})
 			return
 		}
 	})
 	defer cleanup()
 
 	out := captureStdout(func() {
-		runVaultMerge([]string{"source", "target", "--yes"})
+		if err := runVaultMerge([]string{"source", "target", "--yes"}); err != nil {
+			t.Error(err)
+		}
 	})
 	if !strings.Contains(out, "Merging") {
 		t.Errorf("expected 'Merging' in output: %s", out)
 	}
 }
 
-func TestRunVaultMerge_MissingArgs(t *testing.T) {
-	out := captureStdout(func() {
-		runVaultMerge([]string{"only-source"})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected usage: %s", out)
-	}
-}
-
 func TestRunVaultMerge_SelfMerge(t *testing.T) {
-	oldExit := osExit
-	var exitCode int
-	osExit = func(code int) { exitCode = code }
-	defer func() { osExit = oldExit }()
-
-	out := captureStderr(func() {
-		runVaultMerge([]string{"same", "same", "--yes"})
+	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/auth/login" {
+			t.Errorf("submitted invalid merge to %s", r.URL)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: "muninn_session", Value: "s"})
 	})
-	if exitCode != 1 {
-		t.Errorf("expected exit code 1, got %d", exitCode)
-	}
-	if !strings.Contains(out, "cannot merge") {
-		t.Errorf("expected 'cannot merge' error: %s", out)
+	defer cleanup()
+	var stderr string
+	code, _ := exitStatus(t, func() { stderr = captureStderr(func() { runVault([]string{"merge", "same", "same", "--yes"}) }) })
+	if code != 1 || !strings.Contains(stderr, "cannot merge") {
+		t.Errorf("want merge refused, got exit=%d error=%q", code, stderr)
 	}
 }
 
@@ -399,8 +383,6 @@ func testVaultArchive(t *testing.T) []byte {
 }
 
 func TestVaultExportIncompleteArchive(t *testing.T) {
-	oldHost := vaultCookieHost
-	defer func() { vaultCookieHost = oldHost }()
 	archive := testVaultArchive(t)
 	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -599,7 +581,7 @@ func TestRunVaultImport_Success(t *testing.T) {
 			return
 		}
 		if strings.Contains(r.URL.Path, "/job-status") {
-			json.NewEncoder(w).Encode(statusSnap{Status: "done", Pct: 100})
+			json.NewEncoder(w).Encode(vaultjob.StatusSnapshot{Status: "done", Pct: 100})
 			return
 		}
 	})
@@ -609,28 +591,18 @@ func TestRunVaultImport_Success(t *testing.T) {
 	os.WriteFile(archiveFile, []byte("archive-data"), 0644)
 
 	out := captureStdout(func() {
-		runVaultImport([]string{archiveFile, "--vault", "imported"})
+		if err := runVaultImport([]string{archiveFile, "--vault", "imported"}); err != nil {
+			t.Error(err)
+		}
 	})
 	if !strings.Contains(out, "Importing") {
 		t.Errorf("expected 'Importing' in output: %s", out)
 	}
 }
 
-func TestRunVaultImport_MissingArgs(t *testing.T) {
-	out := captureStdout(func() {
-		runVaultImport([]string{})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected usage: %s", out)
-	}
-}
-
 func TestRunVaultImport_MissingFile(t *testing.T) {
-	out := captureStdout(func() {
-		runVaultImport([]string{"/nonexistent/file.muninn", "--vault", "test"})
-	})
-	if !strings.Contains(out, "Error") {
-		t.Errorf("expected error for missing file: %s", out)
+	if err := runVaultImport([]string{"/nonexistent/file.muninn", "--vault", "test"}); err == nil || !strings.Contains(err.Error(), "opening archive") {
+		t.Errorf("want error containing %q, got %v", "opening archive", err)
 	}
 }
 
@@ -640,13 +612,13 @@ func TestRunVaultImport_MissingFile(t *testing.T) {
 
 func TestFetchJobStatus_Success(t *testing.T) {
 	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(statusSnap{Status: "running", Phase: "copying", Pct: 50, CopyTotal: 100, CopyCurrent: 50})
+		json.NewEncoder(w).Encode(vaultjob.StatusSnapshot{Status: "running", Phase: "copying", Pct: 50, CopyTotal: 100, CopyCurrent: 50})
 	})
 	defer cleanup()
 
-	snap := fetchJobStatus("job-1", "test-vault")
-	if snap == nil {
-		t.Fatal("expected non-nil snap")
+	snap, err := fetchJobStatus("job-1", "test-vault")
+	if err != nil {
+		t.Fatal(err)
 	}
 	if snap.Status != "running" {
 		t.Errorf("expected status 'running', got %q", snap.Status)
@@ -656,19 +628,8 @@ func TestFetchJobStatus_Success(t *testing.T) {
 	}
 }
 
-func TestFetchJobStatus_ServerDown(t *testing.T) {
-	oldAdmin := vaultAdminBase
-	vaultAdminBase = "http://localhost:1" // nothing listens here
-	defer func() { vaultAdminBase = oldAdmin }()
-
-	snap := fetchJobStatus("job-1", "vault")
-	if snap != nil {
-		t.Errorf("expected nil snap when server is down, got %+v", snap)
-	}
-}
-
 func TestRenderBar_CopyingPhase_Full(t *testing.T) {
-	bar := renderBar(statusSnap{Phase: "copying", Pct: 50, CopyTotal: 200, CopyCurrent: 100})
+	bar := renderBar(vaultjob.StatusSnapshot{Phase: "copying", Pct: 50, CopyTotal: 200, CopyCurrent: 100})
 	if !strings.Contains(bar, "Copying") {
 		t.Errorf("expected 'Copying': %s", bar)
 	}
@@ -681,7 +642,7 @@ func TestRenderBar_CopyingPhase_Full(t *testing.T) {
 }
 
 func TestRenderBar_IndexingPhase_Full(t *testing.T) {
-	bar := renderBar(statusSnap{Phase: "indexing", Pct: 75, IndexTotal: 400, IndexCurrent: 300})
+	bar := renderBar(vaultjob.StatusSnapshot{Phase: "indexing", Pct: 75, IndexTotal: 400, IndexCurrent: 300})
 	if !strings.Contains(bar, "Re-indexing") {
 		t.Errorf("expected 'Re-indexing': %s", bar)
 	}
@@ -1016,11 +977,8 @@ func TestRunVaultClone_ConnectionError(t *testing.T) {
 	vaultCookie = "test"
 	defer func() { vaultAdminBase = oldAdmin; vaultCookie = oldCookie }()
 
-	out := captureStdout(func() {
-		runVaultClone([]string{"src", "dst"})
-	})
-	if !strings.Contains(out, "Error connecting") {
-		t.Errorf("expected connection error: %s", out)
+	if err := runVaultClone([]string{"src", "dst"}); err == nil || !strings.Contains(err.Error(), "connecting") {
+		t.Errorf("want error containing %q, got %v", "connecting", err)
 	}
 }
 
@@ -1030,11 +988,8 @@ func TestRunVaultMerge_ConnectionError(t *testing.T) {
 	vaultCookie = "test"
 	defer func() { vaultAdminBase = oldAdmin; vaultCookie = oldCookie }()
 
-	out := captureStdout(func() {
-		runVaultMerge([]string{"src", "dst", "--yes"})
-	})
-	if !strings.Contains(out, "Error connecting") {
-		t.Errorf("expected connection error: %s", out)
+	if err := runVaultMerge([]string{"src", "dst", "--yes"}); err == nil || !strings.Contains(err.Error(), "connecting") {
+		t.Errorf("want error containing %q, got %v", "connecting", err)
 	}
 }
 
@@ -1048,11 +1003,8 @@ func TestRunVaultMerge_BadJobResponse(t *testing.T) {
 	})
 	defer cleanup()
 
-	out := captureStdout(func() {
-		runVaultMerge([]string{"src", "dst", "--yes"})
-	})
-	if !strings.Contains(out, "could not read job ID") {
-		t.Errorf("expected job ID error: %s", out)
+	if err := runVaultMerge([]string{"src", "dst", "--yes"}); err == nil || !strings.Contains(err.Error(), "could not read job ID") {
+		t.Errorf("want error containing %q, got %v", "could not read job ID", err)
 	}
 }
 
@@ -1132,11 +1084,8 @@ func TestRunVaultImport_ServerError(t *testing.T) {
 	archiveFile := filepath.Join(t.TempDir(), "test.muninn")
 	os.WriteFile(archiveFile, []byte("data"), 0644)
 
-	out := captureStdout(func() {
-		runVaultImport([]string{archiveFile, "--vault", "test"})
-	})
-	if !strings.Contains(out, "invalid archive") {
-		t.Errorf("expected error: %s", out)
+	if err := runVaultImport([]string{archiveFile, "--vault", "test"}); err == nil || !strings.Contains(err.Error(), "invalid archive") {
+		t.Errorf("want error containing %q, got %v", "invalid archive", err)
 	}
 }
 
@@ -1150,7 +1099,7 @@ func TestRunVaultImport_ResetMetadata(t *testing.T) {
 			return
 		}
 		if strings.Contains(r.URL.Path, "/job-status") {
-			json.NewEncoder(w).Encode(statusSnap{Status: "done", Pct: 100})
+			json.NewEncoder(w).Encode(vaultjob.StatusSnapshot{Status: "done", Pct: 100})
 			return
 		}
 	})
@@ -1160,7 +1109,9 @@ func TestRunVaultImport_ResetMetadata(t *testing.T) {
 	os.WriteFile(archiveFile, []byte("data"), 0644)
 
 	captureStdout(func() {
-		runVaultImport([]string{archiveFile, "--vault", "test", "--reset-metadata"})
+		if err := runVaultImport([]string{archiveFile, "--vault", "test", "--reset-metadata"}); err != nil {
+			t.Error(err)
+		}
 	})
 	if !strings.Contains(gotImportURL, "reset_metadata=true") {
 		t.Errorf("expected reset_metadata param, got URL: %s", gotImportURL)
@@ -1302,6 +1253,41 @@ func TestRunVault_ClearDispatch(t *testing.T) {
 	}
 }
 
+func TestVaultJobsReportFailureToShell(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "archive.muninn")
+	if err := os.WriteFile(archive, []byte("archive"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"clone", "src", "dst"},
+		{"merge", "src", "dst", "--yes"},
+		{"reembed", "src"},
+		{"import", archive, "--vault", "dst"},
+	} {
+		t.Run(args[0], func(t *testing.T) {
+			cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/api/auth/login":
+					http.SetCookie(w, &http.Cookie{Name: "muninn_session", Value: "test"})
+				case r.Method == http.MethodPost:
+					w.WriteHeader(http.StatusAccepted)
+					fmt.Fprint(w, `{"job_id":"copy-1"}`)
+				case r.URL.Query().Get("job_id") == "copy-1":
+					fmt.Fprint(w, `{"job_id":"copy-1","status":"error","error":"disk full"}`)
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			defer cleanup()
+			var stderr string
+			code, stdout := exitStatus(t, func() { stderr = captureStderr(func() { runVault(args) }) })
+			if code != 1 || !strings.Contains(stderr, "disk full") || strings.Contains(stdout, "Done!") || strings.Contains(stdout, "flags cleared") {
+				t.Errorf("job failed but exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+		})
+	}
+}
+
 func TestRunVault_ExportDispatch(t *testing.T) {
 	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/api/auth/login") {
@@ -1319,25 +1305,6 @@ func TestRunVault_ExportDispatch(t *testing.T) {
 	})
 	if code == 0 || !strings.Contains(stderr, "Usage:") {
 		t.Errorf("expected usage and a failing exit, got %d and %q", code, stderr)
-	}
-}
-
-func TestRunVault_ImportDispatch(t *testing.T) {
-	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/api/auth/login") {
-			http.SetCookie(w, &http.Cookie{Name: "muninn_session", Value: "s"})
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	})
-	defer cleanup()
-
-	out := captureStdout(func() {
-		runVault([]string{"import"})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected usage: %s", out)
 	}
 }
 
@@ -1360,56 +1327,20 @@ func TestRunVault_ReindexFTSDispatch(t *testing.T) {
 	}
 }
 
-func TestRunVault_CloneDispatch(t *testing.T) {
-	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/api/auth/login") {
-			http.SetCookie(w, &http.Cookie{Name: "muninn_session", Value: "s"})
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	})
-	defer cleanup()
-
-	out := captureStdout(func() {
-		runVault([]string{"clone"})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected usage: %s", out)
-	}
-}
-
-func TestRunVault_MergeDispatch(t *testing.T) {
-	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/api/auth/login") {
-			http.SetCookie(w, &http.Cookie{Name: "muninn_session", Value: "s"})
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	})
-	defer cleanup()
-
-	out := captureStdout(func() {
-		runVault([]string{"merge"})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected usage: %s", out)
-	}
-}
-
 // ---------------------------------------------------------------------------
 // vault.go: pollProgressBar with mock job status endpoint
 // ---------------------------------------------------------------------------
 
 func TestPollProgressBar_ImmediateDone(t *testing.T) {
 	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(statusSnap{Status: "done", Pct: 100, Phase: "copying", CopyTotal: 10, CopyCurrent: 10})
+		json.NewEncoder(w).Encode(vaultjob.StatusSnapshot{Status: "done", Pct: 100, Phase: "copying", CopyTotal: 10, CopyCurrent: 10})
 	})
 	defer cleanup()
 
 	out := captureStdout(func() {
-		pollProgressBar("job-1", "test")
+		if err := pollProgressBar("job-1", "test"); err != nil {
+			t.Error(err)
+		}
 	})
 	if !strings.Contains(out, "Done") {
 		t.Errorf("expected 'Done': %s", out)
@@ -1418,15 +1349,12 @@ func TestPollProgressBar_ImmediateDone(t *testing.T) {
 
 func TestPollProgressBar_ErrorStatus(t *testing.T) {
 	cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(statusSnap{Status: "error", Error: "disk full"})
+		json.NewEncoder(w).Encode(vaultjob.StatusSnapshot{Status: "error", Error: "disk full"})
 	})
 	defer cleanup()
 
-	out := captureStdout(func() {
-		pollProgressBar("job-1", "test")
-	})
-	if !strings.Contains(out, "disk full") {
-		t.Errorf("expected 'disk full': %s", out)
+	if err := pollProgressBar("job-1", "test"); err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Errorf("want error containing %q, got %v", "disk full", err)
 	}
 }
 
@@ -1436,11 +1364,8 @@ func TestPollProgressBar_JobNotFound(t *testing.T) {
 	})
 	defer cleanup()
 
-	out := captureStdout(func() {
-		pollProgressBar("nonexistent", "test")
-	})
-	if !strings.Contains(out, "not found") {
-		t.Errorf("expected 'not found': %s", out)
+	if err := pollProgressBar("nonexistent", "test"); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Errorf("want error containing %q, got %v", "404", err)
 	}
 }
 
@@ -1578,14 +1503,14 @@ func TestRunVault_WithAuthFlags(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestRenderBar_ZeroPct_Edge(t *testing.T) {
-	bar := renderBar(statusSnap{Phase: "copying", Pct: 0, CopyTotal: 100, CopyCurrent: 0})
+	bar := renderBar(vaultjob.StatusSnapshot{Phase: "copying", Pct: 0, CopyTotal: 100, CopyCurrent: 0})
 	if !strings.Contains(bar, "0.0%") {
 		t.Errorf("expected 0.0%%: %s", bar)
 	}
 }
 
 func TestRenderBar_OverflowPct(t *testing.T) {
-	bar := renderBar(statusSnap{Phase: "copying", Pct: 150, CopyTotal: 100, CopyCurrent: 100})
+	bar := renderBar(vaultjob.StatusSnapshot{Phase: "copying", Pct: 150, CopyTotal: 100, CopyCurrent: 100})
 	if !strings.Contains(bar, "150.0%") {
 		t.Errorf("expected 150.0%%: %s", bar)
 	}

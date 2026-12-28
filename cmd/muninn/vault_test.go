@@ -7,6 +7,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/scrypster/muninndb/internal/engine/vaultjob"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestVaultParseArgs_ExtractsNameAndYesFlag(t *testing.T) {
@@ -143,127 +146,66 @@ func TestRunVault_UnknownSubcommand(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// clone tests
-// ---------------------------------------------------------------------------
-
-func TestVaultClone_ParseArgs_RequiresTwoArgs(t *testing.T) {
-	out := captureStdout(func() {
-		runVaultClone([]string{"only-one"})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected Usage message, got: %q", out)
+func TestVaultCopyRequests(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		command  func([]string) error
+		args     []string
+		action   string
+		wantBody string
+	}{
+		{"clone", runVaultClone, []string{"src", "dst"}, "clone", `{"new_name":"dst"}`},
+		{"merge", runVaultMerge, []string{"src", "dst", "--yes"}, "merge-into", `{"target":"dst","delete_source":false}`},
+		{"move", runVaultMerge, []string{"src", "dst", "--yes", "--delete-source"}, "merge-into", `{"target":"dst","delete_source":true}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.RequestURI() == "/api/admin/vaults/src/job-status?job_id=transfer" {
+					io.WriteString(w, `{"job_id":"transfer","status":"done","pct":100}`)
+					return
+				}
+				if r.Method != http.MethodPost || r.URL.Path != "/api/admin/vaults/src/"+test.action || r.Header.Get("Content-Type") != "application/json" {
+					t.Errorf("unexpected request %s %s %s", r.Method, r.URL, r.Header.Get("Content-Type"))
+					http.NotFound(w, r)
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				assert.JSONEq(t, test.wantBody, string(body))
+				w.WriteHeader(http.StatusAccepted)
+				io.WriteString(w, `{"job_id":"transfer"}`)
+			})
+			defer cleanup()
+			if err := test.command(test.args); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
-func TestVaultClone_ParseArgs_RequiresAtLeastOneArg(t *testing.T) {
-	out := captureStdout(func() {
-		runVaultClone([]string{})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected Usage message for no args, got: %q", out)
-	}
-}
-
-func TestVaultClone_SendsPostToServer(t *testing.T) {
-	var capturedMethod, capturedPath, capturedBody string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedMethod = r.Method
-		capturedPath = r.URL.Path
-		buf := new(strings.Builder)
-		io.Copy(buf, r.Body)
-		capturedBody = buf.String()
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusAccepted)
-		w.Write([]byte(`{"job_id":"test-job-1"}`))
-	}))
-	defer srv.Close()
-
-	// Temporarily redirect the base URL by patching — instead we test the
-	// HTTP mechanics via doCloneRequest which we call directly.
-	// Test the request shape using a helper that accepts a base URL.
-	req, err := http.NewRequest("POST",
-		srv.URL+"/api/admin/vaults/src/clone",
-		strings.NewReader(`{"new_name":"dst"}`))
-	if err != nil {
-		t.Fatalf("NewRequest: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{}).Do(req)
-	if err != nil {
-		t.Fatalf("Do: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if capturedMethod != "POST" {
-		t.Errorf("expected POST, got %q", capturedMethod)
-	}
-	if capturedPath != "/api/admin/vaults/src/clone" {
-		t.Errorf("unexpected path: %q", capturedPath)
-	}
-	if !strings.Contains(capturedBody, "dst") {
-		t.Errorf("body should contain new_name, got: %q", capturedBody)
-	}
-	if resp.StatusCode != http.StatusAccepted {
-		t.Errorf("expected 202, got %d", resp.StatusCode)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// merge tests
-// ---------------------------------------------------------------------------
-
-func TestVaultMerge_ParseArgs_MissingArgs(t *testing.T) {
-	out := captureStdout(func() {
-		runVaultMerge([]string{})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected Usage message, got: %q", out)
-	}
-}
-
-func TestVaultMerge_ParseArgs_OnlySource(t *testing.T) {
-	out := captureStdout(func() {
-		runVaultMerge([]string{"src-only"})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected Usage message when target missing, got: %q", out)
-	}
-}
-
-func TestVaultMerge_SendsPostToServer(t *testing.T) {
-	var capturedMethod, capturedPath string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedMethod = r.Method
-		capturedPath = r.URL.Path
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusAccepted)
-		w.Write([]byte(`{"job_id":"merge-job-1"}`))
-	}))
-	defer srv.Close()
-
-	// Directly exercise the HTTP shape, mirroring how runVaultMerge builds it.
-	req, err := http.NewRequest("POST",
-		srv.URL+"/api/admin/vaults/src/merge-into",
-		strings.NewReader(`{"target":"dst","delete_source":false}`))
-	if err != nil {
-		t.Fatalf("NewRequest: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{}).Do(req)
-	if err != nil {
-		t.Fatalf("Do: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if capturedMethod != "POST" {
-		t.Errorf("expected POST, got %q", capturedMethod)
-	}
-	if capturedPath != "/api/admin/vaults/src/merge-into" {
-		t.Errorf("unexpected path: %q", capturedPath)
-	}
-	if resp.StatusCode != http.StatusAccepted {
-		t.Errorf("expected 202, got %d", resp.StatusCode)
+func TestVaultJobArguments(t *testing.T) {
+	for _, args := range [][]string{
+		{"clone"}, {"clone", "one"}, {"merge"}, {"merge", "src"}, {"import"}, {"reembed"},
+	} {
+		t.Run(strings.Join(args, "-"), func(t *testing.T) {
+			cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/auth/login" {
+					http.SetCookie(w, &http.Cookie{Name: "muninn_session", Value: "s"})
+					return
+				}
+				t.Errorf("invalid command submitted a request to %s", r.URL)
+				http.NotFound(w, r)
+			})
+			defer cleanup()
+			var stderr string
+			code, _ := exitStatus(t, func() { stderr = captureStderr(func() { runVault(args) }) })
+			if code != 1 || !strings.Contains(stderr, "Usage: muninn vault "+args[0]) {
+				t.Errorf("want usage and exit 1, got %d and %q", code, stderr)
+			}
+		})
 	}
 }
 
@@ -272,7 +214,7 @@ func TestVaultMerge_SendsPostToServer(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestRenderBar_CopyingPhase(t *testing.T) {
-	snap := statusSnap{Pct: 50, Phase: "copying", CopyCurrent: 50, CopyTotal: 100}
+	snap := vaultjob.StatusSnapshot{Pct: 50, Phase: "copying", CopyCurrent: 50, CopyTotal: 100}
 	bar := renderBar(snap)
 	if !strings.Contains(bar, "50.0%") {
 		t.Errorf("expected 50%% in bar, got: %q", bar)
@@ -283,7 +225,7 @@ func TestRenderBar_CopyingPhase(t *testing.T) {
 }
 
 func TestRenderBar_IndexingPhase(t *testing.T) {
-	snap := statusSnap{Pct: 75, Phase: "indexing", CopyCurrent: 100, CopyTotal: 100}
+	snap := vaultjob.StatusSnapshot{Pct: 75, Phase: "indexing", CopyCurrent: 100, CopyTotal: 100}
 	bar := renderBar(snap)
 	if !strings.Contains(bar, "Re-indexing") {
 		t.Errorf("expected 'Re-indexing', got: %q", bar)
@@ -291,7 +233,7 @@ func TestRenderBar_IndexingPhase(t *testing.T) {
 }
 
 func TestRenderBar_100Pct(t *testing.T) {
-	snap := statusSnap{Pct: 100, Phase: "done", CopyCurrent: 100, CopyTotal: 100}
+	snap := vaultjob.StatusSnapshot{Pct: 100, Phase: "done", CopyCurrent: 100, CopyTotal: 100}
 	bar := renderBar(snap)
 	if !strings.Contains(bar, "100.0%") {
 		t.Errorf("expected 100%%, got: %q", bar)
@@ -299,7 +241,7 @@ func TestRenderBar_100Pct(t *testing.T) {
 }
 
 func TestRenderBar_ZeroPct(t *testing.T) {
-	snap := statusSnap{Pct: 0, Phase: "copying", CopyCurrent: 0, CopyTotal: 200}
+	snap := vaultjob.StatusSnapshot{Pct: 0, Phase: "copying", CopyCurrent: 0, CopyTotal: 200}
 	bar := renderBar(snap)
 	if !strings.Contains(bar, " 0.0%") {
 		t.Errorf("expected 0%%, got: %q", bar)
@@ -312,7 +254,7 @@ func TestRenderBar_ZeroPct(t *testing.T) {
 
 func TestRenderBar_OverflowClamped(t *testing.T) {
 	// pct > 100 should still produce a valid bar (filled clamped to 20)
-	snap := statusSnap{Pct: 110, Phase: "copying", CopyCurrent: 110, CopyTotal: 100}
+	snap := vaultjob.StatusSnapshot{Pct: 110, Phase: "copying", CopyCurrent: 110, CopyTotal: 100}
 	bar := renderBar(snap)
 	if bar == "" {
 		t.Error("expected non-empty bar")
@@ -333,43 +275,44 @@ func TestIsTerminal_ReturnsResult(t *testing.T) {
 // fetchJobStatus tests
 // ---------------------------------------------------------------------------
 
-func TestFetchJobStatus_ReturnsSnapOnOK(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/admin/vaults/myvault/job-status" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"done","phase":"copying","pct":100,"copy_current":50,"copy_total":50}`))
-	}))
-	defer srv.Close()
-
-	// fetchJobStatus uses hardcoded localhost, so we test the JSON decode path
-	// via a direct HTTP call that mirrors the function's behaviour.
-	resp, err := http.Get(srv.URL + "/api/admin/vaults/myvault/job-status?job_id=abc")
-	if err != nil {
-		t.Fatalf("Get: %v", err)
-	}
-	defer resp.Body.Close()
-
-	var snap statusSnap
-	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if snap.Status != "done" {
-		t.Errorf("expected status=done, got %q", snap.Status)
-	}
-	if snap.Pct != 100 {
-		t.Errorf("expected pct=100, got %v", snap.Pct)
+func TestFetchJobStatus(t *testing.T) {
+	for _, test := range []struct {
+		name, response string
+		wantError      bool
+	}{
+		{"complete", `{"job_id":"abc","status":"done","phase":"copying","pct":100,"copy_current":50,"copy_total":50}`, false},
+		{"invalid JSON", `{"job_id":`, true},
+		{"other job", `{"job_id":"another","status":"done"}`, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.RequestURI() != "/api/admin/vaults/myvault/job-status?job_id=abc" {
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+				}
+				io.WriteString(w, test.response)
+			})
+			defer cleanup()
+			snap, err := fetchJobStatus("abc", "myvault")
+			if test.wantError {
+				if err == nil {
+					t.Errorf("accepted invalid response %+v", snap)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if snap.Status != "done" || snap.Pct != 100 || snap.CopyTotal != 50 || snap.CopyCurrent != 50 {
+				t.Errorf("unexpected snapshot %+v", snap)
+			}
+		})
 	}
 }
 
-func TestFetchJobStatus_ReturnsNilOnConnectionRefused(t *testing.T) {
-	// Nothing listening at the admin base — fetchJobStatus must return nil.
+func TestFetchJobStatus_ConnectionRefused(t *testing.T) {
 	withNoServer(t)
-	if snap := fetchJobStatus("some-job", "some-vault"); snap != nil {
-		t.Errorf("fetchJobStatus = %+v on a refused connection, want nil", snap)
+	if _, err := fetchJobStatus("some-job", "some-vault"); err == nil {
+		t.Error("successful status on a refused connection")
 	}
 }
 

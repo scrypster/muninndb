@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/scrypster/muninndb/internal/auth"
+	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 )
 
 func printVaultUsage() {
@@ -104,6 +105,7 @@ func runVault(args []string) {
 		return
 	}
 
+	var err error
 	switch sub {
 	case "create":
 		runVaultCreate(subArgs)
@@ -112,22 +114,17 @@ func runVault(args []string) {
 	case "clear":
 		runVaultClear(subArgs)
 	case "clone":
-		runVaultClone(subArgs)
+		err = runVaultClone(subArgs)
 	case "rename":
 		runVaultRename(subArgs)
 	case "merge":
-		runVaultMerge(subArgs)
-	case "export", "export-markdown":
-		export := runVaultExport
-		if sub == "export-markdown" {
-			export = runVaultExportMarkdown
-		}
-		if err := export(subArgs); err != nil {
-			fmt.Fprintln(os.Stderr, "Error:", err)
-			osExit(1)
-		}
+		err = runVaultMerge(subArgs)
+	case "export":
+		err = runVaultExport(subArgs)
+	case "export-markdown":
+		err = runVaultExportMarkdown(subArgs)
 	case "import":
-		runVaultImport(subArgs)
+		err = runVaultImport(subArgs)
 	case "reindex-fts":
 		runVaultReindexFTS(subArgs)
 	case "reindex-hnsw":
@@ -135,13 +132,17 @@ func runVault(args []string) {
 	case "repair-watermark-reset":
 		runVaultRepairWatermarkReset(subArgs)
 	case "reembed":
-		runVaultReembed(subArgs)
+		err = runVaultReembed(subArgs)
 	case "recall-mode":
 		runVaultRecallMode(subArgs)
 	case "behavior":
 		runVaultBehavior(subArgs)
 	case "plasticity":
 		runVaultPlasticity(subArgs)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		osExit(1)
 	}
 }
 
@@ -456,54 +457,13 @@ func doVaultRequestForce(method, reqURL, successMsg string, force bool) {
 // vault clone
 // ---------------------------------------------------------------------------
 
-func runVaultClone(args []string) {
+func runVaultClone(args []string) error {
 	if len(args) < 2 {
-		fmt.Println("Usage: muninn vault clone <source-vault> <new-name>")
-		return
+		return errors.New("Usage: muninn vault clone <source-vault> <new-name>")
 	}
-	source := args[0]
-	newName := args[1]
-
-	fmt.Printf("Cloning vault %q to %q...\n", source, newName)
-
-	bodyBytes, err := json.Marshal(map[string]any{"new_name": newName})
-	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		return
-	}
-	req, err := http.NewRequest("POST",
-		fmt.Sprintf("%s/api/admin/vaults/%s/clone", vaultAdminBase, url.PathEscape(source)),
-		bytes.NewReader(bodyBytes))
-	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	addSessionCookie(req)
-
-	client := httpClientForURL(req.URL.String(), 10*time.Second)
-	resp, err := client.Do(req)
-	if err != nil {
-		fmt.Printf("Error connecting to MuninnDB: %v\n", err)
-		fmt.Println("Is muninn running? Try: muninn status")
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusAccepted {
-		printHTTPError(resp)
-		return
-	}
-
-	var result struct {
-		JobID string `json:"job_id"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil || result.JobID == "" {
-		fmt.Println("  Error: could not read job ID from response.")
-		return
-	}
-
-	pollProgressBar(result.JobID, source)
+	source, target := args[0], args[1]
+	fmt.Printf("Cloning vault %q to %q...\n", source, target)
+	return runVaultAction(source, "clone", map[string]string{"new_name": target}, 10*time.Second)
 }
 
 // ---------------------------------------------------------------------------
@@ -554,7 +514,7 @@ func runVaultRename(args []string) {
 // vault merge
 // ---------------------------------------------------------------------------
 
-func runVaultMerge(args []string) {
+func runVaultMerge(args []string) error {
 	var source, target string
 	var deleteSource, yes bool
 
@@ -572,14 +532,10 @@ func runVaultMerge(args []string) {
 	}
 
 	if source == "" || target == "" {
-		fmt.Println("Usage: muninn vault merge <source> <target> [--delete-source] [--yes]")
-		return
+		return errors.New("Usage: muninn vault merge <source> <target> [--delete-source] [--yes]")
 	}
-
 	if source == target {
-		fmt.Fprintln(os.Stderr, "Error: cannot merge a vault into itself")
-		osExit(1)
-		return
+		return errors.New("cannot merge a vault into itself")
 	}
 
 	if !yes {
@@ -591,53 +547,16 @@ func runVaultMerge(args []string) {
 		}
 		fmt.Printf("\n  Type 'merge' to confirm: ")
 		scanner := bufio.NewScanner(os.Stdin)
-		scanner.Scan()
+		if !scanner.Scan() && scanner.Err() != nil {
+			return scanner.Err()
+		}
 		if strings.TrimSpace(scanner.Text()) != "merge" {
 			fmt.Println("Cancelled.")
-			return
+			return nil
 		}
 	}
-
 	fmt.Printf("Merging %q into %q...\n", source, target)
-
-	bodyBytes, err := json.Marshal(map[string]any{"target": target, "delete_source": deleteSource})
-	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		return
-	}
-	req, err := http.NewRequest("POST",
-		fmt.Sprintf("%s/api/admin/vaults/%s/merge-into", vaultAdminBase, url.PathEscape(source)),
-		bytes.NewReader(bodyBytes))
-	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	addSessionCookie(req)
-
-	client := httpClientForURL(req.URL.String(), 10*time.Second)
-	resp, err := client.Do(req)
-	if err != nil {
-		fmt.Printf("Error connecting to MuninnDB: %v\n", err)
-		fmt.Println("Is muninn running? Try: muninn status")
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusAccepted {
-		printHTTPError(resp)
-		return
-	}
-
-	var result struct {
-		JobID string `json:"job_id"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil || result.JobID == "" {
-		fmt.Println("  Error: could not read job ID from response.")
-		return
-	}
-
-	pollProgressBar(result.JobID, source)
+	return runVaultAction(source, "merge-into", map[string]any{"target": target, "delete_source": deleteSource}, 10*time.Second)
 }
 
 // ---------------------------------------------------------------------------
@@ -831,7 +750,7 @@ func runVaultRepairWatermarkReset(args []string) {
 // vault reembed
 // ---------------------------------------------------------------------------
 
-func runVaultReembed(args []string) {
+func runVaultReembed(args []string) error {
 	var vaultName string
 	for _, a := range args {
 		if !strings.HasPrefix(a, "-") && vaultName == "" {
@@ -839,64 +758,20 @@ func runVaultReembed(args []string) {
 		}
 	}
 	if vaultName == "" {
-		fmt.Println("Usage: muninn vault reembed <vault-name>")
-		fmt.Println("  Clears stale embeddings and lets the RetroactiveProcessor")
-		fmt.Println("  re-embed every engram with the current embedding model.")
-		fmt.Println("  The vault stays queryable during migration (degraded recall).")
-		return
+		return errors.New("Usage: muninn vault reembed <vault-name>")
 	}
-
 	fmt.Printf("Re-embedding vault %q...\n", vaultName)
-
-	reqURL := fmt.Sprintf("%s/api/admin/vaults/%s/reembed", vaultAdminBase, url.PathEscape(vaultName))
-	client := httpClientForURL(reqURL, 30*time.Second)
-	req, err := http.NewRequest("POST", reqURL, nil)
-	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		return
+	if err := runVaultAction(vaultName, "reembed", nil, 30*time.Second); err != nil {
+		return err
 	}
-	addSessionCookie(req)
-
-	resp, err := client.Do(req)
-	if err != nil {
-		fmt.Printf("Error connecting to MuninnDB: %v\n", err)
-		fmt.Println("Is muninn running? Try: muninn status")
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusAccepted {
-		printHTTPError(resp)
-		return
-	}
-
-	var result struct {
-		JobID string `json:"job_id"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil || result.JobID == "" {
-		fmt.Println("  Error: could not read job ID from response.")
-		return
-	}
-
-	pollProgressBar(result.JobID, vaultName)
 	fmt.Println("  Embedding flags cleared. RetroactiveProcessor will re-embed in the background.")
 	fmt.Println("  Monitor progress: GET /api/admin/embed/status")
+	return nil
 }
 
 // ---------------------------------------------------------------------------
 // progress bar
 // ---------------------------------------------------------------------------
-
-type statusSnap struct {
-	Status       string  `json:"status"`
-	Phase        string  `json:"phase"`
-	CopyTotal    int64   `json:"copy_total"`
-	CopyCurrent  int64   `json:"copy_current"`
-	IndexTotal   int64   `json:"index_total"`
-	IndexCurrent int64   `json:"index_current"`
-	Pct          float64 `json:"pct"`
-	Error        string  `json:"error,omitempty"`
-}
 
 // printHTTPError decodes and prints the JSON error body from a non-success response.
 func printHTTPError(resp *http.Response) {
@@ -917,85 +792,129 @@ func responseError(resp *http.Response) error {
 
 const pollTimeout = 30 * time.Minute
 
-func pollProgressBar(jobID, vaultName string) {
+func runVaultAction(name, action string, payload any, timeout time.Duration) error {
+	var body io.Reader
+	if payload != nil {
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(data)
+	}
+	endpoint := fmt.Sprintf("%s/api/admin/vaults/%s/%s", vaultAdminBase, url.PathEscape(name), action)
+	req, err := http.NewRequest(http.MethodPost, endpoint, body)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return runVaultJob(req, name, timeout)
+}
+
+func runVaultJob(req *http.Request, vault string, timeout time.Duration) error {
+	addSessionCookie(req)
+	client := httpClientForURL(req.URL.String(), timeout)
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("connecting to MuninnDB: %w", err)
+	}
+	job, err := readVaultJob(resp)
+	if err != nil {
+		return err
+	}
+	return pollProgressBar(job, vault)
+}
+
+func readVaultJob(resp *http.Response) (string, error) {
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		return "", responseError(resp)
+	}
+	var job vaultjob.StatusSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&job); err != nil {
+		return "", fmt.Errorf("could not read job ID from response: %w", err)
+	}
+	if job.JobID == "" {
+		return "", errors.New("missing job ID in response")
+	}
+	return job.JobID, nil
+}
+
+func pollProgressBar(jobID, vaultName string) error {
 	isTTY := isTerminal()
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-	deadline := time.After(pollTimeout)
-
+	deadline := time.NewTimer(pollTimeout)
+	defer deadline.Stop()
 	for {
-		select {
-		case <-deadline:
+		snap, err := fetchJobStatus(jobID, vaultName)
+		if err != nil {
+			return fmt.Errorf("checking job %s: %w", jobID, err)
+		}
+		switch vaultjob.Status(snap.Status) {
+		case vaultjob.StatusDone:
+			if isTTY {
+				fmt.Print("\r")
+			}
+			fmt.Println(renderBar(snap))
+			fmt.Println("Done!")
+			return nil
+		case vaultjob.StatusError:
 			if isTTY {
 				fmt.Println()
 			}
-			fmt.Printf("Timed out after %s waiting for job to complete.\n", pollTimeout)
-			fmt.Printf("The job may still be running on the server.\n")
-			fmt.Printf("Check status: muninn vault job-status %s\n", jobID)
-			os.Exit(1)
-		case <-ticker.C:
-			snap := fetchJobStatus(jobID, vaultName)
-			if snap == nil {
-				fmt.Println("Job not found.")
-				return
-			}
-
-			bar := renderBar(*snap)
+			return fmt.Errorf("job %s failed: %s", jobID, snap.Error)
+		case vaultjob.StatusRunning:
 			if isTTY {
-				fmt.Printf("\r%s", bar)
+				fmt.Printf("\r%s", renderBar(snap))
 			} else {
-				fmt.Printf("%s\n", bar)
+				fmt.Println(renderBar(snap))
 			}
-
-			if snap.Status == "done" {
-				if isTTY {
-					fmt.Println()
-				}
-				fmt.Println("Done!")
-				return
-			}
-			if snap.Status == "error" {
-				if isTTY {
-					fmt.Println()
-				}
-				fmt.Printf("Error: %s\n", snap.Error)
-				return
-			}
+		default:
+			return fmt.Errorf("job %s returned unknown status %q", jobID, snap.Status)
+		}
+		select {
+		case <-deadline.C:
+			return fmt.Errorf("timed out after %s waiting for job %s, which may still be running", pollTimeout, jobID)
+		case <-ticker.C:
 		}
 	}
 }
 
-func fetchJobStatus(jobID, vaultName string) *statusSnap {
+func fetchJobStatus(jobID, vaultName string) (vaultjob.StatusSnapshot, error) {
+	var snap vaultjob.StatusSnapshot
 	u := fmt.Sprintf("%s/api/admin/vaults/%s/job-status?job_id=%s",
 		vaultAdminBase, url.PathEscape(vaultName), url.QueryEscape(jobID))
-	client := httpClientForURL(u, 5*time.Second)
-	req, _ := http.NewRequest("GET", u, nil)
-	addSessionCookie(req)
-	resp, err := client.Do(req)
+	req, err := http.NewRequest(http.MethodGet, u, nil)
 	if err != nil {
-		return nil
+		return snap, err
+	}
+	addSessionCookie(req)
+	resp, err := httpClientForURL(u, 5*time.Second).Do(req)
+	if err != nil {
+		return snap, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil
+		return snap, responseError(resp)
 	}
-	var snap statusSnap
 	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
-		return nil
+		return snap, err
 	}
-	return &snap
+	if snap.JobID != "" && snap.JobID != jobID {
+		return snap, fmt.Errorf("server returned status for job %q", snap.JobID)
+	}
+	return snap, nil
 }
 
-func renderBar(snap statusSnap) string {
+func renderBar(snap vaultjob.StatusSnapshot) string {
 	pct := snap.Pct
-	filled := int(pct / 5) // 20-char bar
-	if filled > 20 {
-		filled = 20
-	}
+	filled := min(20, max(0, int(pct/5)))
 	bar := strings.Repeat("█", filled) + strings.Repeat("░", 20-filled)
 	phase := "Copying"
 	current, total := snap.CopyCurrent, snap.CopyTotal
-	if snap.Phase == "indexing" {
+	if snap.Phase == string(vaultjob.PhaseIndexing) || (snap.Phase == string(vaultjob.PhaseDone) && snap.IndexTotal > 0) {
 		phase = "Re-indexing"
 		current, total = snap.IndexCurrent, snap.IndexTotal
 	}
@@ -1208,7 +1127,7 @@ func listVaultNamesAdmin() ([]string, error) {
 // vault import
 // ---------------------------------------------------------------------------
 
-func runVaultImport(args []string) {
+func runVaultImport(args []string) error {
 	var filePath, vaultName string
 	var resetMetadata bool
 
@@ -1230,62 +1149,29 @@ func runVaultImport(args []string) {
 	}
 
 	if filePath == "" || vaultName == "" {
-		fmt.Println("Usage: muninn vault import <file> --vault <name> [--reset-metadata]")
-		return
+		return errors.New("Usage: muninn vault import <file> --vault <name> [--reset-metadata]")
 	}
-
 	f, err := os.Open(filePath)
 	if err != nil {
-		fmt.Printf("Error opening archive: %v\n", err)
-		return
+		return fmt.Errorf("opening archive: %w", err)
 	}
 	defer f.Close()
-
 	stat, err := f.Stat()
 	if err != nil {
-		fmt.Printf("Error stat-ing archive: %v\n", err)
-		return
+		return err
 	}
-
 	importURL := fmt.Sprintf("%s/api/admin/vaults/import?vault=%s", vaultAdminBase, url.QueryEscape(vaultName))
 	if resetMetadata {
 		importURL += "&reset_metadata=true"
 	}
-
-	fmt.Printf("Importing %q into vault %q...\n", filePath, vaultName)
-
-	client := httpClientForURL(importURL, 30*time.Minute)
-	req, err := http.NewRequest("POST", importURL, f)
+	req, err := http.NewRequest(http.MethodPost, importURL, f)
 	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		return
+		return err
 	}
 	req.ContentLength = stat.Size()
 	req.Header.Set("Content-Type", "application/octet-stream")
-	addSessionCookie(req)
-
-	resp, err := client.Do(req)
-	if err != nil {
-		fmt.Printf("Error connecting to MuninnDB: %v\n", err)
-		fmt.Println("Is muninn running? Try: muninn status")
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusAccepted {
-		printHTTPError(resp)
-		return
-	}
-
-	var result struct {
-		JobID string `json:"job_id"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil || result.JobID == "" {
-		fmt.Println("  Error: could not read job ID from response.")
-		return
-	}
-
-	pollProgressBar(result.JobID, vaultName)
+	fmt.Printf("Importing %q into vault %q...\n", filePath, vaultName)
+	return runVaultJob(req, vaultName, 30*time.Minute)
 }
 
 // ---------------------------------------------------------------------------

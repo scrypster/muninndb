@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 )
 
 // --- printHelp ---
@@ -1171,7 +1173,7 @@ func TestTailLog_WithLevelFilter(t *testing.T) {
 // --- renderBar ---
 
 func TestRenderBar_Copying(t *testing.T) {
-	snap := statusSnap{Phase: "copying", Pct: 50.0, CopyCurrent: 5, CopyTotal: 10}
+	snap := vaultjob.StatusSnapshot{Phase: "copying", Pct: 50.0, CopyCurrent: 5, CopyTotal: 10}
 	bar := renderBar(snap)
 	if !strings.Contains(bar, "Copying") {
 		t.Errorf("expected 'Copying' in bar, got: %s", bar)
@@ -1182,7 +1184,7 @@ func TestRenderBar_Copying(t *testing.T) {
 }
 
 func TestRenderBar_Indexing(t *testing.T) {
-	snap := statusSnap{Phase: "indexing", Pct: 75.0, IndexCurrent: 15, IndexTotal: 20}
+	snap := vaultjob.StatusSnapshot{Phase: "indexing", Pct: 75.0, IndexCurrent: 15, IndexTotal: 20}
 	bar := renderBar(snap)
 	if !strings.Contains(bar, "Re-indexing") {
 		t.Errorf("expected 'Re-indexing' in bar, got: %s", bar)
@@ -1190,7 +1192,7 @@ func TestRenderBar_Indexing(t *testing.T) {
 }
 
 func TestRenderBar_Complete(t *testing.T) {
-	snap := statusSnap{Phase: "copying", Pct: 100.0, CopyCurrent: 10, CopyTotal: 10}
+	snap := vaultjob.StatusSnapshot{Phase: "copying", Pct: 100.0, CopyCurrent: 10, CopyTotal: 10}
 	bar := renderBar(snap)
 	if !strings.Contains(bar, "100.0%") {
 		t.Errorf("expected 100.0%% in bar, got: %s", bar)
@@ -1312,61 +1314,6 @@ func TestDoVaultRequestForce_ConnectionError(t *testing.T) {
 	}
 }
 
-// --- runVaultClone insufficient args ---
-
-func TestRunVaultClone_NoArgs(t *testing.T) {
-	out := captureStdout(func() {
-		runVaultClone([]string{})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected usage message, got: %s", out)
-	}
-}
-
-func TestRunVaultClone_OneArg(t *testing.T) {
-	out := captureStdout(func() {
-		runVaultClone([]string{"source"})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected usage message for single arg, got: %s", out)
-	}
-}
-
-// --- runVaultMerge ---
-
-func TestRunVaultMerge_NoArgs(t *testing.T) {
-	out := captureStdout(func() {
-		runVaultMerge([]string{})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected usage message, got: %s", out)
-	}
-}
-
-func TestRunVaultMerge_SameVault(t *testing.T) {
-	exitCode := -1
-	origExit := osExit
-	osExit = func(code int) { exitCode = code }
-	defer func() { osExit = origExit }()
-
-	captureStderr(func() {
-		runVaultMerge([]string{"myVault", "myVault", "--yes"})
-	})
-
-	if exitCode != 1 {
-		t.Errorf("expected exit code 1 when merging vault into itself, got %d", exitCode)
-	}
-}
-
-func TestRunVaultMerge_MissingTarget(t *testing.T) {
-	out := captureStdout(func() {
-		runVaultMerge([]string{"sourceOnly"})
-	})
-	if !strings.Contains(out, "Usage:") {
-		t.Errorf("expected usage message when target missing, got: %s", out)
-	}
-}
-
 // --- runVaultReindexFTS ---
 
 func TestRunVaultReindexFTS_NoArgs(t *testing.T) {
@@ -1391,12 +1338,9 @@ func TestRunVaultExport_NoVault(t *testing.T) {
 }
 
 func TestRunVaultImport_NoArgs(t *testing.T) {
-	out := captureStdout(func() {
-		captureStderr(func() {
-			runVaultImport([]string{})
-		})
-	})
-	_ = out
+	if err := runVaultImport(nil); err == nil || !strings.Contains(err.Error(), "Usage:") {
+		t.Errorf("want usage error, got %v", err)
+	}
 }
 
 // --- checkVersionHint (uses timeout) ---
