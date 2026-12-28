@@ -33,143 +33,115 @@ func validateFieldSizes(eng *Engram) error {
 
 // Encode serializes an Engram into ERF v1 binary format.
 func Encode(eng *Engram) ([]byte, error) {
-	b := GetBuffer()
-	defer PutBuffer(b)
-
-	if err := encodeInto(b, eng); err != nil {
-		return nil, err
-	}
-
-	result := make([]byte, len(b.buf))
-	copy(result, b.buf)
-	return result, nil
+	return encodeRecord(eng, Version)
 }
 
-func encodeInto(b *erfBuffer, eng *Engram) error {
+// EncodeV2 serializes an Engram into ERF v2 binary format.
+// V2 does NOT write inline associations or embeddings — both live in separate Pebble keys.
+// Callers are responsible for writing the embedding to the 0x18 key separately.
+func EncodeV2(eng *Engram) ([]byte, error) {
+	return encodeRecord(eng, Version2)
+}
+
+func encodeRecord(eng *Engram, version uint8) ([]byte, error) {
 	if err := validateFieldSizes(eng); err != nil {
-		return err
+		return nil, err
 	}
-
-	b.buf = append(b.buf, make([]byte, FixedOverhead)...)
-
-	flags := uint8(0)
-	if len(eng.Embedding) > 0 {
-		flags |= (1 << 0)
+	compressed := compressContent(eng.Content)
+	contentLength := len(eng.Content)
+	if compressed != nil {
+		contentLength = len(compressed)
 	}
-
-	binary.BigEndian.PutUint32(b.buf[0:4], Magic)
-	b.buf[4] = Version
-
-	copy(b.buf[OffsetID:OffsetID+16], eng.ID[:])
-	binary.BigEndian.PutUint64(b.buf[OffsetCreatedAt:OffsetCreatedAt+8], uint64(eng.CreatedAt.UnixNano()))
-	binary.BigEndian.PutUint64(b.buf[OffsetUpdatedAt:OffsetUpdatedAt+8], uint64(eng.UpdatedAt.UnixNano()))
-	binary.BigEndian.PutUint64(b.buf[OffsetLastAccess:OffsetLastAccess+8], uint64(eng.LastAccess.UnixNano()))
-	binary.BigEndian.PutUint32(b.buf[OffsetConfidence:OffsetConfidence+4], math.Float32bits(eng.Confidence))
-	binary.BigEndian.PutUint32(b.buf[OffsetRelevance:OffsetRelevance+4], math.Float32bits(eng.Relevance))
-	binary.BigEndian.PutUint32(b.buf[OffsetStability:OffsetStability+4], math.Float32bits(eng.Stability))
-	binary.BigEndian.PutUint32(b.buf[OffsetAccessCount:OffsetAccessCount+4], eng.AccessCount)
-	b.buf[OffsetState] = eng.State
-	binary.BigEndian.PutUint16(b.buf[OffsetAssocCount:OffsetAssocCount+2], uint16(len(eng.Associations)))
-	b.buf[OffsetEmbedDim] = eng.EmbedDim
-	b.buf[OffsetMemoryType] = eng.MemoryType
-	binary.BigEndian.PutUint16(b.buf[OffsetClassification:OffsetClassification+2], eng.Classification)
-	b.buf[OffsetTrust] = eng.Trust
-	encodeValidityAndImportance(b.buf, eng)
-
-	conceptBytes := []byte(eng.Concept)
-	createdByBytes := []byte(eng.CreatedBy)
-	contentBytes := []byte(eng.Content)
-
-	if len(contentBytes) > ContentCompressThreshold {
-		compressed, wasCompressed := Compress(contentBytes)
-		if wasCompressed {
-			contentBytes = compressed
-			flags |= (1 << 1)
-		}
-	}
-
-	tagsBytes, err := msgpack.Marshal(eng.Tags)
+	tags, err := msgpack.Marshal(eng.Tags)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	assocBytes := make([]byte, 0, len(eng.Associations)*AssocRecordSize)
-	for i := range eng.Associations {
-		assocBuf := make([]byte, AssocRecordSize)
-		if err := EncodeAssociation(assocBuf, &eng.Associations[i]); err != nil {
-			return err
-		}
-		assocBytes = append(assocBytes, assocBuf...)
-	}
-
-	embedBytes := EncodeQuantizedEmbedding(eng.Embedding)
-	if len(embedBytes) > 0 {
-		flags |= FlagEmbedQuantized
-	}
-
-	// Validate total variable data size does not exceed uint32 max
-	totalVarSize := uint64(len(conceptBytes)) + uint64(len(createdByBytes)) + uint64(len(contentBytes)) + uint64(len(tagsBytes)) + uint64(len(assocBytes)) + uint64(len(embedBytes))
-	if totalVarSize > math.MaxUint32 {
-		return fmt.Errorf("erf: variable data too large (total: %d bytes, max: %d)", totalVarSize, uint32(math.MaxUint32))
-	}
-
-	varStart := VariableDataStart
-	conceptOff := uint32(varStart)
-	conceptLen := uint16(len(conceptBytes))
-	createdByOff := uint32(varStart + len(conceptBytes))
-	createdByLen := uint16(len(createdByBytes))
-	contentOff := uint32(varStart + len(conceptBytes) + len(createdByBytes))
-	contentLen := uint32(len(contentBytes))
-	tagsOff := uint32(varStart + len(conceptBytes) + len(createdByBytes) + len(contentBytes))
-	tagsLen := uint32(len(tagsBytes))
-	assocOff := uint32(varStart + len(conceptBytes) + len(createdByBytes) + len(contentBytes) + len(tagsBytes))
-	assocLen := uint32(len(assocBytes))
-	embedOff := uint32(varStart + len(conceptBytes) + len(createdByBytes) + len(contentBytes) + len(tagsBytes) + len(assocBytes))
-	embedLen := uint32(len(embedBytes))
-
-	binary.BigEndian.PutUint32(b.buf[OffsetConceptOff:OffsetConceptOff+4], conceptOff)
-	binary.BigEndian.PutUint16(b.buf[OffsetConceptLen:OffsetConceptLen+2], conceptLen)
-	binary.BigEndian.PutUint32(b.buf[OffsetCreatedByOff:OffsetCreatedByOff+4], createdByOff)
-	binary.BigEndian.PutUint16(b.buf[OffsetCreatedByLen:OffsetCreatedByLen+2], createdByLen)
-	binary.BigEndian.PutUint32(b.buf[OffsetContentOff:OffsetContentOff+4], contentOff)
-	binary.BigEndian.PutUint32(b.buf[OffsetContentLen:OffsetContentLen+4], contentLen)
-	binary.BigEndian.PutUint32(b.buf[OffsetTagsOff:OffsetTagsOff+4], tagsOff)
-	binary.BigEndian.PutUint32(b.buf[OffsetTagsLen:OffsetTagsLen+4], tagsLen)
-	binary.BigEndian.PutUint32(b.buf[OffsetAssocOff:OffsetAssocOff+4], assocOff)
-	binary.BigEndian.PutUint32(b.buf[OffsetAssocLen:OffsetAssocLen+4], assocLen)
-	binary.BigEndian.PutUint32(b.buf[OffsetEmbedOff:OffsetEmbedOff+4], embedOff)
-	binary.BigEndian.PutUint32(b.buf[OffsetEmbedLen:OffsetEmbedLen+4], embedLen)
-
-	b.buf = append(b.buf, conceptBytes...)
-	b.buf = append(b.buf, createdByBytes...)
-	b.buf = append(b.buf, contentBytes...)
-	b.buf = append(b.buf, tagsBytes...)
-	b.buf = append(b.buf, assocBytes...)
-	b.buf = append(b.buf, embedBytes...)
-
-	// Tagged extension fields (backward compatible: old decoders skip unknown tags)
-	if eng.TypeLabel != "" {
-		b.buf = appendTaggedString(b.buf, TagTypeLabel, eng.TypeLabel)
-	}
-	if eng.Summary != "" {
-		b.buf = appendTaggedString(b.buf, TagSummary, eng.Summary)
-	}
+	var points []byte
 	if len(eng.KeyPoints) > 0 {
-		if kpBytes, err := msgpack.Marshal(eng.KeyPoints); err == nil {
-			b.buf = appendTaggedBytes(b.buf, TagKeyPoints, kpBytes)
+		points, err = msgpack.Marshal(eng.KeyPoints)
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	b.buf[5] = flags
+	size := uint64(VariableDataStart + len(eng.Concept) + len(eng.CreatedBy) + contentLength + TrailerSize)
+	size += uint64(len(tags)) + taggedSize(len(eng.TypeLabel)) + taggedSize(len(eng.Summary)) + taggedSize(len(points))
+	if version == Version {
+		size += uint64(len(eng.Associations))*AssocRecordSize + uint64(quantizedSize(eng.Embedding))
+	}
+	if size > math.MaxUint32 || size > math.MaxInt {
+		return nil, fmt.Errorf("erf: record too large (%d bytes)", size)
+	}
 
-	crc16 := ComputeCRC16(b.buf[0:6])
-	binary.BigEndian.PutUint16(b.buf[6:8], crc16)
+	data := make([]byte, VariableDataStart, size)
+	binary.BigEndian.PutUint32(data, Magic)
+	data[4] = version
+	encodeMetadata(data, eng)
+	binary.BigEndian.PutUint32(data[OffsetConceptOff:], uint32(len(data)))
+	binary.BigEndian.PutUint16(data[OffsetConceptLen:], uint16(len(eng.Concept)))
+	data = append(data, eng.Concept...)
+	binary.BigEndian.PutUint32(data[OffsetCreatedByOff:], uint32(len(data)))
+	binary.BigEndian.PutUint16(data[OffsetCreatedByLen:], uint16(len(eng.CreatedBy)))
+	data = append(data, eng.CreatedBy...)
+	binary.BigEndian.PutUint32(data[OffsetContentOff:], uint32(len(data)))
+	binary.BigEndian.PutUint32(data[OffsetContentLen:], uint32(contentLength))
+	if compressed != nil {
+		data[5] |= FlagContentCompressed
+		data = append(data, compressed...)
+	} else {
+		data = append(data, eng.Content...)
+	}
+	binary.BigEndian.PutUint32(data[OffsetTagsOff:], uint32(len(data)))
+	binary.BigEndian.PutUint32(data[OffsetTagsLen:], uint32(len(tags)))
+	data = append(data, tags...)
+	if version == Version {
+		data, err = appendInlineFields(data, eng)
+		if err != nil {
+			return nil, err
+		}
+	}
+	data = appendTaggedBytes(data, TagTypeLabel, []byte(eng.TypeLabel))
+	data = appendTaggedBytes(data, TagSummary, []byte(eng.Summary))
+	data = appendTaggedBytes(data, TagKeyPoints, points)
+	binary.BigEndian.PutUint16(data[6:], ComputeCRC16(data[:6]))
+	return binary.BigEndian.AppendUint32(data, ComputeCRC32(data)), nil
+}
 
-	crc32 := ComputeCRC32(b.buf)
-	b.buf = append(b.buf, 0, 0, 0, 0)
-	binary.BigEndian.PutUint32(b.buf[len(b.buf)-4:], crc32)
+func appendInlineFields(data []byte, eng *Engram) ([]byte, error) {
+	binary.BigEndian.PutUint16(data[OffsetAssocCount:], uint16(len(eng.Associations)))
+	binary.BigEndian.PutUint32(data[OffsetAssocOff:], uint32(len(data)))
+	binary.BigEndian.PutUint32(data[OffsetAssocLen:], uint32(len(eng.Associations)*AssocRecordSize))
+	for i := range eng.Associations {
+		start := len(data)
+		data = data[:start+AssocRecordSize]
+		if err := EncodeAssociation(data[start:], &eng.Associations[i]); err != nil {
+			return nil, err
+		}
+	}
+	binary.BigEndian.PutUint32(data[OffsetEmbedOff:], uint32(len(data)))
+	binary.BigEndian.PutUint32(data[OffsetEmbedLen:], uint32(quantizedSize(eng.Embedding)))
+	if len(eng.Embedding) != 0 {
+		data[5] |= FlagHasEmbedding | FlagEmbedQuantized
+		data = appendQuantizedEmbedding(data, eng.Embedding)
+	}
+	return data, nil
+}
 
-	return nil
+func encodeMetadata(data []byte, eng *Engram) {
+	copy(data[OffsetID:OffsetID+16], eng.ID[:])
+	binary.BigEndian.PutUint64(data[OffsetCreatedAt:OffsetCreatedAt+8], uint64(eng.CreatedAt.UnixNano()))
+	binary.BigEndian.PutUint64(data[OffsetUpdatedAt:OffsetUpdatedAt+8], uint64(eng.UpdatedAt.UnixNano()))
+	binary.BigEndian.PutUint64(data[OffsetLastAccess:OffsetLastAccess+8], uint64(eng.LastAccess.UnixNano()))
+	binary.BigEndian.PutUint32(data[OffsetConfidence:OffsetConfidence+4], math.Float32bits(eng.Confidence))
+	binary.BigEndian.PutUint32(data[OffsetRelevance:OffsetRelevance+4], math.Float32bits(eng.Relevance))
+	binary.BigEndian.PutUint32(data[OffsetStability:OffsetStability+4], math.Float32bits(eng.Stability))
+	binary.BigEndian.PutUint32(data[OffsetAccessCount:OffsetAccessCount+4], eng.AccessCount)
+	data[OffsetState] = eng.State
+	data[OffsetEmbedDim] = eng.EmbedDim
+	data[OffsetMemoryType] = eng.MemoryType
+	binary.BigEndian.PutUint16(data[OffsetClassification:OffsetClassification+2], eng.Classification)
+	data[OffsetTrust] = eng.Trust
+	encodeValidityAndImportance(data, eng)
 }
 
 // encodeValidityAndImportance writes the valid-time fields and Importance into
@@ -188,116 +160,4 @@ func encodeValidityAndImportance(buf []byte, eng *Engram) {
 	binary.BigEndian.PutUint64(buf[OffsetValidFrom:OffsetValidFrom+8], rawFrom)
 	binary.BigEndian.PutUint64(buf[OffsetValidUntil:OffsetValidUntil+8], rawUntil)
 	binary.BigEndian.PutUint32(buf[OffsetImportance:OffsetImportance+4], math.Float32bits(eng.Importance))
-}
-
-// EncodeV2 serializes an Engram into ERF v2 binary format.
-// V2 does NOT write inline associations or embeddings — both live in separate Pebble keys.
-// Callers are responsible for writing the embedding to the 0x18 key separately.
-func EncodeV2(eng *Engram) ([]byte, error) {
-	b := GetBuffer()
-	defer PutBuffer(b)
-
-	if err := encodeV2Into(b, eng); err != nil {
-		return nil, err
-	}
-
-	result := make([]byte, len(b.buf))
-	copy(result, b.buf)
-	return result, nil
-}
-
-func encodeV2Into(b *erfBuffer, eng *Engram) error {
-	if err := validateFieldSizes(eng); err != nil {
-		return err
-	}
-
-	b.buf = append(b.buf, make([]byte, FixedOverhead)...)
-
-	flags := uint8(0)
-	binary.BigEndian.PutUint32(b.buf[0:4], Magic)
-	b.buf[4] = Version2 // v2 — no inline assoc/embed
-
-	copy(b.buf[OffsetID:OffsetID+16], eng.ID[:])
-	binary.BigEndian.PutUint64(b.buf[OffsetCreatedAt:OffsetCreatedAt+8], uint64(eng.CreatedAt.UnixNano()))
-	binary.BigEndian.PutUint64(b.buf[OffsetUpdatedAt:OffsetUpdatedAt+8], uint64(eng.UpdatedAt.UnixNano()))
-	binary.BigEndian.PutUint64(b.buf[OffsetLastAccess:OffsetLastAccess+8], uint64(eng.LastAccess.UnixNano()))
-	binary.BigEndian.PutUint32(b.buf[OffsetConfidence:OffsetConfidence+4], math.Float32bits(eng.Confidence))
-	binary.BigEndian.PutUint32(b.buf[OffsetRelevance:OffsetRelevance+4], math.Float32bits(eng.Relevance))
-	binary.BigEndian.PutUint32(b.buf[OffsetStability:OffsetStability+4], math.Float32bits(eng.Stability))
-	binary.BigEndian.PutUint32(b.buf[OffsetAccessCount:OffsetAccessCount+4], eng.AccessCount)
-	b.buf[OffsetState] = eng.State
-	// AssocCount remains zero for v2 because associations are stored out-of-line.
-	// Preserve EmbedDim so metadata survives full-record rewrites such as UpdateDigest.
-	b.buf[OffsetEmbedDim] = eng.EmbedDim
-	b.buf[OffsetMemoryType] = eng.MemoryType
-	binary.BigEndian.PutUint16(b.buf[OffsetClassification:OffsetClassification+2], eng.Classification)
-	b.buf[OffsetTrust] = eng.Trust
-	encodeValidityAndImportance(b.buf, eng)
-
-	conceptBytes := []byte(eng.Concept)
-	createdByBytes := []byte(eng.CreatedBy)
-	contentBytes := []byte(eng.Content)
-
-	if len(contentBytes) > ContentCompressThreshold {
-		compressed, wasCompressed := Compress(contentBytes)
-		if wasCompressed {
-			contentBytes = compressed
-			flags |= FlagContentCompressed
-		}
-	}
-
-	tagsBytes, err := msgpack.Marshal(eng.Tags)
-	if err != nil {
-		return err
-	}
-
-	// No assoc or embed bytes for v2
-	varStart := VariableDataStart
-	conceptOff := uint32(varStart)
-	conceptLen := uint16(len(conceptBytes))
-	createdByOff := uint32(varStart + len(conceptBytes))
-	createdByLen := uint16(len(createdByBytes))
-	contentOff := uint32(varStart + len(conceptBytes) + len(createdByBytes))
-	contentLen := uint32(len(contentBytes))
-	tagsOff := uint32(varStart + len(conceptBytes) + len(createdByBytes) + len(contentBytes))
-	tagsLen := uint32(len(tagsBytes))
-
-	binary.BigEndian.PutUint32(b.buf[OffsetConceptOff:OffsetConceptOff+4], conceptOff)
-	binary.BigEndian.PutUint16(b.buf[OffsetConceptLen:OffsetConceptLen+2], conceptLen)
-	binary.BigEndian.PutUint32(b.buf[OffsetCreatedByOff:OffsetCreatedByOff+4], createdByOff)
-	binary.BigEndian.PutUint16(b.buf[OffsetCreatedByLen:OffsetCreatedByLen+2], createdByLen)
-	binary.BigEndian.PutUint32(b.buf[OffsetContentOff:OffsetContentOff+4], contentOff)
-	binary.BigEndian.PutUint32(b.buf[OffsetContentLen:OffsetContentLen+4], contentLen)
-	binary.BigEndian.PutUint32(b.buf[OffsetTagsOff:OffsetTagsOff+4], tagsOff)
-	binary.BigEndian.PutUint32(b.buf[OffsetTagsLen:OffsetTagsLen+4], tagsLen)
-	// AssocOff/Len and EmbedOff/Len remain zero (zero-initialized above)
-
-	b.buf = append(b.buf, conceptBytes...)
-	b.buf = append(b.buf, createdByBytes...)
-	b.buf = append(b.buf, contentBytes...)
-	b.buf = append(b.buf, tagsBytes...)
-
-	// Tagged extension fields (backward compatible: old decoders skip unknown tags)
-	if eng.TypeLabel != "" {
-		b.buf = appendTaggedString(b.buf, TagTypeLabel, eng.TypeLabel)
-	}
-	if eng.Summary != "" {
-		b.buf = appendTaggedString(b.buf, TagSummary, eng.Summary)
-	}
-	if len(eng.KeyPoints) > 0 {
-		if kpBytes, err := msgpack.Marshal(eng.KeyPoints); err == nil {
-			b.buf = appendTaggedBytes(b.buf, TagKeyPoints, kpBytes)
-		}
-	}
-
-	b.buf[5] = flags
-
-	crc16 := ComputeCRC16(b.buf[0:6])
-	binary.BigEndian.PutUint16(b.buf[6:8], crc16)
-
-	crc32 := ComputeCRC32(b.buf)
-	b.buf = append(b.buf, 0, 0, 0, 0)
-	binary.BigEndian.PutUint32(b.buf[len(b.buf)-4:], crc32)
-
-	return nil
 }

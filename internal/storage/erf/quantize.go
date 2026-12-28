@@ -7,9 +7,20 @@ import (
 
 const quantizationHeader = 8
 
-func EncodeQuantizedEmbedding(vec []float32) []byte {
+func quantizedSize(vec []float32) int {
 	if len(vec) == 0 {
-		return nil
+		return 0
+	}
+	return quantizationHeader + len(vec)
+}
+
+func EncodeQuantizedEmbedding(vec []float32) []byte {
+	return appendQuantizedEmbedding(nil, vec)
+}
+
+func appendQuantizedEmbedding(buf []byte, vec []float32) []byte {
+	if len(vec) == 0 {
+		return buf
 	}
 	low, high := vec[0], vec[0]
 	for _, v := range vec[1:] {
@@ -25,14 +36,16 @@ func EncodeQuantizedEmbedding(vec []float32) []byte {
 		scale = 1
 	}
 
-	encoded := make([]byte, quantizationHeader+len(vec))
+	offset := len(buf)
+	buf = append(buf, make([]byte, quantizedSize(vec))...)
+	encoded := buf[offset:]
 	binary.BigEndian.PutUint32(encoded[:4], math.Float32bits(scale))
 	binary.BigEndian.PutUint32(encoded[4:8], math.Float32bits(low))
 	for i, v := range vec {
 		normalized := (v - low) / scale
 		encoded[quantizationHeader+i] = byte(int8(math.Round(float64(normalized)) - 128))
 	}
-	return encoded
+	return buf
 }
 
 func DecodeQuantizedEmbedding(encoded []byte) []float32 {

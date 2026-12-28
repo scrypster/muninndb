@@ -22,18 +22,13 @@ var zstdDecoderPool = &sync.Pool{
 	},
 }
 
-// Compress compresses content using zstd level 1 if size > ContentCompressThreshold.
-// Returns (compressed data, wasCompressed).
-func Compress(content []byte) ([]byte, bool) {
+func compressContent(content string) []byte {
 	if len(content) <= ContentCompressThreshold {
-		return content, false
+		return nil
 	}
-
 	enc := zstdEncoderPool.Get().(*zstd.Encoder)
 	defer zstdEncoderPool.Put(enc)
-
-	compressed := enc.EncodeAll(content, nil)
-	return compressed, true
+	return enc.EncodeAll([]byte(content), nil)
 }
 
 // Decompress decompresses zstd-compressed content.

@@ -1,5 +1,10 @@
 package erf
 
+import (
+	"encoding/binary"
+	"math"
+)
+
 // ERF v1 constants: magic bytes, version, offsets, sizes
 const (
 	Magic    uint32 = 0x4D554E4E // "MUNN"
@@ -99,25 +104,19 @@ const (
 	TagKeyPoints uint8 = 0x1B // semantic key points (msgpack []string)
 )
 
-// appendTaggedString appends a tagged length-prefixed UTF-8 string to buf.
-func appendTaggedString(buf []byte, tag uint8, s string) []byte {
-	data := []byte(s)
-	if len(data) > 0xFFFF {
-		data = data[:0xFFFF]
+func taggedSize(size int) uint64 {
+	if size == 0 {
+		return 0
 	}
-	buf = append(buf, tag)
-	buf = append(buf, byte(len(data)>>8), byte(len(data)))
-	buf = append(buf, data...)
-	return buf
+	return 3 + uint64(min(size, math.MaxUint16))
 }
 
-// appendTaggedBytes appends a tagged length-prefixed raw byte slice to buf.
 func appendTaggedBytes(buf []byte, tag uint8, data []byte) []byte {
-	if len(data) > 0xFFFF {
-		data = data[:0xFFFF]
+	if len(data) == 0 {
+		return buf
 	}
+	data = data[:min(len(data), math.MaxUint16)]
 	buf = append(buf, tag)
-	buf = append(buf, byte(len(data)>>8), byte(len(data)))
-	buf = append(buf, data...)
-	return buf
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(data)))
+	return append(buf, data...)
 }
