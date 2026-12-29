@@ -95,11 +95,11 @@ func TestRetroactiveDimensionReadFailure(t *testing.T) {
 }
 
 func TestRetroactivePendingRowsDoNotStarveLaterVaults(t *testing.T) {
-	store, registry, db := openTestStoreWithHNSW(t)
+	store, registry, _ := openTestStoreWithHNSW(t)
 	t.Cleanup(registry.Close)
 	ctx := t.Context()
-	first, later := [8]byte{1}, [8]byte{2}
-	seedPending(t, db, first, 1, 1, 1001)
+	first, later := store.VaultPrefix("first"), store.VaultPrefix("last")
+	seedPending(t, store, first, 1, 1, 1001)
 	last, err := store.WriteEngram(ctx, later, &Engram{Concept: "source", Content: "valid"})
 	if err != nil {
 		t.Fatal(err)
@@ -134,19 +134,19 @@ func (e *selectiveEmbedder) Embed(_ context.Context, texts []string) ([]float32,
 }
 
 func TestRetroactiveGrowthDuringSweep(t *testing.T) {
-	store, reg, db := openTestStoreWithHNSW(t)
+	store, reg, _ := openTestStoreWithHNSW(t)
 	t.Cleanup(reg.Close)
 	ctx := t.Context()
-	first, last := [8]byte{1}, [8]byte{2}
-	seedPending(t, db, first, 1, 1, 1000)
-	tail := seedPending(t, db, first, 1001, 100000, 3)
-	follower := seedPending(t, db, last, 300001, 1, 1)[0]
+	first, last := store.VaultPrefix("first"), store.VaultPrefix("last")
+	seedPending(t, store, first, 1, 1, 1000)
+	tail := seedPending(t, store, first, 1001, 100000, 3)
+	follower := seedPending(t, store, last, 300001, 1, 1)[0]
 	p := &enrichMockForRetro{enrichErr: ErrNothingToEnrich}
 	rp := NewRetroactiveProcessor(NewStoreAdapter(store, reg), p, DigestEnrich)
 	rp.processBatch(ctx)
-	seedPending(t, db, first, 201002, 1, 1003)
+	seedPending(t, store, first, 201002, 1, 1003)
 	for i := range 3 {
-		seedPending(t, db, first, 1002+i*1000, 1, 1000)
+		seedPending(t, store, first, 1002+i*1000, 1, 1000)
 		before := p.callCount
 		rp.processBatch(ctx)
 		if calls := p.callCount - before; calls > 1000 {

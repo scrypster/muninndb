@@ -1,4 +1,4 @@
-package storage
+package storage_test
 
 import (
 	"context"
@@ -6,6 +6,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/stretchr/testify/require"
 )
 
@@ -16,10 +17,9 @@ import (
 // TestScanVaultEntityNames_Empty verifies that scanning an empty vault returns
 // no entity names (the callback is never invoked).
 func TestScanVaultEntityNames_Empty(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := store.VaultPrefix("entity-test")
-	ws = store.VaultPrefix("scan-entity-names-empty")
+	ws := store.VaultPrefix("scan-entity-names-empty")
 
 	var names []string
 	err := store.ScanVaultEntityNames(ctx, ws, func(name string) error {
@@ -33,19 +33,18 @@ func TestScanVaultEntityNames_Empty(t *testing.T) {
 // TestScanVaultEntityNames_MultipleEntities writes 3 entity-engram links and
 // verifies that ScanVaultEntityNames returns all 3 distinct entity names.
 func TestScanVaultEntityNames_MultipleEntities(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := store.VaultPrefix("entity-test")
-	ws = store.VaultPrefix("scan-entity-names-multi")
+	ws := store.VaultPrefix("scan-entity-names-multi")
 
 	entityNames := []string{"PostgreSQL", "Redis", "Kafka"}
 
 	// Write entity records and link them to distinct engrams in the vault.
 	for _, name := range entityNames {
-		require.NoError(t, store.UpsertEntityRecord(ctx, ws, EntityRecord{
+		require.NoError(t, store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 			Name: name, Type: "technology", Confidence: 0.8,
 		}, "test"))
-		engramID := NewULID()
+		engramID := writeTestEngram(t, store, ws, "note", "sample")
 		require.NoError(t, store.WriteEntityEngramLink(ctx, ws, engramID, name))
 	}
 
@@ -68,18 +67,17 @@ func TestScanVaultEntityNames_MultipleEntities(t *testing.T) {
 // entity name is linked to multiple engrams, ScanVaultEntityNames still returns
 // the name exactly once.
 func TestScanVaultEntityNames_DeduplicatesAcrossEngrams(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := store.VaultPrefix("entity-test")
-	ws = store.VaultPrefix("scan-entity-dedup")
+	ws := store.VaultPrefix("scan-entity-dedup")
 
-	require.NoError(t, store.UpsertEntityRecord(ctx, ws, EntityRecord{
+	require.NoError(t, store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "Go", Type: "technology", Confidence: 0.9,
 	}, "test"))
 
 	// Link the same entity to 3 different engrams.
 	for i := 0; i < 3; i++ {
-		require.NoError(t, store.WriteEntityEngramLink(ctx, ws, NewULID(), "Go"))
+		require.NoError(t, store.WriteEntityEngramLink(ctx, ws, writeTestEngram(t, store, ws, "note", "sample"), "Go"))
 	}
 
 	var got []string
@@ -96,18 +94,17 @@ func TestScanVaultEntityNames_DeduplicatesAcrossEngrams(t *testing.T) {
 // share one 0x1F record, so the scan must invoke fn exactly once. Guards the
 // muninn_entities duplicate-row / similar_entities case-pair regression.
 func TestScanVaultEntityNames_DeduplicatesCaseVariants(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := store.VaultPrefix("entity-test")
-	ws = store.VaultPrefix("scan-entity-case-variants")
+	ws := store.VaultPrefix("scan-entity-case-variants")
 
-	require.NoError(t, store.UpsertEntityRecord(ctx, ws, EntityRecord{
+	require.NoError(t, store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "MuninnDB", Type: "database", Confidence: 1,
 	}, "test"))
 
 	// Two engrams link the same entity under different casings.
-	require.NoError(t, store.WriteEntityEngramLink(ctx, ws, NewULID(), "MuninnDB"))
-	require.NoError(t, store.WriteEntityEngramLink(ctx, ws, NewULID(), "muninndb"))
+	require.NoError(t, store.WriteEntityEngramLink(ctx, ws, writeTestEngram(t, store, ws, "note", "sample"), "MuninnDB"))
+	require.NoError(t, store.WriteEntityEngramLink(ctx, ws, writeTestEngram(t, store, ws, "note", "sample"), "muninndb"))
 
 	var got []string
 	require.NoError(t, store.ScanVaultEntityNames(ctx, ws, func(name string) error {
@@ -120,16 +117,15 @@ func TestScanVaultEntityNames_DeduplicatesCaseVariants(t *testing.T) {
 // TestScanVaultEntityNames_CallbackError verifies that ScanVaultEntityNames
 // stops immediately and propagates the error returned by the callback.
 func TestScanVaultEntityNames_CallbackError(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := store.VaultPrefix("entity-test")
-	ws = store.VaultPrefix("scan-entity-names-err")
+	ws := store.VaultPrefix("scan-entity-names-err")
 
 	for _, name := range []string{"A", "B", "C"} {
-		require.NoError(t, store.UpsertEntityRecord(ctx, ws, EntityRecord{
+		require.NoError(t, store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 			Name: name, Type: "t", Confidence: 0.5,
 		}, "test"))
-		require.NoError(t, store.WriteEntityEngramLink(ctx, ws, NewULID(), name))
+		require.NoError(t, store.WriteEntityEngramLink(ctx, ws, writeTestEngram(t, store, ws, "note", "sample"), name))
 	}
 
 	sentinel := errors.New("stop scanning")
@@ -149,12 +145,11 @@ func TestScanVaultEntityNames_CallbackError(t *testing.T) {
 // TestScanEngramEntities_Empty verifies that scanning an engram that has no
 // linked entities returns an empty result (callback never invoked).
 func TestScanEngramEntities_Empty(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := store.VaultPrefix("entity-test")
-	ws = store.VaultPrefix("scan-engram-entities-empty")
+	ws := store.VaultPrefix("scan-engram-entities-empty")
 
-	engramID := NewULID() // never linked to any entity
+	engramID := writeTestEngram(t, store, ws, "note", "sample") // never linked to any entity
 
 	var names []string
 	err := store.ScanEngramEntities(ctx, ws, engramID, func(entityName string) error {
@@ -168,24 +163,23 @@ func TestScanEngramEntities_Empty(t *testing.T) {
 // TestScanEngramEntities_LinkedEntities writes entity records, links them to a
 // specific engram, then verifies ScanEngramEntities returns exactly those names.
 func TestScanEngramEntities_LinkedEntities(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := store.VaultPrefix("entity-test")
-	ws = store.VaultPrefix("scan-engram-entities-linked")
+	ws := store.VaultPrefix("scan-engram-entities-linked")
 
-	engramID := NewULID()
+	engramID := writeTestEngram(t, store, ws, "note", "sample")
 	entityNames := []string{"payment-service", "PostgreSQL", "Redis"}
 
 	for _, name := range entityNames {
-		require.NoError(t, store.UpsertEntityRecord(ctx, ws, EntityRecord{
+		require.NoError(t, store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 			Name: name, Type: "service", Confidence: 0.7,
 		}, "test"))
 		require.NoError(t, store.WriteEntityEngramLink(ctx, ws, engramID, name))
 	}
 
 	// Link a different entity to a different engram — must not appear in results.
-	otherEngramID := NewULID()
-	require.NoError(t, store.UpsertEntityRecord(ctx, ws, EntityRecord{
+	otherEngramID := writeTestEngram(t, store, ws, "note", "sample")
+	require.NoError(t, store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "unrelated", Type: "other", Confidence: 0.5,
 	}, "test"))
 	require.NoError(t, store.WriteEntityEngramLink(ctx, ws, otherEngramID, "unrelated"))
@@ -208,14 +202,13 @@ func TestScanEngramEntities_LinkedEntities(t *testing.T) {
 // TestScanEngramEntities_CallbackError verifies that ScanEngramEntities stops
 // and propagates the error returned by the callback.
 func TestScanEngramEntities_CallbackError(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := store.VaultPrefix("entity-test")
-	ws = store.VaultPrefix("scan-engram-entities-err")
+	ws := store.VaultPrefix("scan-engram-entities-err")
 
-	engramID := NewULID()
+	engramID := writeTestEngram(t, store, ws, "note", "sample")
 	for _, name := range []string{"X", "Y", "Z"} {
-		require.NoError(t, store.UpsertEntityRecord(ctx, ws, EntityRecord{
+		require.NoError(t, store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 			Name: name, Type: "t", Confidence: 0.5,
 		}, "test"))
 		require.NoError(t, store.WriteEntityEngramLink(ctx, ws, engramID, name))
@@ -238,13 +231,12 @@ func TestScanEngramEntities_CallbackError(t *testing.T) {
 // TestScanRelationships_Empty verifies that scanning a vault with no relationship
 // records never invokes the callback and returns no error.
 func TestScanRelationships_Empty(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := store.VaultPrefix("entity-test")
-	ws = store.VaultPrefix("scan-rels-empty")
+	ws := store.VaultPrefix("scan-rels-empty")
 
 	called := false
-	err := store.ScanRelationships(ctx, ws, func(r RelationshipRecord) error {
+	err := store.ScanRelationships(ctx, ws, func(r storage.RelationshipRecord) error {
 		called = true
 		return nil
 	})
@@ -256,14 +248,13 @@ func TestScanRelationships_Empty(t *testing.T) {
 // and verifies they are returned by ScanRelationships, including at least one
 // co_occurs_with entry.
 func TestScanRelationships_WrittenRelationships(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := store.VaultPrefix("entity-test")
-	ws = store.VaultPrefix("scan-rels-written")
+	ws := store.VaultPrefix("scan-rels-written")
 
-	engramID := NewULID()
+	engramID := writeTestEngram(t, store, ws, "note", "sample")
 
-	records := []RelationshipRecord{
+	records := []storage.RelationshipRecord{
 		{FromEntity: "payment-service", ToEntity: "PostgreSQL", RelType: "uses", Weight: 0.9, Source: "test"},
 		{FromEntity: "payment-service", ToEntity: "Redis", RelType: "co_occurs_with", Weight: 0.7, Source: "test"},
 		{FromEntity: "auth-service", ToEntity: "Redis", RelType: "depends_on", Weight: 0.8, Source: "test"},
@@ -273,8 +264,8 @@ func TestScanRelationships_WrittenRelationships(t *testing.T) {
 		require.NoError(t, store.UpsertRelationshipRecord(ctx, ws, engramID, rec))
 	}
 
-	var got []RelationshipRecord
-	err := store.ScanRelationships(ctx, ws, func(r RelationshipRecord) error {
+	var got []storage.RelationshipRecord
+	err := store.ScanRelationships(ctx, ws, func(r storage.RelationshipRecord) error {
 		got = append(got, r)
 		return nil
 	})
@@ -295,23 +286,25 @@ func TestScanRelationships_WrittenRelationships(t *testing.T) {
 // TestScanRelationships_IsolatedByVault verifies that ScanRelationships only
 // returns records for the given vault workspace and not those from another vault.
 func TestScanRelationships_IsolatedByVault(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 
 	ws1 := store.VaultPrefix("scan-rels-vault1")
 	ws2 := store.VaultPrefix("scan-rels-vault2")
 
-	engramID := NewULID()
+	engramID := storage.NewULID()
+	seedEndpoints(t, store, ws1, engramID)
+	seedEndpoints(t, store, ws2, engramID)
 
-	require.NoError(t, store.UpsertRelationshipRecord(ctx, ws1, engramID, RelationshipRecord{
+	require.NoError(t, store.UpsertRelationshipRecord(ctx, ws1, engramID, storage.RelationshipRecord{
 		FromEntity: "A", ToEntity: "B", RelType: "uses", Weight: 0.8, Source: "vault1",
 	}))
-	require.NoError(t, store.UpsertRelationshipRecord(ctx, ws2, engramID, RelationshipRecord{
+	require.NoError(t, store.UpsertRelationshipRecord(ctx, ws2, engramID, storage.RelationshipRecord{
 		FromEntity: "C", ToEntity: "D", RelType: "uses", Weight: 0.6, Source: "vault2",
 	}))
 
-	var ws1Records []RelationshipRecord
-	err := store.ScanRelationships(ctx, ws1, func(r RelationshipRecord) error {
+	var ws1Records []storage.RelationshipRecord
+	err := store.ScanRelationships(ctx, ws1, func(r storage.RelationshipRecord) error {
 		ws1Records = append(ws1Records, r)
 		return nil
 	})
@@ -323,21 +316,20 @@ func TestScanRelationships_IsolatedByVault(t *testing.T) {
 // TestScanRelationships_CallbackError verifies that ScanRelationships stops
 // iteration and propagates the error returned by the callback.
 func TestScanRelationships_CallbackError(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := store.VaultPrefix("entity-test")
-	ws = store.VaultPrefix("scan-rels-err")
+	ws := store.VaultPrefix("scan-rels-err")
 
-	engramID := NewULID()
+	engramID := writeTestEngram(t, store, ws, "note", "sample")
 	for i := 0; i < 3; i++ {
-		require.NoError(t, store.UpsertRelationshipRecord(ctx, ws, engramID, RelationshipRecord{
+		require.NoError(t, store.UpsertRelationshipRecord(ctx, ws, engramID, storage.RelationshipRecord{
 			FromEntity: "from", ToEntity: "to", RelType: "uses", Weight: float32(i) * 0.1, Source: "test",
 		}))
 	}
 
 	sentinel := errors.New("stop scanning relationships")
 	callCount := 0
-	err := store.ScanRelationships(ctx, ws, func(r RelationshipRecord) error {
+	err := store.ScanRelationships(ctx, ws, func(r storage.RelationshipRecord) error {
 		callCount++
 		return sentinel
 	})

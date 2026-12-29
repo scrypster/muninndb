@@ -1,11 +1,13 @@
 //go:build localassets
 
-package storage
+package storage_test
 
 import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // ---------------------------------------------------------------------------
@@ -30,10 +32,10 @@ import (
 // ---------------------------------------------------------------------------
 
 func TestCognitionTrial_ReplayedStampsDriveDecayAndNeverRaise(t *testing.T) {
-	store := newTestStore(t)
+	store, clock := newDecayStore(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("replay-decay-vault")
-	src, dst := NewULID(), NewULID()
+	src, dst := storage.NewULID(), storage.NewULID()
 
 	// t0 is fixed, not time.Now(): the whole point is that nothing here depends
 	// on the wall clock.
@@ -41,14 +43,14 @@ func TestCognitionTrial_ReplayedStampsDriveDecayAndNeverRaise(t *testing.T) {
 	const halfLife = 30 * 24 * time.Hour
 
 	seedEndpoints(t, store, ws, src, dst)
-	if err := store.WriteAssociation(ctx, ws, src, dst, &Association{
+	if err := store.WriteAssociation(ctx, ws, src, dst, &storage.Association{
 		TargetID: dst, Weight: 0.9, Confidence: 1.0, CreatedAt: t0,
 	}); err != nil {
 		t.Fatalf("WriteAssociation: %v", err)
 	}
 
 	// The replayed co-activation: learned at t0, stamped at t0.
-	if err := store.UpdateAssocWeightBatch(ctx, []AssocWeightUpdate{{
+	if err := store.UpdateAssocWeightBatch(ctx, []storage.AssocWeightUpdate{{
 		WS: ws, Src: src, Dst: dst, Weight: 0.9, CountDelta: 1,
 		LastActivatedAt: int32(t0.Unix()),
 	}}); err != nil {
@@ -72,7 +74,7 @@ func TestCognitionTrial_ReplayedStampsDriveDecayAndNeverRaise(t *testing.T) {
 	prev := start
 	for week := 1; week <= 12; week++ {
 		at := t0.Add(time.Duration(week) * 7 * 24 * time.Hour)
-		store.decayNow = func() time.Time { return at }
+		clock.SetWall(at.UnixNano())
 		if _, err := store.DecayAssocWeights(ctx, ws, halfLife, 0.01, 0); err != nil {
 			t.Fatalf("DecayAssocWeights(week %d): %v", week, err)
 		}

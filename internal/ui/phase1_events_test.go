@@ -16,6 +16,8 @@ import (
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/ui"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestUIEvents_GapFrameOnOverrun(t *testing.T) {
@@ -73,13 +75,9 @@ func TestUIEvents_GapFrameOnOverrun(t *testing.T) {
 func TestUIEvents_CancelOnLogoutAndShutdown(t *testing.T) {
 	opts := storage.DefaultOptions()
 	opts.FS = vfs.NewMem()
-	db, err := storage.OpenPebble("ui-logout-test", opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := v2test.New(t)
 
-	authStore := auth.NewStore(db)
+	authStore := auth.NewV2Store(db, policy.NewSystemClock())
 	if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
 		t.Fatal(err)
 	}

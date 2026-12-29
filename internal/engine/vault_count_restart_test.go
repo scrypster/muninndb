@@ -44,13 +44,13 @@ func TestVaultCount_HardForgetThenWriteSurvivesRestart(t *testing.T) {
 	for cycle := 1; cycle <= 3; cycle++ {
 		id := write(i)
 		i++
-		c.store.FlushCounters()
+		c.eng.WaitWriteTimeIdle()
 		if _, err := c.eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: id, Hard: true}); err != nil {
 			t.Fatal(err)
 		}
 		write(i)
 		i++
-		c.store.FlushCounters()
+		c.eng.WaitWriteTimeIdle()
 		c.restart()
 		ws = c.store.ResolveVaultPrefix(vault)
 		if got, want := c.store.GetVaultCount(ctx, ws), live(); got != want {

@@ -20,14 +20,19 @@ import (
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 type realMCPEnv struct {
 	srv       *MCPServer
 	eng       *engine.Engine
-	pstore    *storage.PebbleStore
+	db        *v2.Store
+	pstore    *v2bridge.Store
 	authStore *auth.Store
 	reg       *stream.Registry
 }
@@ -35,18 +40,15 @@ type realMCPEnv struct {
 func newRealMCPEnv(t *testing.T) *realMCPEnv {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := storage.OpenPebble(dir+"/pebble", storage.DefaultOptions())
-	if err != nil {
-		t.Fatalf("open pebble: %v", err)
-	}
-	pstore := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 256})
+	db := v2test.Open(t, v2.Options{Path: dir + "/pebble"})
+	pstore := v2bridge.New(db, policy.NewSystemClock())
 	t.Cleanup(func() { _ = pstore.Close() })
-	authStore := auth.NewStore(db)
+	authStore := auth.NewV2Store(db, policy.NewSystemClock())
 	if err := authStore.SetVaultConfig(auth.VaultConfig{Name: "default", Public: false}); err != nil {
 		t.Fatalf("SetVaultConfig: %v", err)
 	}
-	ftsIdx := fts.New(db)
-	hnswReg := hnswpkg.NewRegistry(db)
+	ftsIdx := fts.NewV2Index(pstore)
+	hnswReg := hnswpkg.NewV2Registry(pstore, nil)
 	embedder := activation.NewNoopEmbedder()
 	eng := engine.NewEngine(engine.EngineConfig{
 		Store:            pstore,
@@ -63,9 +65,9 @@ func newRealMCPEnv(t *testing.T) *realMCPEnv {
 	srv := New("127.0.0.1:0", NewEngineAdapter(eng, nil, plugStore), "shared-secret", authStore, authStore, nil)
 	srv.SetStreamRegistry(reg)
 	return &realMCPEnv{
-		srv:       srv,
-		eng:       eng,
-		pstore:    pstore,
+		srv: srv,
+		eng: eng,
+		db:  db, pstore: pstore,
 		authStore: authStore,
 		reg:       reg,
 	}

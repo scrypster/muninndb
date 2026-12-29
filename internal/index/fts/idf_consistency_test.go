@@ -9,8 +9,10 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble"
-	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // These tests pin that nothing a search works out is remembered for the next
@@ -102,35 +104,43 @@ func requireAllFound(t *testing.T, idx *Index, ws [8]byte, query string, want in
 // Interleaving) — so the two reads are made by hand here. What the test keeps
 // pinning is the other half: an IDF worked out from a stale N is not kept.
 func TestSearch_StraddlingAnIndexDoesNotPoisonTheTerm(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	ws := keys.VaultPrefix("straddle")
-
-	idfTestIndex(t, idx, ws, 1, 7)
-
-	// Reader, first read: scoreAll takes N before it looks at any term.
-	staleN := float64(mustStats(t, idx, ws).TotalEngrams)
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
+	ws := store.VaultPrefix("straddle")
+	write := func(i int) {
+		id, concept, content, tags := idfTestDoc(i)
+		writeDocument(t, store, ws, id, concept, "", content, tags)
+	}
+	for i := 1; i <= 7; i++ {
+		write(i)
+	}
+	snapshot, err := store.Pin(t.Context(), ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	stats, err := snapshot.Keywords().Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleN := stats.TotalDocs
 	if staleN != 7 {
 		t.Fatalf("setup: N = %v, want 7", staleN)
 	}
 
-	// Writer: the eighth document is indexed while the reader is between reads.
-	idfTestIndex(t, idx, ws, 8, 8)
+	write(8)
 
-	// Reader, second read: the term's df, now 8, against the N it already holds.
-	_ = mustIDF(t, idx, ws, idfTestTerm, staleN)
+	if df, ok, err := snapshot.Keywords().TermDF(idfTestTerm); err != nil || !ok || df != staleN {
+		t.Fatalf("pinned frequency = %d, present=%v, error=%v", df, ok, err)
+	}
+	if df, missing := keywordFrequency(t, store, ws, idfTestTerm); missing || df != 8 {
+		t.Fatalf("latest frequency = %d, missing=%v", df, missing)
+	}
 
-	// The vault is quiescent from here on: 8 documents, df = 8, N = 8.
 	requireAllFound(t, idx, ws, idfTestTerm, 8, "first search after the straddle")
 
-	// ...and it stays found when unrelated documents arrive (nothing that holds
-	// the term is indexed again, so nothing used to refresh the memo).
 	for i := 0; i < 5; i++ {
-		if err := idx.IndexEngram(ws, [16]byte{0xB0, byte(i)}, "Thrennic kiln", "", "The Thrennic glassworks fires a kiln.", []string{"glassworks"}); err != nil {
-			t.Fatal(err)
-		}
+		writeDocument(t, store, ws, [16]byte{0xB0, byte(i)}, "Thrennic kiln", "", "The Thrennic glassworks fires a kiln.", []string{"glassworks"})
 	}
 	requireAllFound(t, idx, ws, idfTestTerm, 8, "search after unrelated writes")
 }
@@ -188,18 +198,13 @@ func TestSearch_WordWithAFrequencyRecordIsFoundWhenTheDocumentCountIsBehind(t *t
 // decides the score. An IDF remembered from a one-document corpus weighs the
 // rare word like a common one.
 func TestSearch_ScoreDoesNotDependOnSearchHistory(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
 	ws := store.VaultPrefix("history")
 	ctx := context.Background()
 
-	longLived := New(db)
+	longLived := NewV2Index(store)
 	target := [16]byte{0xC0, 1}
-	if err := longLived.IndexEngram(ws, target, "zarquon", "", "one widget crate was counted beside the east quay ledger today", nil); err != nil {
-		t.Fatal(err)
-	}
+	writeDocument(t, store, ws, target, "zarquon", "", "one widget crate was counted beside the east quay ledger today", nil)
 
 	// An early search, when the corpus is one document.
 	if _, err := longLived.Search(ctx, ws, "zarquon", 10); err != nil {
@@ -213,9 +218,7 @@ func TestSearch_ScoreDoesNotDependOnSearchHistory(t *testing.T) {
 		if i%3 == 0 {
 			content = "a widget crate was logged at dusk"
 		}
-		if err := longLived.IndexEngram(ws, [16]byte{0xC1, byte(i)}, "harbor tally", "", content, nil); err != nil {
-			t.Fatal(err)
-		}
+		writeDocument(t, store, ws, [16]byte{0xC1, byte(i)}, "harbor tally", "", content, nil)
 	}
 
 	const q = "zarquon widget"
@@ -233,7 +236,7 @@ func TestSearch_ScoreDoesNotDependOnSearchHistory(t *testing.T) {
 		return 0
 	}
 
-	got, want := scoreOf(longLived), scoreOf(New(db))
+	got, want := scoreOf(longLived), scoreOf(NewV2Index(store))
 	if got != want {
 		t.Fatalf("Search(%q) scored the same document %.4f in a process that searched earlier and %.4f in one that just started — the score must be a function of the committed index only", q, got, want)
 	}

@@ -1,10 +1,13 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 )
 
 // TestTouchAccess_ConcurrentWithCAS races PebbleStore.TouchAccess against
@@ -18,22 +21,21 @@ import (
 // silently undo it via a stale-state UpdateMetadata write), and TouchAccess's
 // AccessCount bump must not be lost (no lost update between the two RMWs).
 func TestTouchAccess_ConcurrentWithCAS(t *testing.T) {
-	store, cleanup := newTestStoreHelper(t)
-	defer cleanup()
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("touch-cas")
 
 	for i := 0; i < 200; i++ {
 		id := writeLeaseTestEngram(t, store, ws)
 
-		active := StateActive
-		completed := StateCompleted
+		active := storage.StateActive
+		completed := storage.StateCompleted
 
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_, _ = store.CompareAndSet(ctx, ws, id, CASCondition{State: &active}, CASMutation{State: &completed})
+			_, _ = store.CompareAndSet(ctx, ws, id, storage.CASCondition{State: &active}, storage.CASMutation{State: &completed})
 		}()
 		go func() {
 			defer wg.Done()
@@ -45,9 +47,9 @@ func TestTouchAccess_ConcurrentWithCAS(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iter %d: GetEngram: %v", i, err)
 		}
-		if eng.State != StateCompleted {
+		if eng.State != storage.StateCompleted {
 			t.Fatalf("iter %d: final state = %v, want StateCompleted (%v); TouchAccess raced/clobbered the CAS transition",
-				i, eng.State, StateCompleted)
+				i, eng.State, storage.StateCompleted)
 		}
 		if eng.AccessCount == 0 {
 			t.Fatalf("iter %d: AccessCount = 0, want > 0; TouchAccess's bump was lost", i)
@@ -64,8 +66,7 @@ func TestTouchAccess_ConcurrentWithCAS(t *testing.T) {
 // write Stability (it feeds the weighted_sum/RRF DecayFactor score component,
 // so a write-on-read would change recall results — see the method doc).
 func TestTouchAccess_PreservesOtherFields(t *testing.T) {
-	store, cleanup := newTestStoreHelper(t)
-	defer cleanup()
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("touch-preserve")
 	id := writeLeaseTestEngram(t, store, ws)
@@ -115,10 +116,10 @@ func TestTouchAccess_PreservesOtherFields(t *testing.T) {
 // writeAgedEngram stores an engram whose CreatedAt/LastAccess are `age` in the
 // past with the given prior access count and importance, bypassing WriteEngram's
 // "LastAccess defaults to CreatedAt=now" freshness.
-func writeAgedEngram(t *testing.T, store *PebbleStore, ws [8]byte, age time.Duration, accessCount uint32, importance float32) ULID {
+func writeAgedEngram(t *testing.T, store *v2bridge.Store, ws [8]byte, age time.Duration, accessCount uint32, importance float32) storage.ULID {
 	t.Helper()
 	past := time.Now().Add(-age)
-	id, err := store.WriteEngram(context.Background(), ws, &Engram{
+	id, err := store.WriteEngram(context.Background(), ws, &storage.Engram{
 		Concept:     "aged",
 		Content:     "aged content " + past.String(),
 		CreatedAt:   past,
@@ -139,8 +140,7 @@ func writeAgedEngram(t *testing.T, store *PebbleStore, ws [8]byte, age time.Dura
 // deleted engram's keys (#594 class): after both return, the engram must be
 // gone.
 func TestTouchAccess_ConcurrentWithDelete(t *testing.T) {
-	store, cleanup := newTestStoreHelper(t)
-	defer cleanup()
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("touch-delete")
 

@@ -1,9 +1,15 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/pebble/vfs"
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ---------------------------------------------------------------------------
@@ -24,13 +30,14 @@ import (
 // ---------------------------------------------------------------------------
 
 func TestUpdateAssocWeightBatch_HonorsExplicitLastActivated(t *testing.T) {
-	store := newTestStore(t)
+	db := v2test.New(t)
+	store := bridgeStore(t, db, policy.NewSystemClock())
 	ctx := context.Background()
 	ws := store.VaultPrefix("assoc-stamp-vault")
-	idA, idB := NewULID(), NewULID()
+	idA, idB := storage.NewULID(), storage.NewULID()
 	seedEndpoints(t, store, ws, idA, idB)
 
-	if err := store.WriteAssociation(ctx, ws, idA, idB, &Association{
+	if err := store.WriteAssociation(ctx, ws, idA, idB, &storage.Association{
 		TargetID: idB,
 		Weight:   0.5,
 	}); err != nil {
@@ -40,14 +47,14 @@ func TestUpdateAssocWeightBatch_HonorsExplicitLastActivated(t *testing.T) {
 	past := time.Now().Add(-45 * 24 * time.Hour).Truncate(time.Second)
 	want := int32(past.Unix())
 
-	if err := store.UpdateAssocWeightBatch(ctx, []AssocWeightUpdate{{
+	if err := store.UpdateAssocWeightBatch(ctx, []storage.AssocWeightUpdate{{
 		WS: ws, Src: idA, Dst: idB, Weight: 0.8, CountDelta: 1,
 		LastActivatedAt: want,
 	}}); err != nil {
 		t.Fatalf("UpdateAssocWeightBatch: %v", err)
 	}
 
-	got := readAssocLastActivated(t, store, ws, idA, idB)
+	got := readAssocLastActivated(t, db, ws, idA, idB)
 	if got != want {
 		t.Errorf("LastActivated = %d (%s), want %d (%s) — the batch must record the "+
 			"caller's stamp, not the wall clock",
@@ -58,13 +65,14 @@ func TestUpdateAssocWeightBatch_HonorsExplicitLastActivated(t *testing.T) {
 // TestUpdateAssocWeightBatch_ZeroStampMeansNow is the identity control: the new
 // field must not change what production writes.
 func TestUpdateAssocWeightBatch_ZeroStampMeansNow(t *testing.T) {
-	store := newTestStore(t)
+	db := v2test.New(t)
+	store := bridgeStore(t, db, policy.NewSystemClock())
 	ctx := context.Background()
 	ws := store.VaultPrefix("assoc-stamp-vault")
-	idA, idB := NewULID(), NewULID()
+	idA, idB := storage.NewULID(), storage.NewULID()
 	seedEndpoints(t, store, ws, idA, idB)
 
-	if err := store.WriteAssociation(ctx, ws, idA, idB, &Association{
+	if err := store.WriteAssociation(ctx, ws, idA, idB, &storage.Association{
 		TargetID: idB,
 		Weight:   0.5,
 	}); err != nil {
@@ -72,14 +80,14 @@ func TestUpdateAssocWeightBatch_ZeroStampMeansNow(t *testing.T) {
 	}
 
 	before := time.Now().Add(-2 * time.Second).Unix()
-	if err := store.UpdateAssocWeightBatch(ctx, []AssocWeightUpdate{{
+	if err := store.UpdateAssocWeightBatch(ctx, []storage.AssocWeightUpdate{{
 		WS: ws, Src: idA, Dst: idB, Weight: 0.8, CountDelta: 1,
 	}}); err != nil {
 		t.Fatalf("UpdateAssocWeightBatch: %v", err)
 	}
 	after := time.Now().Add(2 * time.Second).Unix()
 
-	got := int64(readAssocLastActivated(t, store, ws, idA, idB))
+	got := int64(readAssocLastActivated(t, db, ws, idA, idB))
 	if got < before || got > after {
 		t.Errorf("LastActivated = %d, want within [%d, %d] — a zero stamp must "+
 			"still mean 'now'", got, before, after)
@@ -121,10 +129,12 @@ func TestUpdateAssocWeightBatch_ZeroStampMeansNow(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestUpdateAssocWeightBatch_NeverMovesTheDecayAnchorBackwards(t *testing.T) {
-	store := newTestStore(t)
+	clock := policy.NewManualClock(time.Unix(1, 0).UnixNano())
+	db := v2test.Open(t, v2.Options{Clock: clock, FS: vfs.NewMem()})
+	store := bridgeStore(t, db, clock)
 	ctx := context.Background()
 	ws := store.VaultPrefix("assoc-anchor-vault")
-	idA, idB := NewULID(), NewULID()
+	idA, idB := storage.NewULID(), storage.NewULID()
 
 	// Fixed instants: nothing here may depend on the wall clock.
 	recent := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
@@ -132,33 +142,33 @@ func TestUpdateAssocWeightBatch_NeverMovesTheDecayAnchorBackwards(t *testing.T) 
 	const halfLife = 30 * 24 * time.Hour
 
 	seedEndpoints(t, store, ws, idA, idB)
-	if err := store.WriteAssociation(ctx, ws, idA, idB, &Association{
+	if err := store.WriteAssociation(ctx, ws, idA, idB, &storage.Association{
 		TargetID: idB, Weight: 0.9, Confidence: 1.0, CreatedAt: stale,
 	}); err != nil {
 		t.Fatalf("WriteAssociation: %v", err)
 	}
 
 	// The local co-activation: recent, and the anchor the vault's decay is owed.
-	if err := store.UpdateAssocWeightBatch(ctx, []AssocWeightUpdate{{
+	if err := store.UpdateAssocWeightBatch(ctx, []storage.AssocWeightUpdate{{
 		WS: ws, Src: idA, Dst: idB, Weight: 0.9, CountDelta: 1,
 		LastActivatedAt: int32(recent.Unix()),
 	}}); err != nil {
 		t.Fatalf("UpdateAssocWeightBatch(recent): %v", err)
 	}
-	afterRecent := readAssocLastActivated(t, store, ws, idA, idB)
+	afterRecent := readAssocLastActivated(t, db, ws, idA, idB)
 	if afterRecent != int32(recent.Unix()) {
 		t.Fatalf("the RECENT co-activation did not land (lastActivated %d, want %d) — "+
 			"the regression below would prove nothing", afterRecent, int32(recent.Unix()))
 	}
 
 	// The late arrival: a peer's clock, 400 days behind, for the same pair.
-	if err := store.UpdateAssocWeightBatch(ctx, []AssocWeightUpdate{{
+	if err := store.UpdateAssocWeightBatch(ctx, []storage.AssocWeightUpdate{{
 		WS: ws, Src: idA, Dst: idB, Weight: 0.9, CountDelta: 1,
 		LastActivatedAt: int32(stale.Unix()),
 	}}); err != nil {
 		t.Fatalf("UpdateAssocWeightBatch(stale): %v", err)
 	}
-	afterStale := readAssocLastActivated(t, store, ws, idA, idB)
+	afterStale := readAssocLastActivated(t, db, ws, idA, idB)
 	if afterStale < afterRecent {
 		t.Errorf("the decay anchor moved BACKWARDS by %d days: %d (%s) -> %d (%s). "+
 			"COG-27 reads lastActivated as elapsed time, and its never-raise guard makes "+
@@ -172,7 +182,7 @@ func TestUpdateAssocWeightBatch_NeverMovesTheDecayAnchorBackwards(t *testing.T) 
 	// The consequence, measured rather than asserted in prose: one decay pass at
 	// the instant of the recent co-activation. With the anchor intact the edge is
 	// untouched; with it moved back 400 days it is clamped to the 5% floor.
-	store.decayNow = func() time.Time { return recent }
+	clock.SetWall(recent.UnixNano())
 	if _, err := store.DecayAssocWeights(ctx, ws, halfLife, 0.01, 0); err != nil {
 		t.Fatalf("DecayAssocWeights: %v", err)
 	}
@@ -194,33 +204,34 @@ func TestUpdateAssocWeightBatch_NeverMovesTheDecayAnchorBackwards(t *testing.T) 
 // guard is one max() in each writer; both are pinned so neither can be reverted
 // alone.
 func TestUpdateAssocWeight_NeverMovesTheDecayAnchorBackwards(t *testing.T) {
-	store := newTestStore(t)
+	db := v2test.New(t)
+	store := bridgeStore(t, db, policy.NewSystemClock())
 	ctx := context.Background()
 	ws := store.VaultPrefix("assoc-anchor-vault-single")
-	idA, idB := NewULID(), NewULID()
+	idA, idB := storage.NewULID(), storage.NewULID()
 	seedEndpoints(t, store, ws, idA, idB)
 
-	if err := store.WriteAssociation(ctx, ws, idA, idB, &Association{
+	if err := store.WriteAssociation(ctx, ws, idA, idB, &storage.Association{
 		TargetID: idB, Weight: 0.5, Confidence: 1.0,
 	}); err != nil {
 		t.Fatalf("WriteAssociation: %v", err)
 	}
 
 	ahead := time.Now().Add(72 * time.Hour).Truncate(time.Second)
-	if err := store.UpdateAssocWeightBatch(ctx, []AssocWeightUpdate{{
+	if err := store.UpdateAssocWeightBatch(ctx, []storage.AssocWeightUpdate{{
 		WS: ws, Src: idA, Dst: idB, Weight: 0.6, CountDelta: 1,
 		LastActivatedAt: int32(ahead.Unix()),
 	}}); err != nil {
 		t.Fatalf("UpdateAssocWeightBatch: %v", err)
 	}
-	if got := readAssocLastActivated(t, store, ws, idA, idB); got != int32(ahead.Unix()) {
+	if got := readAssocLastActivated(t, db, ws, idA, idB); got != int32(ahead.Unix()) {
 		t.Fatalf("the ahead-of-clock anchor did not land (%d, want %d)", got, int32(ahead.Unix()))
 	}
 
 	if err := store.UpdateAssocWeight(ctx, ws, idA, idB, 0.7, 1); err != nil {
 		t.Fatalf("UpdateAssocWeight: %v", err)
 	}
-	got := readAssocLastActivated(t, store, ws, idA, idB)
+	got := readAssocLastActivated(t, db, ws, idA, idB)
 	if got < int32(ahead.Unix()) {
 		t.Errorf("UpdateAssocWeight moved the decay anchor backwards to %d (%s) from "+
 			"%d (%s). The anchor is monotonic in both writers or in neither.",
@@ -230,10 +241,10 @@ func TestUpdateAssocWeight_NeverMovesTheDecayAnchorBackwards(t *testing.T) {
 
 // readAssocLastActivated reads the edge back through a cold-cache store so the
 // assertion is on what is on disk, not on a cached struct.
-func readAssocLastActivated(t *testing.T, store *PebbleStore, ws [8]byte, src, dst ULID) int32 {
+func readAssocLastActivated(t *testing.T, db *v2.Store, ws [8]byte, src, dst storage.ULID) int32 {
 	t.Helper()
-	fresh := newFreshStore(t, store.db)
-	results, err := fresh.GetAssociations(context.Background(), ws, []ULID{src}, 10)
+	fresh := bridgeStore(t, db, policy.NewSystemClock())
+	results, err := fresh.GetAssociations(context.Background(), ws, []storage.ULID{src}, 10)
 	if err != nil {
 		t.Fatalf("GetAssociations: %v", err)
 	}

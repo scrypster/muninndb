@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // Invented fixture domain: beekeeping hive notes.
@@ -51,18 +54,15 @@ func rAt(v []float32, c float64, seed int64) []float32 {
 
 type replayFixture struct {
 	t     *testing.T
-	store *storage.PebbleStore
+	store *v2bridge.Store
 	ws    [8]byte
 	now   time.Time
 }
 
 func newReplayFixture(t *testing.T) *replayFixture {
 	t.Helper()
-	db, err := storage.OpenPebble(t.TempDir(), storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
 	t.Cleanup(func() { store.Close() })
 	ws := store.ResolveVaultPrefix("apiary")
 	if err := store.WriteVaultName(ws, "apiary"); err != nil {

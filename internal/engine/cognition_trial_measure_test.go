@@ -24,6 +24,10 @@ import (
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/plugin/embed"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ===========================================================================
@@ -220,7 +224,7 @@ type ctScope struct {
 	ws    [8]byte
 }
 
-func ctNewScope(t *testing.T, store *storage.PebbleStore, vault, label string) ctScope {
+func ctNewScope(t *testing.T, store *v2bridge.Store, vault, label string) ctScope {
 	t.Helper()
 	allowed := map[string]struct{}{}
 	for _, v := range strings.Split(ctEnvRequired(t, envCTOwnedVaults), ",") {
@@ -269,8 +273,8 @@ func ctGuardDataDir(t *testing.T, dir, envName string) {
 				envName, def)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(abs, "pebble")); err != nil {
-		t.Fatalf("%q has no pebble/ subdirectory — point %s at a data dir, not at the pebble dir itself",
+	if _, err := os.Stat(filepath.Join(abs, "pebble-v2")); err != nil {
+		t.Fatalf("%q has no pebble-v2/ subdirectory — point %s at a data dir, not at the pebble dir itself",
 			abs, envName)
 	}
 }
@@ -314,7 +318,7 @@ func ctQueryHash(text string) string {
 // ctScanEvents reads the vault's 0x29 recall-event stream in ULID (event-time)
 // order through the purpose gate. RecallPurposeTrial exists so that this read is
 // deliberate, named and logged — do not reuse "calibration".
-func ctScanEvents(t *testing.T, ctx context.Context, store *storage.PebbleStore, sc ctScope) []ctEvent {
+func ctScanEvents(t *testing.T, ctx context.Context, store *v2bridge.Store, sc ctScope) []ctEvent {
 	t.Helper()
 	var out []ctEvent
 	err := store.ScanRecallEvents(ctx, sc.ws, storage.RecallPurposeTrial,
@@ -585,8 +589,7 @@ func ctSelfCheck(rows []ctRow, hebScale float64, tol float64) int {
 // looking freshly reinforced, decay would find ~0 elapsed, and the result would
 // be a "no forgetting ever" graph — exactly the thing MuninnDB claims NOT to be.
 // A replay that does not replay the forgetting fabricates a graph that never
-// existed. #779 threads CoActivationEvent.At through to the write, and
-// storage.SetDecayClock lets decay be evaluated at the simulated instant.
+// existed.
 //
 // The decay cadence is a free parameter and provably does not change the result:
 // COG-27 made decay an ABSOLUTE elapsed-time ceiling rather than a per-pass
@@ -620,7 +623,8 @@ func ctSelfCheck(rows []ctRow, hebScale float64, tol float64) int {
 func ctReplay(
 	t *testing.T,
 	ctx context.Context,
-	store *storage.PebbleStore,
+	store *v2bridge.Store,
+	clock *policy.ManualClock,
 	sc ctScope,
 	events []ctEvent,
 	buckets []int,
@@ -641,31 +645,28 @@ func ctReplay(
 	hw.Stop() // no run loop: the replay is the only caller of the learning path
 	defer hw.Stop()
 
-	virtualNow := events[0].at
-	storage.SetDecayClock(store, func() time.Time { return virtualNow })
-	defer storage.SetDecayClock(store, nil)
+	defer clock.SetWall(clock.NowUnixNano())
 
 	halfLife := time.Duration(float64(resolved.AssocHalfLifeDays) * 24 * float64(time.Hour))
 	decayOn := resolved.HebbianEnabled && resolved.AssocDecayFactor > 0 && halfLife > 0
 	cadence := time.Duration(ctReplayDecayCadenceD * 24 * float64(time.Hour))
-	lastDecay := virtualNow
+	lastDecay := events[0].at
 	lastBucket := -1
 
 	for i, ev := range events {
-		virtualNow = ev.at
 
 		// Decay first: forgetting that happened BEFORE this recall must be
 		// applied before the recall reinforces anything.
-		for decayOn && virtualNow.Sub(lastDecay) >= cadence {
+		for decayOn && ev.at.Sub(lastDecay) >= cadence {
 			lastDecay = lastDecay.Add(cadence)
-			saved := virtualNow
-			virtualNow = lastDecay
+			clock.SetWall(lastDecay.UnixNano())
 			if _, err := store.DecayAssocWeights(ctx, sc.ws, halfLife, 0.01, 0); err != nil {
 				t.Fatalf("replay decay pass: %v", err)
 			}
-			virtualNow = saved
+
 		}
 
+		clock.SetWall(ev.at.UnixNano())
 		engrams := make([]cognitive.CoActivatedEngram, len(ev.entries))
 		for k, id := range ev.entries {
 			engrams[k] = cognitive.CoActivatedEngram{ID: [16]byte(id), Score: float64(ev.scores[k])}
@@ -692,7 +693,7 @@ func ctReplay(
 // output: G1 can only produce the Hebbian/relates class, so the share of the
 // baseline graph in declared / autoassoc / consolidation RelTypes is exactly the
 // share the reconstruction structurally cannot reach (U4).
-func ctEdgeComposition(t *testing.T, ctx context.Context, store *storage.PebbleStore, sc ctScope, ids []storage.ULID) (total int, byType map[storage.RelType]int) {
+func ctEdgeComposition(t *testing.T, ctx context.Context, store *v2bridge.Store, sc ctScope, ids []storage.ULID) (total int, byType map[storage.RelType]int) {
 	t.Helper()
 	byType = map[storage.RelType]int{}
 	const batch = 256
@@ -819,16 +820,18 @@ func TestCognitionTrial(t *testing.T) {
 		openDir = replayDir
 	}
 
-	db, err := storage.OpenPebble(filepath.Join(openDir, "pebble"), storage.DefaultOptions())
-	if err != nil {
-		t.Fatalf("open pebble (is a muninn process holding the LOCK?): %v", err)
+	var clock policy.Clock = policy.NewSystemClock()
+	var replayClock *policy.ManualClock
+	if mode == "replay" {
+		replayClock = policy.NewManualClock(clock.NowUnixNano())
+		clock = replayClock
 	}
-	defer db.Close()
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 10000})
+	db := v2test.Open(t, v2.Options{Path: filepath.Join(openDir, "pebble-v2"), Clock: clock, MustExist: true, ReadOnly: mode != "replay"})
+	store := v2bridge.New(db, clock)
 	defer store.Close()
 
 	sc := ctNewScope(t, store, vault, label)
-	authStore := auth.NewStore(db)
+	authStore := auth.NewV2Store(db, clock)
 	vaultCfg, cfgErr := authStore.GetVaultConfig(sc.vault)
 	var resolved auth.ResolvedPlasticity
 	if cfgErr == nil {
@@ -1001,7 +1004,7 @@ func TestCognitionTrial(t *testing.T) {
 		}
 		t.Logf("REPLAY: %d training events (holdout excluded), %d weekly checkpoints",
 			len(train), nBuckets)
-		ctReplay(t, ctx, store, sc, train, trainBucket, resolved, func(b int) {
+		ctReplay(t, ctx, store, replayClock, sc, train, trainBucket, resolved, func(b int) {
 			t.Logf("  checkpoint W%02d applied", b)
 		})
 		replayedEdges, _ = ctEdgeComposition(t, ctx, store, sc, baseIDs)
@@ -1009,8 +1012,9 @@ func TestCognitionTrial(t *testing.T) {
 	}
 
 	// --- the live arms ------------------------------------------------------
-	ftsIdx := fts.New(db)
-	hnswReg := hnswpkg.NewRegistry(db)
+	ftsIdx := fts.NewV2Index(store)
+	hnswReg := hnswpkg.NewV2Registry(store, nil)
+	defer hnswReg.Close()
 	prov := &embed.LocalProvider{}
 	if _, err := prov.Init(ctx, embed.ProviderHTTPConfig{DataDir: t.TempDir()}); err != nil {
 		t.Fatalf("local embed provider init (built with -tags localassets, and `make fetch-assets` run?): %v", err)

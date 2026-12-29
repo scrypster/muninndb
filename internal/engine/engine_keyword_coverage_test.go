@@ -4,7 +4,12 @@ import (
 	"context"
 	"testing"
 
+	"github.com/scrypster/muninndb/internal/index/fts"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // TestReindexFTS_DoesNotMakeForgottenMemoriesKeywordFindable: the vault
@@ -39,14 +44,35 @@ func TestReindexFTS_DoesNotMakeForgottenMemoriesKeywordFindable(t *testing.T) {
 	}
 }
 
+type laggingKeywordStore struct {
+	*v2bridge.Store
+	stale v2.View
+}
+
+func (s *laggingKeywordStore) Pin(ctx context.Context, ws [8]byte) (v2.View, error) {
+	if s.stale != nil {
+		return v2.Retain(s.stale, false)
+	}
+	return s.Store.Pin(ctx, ws)
+}
+func (s *laggingKeywordStore) RebuildFTS(ctx context.Context, ws [8]byte) (int64, error) {
+	n, err := s.Store.RebuildFTS(ctx, ws)
+	if err == nil {
+		s.stale = nil
+	}
+	return n, err
+}
+
 // TestObservability_CountsLiveMemoriesWithoutKeywordPostings: memories
 // restored before the restore fix are live but have no keyword postings, and
 // nothing told an operator whether a vault had any. The admin observability
 // snapshot now reports the count per vault (forgotten memories, which have
 // no postings by design, are not counted), and a keyword rebuild clears it.
 func TestObservability_CountsLiveMemoriesWithoutKeywordPostings(t *testing.T) {
-	eng, cleanup := testEnv(t)
-	defer cleanup()
+	store := &laggingKeywordStore{Store: v2bridge.New(v2test.New(t), policy.NewSystemClock())}
+	defer store.Close()
+	eng := NewEngine(EngineConfig{Store: store, FTSIndex: fts.NewV2Index(store)})
+	defer eng.Stop()
 	ctx := context.Background()
 	const vault = "apiary-coverage"
 	id := writeApiaryCorpus(t, eng, vault)
@@ -62,14 +88,18 @@ func TestObservability_CountsLiveMemoriesWithoutKeywordPostings(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The old bug's end state for `id`: live record, postings gone.
-	eng2, err := eng.store.GetEngramUncached(ctx, ws, id)
+	if err := store.SoftDelete(ctx, ws, id); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := store.Pin(ctx, ws)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.fts.DeleteEngram(ws, [16]byte(id), eng2.Concept, eng2.CreatedBy, eng2.Content, eng2.Tags); err != nil {
+	defer stale.Close()
+	if err := store.Restore(ctx, ws, id); err != nil {
 		t.Fatal(err)
 	}
+	store.stale = stale
 
 	snap, err := eng.Observability(ctx, "test", 1)
 	if err != nil {

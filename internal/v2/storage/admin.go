@@ -56,6 +56,37 @@ func registration(w *cmdScratch, s prefix.Scope) (codec.VaultRegistration, error
 	return r, nil
 }
 
+func promoteVault(w *cmdScratch, dataset [16]byte, reg codec.VaultRegistration) error {
+	if !reg.AuthOnly {
+		return nil
+	}
+	if reg.ReservedBy != [16]byte{} {
+		return ErrVaultExists
+	}
+	reg.AuthOnly = false
+	reg.Rev++
+	raw, err := codec.EncodeVaultRegistration(reg)
+	if err != nil {
+		return err
+	}
+	w.Set(prefix.GlobalVaultByNameKey(dataset, reg.Name), raw)
+	w.Set(prefix.GlobalVaultNameByIDKey(dataset, reg.VaultID), raw)
+	return nil
+}
+
+func PrepareRegisterVault(name string) Prepared {
+	return newMutation(cmdAdmin, name, len(name), func(w *cmdScratch, s prefix.Scope, _ int64, name string) (any, error) {
+		reg, err := registration(w, s)
+		if err != nil {
+			return nil, err
+		}
+		if reg.Name != name {
+			return nil, ErrConflict
+		}
+		return nil, promoteVault(w, s.DatasetID, reg)
+	})
+}
+
 type PreparedPutVaultConfig = mutation[encodedRow[codec.VaultConfig]]
 type deleteConfig struct{}
 type PreparedDeleteVaultConfig = mutation[deleteConfig]
@@ -293,6 +324,10 @@ func changeVault(w *cmdScratch, s prefix.Scope, from, to string) error {
 	if err != nil {
 		return err
 	}
+	return changeRegisteredVault(w, s, reg, from, to)
+}
+
+func changeRegisteredVault(w *cmdScratch, s prefix.Scope, reg codec.VaultRegistration, from, to string) error {
 	if reg.Name != from {
 		return ErrVaultNotFound
 	}
@@ -309,8 +344,10 @@ func changeVault(w *cmdScratch, s prefix.Scope, from, to string) error {
 	if err := capabilities.changeVault(w, s, from, to); err != nil {
 		return err
 	}
-	w.Delete(prefix.GlobalVaultByNameKey(s.DatasetID, from))
-	w.removedNames[from] = true
+	if _, reserved := w.vaultNames[from]; !reserved {
+		w.Delete(prefix.GlobalVaultByNameKey(s.DatasetID, from))
+		w.removedNames[from] = true
+	}
 	byID := prefix.GlobalVaultNameByIDKey(s.DatasetID, s.VaultID)
 	configKey := prefix.GlobalVaultConfigKey(s.DatasetID, s.VaultID)
 	if to == "" {
@@ -409,7 +446,64 @@ func PrepareVaultRetirement(name, next string, remove bool, reclaimAt *time.Time
 	return PrepareBatch(newMutation(cmdAdmin, r, len(name)+len(next), retireVault))
 }
 
-func retireVault(w *cmdScratch, s prefix.Scope, _ int64, r retirement) (any, error) {
+func releaseNames(w *cmdScratch, s prefix.Scope, next string) error {
+	bounds := prefix.DatasetGlobalKindRange(prefix.KindGlobalVaultByName, s.DatasetID)
+	rows, err := w.ScanRange(bounds.Lower, bounds.Upper)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		reg, err := codec.DecodeDomainRow(row.Key, row.Value, codec.DecodeVaultRegistration)
+		if err != nil {
+			return err
+		}
+		if reg.ReservedBy != s.VaultID || next != "" && reg.Name != next {
+			continue
+		}
+		old := prefix.Scope{DatasetID: s.DatasetID, VaultID: reg.VaultID, IncarnationID: reg.IncarnationID}
+		if err := changeVault(w, old, reg.Name, ""); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func reserveName(w *cmdScratch, s prefix.Scope, name string, now int64) error {
+	reg := codec.VaultRegistration{Name: name, Rev: 1, VaultID: NewULIDAt(now), IncarnationID: NewULIDAt(now), AuthOnly: true, ReservedBy: s.VaultID}
+	raw, err := codec.EncodeVaultRegistration(reg)
+	if err != nil {
+		return err
+	}
+	scope := prefix.Scope{DatasetID: s.DatasetID, VaultID: reg.VaultID, IncarnationID: reg.IncarnationID}
+	w.Set(prefix.GlobalVaultNameByIDKey(s.DatasetID, reg.VaultID), raw)
+	w.Set(prefix.GlobalVaultByNameKey(s.DatasetID, name), raw)
+	w.vaultNames[name] = reg.VaultID
+	w.newIncarnations[reg.VaultID] = reg.IncarnationID
+	if err := writeVaultStatsScratch(w, scope, codec.VaultStats{FTSVersion: 1}); err != nil {
+		return err
+	}
+	lo := prefix.CredentialIndexPrefix(s.DatasetID, s.VaultID, apiKeys.indexKind)
+	rows, err := w.ScanRange(lo, prefix.PrefixUpperBound(lo))
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		idx, err := codec.DecodeDomainRow(row.Key, row.Value, apiKeys.decodeIndex)
+		if err != nil {
+			return err
+		}
+		idx.VaultID = reg.VaultID
+		raw, err := apiKeys.encodeIndex(idx)
+		if err != nil {
+			return err
+		}
+		w.Delete(row.Key)
+		w.Set(apiKeys.indexKey(s.DatasetID, reg.VaultID, idx.ID), raw)
+	}
+	return nil
+}
+
+func retireVault(w *cmdScratch, s prefix.Scope, now int64, r retirement) (any, error) {
 	reg, err := registration(w, s)
 	if err != nil {
 		return nil, err
@@ -463,8 +557,19 @@ func retireVault(w *cmdScratch, s prefix.Scope, _ int64, r retirement) (any, err
 		hashes = append(hashes, cap.StorageHash)
 		capabilities.remove(w, s, idx)
 	}
-	if r.remove || r.reclaim || r.next != "" {
-		return hashes, changeVault(w, s, r.name, r.next)
+	if r.remove || r.reclaim || r.next != "" || reg.AuthOnly {
+		if reg.ReservedBy != [16]byte{} {
+			return nil, ErrConflict
+		}
+		if err := releaseNames(w, s, r.next); err != nil {
+			return nil, err
+		}
+		if r.next != "" {
+			if err := reserveName(w, s, r.name, now); err != nil {
+				return nil, err
+			}
+		}
+		return hashes, changeRegisteredVault(w, s, reg, r.name, r.next)
 	}
 	w.Delete(cfgKey)
 	return hashes, nil

@@ -5,24 +5,24 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/cockroachdb/pebble"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/types"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // openTestStoreWithHNSW returns a PebbleStore, an HNSW registry sharing the
 // same Pebble database (as wired in production by NewStoreAdapter), and that
 // database for building additional registries against the same storage.
-func openTestStoreWithHNSW(t *testing.T) (*storage.PebbleStore, *hnswpkg.Registry, *pebble.DB) {
+func openTestStoreWithHNSW(t *testing.T) (*v2bridge.Store, *hnswpkg.Registry, *v2.Store) {
 	t.Helper()
-	db, err := storage.OpenPebble(t.TempDir(), storage.DefaultOptions())
-	if err != nil {
-		t.Fatalf("open pebble: %v", err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
 	t.Cleanup(func() { store.Close() })
-	return store, hnswpkg.NewRegistry(db), db
+	return store, hnswpkg.NewV2Registry(store, nil), db
 }
 
 func guardTestVec(dim int) []float32 {
@@ -37,7 +37,7 @@ func guardTestVec(dim int) []float32 {
 // refused BEFORE it is persisted (issue #582): no 0x18 key is written and the
 // HNSW backstop refuses it too.
 func TestStoreAdapter_UpdateEmbeddingDimGuard(t *testing.T) {
-	store, reg, storeDB := openTestStoreWithHNSW(t)
+	store, reg, _ := openTestStoreWithHNSW(t)
 	adapter := NewStoreAdapter(store, reg)
 	ctx := context.Background()
 	ws := store.VaultPrefix("dim-guard-vault")
@@ -91,7 +91,7 @@ func TestStoreAdapter_UpdateEmbeddingDimGuard(t *testing.T) {
 	// The guard must also hold when the vault's HNSW index is NOT in memory:
 	// a fresh registry (cold cache) falls back to the on-disk dimension —
 	// one Pebble seek — without loading the graph.
-	coldAdapter := NewStoreAdapter(store, hnswpkg.NewRegistry(storeDB))
+	coldAdapter := NewStoreAdapter(store, hnswpkg.NewV2Registry(store, nil))
 	err = coldAdapter.UpdateEmbedding(ctx, second, guardTestVec(768))
 	if !errors.As(err, &dimErr) {
 		t.Fatalf("expected *DimMismatchError from cold-cache UpdateEmbedding, got %v", err)

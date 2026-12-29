@@ -18,6 +18,8 @@ import (
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/provider"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestBuildEmbedder_TransientBootFailurePromotesLiveWithoutModelSubstitution(t *testing.T) {
@@ -244,12 +246,8 @@ func TestBuildEmbedderAndEnricher_PersistedPauseSkipsStartupProbeAcrossRestart(t
 	}))
 	defer enrichSrv.Close()
 
-	db, err := storage.OpenPebble(t.TempDir()+"/db", storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	stateStore := provider.NewPebbleStateStore(db)
+	db := v2test.New(t)
+	stateStore := provider.NewV2StateStore(db, policy.NewSystemClock())
 
 	embedCfg := plugincfg.PluginConfig{
 		EmbedProvider: "openai",
@@ -373,12 +371,8 @@ func TestInitServerProviders_OneSaved402BlocksSiblingSharedAccountStartupProbe(t
 			}))
 			defer srv.Close()
 
-			db, err := storage.OpenPebble(t.TempDir()+"/db", storage.DefaultOptions())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			stateStore := provider.NewPebbleStateStore(db)
+			db := v2test.New(t)
+			stateStore := provider.NewV2StateStore(db, policy.NewSystemClock())
 
 			const sharedKey = "sk-shared-account-402"
 			model := "gpt-4o-mini"

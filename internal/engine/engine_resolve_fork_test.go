@@ -10,20 +10,29 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func seedFork(h *versionHeadHarness) (string, string, string) {
 	h.t.Helper()
-	root, keep := seedRetentionChain(h)
+	root, keep, rival := forkMembers(h)
+	h.seedConflict(root, root, keep, root, rival)
+	h.softDelete(root)
+	return root, keep, rival
+}
+func forkMembers(h *versionHeadHarness) (string, string, string) {
+	h.t.Helper()
+	root := h.write("retention policy", "Telemetry rows older than ninety days are purged nightly by the vacuum sweeper.")
+	keep := h.write("retention policy", "Aged instrumentation records are compacted into cold shards after one quarter.")
 	rival := h.write("orchard harvest", "Ladders are stored in the apple packing shed.")
 	h.eng.waitWriteTimeIdle()
-	h.addForkEdge(rival, root)
 	return root, keep, rival
 }
 
@@ -82,7 +91,11 @@ func TestResolveForkRecall(t *testing.T) {
 func TestResolveForkRequiresFullModeAndExactConsent(t *testing.T) {
 	h, cleanup := newVersionHeadHarness(t)
 	defer cleanup()
-	root, keep, rival := seedFork(h)
+	root, keep, rival := forkMembers(h)
+	next := h.write("orchard harvest", "Tools now hang beside the loading dock.")
+	h.seedConflict(root, root, keep, root, rival, rival, next)
+	h.softDelete(root)
+	h.softDelete(rival)
 	req := mbp.ResolveForkRequest{Vault: "default", LineageID: root, KeepID: keep, Action: "retire_other", RetireIDs: []string{rival}}
 	refused := func(ctx context.Context, request mbp.ResolveForkRequest, code app.ErrorCode) {
 		t.Helper()
@@ -109,7 +122,6 @@ func TestResolveForkRequiresFullModeAndExactConsent(t *testing.T) {
 		invalid.RetireIDs = ids
 		refused(ctx, invalid, app.CodeInvalidArgument)
 	}
-	next := h.evolve(rival, "orchard harvest", "Tools now hang beside the loading dock.")
 	refused(ctx, req, app.CodeConflict)
 	req.RetireIDs = append(req.RetireIDs, next)
 	if _, err := h.eng.ResolveFork(ctx, &req); err != nil {
@@ -128,7 +140,7 @@ func TestLineageHeadRechecksVisibilityAndInvalidatesOnFork(t *testing.T) {
 	for i := 1; i < 100; i++ {
 		head = h.evolve(head, "retention policy", "Cold storage revision "+strconv.Itoa(i))
 	}
-	rival := h.write("orchard", "Spare tools hang by the door.")
+
 	h.eng.waitWriteTimeIdle()
 	gate := newVisibilityGate(&activation.ActivateRequest{}, time.Now())
 	checked := 0
@@ -152,19 +164,11 @@ func TestLineageHeadRechecksVisibilityAndInvalidatesOnFork(t *testing.T) {
 		t.Fatalf("leased head: %+v", walk)
 	}
 	dst := h.mustParse(middle)
-	if err := h.eng.store.WriteAssociation(h.ctx, h.ws, h.mustParse(rival), dst, &storage.Association{TargetID: dst, RelType: storage.RelSupersedes, Weight: 0.9}); err != nil {
+	if _, err := h.eng.store.WriteEngram(h.ctx, h.ws, &storage.Engram{Concept: "orchard", Content: "Spare tools hang by the door.", Associations: []storage.Association{{TargetID: dst, RelType: storage.RelSupersedes, Weight: .9}}}); err != nil {
 		t.Fatal(err)
 	}
 	if walk := resolve(); walk.OK || walk.Reason != supersessionBlockAmbiguous {
 		t.Fatalf("late fork: %+v", walk)
-	}
-}
-
-func (h *versionHeadHarness) addForkEdge(src, dst string) {
-	h.t.Helper()
-	target := h.mustParse(dst)
-	if err := h.eng.store.WriteAssociation(h.ctx, h.ws, h.mustParse(src), target, &storage.Association{TargetID: target, RelType: storage.RelSupersedes, Weight: 0.9}); err != nil {
-		h.t.Fatal(err)
 	}
 }
 
@@ -173,19 +177,21 @@ func TestResolveForkJoinedBranches(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			h, cleanup := newVersionHeadHarness(t)
 			defer cleanup()
-			root, keep, rival := seedFork(h)
+			root, keep, rival := forkMembers(h)
+			edges := []string{root, keep, root, rival}
 			ctx := withMode(auth.ModeFull)
 			req := &mbp.ResolveForkRequest{Vault: "default", LineageID: root, KeepID: keep, Action: "unlink", UnlinkIDs: []string{rival}}
 			var head string
 			if scenario == "cycle" {
-				x := h.evolve(rival, "orchard", "Climb the north ladder.")
-				y := h.evolve(x, "orchard", "Climb the south ladder.")
-				h.addForkEdge(x, y)
+				x := h.write("orchard", "Climb the north ladder.")
+				y := h.write("orchard", "Climb the south ladder.")
+				h.seedConflict(root, append(edges, rival, x, x, y, y, x)...)
+				h.softDelete(root)
 			} else {
 				other := keep
 				if scenario != "diamond" {
 					other = h.write("garden", "The rake is in the tool shed.")
-					h.addForkEdge(other, root)
+					edges = append(edges, root, other)
 					req.UnlinkIDs = append(req.UnlinkIDs, other)
 				}
 				result, err := h.eng.Consolidate(ctx, "default", []string{other, rival}, "Combined storage instructions.")
@@ -193,6 +199,22 @@ func TestResolveForkJoinedBranches(t *testing.T) {
 					t.Fatalf("consolidation: %+v, %v", result, err)
 				}
 				head = result.MergedID.String()
+				source := h
+				h, cleanup = newVersionHeadHarness(t)
+				defer cleanup()
+				members := []string{root, keep, rival, head}
+				if other != keep {
+					members = append(members, other)
+				}
+				for _, key := range members {
+					e := source.engram(key)
+					e.Associations = nil
+					if _, err := h.eng.store.WriteEngram(h.ctx, h.ws, e); err != nil {
+						t.Fatal(err)
+					}
+				}
+				h.seedConflict(root, append(edges, other, head, rival, head)...)
+				h.softDelete(root)
 				if scenario == "diamond" {
 					retire := &mbp.ResolveForkRequest{Vault: "default", LineageID: root, KeepID: keep, Action: "retire_other", RetireIDs: []string{rival, head}}
 					if _, err := h.eng.ResolveFork(ctx, retire); !errors.Is(err, storage.ErrForkChanged) {
@@ -221,12 +243,27 @@ func TestResolveForkJoinedBranches(t *testing.T) {
 	}
 }
 
+type forkBackend struct {
+	*v2.Store
+	beforeCommit func() error
+}
+
+func (b *forkBackend) Submit(ctx context.Context, g policy.Grant, p v2.Prepared) (v2.Commit, error) {
+	if _, ok := p.(*v2.PreparedResolveFork); ok {
+		if err := b.beforeCommit(); err != nil {
+			return v2.Commit{}, err
+		}
+	}
+	return b.Store.Submit(ctx, g, p)
+}
+
 func TestResolveForkCommitDemotion(t *testing.T) {
-	eng, cleanup := testEnvWithStoreConfig(t, storage.PebbleStoreConfig{CacheSize: 1000, RepLogCommit: func(*pebble.Batch, func() error) error {
+	db := v2test.New(t)
+	eng, _, cleanup := testEnvWithBackend(t, &forkBackend{db, func() error {
 		return mbp.ErrNotLeader
 	}})
 	defer cleanup()
-	h := &versionHeadHarness{t: t, eng: eng, ctx: t.Context(), ws: eng.store.ResolveVaultPrefix("default")}
+	h := &versionHeadHarness{db: db, t: t, eng: eng, ctx: t.Context(), ws: eng.store.ResolveVaultPrefix("default")}
 	root, keep, rival := seedFork(h)
 	_, err := eng.ResolveFork(withMode(auth.ModeFull), &mbp.ResolveForkRequest{Vault: "default", LineageID: root, KeepID: keep, Action: "unlink", UnlinkIDs: []string{rival}})
 	if !errors.Is(err, mbp.ErrNotLeader) || len(h.successors(root)) != 2 {
@@ -247,15 +284,19 @@ func TestResolveForkSerializesKeptHeadMutation(t *testing.T) {
 		t.Run(op, func(t *testing.T) {
 			atCommit := make(chan struct{})
 			resume := make(chan struct{})
-			eng, cleanup := testEnvWithStoreConfig(t, storage.PebbleStoreConfig{CacheSize: 1000, RepLogCommit: func(_ *pebble.Batch, commit func() error) error {
+			db := v2test.New(t)
+			eng, _, cleanup := testEnvWithBackend(t, &forkBackend{db, func() error {
 				close(atCommit)
 				<-resume
-				return commit()
+				return nil
 			}})
 			defer cleanup()
-			h := &versionHeadHarness{t: t, eng: eng, ctx: t.Context(), ws: eng.store.ResolveVaultPrefix("default")}
-			root, keep, rival := seedFork(h)
-			head := h.evolve(keep, "retention policy", "Use refrigerated storage.")
+			h := &versionHeadHarness{db: db, t: t, eng: eng, ctx: t.Context(), ws: eng.store.ResolveVaultPrefix("default")}
+			root, keep, rival := forkMembers(h)
+			head := h.write("retention policy", "Use refrigerated storage.")
+			h.seedConflict(root, root, keep, root, rival, keep, head)
+			h.softDelete(root)
+			h.softDelete(keep)
 			repair := make(chan error, 1)
 			go func() {
 				_, err := eng.ResolveFork(withMode(auth.ModeFull), &mbp.ResolveForkRequest{Vault: "default", LineageID: root, KeepID: keep, Action: "retire_other", RetireIDs: []string{rival}})
@@ -314,5 +355,20 @@ func TestLineageHeadCacheCapacity(t *testing.T) {
 	cache.remember([8]byte{}, members, storage.NewULID(), 1)
 	if len(cache.heads) > maxLineageHeads {
 		t.Fatalf("cached %d heads", len(cache.heads))
+	}
+}
+
+func (h *versionHeadHarness) seedConflict(root string, pairs ...string) {
+	h.t.Helper()
+	h.eng.waitWriteTimeIdle()
+	var edges [][2][16]byte
+	for i := 0; i < len(pairs); i += 2 {
+		edges = append(edges, [2][16]byte{h.mustParse(pairs[i]), h.mustParse(pairs[i+1])})
+	}
+	v2test.SeedConflict(h.t, h.db, "default", h.mustParse(root), edges...)
+	for _, edge := range edges {
+		if _, err := h.eng.store.StampValidUntil(h.ctx, h.ws, edge[0], time.Now(), true); err != nil {
+			h.t.Fatal(err)
+		}
 	}
 }

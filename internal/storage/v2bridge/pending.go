@@ -2,10 +2,10 @@ package v2bridge
 
 import (
 	"context"
-	"errors"
 	"slices"
 
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/v2/codec"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 )
 
@@ -15,24 +15,14 @@ func (s *Store) CountEmbeddedInVault(ctx context.Context, ws [8]byte, flag uint1
 		return 0, emptyVaultError(err)
 	}
 	defer v.Close()
-	keys, err := allIDs(v)
-	if err != nil {
-		return 0, err
-	}
 	var n int64
-	for _, k := range keys {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		d, err := readDigest(v, k)
-		if err != nil {
-			return 0, err
-		}
-		if d.flags&flag != 0 {
+	err = v.Memories().ScanDigests(nil, func(_ *codec.HeaderV2, stages []v2.DigestStage) error {
+		if stageDigest(stages).flags&flag != 0 {
 			n++
 		}
-	}
-	return n, nil
+		return ctx.Err()
+	})
+	return n, err
 }
 
 func (s *Store) CountWithFlag(ctx context.Context, flag uint16) (int64, error) {
@@ -52,22 +42,28 @@ func (s *Store) CountWithFlag(ctx context.Context, flag uint16) (int64, error) {
 }
 
 func (s *Store) pending(ctx context.Context, ws [8]byte, k id, exclude uint16) (*storage.Engram, error) {
-	e, err := s.GetEngram(ctx, ws, k)
-	if errors.Is(err, storage.ErrNotFound) {
-		return nil, nil
-	}
+	v, err := s.Pin(ctx, ws)
 	if err != nil {
+		return nil, emptyVaultError(err)
+	}
+	defer v.Close()
+	e, err := readEngram(v, k)
+	if err != nil || e == nil {
 		return nil, err
 	}
+	d, err := readDigest(v, k)
+	if err != nil || !s.isPending(e, d, exclude) {
+		return nil, err
+	}
+	return e, nil
+}
+
+func (s *Store) isPending(e *storage.Engram, d digest, exclude uint16) bool {
 	if e.State == storage.StateSoftDeleted || e.State == storage.StateArchived || exclude&storage.DigestEnrichFlag != 0 && !storage.EnrichmentTargetLive(e, s.now()) {
-		return nil, nil
-	}
-	d, err := s.digest(ctx, ws, k)
-	if err != nil {
-		return nil, err
+		return false
 	}
 	if d.flags&exclude&^enrichFailedFlag != 0 || d.failed&exclude&embedFlag != 0 {
-		return nil, nil
+		return false
 	}
 	if exclude&storage.DigestEnrichFlag != 0 && d.failed != 0 {
 		remaining := storage.MissingEnrichmentStagesForScan(e, d.flags)
@@ -75,10 +71,10 @@ func (s *Store) pending(ctx context.Context, ws [8]byte, k id, exclude uint16) (
 			d.failed |= relationFlag
 		}
 		if remaining&^d.failed == 0 {
-			return nil, nil
+			return false
 		}
 	}
-	return e, nil
+	return true
 }
 
 func (s *Store) PendingEngrams(ctx context.Context, exclude uint16, limit int) (storage.PendingWork, error) {
@@ -92,30 +88,44 @@ func (s *Store) PendingEngrams(ctx context.Context, exclude uint16, limit int) (
 	}
 	for _, name := range names {
 		ws := s.VaultPrefix(name)
-		snapshot, release, err := s.ReadSnapshot(ctx, ws)
+		keys, err := s.pendingIDs(ctx, ws, exclude)
 		if err != nil {
 			return work, err
 		}
-		err = s.ScanEngrams(snapshot, ws, func(e *storage.Engram) error {
-			row, err := s.pending(snapshot, ws, e.ID, exclude)
-			if err != nil || row == nil {
-				return err
-			}
+		for _, key := range keys {
 			n := len(work.Ranges)
 			if n == 0 || work.Ranges[n-1].Workspace != ws || len(work.Ranges[n-1].IDs) == limit {
 				work.Ranges = append(work.Ranges, storage.PendingRange{Workspace: ws, Exclude: exclude})
 			}
 			r := &work.Ranges[len(work.Ranges)-1]
-			r.IDs = append(r.IDs, e.ID)
+			r.IDs = append(r.IDs, key)
 			work.Total++
-			return nil
-		})
-		release.Close()
-		if err != nil {
-			return work, err
 		}
 	}
 	return work, nil
+}
+
+func (s *Store) pendingIDs(ctx context.Context, ws [8]byte, exclude uint16) ([]id, error) {
+	v, err := s.Pin(ctx, ws)
+	if err != nil {
+		return nil, emptyVaultError(err)
+	}
+	defer v.Close()
+	pending := make(map[id]bool)
+	err = v.Memories().ScanDigests(nil, func(h *codec.HeaderV2, stages []v2.DigestStage) error {
+		if s.isPending(record(h, ""), stageDigest(stages), exclude) {
+			pending[h.ID] = true
+		}
+		return ctx.Err()
+	})
+	if err != nil || len(pending) == 0 {
+		return nil, err
+	}
+	keys, err := ids(v.ListByCreatedDesc(0, [16]byte{}))
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(keys, func(k id) bool { return !pending[k] }), nil
 }
 
 type pendingIterator struct {

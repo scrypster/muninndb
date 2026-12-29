@@ -10,36 +10,31 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/stretchr/testify/require"
 )
 
 func newWorkflowTestStore(t *testing.T) *auth.Store {
 	t.Helper()
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	return auth.NewStore(db)
+	db := v2test.New(t)
+	return auth.NewV2Store(db, policy.NewSystemClock())
 }
 
 func newWorkflowServer(t *testing.T) (*MCPServer, *auth.Store, string) {
 	t.Helper()
 	t.Setenv("MUNINN_WORKFLOW_CAP_TTL_HOURS", "")
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	require.NoError(t, err)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
-	as := auth.NewStore(db)
-	idx := fts.New(db)
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	as := auth.NewV2Store(db, policy.NewSystemClock())
+	idx := fts.NewV2Index(store)
 	embedder := activation.NewNoopEmbedder()
 	act := activation.New(store, activation.NewFTSAdapter(idx), nil, embedder)
 	trig := trigger.New(store, trigger.NewFTSAdapter(idx), nil, embedder)

@@ -500,7 +500,7 @@ func (ps *PebbleStore) writeEngrams(ctx context.Context, items []EngramBatchItem
 	ps.commitEngrams(items, ids, errs)
 	for i, item := range items {
 		if errs[i] == nil {
-			ps.finishEngramWrite(hold, item.WSPrefix, item.Engram, "create", stampWriterIdentity(ctx, nil))
+			ps.finishEngramWrite(hold, item.WSPrefix, item.Engram, "create", StampWriterIdentity(ctx, nil))
 		}
 	}
 }

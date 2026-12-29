@@ -30,38 +30,41 @@ import (
 	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 type realRESTEnv struct {
-	srv       *Server
-	eng       *engine.Engine
-	db        *pebble.DB
-	pstore    *storage.PebbleStore
-	authStore *auth.Store
-	reg       *stream.Registry
-	secret    []byte
+	authBackend *v2test.Publisher
+	srv         *Server
+	eng         *engine.Engine
+	db          *v2.Store
+	pstore      *v2bridge.Store
+	authStore   *auth.Store
+	reg         *stream.Registry
+	secret      []byte
 }
 
 func newRealRESTEnv(t *testing.T, publicDefault bool) *realRESTEnv {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := storage.OpenPebble(dir+"/pebble", storage.DefaultOptions())
-	if err != nil {
-		t.Fatalf("open pebble: %v", err)
-	}
-	pstore := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 256})
+	db := v2test.Open(t, v2.Options{Path: dir + "/pebble"})
+	pstore := v2bridge.New(db, policy.NewSystemClock())
 	t.Cleanup(func() { _ = pstore.Close() })
-	authStore := auth.NewStore(db)
+	authBackend := &v2test.Publisher{Store: db}
+	authStore := auth.NewV2Store(authBackend, policy.NewSystemClock())
 	if err := authStore.CreateAdmin("admin", "admin-password-123"); err != nil {
 		t.Fatalf("CreateAdmin: %v", err)
 	}
 	if err := authStore.SetVaultConfig(auth.VaultConfig{Name: "default", Public: publicDefault}); err != nil {
 		t.Fatalf("SetVaultConfig: %v", err)
 	}
-	ftsIdx := fts.New(db)
-	hnswReg := hnswpkg.NewRegistry(db)
+	ftsIdx := fts.NewV2Index(pstore)
+	hnswReg := hnswpkg.NewV2Registry(pstore, nil)
 	embedder := activation.NewNoopEmbedder()
 	triggers := trigger.New(pstore, trigger.NewFTSAdapter(ftsIdx), nil, embedder)
 	trigCtx, trigCancel := context.WithCancel(context.Background())
@@ -83,11 +86,11 @@ func newRealRESTEnv(t *testing.T, publicDefault bool) *realRESTEnv {
 	srv := NewServer("127.0.0.1:0", NewEngineWrapper(eng, hnswReg), authStore, secret, nil, EmbedInfo{}, EnrichInfo{}, nil, dir, nil)
 	t.Cleanup(func() { _ = srv.Close() })
 	srv.SetStreamRegistry(reg)
-	return &realRESTEnv{
-		srv:       srv,
-		eng:       eng,
-		db:        db,
-		pstore:    pstore,
+	return &realRESTEnv{authBackend: authBackend,
+		srv: srv,
+		eng: eng,
+
+		db: db, pstore: pstore,
 		authStore: authStore,
 		reg:       reg,
 		secret:    secret,
@@ -223,11 +226,10 @@ func TestRESTAdminClusterEvents_RevokedOnLogoutAndExpiry(t *testing.T) {
 				committed := make(chan struct{})
 				releaseReplicator := make(chan struct{})
 				var once sync.Once
-				env.authStore.SetReplicator(func(_ uint8, _, _ []byte) error {
+				env.authBackend.AfterCommit = func() {
 					once.Do(func() { close(committed) })
 					<-releaseReplicator
-					return nil
-				})
+				}
 
 				ts := httptest.NewServer(env.srv.Handler())
 				defer ts.Close()
@@ -1594,11 +1596,53 @@ func TestREST_MixedCaseRelationAliasesCanonicalized(t *testing.T) {
 	}
 }
 
+func legacyRelationshipEnv(t *testing.T, publicDefault bool) (*engine.Engine, *storage.PebbleStore, *pebble.DB, *Server) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := storage.OpenPebble(dir+"/pebble", storage.DefaultOptions())
+	if err != nil {
+		t.Fatalf("open pebble: %v", err)
+	}
+	pstore := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 256})
+	t.Cleanup(func() { _ = pstore.Close() })
+	authStore := auth.NewStore(db)
+	if err := authStore.CreateAdmin("admin", "admin-password-123"); err != nil {
+		t.Fatalf("CreateAdmin: %v", err)
+	}
+	if err := authStore.SetVaultConfig(auth.VaultConfig{Name: "default", Public: publicDefault}); err != nil {
+		t.Fatalf("SetVaultConfig: %v", err)
+	}
+	ftsIdx := fts.New(db)
+	hnswReg := hnswpkg.NewRegistry(db)
+	embedder := activation.NewNoopEmbedder()
+	triggers := trigger.New(pstore, trigger.NewFTSAdapter(ftsIdx), nil, embedder)
+	trigCtx, trigCancel := context.WithCancel(context.Background())
+	go triggers.Start(trigCtx)
+	t.Cleanup(trigCancel)
+	eng := engine.NewEngine(engine.EngineConfig{
+		Store:            pstore,
+		AuthStore:        authStore,
+		FTSIndex:         ftsIdx,
+		ActivationEngine: activation.New(pstore, activation.NewFTSAdapter(ftsIdx), activation.NewHNSWAdapter(hnswReg), embedder),
+		TriggerSystem:    triggers,
+		Embedder:         embedder,
+		HNSWRegistry:     hnswReg,
+	})
+	t.Cleanup(eng.Stop)
+
+	secret := []byte("rest-remediation-secret-32-byte!")
+	reg := stream.NewRegistry(stream.DefaultConfig())
+	srv := NewServer("127.0.0.1:0", NewEngineWrapper(eng, hnswReg), authStore, secret, nil, EmbedInfo{}, EnrichInfo{}, nil, dir, nil)
+	t.Cleanup(func() { _ = srv.Close() })
+	srv.SetStreamRegistry(reg)
+	return eng, pstore, db, srv
+}
+
 func TestRESTRead_MalformedRelationshipRowReturnsRemainingValidRows(t *testing.T) {
-	env := newRealRESTEnv(t, true)
+	eng, pstore, db, srv := legacyRelationshipEnv(t, true)
 	ctx := context.Background()
 
-	wResp, err := env.eng.Write(ctx, &mbp.WriteRequest{
+	wResp, err := eng.Write(ctx, &mbp.WriteRequest{
 		Vault:   "default",
 		Concept: "rest-malformed-rel",
 		Content: "Ada built Engine, wrote Notes, and designed Loom",
@@ -1621,9 +1665,9 @@ func TestRESTRead_MalformedRelationshipRowReturnsRemainingValidRows(t *testing.T
 	if err != nil {
 		t.Fatalf("ParseULID: %v", err)
 	}
-	ws := env.pstore.ResolveVaultPrefix("default")
+	ws := pstore.ResolveVaultPrefix("default")
 
-	iter, err := storage.PrefixIterator(env.db, keys.RelationshipEngramPrefix(ws, [16]byte(id)))
+	iter, err := storage.PrefixIterator(db, keys.RelationshipEngramPrefix(ws, [16]byte(id)))
 	if err != nil {
 		t.Fatalf("PrefixIterator: %v", err)
 	}
@@ -1639,13 +1683,13 @@ func TestRESTRead_MalformedRelationshipRowReturnsRemainingValidRows(t *testing.T
 	if len(substantiveKeys) != 3 {
 		t.Fatalf("got %d substantive relationship keys, want 3", len(substantiveKeys))
 	}
-	if err := env.db.Set(substantiveKeys[0], []byte{0xff, 0x00, 0xfe}, pebble.NoSync); err != nil {
+	if err := db.Set(substantiveKeys[0], []byte{0xff, 0x00, 0xfe}, pebble.NoSync); err != nil {
 		t.Fatalf("corrupt first relationship key: %v", err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/api/engrams/"+wResp.ID+"?read_only=true", nil)
 	w := httptest.NewRecorder()
-	env.srv.mux.ServeHTTP(w, req)
+	srv.mux.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET /api/engrams/%s = %d (%q), want 200", wResp.ID, w.Code, w.Body.String())
 	}

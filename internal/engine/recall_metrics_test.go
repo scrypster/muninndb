@@ -9,8 +9,11 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/metrics"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // stubHNSW is a non-nil activation.HNSWIndex so phase1's embedder branch is
@@ -40,12 +43,9 @@ func (zeroVecEmbedder) Tokenize(text string) []string { return []string{text} }
 func testEnvWithHNSW(t *testing.T, embedder activation.Embedder) (*Engine, func()) {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 	actEngine := activation.New(store, &ftsAdapter{ftsIdx}, stubHNSW{}, embedder)
 	eng := NewEngine(EngineConfig{Store: store, FTSIndex: ftsIdx, ActivationEngine: actEngine, Embedder: embedder})
 	return eng, func() {

@@ -10,12 +10,41 @@ import (
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 )
 
+func displayName(e codec.EntityRecord) string {
+	if e.DisplayName != "" {
+		return e.DisplayName
+	}
+	return e.Name
+}
+
+func resolveNames(v v2.View, names ...*string) error {
+	for _, name := range names {
+		rec, ok, err := v.Entities().GetEntity(*name)
+		if err != nil {
+			return err
+		}
+		if ok {
+			*name = displayName(rec)
+		}
+	}
+	return nil
+}
+
 func relationship(r storage.RelationshipRecord) v2.InlineRelationshipInput {
-	return v2.InlineRelationshipInput{From: r.FromEntity, To: r.ToEntity, Predicate: r.RelType, Confidence: r.Weight}
+	return v2.InlineRelationshipInput{Source: r.Source, From: r.FromEntity, To: r.ToEntity, Predicate: r.RelType, Confidence: r.Weight}
 }
 
 func (s *Store) UpsertEntityRecord(ctx context.Context, ws [8]byte, r storage.EntityRecord, source string) error {
-	p, err := v2.PrepareUpsertEntity(v2.InlineEntityInput{Name: r.Name, EntityType: r.Type, Confidence: r.Confidence})
+	p, err := v2.PrepareUpsertEntity(v2.InlineEntityInput{Source: source, State: r.State, MergedInto: r.MergedInto, Name: r.Name, EntityType: r.Type, Confidence: r.Confidence})
+	if err != nil || r.State != "" {
+		return s.write(ctx, ws, p, err)
+	}
+	batch, err := v2.PrepareBatch(p, v2.PrepareIncrementMention(r.Name))
+	return s.write(ctx, ws, batch, err)
+}
+
+func (s *Store) WriteInlineEntity(ctx context.Context, ws [8]byte, key id, r storage.EntityRecord) error {
+	p, err := v2.PrepareLinkEntity(key, v2.InlineEntityInput{Source: "inline", Name: r.Name, EntityType: r.Type, Confidence: r.Confidence, Explicit: true})
 	return s.write(ctx, ws, p, err)
 }
 
@@ -29,7 +58,13 @@ func (s *Store) GetEntityRecord(ctx context.Context, ws [8]byte, name string) (*
 	if err != nil || !ok {
 		return nil, err
 	}
-	return &storage.EntityRecord{Name: r.Name, Type: r.EntityType, Confidence: r.Confidence, UpdatedAt: r.LastSeenNs, FirstSeen: r.FirstSeenNs, MentionCount: int32(min(r.MentionCount, math.MaxInt32)), State: "active"}, nil
+	if r.Source == "" {
+		r.Source = "inline"
+	}
+	if r.State == "" {
+		r.State = "active"
+	}
+	return &storage.EntityRecord{Name: displayName(r), Source: r.Source, MergedInto: r.MergedInto, Type: r.EntityType, Confidence: r.Confidence, UpdatedAt: r.LastSeenNs, FirstSeen: r.FirstSeenNs, MentionCount: int32(min(r.MentionCount, math.MaxInt32)), State: r.State}, nil
 }
 
 func (s *Store) RelinkEntityEngramLink(ctx context.Context, ws [8]byte, key id, from, to string) error {
@@ -55,12 +90,17 @@ func (s *Store) ScanEntityEngrams(ctx context.Context, name string, fn func([8]b
 	}
 	for _, vault := range names {
 		ws := s.VaultPrefix(vault)
-		rows, err := s.EntityTimeline(ctx, ws, prefix.EntityNameHash(name), 0, 0, id{})
+		view, err := s.Pin(ctx, ws)
+		if err != nil {
+			return err
+		}
+		rows, err := view.Entities().MentionIDs(name)
+		view.Close()
 		if err != nil {
 			return err
 		}
 		for _, row := range rows {
-			if err = fn(ws, row.ID); err != nil {
+			if err = fn(ws, row); err != nil {
 				return err
 			}
 		}
@@ -79,6 +119,9 @@ func (s *Store) ScanEngramEntities(ctx context.Context, ws [8]byte, key id, fn f
 		return err
 	}
 	for _, name := range names {
+		if err = resolveNames(v, &name); err != nil {
+			return err
+		}
 		if err = fn(name); err != nil {
 			return err
 		}
@@ -98,7 +141,7 @@ func (s *Store) ScanVaultEntityNames(ctx context.Context, ws [8]byte, fn func(st
 	}
 	for _, r := range rows {
 		if r.MentionCount > 0 {
-			if err = fn(r.Name); err != nil {
+			if err = fn(displayName(r)); err != nil {
 				return err
 			}
 		}
@@ -106,9 +149,18 @@ func (s *Store) ScanVaultEntityNames(ctx context.Context, ws [8]byte, fn func(st
 	return nil
 }
 
+func resolveRelationships(v v2.View, rows []codec.RelationshipRecord) error {
+	for i := range rows {
+		if err := resolveNames(v, &rows[i].From, &rows[i].To); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func visitRelationships(rows []codec.RelationshipRecord, fn func(storage.RelationshipRecord) error) error {
 	for _, r := range rows {
-		if err := fn(storage.RelationshipRecord{FromEntity: r.From, ToEntity: r.To, RelType: r.Predicate, Weight: r.Confidence, UpdatedAt: r.CreatedAtNs}); err != nil {
+		if err := fn(storage.RelationshipRecord{Source: r.Source, FromEntity: r.From, ToEntity: r.To, RelType: r.Predicate, Weight: r.Confidence, UpdatedAt: r.CreatedAtNs}); err != nil {
 			return err
 		}
 	}
@@ -123,6 +175,9 @@ func (s *Store) ScanEngramRelationships(ctx context.Context, ws [8]byte, key id,
 	defer v.Close()
 	rows, err := v.Entities().ListRelationships(key)
 	if err != nil {
+		return err
+	}
+	if err = resolveRelationships(v, rows); err != nil {
 		return err
 	}
 	return visitRelationships(rows, fn)
@@ -152,6 +207,9 @@ func (s *Store) ScanRelationships(ctx context.Context, ws [8]byte, fn func(stora
 		}
 		rows, err := v.Entities().ListRelationships(k)
 		if err != nil {
+			return err
+		}
+		if err = resolveRelationships(v, rows); err != nil {
 			return err
 		}
 		if err = visitRelationships(rows, fn); err != nil {

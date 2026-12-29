@@ -13,7 +13,7 @@ import (
 // watermark short of bumping the repair-version constant (a recompile) or
 // ClearVault (which drops the vault's data too).
 func TestResetRepairWatermark_Evolve(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 	defer cleanup()
 	ctx := context.Background()
 
@@ -40,7 +40,7 @@ func TestResetRepairWatermark_Evolve(t *testing.T) {
 }
 
 func TestResetRepairWatermark_AssocWeight(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 	defer cleanup()
 	ctx := context.Background()
 
@@ -67,7 +67,7 @@ func TestResetRepairWatermark_AssocWeight(t *testing.T) {
 }
 
 func TestResetRepairWatermark_All(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 	defer cleanup()
 	ctx := context.Background()
 
@@ -98,7 +98,7 @@ func TestResetRepairWatermark_All(t *testing.T) {
 // TestResetRepairWatermark_UnknownVault must refuse cleanly rather than
 // silently succeed against a vault that was never registered.
 func TestResetRepairWatermark_UnknownVault(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 	defer cleanup()
 	ctx := context.Background()
 
@@ -111,7 +111,7 @@ func TestResetRepairWatermark_UnknownVault(t *testing.T) {
 // TestResetRepairWatermark_UnknownTarget must refuse an unrecognized target
 // string rather than silently doing nothing or doing "all".
 func TestResetRepairWatermark_UnknownTarget(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 	defer cleanup()
 	ctx := context.Background()
 

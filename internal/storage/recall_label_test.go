@@ -70,7 +70,9 @@ func vaultKeysUnder(t *testing.T, store *PebbleStore, p byte, ws [8]byte) int {
 // TestRecallLabel_KeyShapes pins the byte layout and lengths.
 func TestRecallLabel_KeyShapes(t *testing.T) {
 	ws := [8]byte{0x9f, 0x1c, 1, 2, 3, 4, 5, 6}
-	ev, mem := NewULID(), NewULID()
+	ev := ULID{14: 0x12, 15: 0xff}
+	next := ULID{14: 0x13}
+	mem := ULID{0: 0x42, 15: 0x23}
 	parent := keys.RecallEventKey(ws, ev)
 	header := keys.RecallROHeaderKey(ws, ev)
 	label := keys.RecallLabelKey(ws, ev, mem, testLC)
@@ -87,9 +89,6 @@ func TestRecallLabel_KeyShapes(t *testing.T) {
 	require.Equal(t, -1, bytes.Compare(parent, header))
 	require.Equal(t, -1, bytes.Compare(header, label), "'H' sorts before every 'L' row")
 	// A child never sorts past the NEXT event's parent.
-	var next [16]byte
-	copy(next[:], ev[:])
-	next[15]++
 	require.Equal(t, -1, bytes.Compare(label, keys.RecallEventKey(ws, next)))
 }
 
@@ -411,29 +410,6 @@ func TestLabels_ConcurrentUpserts(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint32(workers*per), l.Count)
 	require.Equal(t, 3, vaultKeysUnder(t, store, prefix.RecallEvent, ws), "parent + header + one label")
-}
-
-// TestRecallEventEntries_BatchAndGate: one call resolves several events; an
-// absent id is absent; the read is purpose-gated.
-func TestRecallEventEntries_BatchAndGate(t *testing.T) {
-	store := newTestStore(t)
-	ctx := context.Background()
-	ws := store.ResolveVaultPrefix("label-entries")
-	e1, e2, missing := NewULID(), NewULID(), NewULID()
-	writeTestEvent(t, store, ws, e1, NewULID())
-	writeTestEvent(t, store, ws, e2, NewULID(), NewULID())
-	upsertTestLabel(t, store, ws, e1, NewULID(), testLC, nil)
-
-	got, err := store.RecallEventEntries(ctx, ws, []ULID{e1, e2, missing, e1}, RecallPurposeLabel)
-	require.NoError(t, err)
-	require.Len(t, got, 2)
-	require.Len(t, got[e2].Entries, 2)
-	_, err = store.RecallEventEntries(ctx, ws, []ULID{e1}, "ranking")
-	require.Error(t, err)
-	// Cross-vault by construction: the same id under another vault is absent.
-	got, err = store.RecallEventEntries(ctx, store.ResolveVaultPrefix("label-entries-other"), []ULID{e1}, RecallPurposeLabel)
-	require.NoError(t, err)
-	require.Empty(t, got)
 }
 
 // TestRecallDayMarker_ShapeGrantAndLifecycle: the day marker is a 50-byte

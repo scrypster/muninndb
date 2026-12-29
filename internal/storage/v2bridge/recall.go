@@ -110,7 +110,7 @@ func (s *Store) UpsertRecallLabel(ctx context.Context, ws [8]byte, event, k id, 
 	}
 	cmd, err := v2.PrepareRecallLabel(row, header)
 	r, err := submit[codec.RecallLabel](s, ctx, ws, cmd, err)
-	return storage.RecallLabel{Polarity: r.Polarity, Count: r.Count, FirstAt: r.FirstAt, LastAt: r.LastAt, Membership: r.Membership, Rank: r.Rank, SetSize: r.SetSize, Source: r.Source, RecallCred: r.RecallCred, RecallSess: r.RecallSess, LabelSess: r.LabelSess, Self: r.Self, Superseded: r.Superseded, Channel: r.Channel}, r.Count == 1, err
+	return recallLabel(r), r.Count == 1, err
 }
 
 func marker(r codec.RecallDayMarker) storage.RecallDayMarker {
@@ -148,5 +148,26 @@ func (s *Store) ScanRecallDayMarkers(ctx context.Context, ws [8]byte, from, to i
 		}
 		m := marker(r)
 		return fn(r.EngramID, r.CredHash, &m)
+	})
+}
+
+func recallLabel(r codec.RecallLabel) storage.RecallLabel {
+	return storage.RecallLabel{Polarity: r.Polarity, Count: r.Count, FirstAt: r.FirstAt, LastAt: r.LastAt, Membership: r.Membership, Rank: r.Rank, SetSize: r.SetSize, Source: r.Source, RecallCred: r.RecallCred, RecallSess: r.RecallSess, LabelSess: r.LabelSess, Self: r.Self, Superseded: r.Superseded, Channel: r.Channel}
+}
+
+func (s *Store) ScanRecallLabels(ctx context.Context, ws [8]byte, purpose storage.RecallEventPurpose, fn func(storage.RecallLabelRow) error) error {
+	if err := storage.AuthorizeRecallRead("scan recall labels", purpose); err != nil {
+		return err
+	}
+	v, err := s.Pin(ctx, ws)
+	if err != nil {
+		return emptyVaultError(err)
+	}
+	defer v.Close()
+	return v2.ScanRecallLabels(v, func(r codec.RecallLabel) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fn(storage.RecallLabelRow{EventID: r.EventID, EngramID: r.EngramID, LabelCred: r.CredHash, Label: recallLabel(r)})
 	})
 }

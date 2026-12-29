@@ -2,6 +2,7 @@ package storage
 
 import (
 	"crypto/sha256"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -247,6 +248,7 @@ func PrepareFlagContradiction(a, b [16]byte) (*PreparedFlagContradiction, error)
 }
 
 type RecordMetadata struct {
+	Stages                    []codec.DigestState
 	State                     codec.LifecycleState
 	UpdatedAtNs, LastAccessNs int64
 	AccessCount               uint32
@@ -269,6 +271,13 @@ func PrepareRecord(in RememberInput, meta RecordMetadata, clock policy.Clock) (*
 	row.Event = strings.Clone(row.Event)
 	row.Actor = strings.Clone(row.Actor)
 	row.Detail = strings.Clone(row.Detail)
+	meta.Stages = slices.Clone(meta.Stages)
+	for _, stage := range meta.Stages {
+		if stage.Status != codec.DigestStatusApplied || stage.Stage == 0 {
+			return nil, ErrInvalidRequest
+		}
+	}
+	p.estBytes = addSaturatingBytes(p.estBytes, int64(len(meta.Stages))*int64(unsafe.Sizeof(codec.DigestState{})))
 	p.initial = &meta
 	p.estBytes = addSaturatingBytes(p.estBytes, int64(unsafe.Sizeof(meta))+int64(len(row.Event)+len(row.Actor)+len(row.Detail)))
 	return p, nil
@@ -280,4 +289,82 @@ func LookupRecallEvent(v View, key [16]byte) (codec.RecallEvent, bool, error) {
 		return codec.RecallEvent{}, false, ErrInvalidRequest
 	}
 	return readRow(p, prefix.RecallEventKey(p.scope, key), codec.DecodeRecallEvent)
+}
+
+func PrepareEditInput(id [16]byte, rev uint64, concept, content string) (*PreparedRemember, error) {
+	if rev == 0 || id == [16]byte{} {
+		return nil, ErrInvalidRequest
+	}
+	cmd, err := PrepareRemember(RememberInput{ID: id, Concept: concept, Content: content}, nil)
+	if err != nil {
+		return nil, err
+	}
+	cmd.editRev = rev
+	return cmd, nil
+}
+
+func (s *Store) editInput(w *cmdScratch, scope prefix.Scope, cmd *PreparedRemember, now int64) (RememberResult, error) {
+	var result RememberResult
+	h, ok, err := readHeaderScratch(w, scope, cmd.id)
+	if err != nil {
+		return result, err
+	}
+	if !ok {
+		return result, ErrNotFound
+	}
+	if h.InputRev != cmd.editRev || h.State.IsRetired() {
+		return result, ErrConflict
+	}
+	if h.Ownership == codec.OwnershipContent {
+		key := prefix.ContentOwnerKey(scope, cmd.contentHash)
+		owner, found, err := scratchRow(w, key, codec.DecodeOwnerPointer)
+		if err != nil {
+			return result, err
+		}
+		if found && owner.OwnerID != h.ID {
+			return result, ErrConflict
+		}
+		deleteOwnerIfMatchesScratch(w, prefix.ContentOwnerKey(scope, h.OwnerHash), h.ID)
+		raw, err := codec.EncodeOwnerPointer(codec.OwnerPointer{OwnerID: h.ID})
+		if err != nil {
+			return result, err
+		}
+		w.Set(key, raw)
+		h.OwnerHash = cmd.contentHash
+	}
+	if err := retireWorkJobsForEngramScratch(w, scope, h.ID, now, false); err != nil {
+		return result, err
+	}
+	if err := removeVectorsForHardDeleteScratch(w, scope, h.ID, s.nextVectorSeq); err != nil {
+		return result, err
+	}
+	h.Concept = cmd.concept
+	h.BodyRev++
+	h.InputRev++
+	h.RecordRev++
+	h.SetUpdatedAt(now)
+	w.Set(prefix.BodyV2Key(scope, h.ID), cmd.encodedBody)
+	if err := writeHeaderScratch(w, scope, h); err != nil {
+		return result, err
+	}
+	if err := rebuildFTSScratch(w, scope, h); err != nil {
+		return result, err
+	}
+	for bit := uint8(1); bit != 0; bit <<= 1 {
+		key := prefix.DigestStateKey(scope, h.ID, bit, [32]byte{})
+		row, ok, err := scratchRow(w, key, codec.DecodeDigestState)
+		if err != nil {
+			return result, err
+		}
+		if !ok || row.InputRev != cmd.editRev || row.Status != codec.DigestStatusApplied || bit == DigestEmbed {
+			continue
+		}
+		row.InputRev = h.InputRev
+		raw, err := codec.EncodeDigestState(row)
+		if err != nil {
+			return result, err
+		}
+		w.Set(key, raw)
+	}
+	return RememberResult{ID: h.ID, BodyRev: h.BodyRev, RecordRev: h.RecordRev, LineageID: h.LineageID}, nil
 }

@@ -13,8 +13,11 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestMBP_ImmediateRevocationWithStreamRegistry(t *testing.T) {
@@ -173,14 +176,11 @@ func (e *helloHookEngine) Hello(ctx context.Context, req *mbp.HelloRequest) (*mb
 func TestMBP_RevocationDuringHelloRejectsConnection(t *testing.T) {
 	opts := storage.DefaultOptions()
 	opts.FS = vfs.NewMem()
-	db, err := storage.OpenPebble("mbp-hello-revoke", opts)
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	pstore := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 256})
-	ftsIdx := fts.New(db)
+	db := v2test.New(t)
+	pstore := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(pstore)
 	embedder := activation.NewNoopEmbedder()
-	authStore := auth.NewStore(db)
+	authStore := auth.NewV2Store(db, policy.NewSystemClock())
 	triggers := trigger.New(pstore, trigger.NewFTSAdapter(ftsIdx), nil, embedder)
 	eng := engine.NewEngine(engine.EngineConfig{
 		Store:            pstore,

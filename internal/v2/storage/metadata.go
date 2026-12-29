@@ -36,7 +36,10 @@ func PrepareTouchAccess(id [16]byte, atNs int64, delta uint32) (*PreparedTouchAc
 			w.Set(prefix.LastAccessIdxKey(s, u.at, h.ID), codec.EncodeMarker())
 		}
 		h.RecordRev++
-		return h.RecordRev, writeHeaderScratch(w, s, h)
+		if err := writeHeaderScratch(w, s, h); err != nil {
+			return nil, err
+		}
+		return h.RecordRev, appendProvenance(w, s, h.ID, codec.ProvenanceRecord{Event: "update-meta", RecordedAtNs: u.at, LineageID: h.LineageID})
 	}), nil
 }
 
@@ -172,7 +175,7 @@ func PrepareUpsertEntity(in InlineEntityInput) (*PreparedUpsertEntity, error) {
 		return nil, ErrInvalidRequest
 	}
 	e := normalized[0]
-	return newMutation(cmdDomain, e, len(e.Name)+len(e.EntityType), upsertEntity), nil
+	return newMutation(cmdDomain, e, e.stringBytes(), upsertEntity), nil
 }
 
 func upsertEntity(w *cmdScratch, s prefix.Scope, now int64, e InlineEntityInput) (any, error) {
@@ -185,8 +188,33 @@ func upsertEntity(w *cmdScratch, s prefix.Scope, now int64, e InlineEntityInput)
 		rec.Name = e.Name
 		rec.FirstSeenNs = now
 	}
-	rec.EntityType = e.EntityType
-	rec.Confidence = e.Confidence
+	if e.State != "" {
+		switch e.State {
+		case "active", "deprecated", "merged", "resolved":
+		default:
+			return nil, ErrInvalidRequest
+		}
+		rec.State = e.State
+		if rec.State != "merged" {
+			rec.MergedInto = ""
+		}
+	}
+	if e.MergedInto != "" {
+		if rec.State != "merged" {
+			return nil, ErrInvalidRequest
+		}
+		rec.MergedInto = e.MergedInto
+	}
+	if e.displayName != "" {
+		rec.DisplayName = e.displayName
+	}
+	if e.EntityType != "" {
+		rec.EntityType = e.EntityType
+	}
+	if e.Source != "" {
+		rec.Source = e.Source
+	}
+	rec.Confidence = max(rec.Confidence, e.Confidence)
 	rec.LastSeenNs = now
 	raw, err := codec.EncodeEntityRecord(rec)
 	if err != nil {
@@ -203,13 +231,17 @@ type entityLink struct {
 
 type PreparedLinkEntity = mutation[entityLink]
 
+func PrepareEntityReference(id [16]byte, name string) (*PreparedLinkEntity, error) {
+	return PrepareLinkEntity(id, InlineEntityInput{Name: name, referenceOnly: true})
+}
+
 func PrepareLinkEntity(id [16]byte, in InlineEntityInput) (*PreparedLinkEntity, error) {
 	normalized := normalizeEntities([]InlineEntityInput{in})
 	if id == [16]byte{} || len(normalized) != 1 || !unitScore(in.Confidence) {
 		return nil, ErrInvalidRequest
 	}
 	e := normalized[0]
-	return newMutation(cmdDomain, entityLink{id, e}, len(e.Name)+len(e.EntityType), func(w *cmdScratch, s prefix.Scope, now int64, l entityLink) (any, error) {
+	return newMutation(cmdDomain, entityLink{id, e}, e.stringBytes(), func(w *cmdScratch, s prefix.Scope, now int64, l entityLink) (any, error) {
 		h, ok, err := readHeaderScratch(w, s, l.id)
 		if err != nil {
 			return nil, err
@@ -222,8 +254,9 @@ func PrepareLinkEntity(id [16]byte, in InlineEntityInput) (*PreparedLinkEntity, 
 }
 
 type relationship struct {
-	id  [16]byte
-	rel InlineRelationshipInput
+	entities []InlineEntityInput
+	id       [16]byte
+	rel      InlineRelationshipInput
 }
 
 type PreparedUpsertRelationship = mutation[relationship]
@@ -234,7 +267,7 @@ func PrepareUpsertRelationship(id [16]byte, in InlineRelationshipInput) (*Prepar
 		return nil, ErrInvalidRequest
 	}
 	r := normalized[0]
-	return newMutation(cmdDomain, relationship{id, r}, len(r.From)+len(r.To)+len(r.Predicate), func(w *cmdScratch, s prefix.Scope, now int64, l relationship) (any, error) {
+	return newMutation(cmdDomain, relationship{id: id, rel: r, entities: normalizeEntities([]InlineEntityInput{{Name: in.From}, {Name: in.To}})}, len(in.From)+len(in.To)+len(r.From)+len(r.To)+len(r.Predicate)+len(r.Source), func(w *cmdScratch, s prefix.Scope, now int64, l relationship) (any, error) {
 		h, ok, err := readHeaderScratch(w, s, l.id)
 		if err != nil {
 			return nil, err
@@ -242,8 +275,7 @@ func PrepareUpsertRelationship(id [16]byte, in InlineRelationshipInput) (*Prepar
 		if !ok {
 			return nil, ErrNotFound
 		}
-		entities := []InlineEntityInput{{Name: l.rel.From}, {Name: l.rel.To}}
-		if err := addEntitiesScratch(w, s, l.id, h.CreatedAtNs, now, entities); err != nil {
+		if err := addEntitiesScratch(w, s, l.id, h.CreatedAtNs, now, l.entities); err != nil {
 			return nil, err
 		}
 		return nil, addRelationshipsScratch(w, s, l.id, now, []InlineRelationshipInput{l.rel})

@@ -25,11 +25,11 @@ func ContextWithWriterIdentity(ctx context.Context, w WriterIdentity) context.Co
 	return context.WithValue(ctx, writerIdentityKey{}, w)
 }
 
-// stampWriterIdentity returns d with the ctx's writer identity added (a copy;
+// StampWriterIdentity returns d with the ctx's writer identity added (a copy;
 // d is never mutated). Returns d unchanged when ctx carries none, so a write
 // from a transport that carries no session records exactly what it did
 // before.
-func stampWriterIdentity(ctx context.Context, d *provenance.Details) *provenance.Details {
+func StampWriterIdentity(ctx context.Context, d *provenance.Details) *provenance.Details {
 	w, ok := ctx.Value(writerIdentityKey{}).(WriterIdentity)
 	if !ok || (w.SessionHash == "" && w.CredentialHash == "") {
 		return d

@@ -4,24 +4,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
-
-// openAuthTestDB opens an in-memory Pebble DB for auth tests.
-func openAuthTestDB(t *testing.T) *pebble.DB {
-	t.Helper()
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatalf("open auth test db: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	return db
-}
 
 // TestAPIKey_CreateAndValidate creates an API key for vault "v1" and validates it.
 func TestAPIKey_CreateAndValidate(t *testing.T) {
-	s := NewStore(openAuthTestDB(t))
+	s := NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	token, key, err := s.GenerateAPIKey("v1", "test-label", "full", nil)
 	if err != nil {
@@ -42,7 +31,7 @@ func TestAPIKey_CreateAndValidate(t *testing.T) {
 
 // TestAPIKey_NotFound validates that a random non-existent key returns an error.
 func TestAPIKey_NotFound(t *testing.T) {
-	s := NewStore(openAuthTestDB(t))
+	s := NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	// A well-formed but non-existent token.
 	fakeToken := "mk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -56,7 +45,7 @@ func TestAPIKey_NotFound(t *testing.T) {
 // The second revoke should return an error (key no longer exists) — which is
 // acceptable behavior; the important thing is that it does not panic.
 func TestAPIKey_RevokeIdempotent(t *testing.T) {
-	s := NewStore(openAuthTestDB(t))
+	s := NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	_, key, err := s.GenerateAPIKey("vault-idem", "label", "full", nil)
 	if err != nil {
@@ -74,7 +63,7 @@ func TestAPIKey_RevokeIdempotent(t *testing.T) {
 // TestAPIKey_RevokedKeyInvalid creates a key, revokes it, and verifies that
 // ValidateAPIKey returns an error for the revoked token.
 func TestAPIKey_RevokedKeyInvalid(t *testing.T) {
-	s := NewStore(openAuthTestDB(t))
+	s := NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	token, key, err := s.GenerateAPIKey("vault-rev", "label", "full", nil)
 	if err != nil {
@@ -93,7 +82,7 @@ func TestAPIKey_RevokedKeyInvalid(t *testing.T) {
 
 // TestAPIKey_ExpiryNeverExpires creates a key with no expiry and verifies it is valid.
 func TestAPIKey_ExpiryNeverExpires(t *testing.T) {
-	s := NewStore(openAuthTestDB(t))
+	s := NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	token, _, err := s.GenerateAPIKey("vault-exp", "no-expiry", "full", nil)
 	if err != nil {
@@ -106,7 +95,7 @@ func TestAPIKey_ExpiryNeverExpires(t *testing.T) {
 
 // TestAPIKey_ExpiryFuture creates a key expiring in the future and verifies it validates.
 func TestAPIKey_ExpiryFuture(t *testing.T) {
-	s := NewStore(openAuthTestDB(t))
+	s := NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	future := time.Now().Add(24 * time.Hour)
 	token, key, err := s.GenerateAPIKey("vault-exp", "future-key", "full", &future)
@@ -123,7 +112,7 @@ func TestAPIKey_ExpiryFuture(t *testing.T) {
 
 // TestAPIKey_ExpiryPast creates a key that is already expired and verifies it is rejected.
 func TestAPIKey_ExpiryPast(t *testing.T) {
-	s := NewStore(openAuthTestDB(t))
+	s := NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	past := time.Now().Add(-1 * time.Hour)
 	token, _, err := s.GenerateAPIKey("vault-exp", "expired-key", "full", &past)
@@ -137,7 +126,7 @@ func TestAPIKey_ExpiryPast(t *testing.T) {
 
 // TestGenerateAPIKey_WriteModeAccepted verifies that "write" is a valid mode.
 func TestGenerateAPIKey_WriteModeAccepted(t *testing.T) {
-	s := NewStore(openAuthTestDB(t))
+	s := NewV2Store(v2test.New(t), policy.NewSystemClock())
 	_, _, err := s.GenerateAPIKey("default", "ingest-bot", "write", nil)
 	if err != nil {
 		t.Errorf("write mode should be accepted, got: %v", err)
@@ -146,7 +135,7 @@ func TestGenerateAPIKey_WriteModeAccepted(t *testing.T) {
 
 // TestGenerateAPIKey_InvalidModeRejected verifies that unknown modes are rejected.
 func TestGenerateAPIKey_InvalidModeRejected(t *testing.T) {
-	s := NewStore(openAuthTestDB(t))
+	s := NewV2Store(v2test.New(t), policy.NewSystemClock())
 	_, _, err := s.GenerateAPIKey("default", "bad", "superuser", nil)
 	if err == nil {
 		t.Error("expected error for invalid mode, got nil")
@@ -157,7 +146,7 @@ func TestGenerateAPIKey_InvalidModeRejected(t *testing.T) {
 // ValidateAPIKey still succeeds (keys are global by token, not vault-scoped)
 // but the returned key's vault is "vault-a", not "vault-b".
 func TestAPIKey_WrongVault(t *testing.T) {
-	s := NewStore(openAuthTestDB(t))
+	s := NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	token, _, err := s.GenerateAPIKey("vault-a", "label", "full", nil)
 	if err != nil {

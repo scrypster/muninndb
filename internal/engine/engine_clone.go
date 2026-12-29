@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/types"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 )
 
 func (e *Engine) createVaultJob(ctx context.Context, operation, source, target string) (*vaultjob.Job, error) {
@@ -119,6 +121,9 @@ func (e *Engine) runVaultCopy(ctx context.Context, job *vaultjob.Job, source, ta
 		}
 	}()
 	if err := e.copyVault(ctx, job, source, target, deleteSource); err != nil {
+		if errors.Is(err, v2.ErrStoreClosed) {
+			err = errors.New("engine closed during job")
+		}
 		e.jobManager.Fail(job, err)
 		return
 	}

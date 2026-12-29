@@ -15,6 +15,10 @@ import (
 	"github.com/scrypster/muninndb/internal/index/fts"
 	embedpkg "github.com/scrypster/muninndb/internal/plugin/embed"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ---------------------------------------------------------------------------
@@ -335,18 +339,11 @@ func rqBuildFixture(t *testing.T, embedder activation.Embedder, svc *embedpkg.Em
 	byConcept := make(map[string]storage.ULID, len(rqCorpus))
 
 	var ftsIndex activation.FTSIndex = &stubFTS{}
-	var ftsIdx *fts.Index
+	var indexStore *v2bridge.Store
 	if withFTS {
-		dir := t.TempDir()
-		db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-		if err != nil {
-			t.Fatalf("OpenPebble: %v", err)
-		}
-		t.Cleanup(func() { _ = db.Close() })
-		ftsIdx = fts.New(db)
-		ftsIndex = activation.NewFTSAdapter(ftsIdx)
+		indexStore = v2bridge.New(v2test.New(t), policy.NewSystemClock())
+		ftsIndex = activation.NewFTSAdapter(fts.NewV2Index(indexStore))
 	}
-
 	for i, n := range rqCorpus {
 		e := &storage.Engram{
 			ID:         rqDeterministicULID(now, i),
@@ -369,8 +366,8 @@ func rqBuildFixture(t *testing.T, embedder activation.Embedder, svc *embedpkg.Em
 		}
 		vecs[e.ID] = vec
 
-		if ftsIdx != nil {
-			if err := ftsIdx.IndexEngram([8]byte{}, [16]byte(e.ID), e.Concept, "", e.Content, nil); err != nil {
+		if indexStore != nil {
+			if _, err := indexStore.WriteEngram(t.Context(), indexStore.VaultPrefix("corpus"), e); err != nil {
 				t.Fatalf("IndexEngram %q: %v", n.concept, err)
 			}
 		}
@@ -477,7 +474,7 @@ func rqPrior(hebbian, transition float64) float64 {
 
 func rqProbeAt(t *testing.T, f *rqFix, query string, baseline float64) []rqCand {
 	t.Helper()
-	res, err := f.eng.Run(context.Background(), &activation.ActivateRequest{
+	res, err := f.eng.Run(context.Background(), &activation.ActivateRequest{VaultPrefix: keys.VaultPrefix("corpus"),
 		Context:    []string{query},
 		Threshold:  1e-9, // effectively disabled; nothing upstream depends on it
 		MaxResults: 200,

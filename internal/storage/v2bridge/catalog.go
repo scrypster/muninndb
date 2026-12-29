@@ -13,7 +13,7 @@ import (
 )
 
 func (s *Store) VaultNameExists(name string) bool {
-	_, _, ok := s.backend.LookupVault(name)
+	_, ok, _ := s.ResolveVault(name)
 	return ok
 }
 

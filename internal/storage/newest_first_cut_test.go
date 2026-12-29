@@ -1,4 +1,4 @@
-package storage
+package storage_test
 
 import (
 	"bytes"
@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // One tie rule (honest clock, increment 1): wherever a candidate source cuts a
@@ -14,8 +16,8 @@ import (
 // oldest-first cut here silently hides the newest of a set of equals no matter
 // what the final comparator does.
 
-func ulidDesc(ids []ULID) []ULID {
-	out := append([]ULID(nil), ids...)
+func ulidDesc(ids []storage.ULID) []storage.ULID {
+	out := append([]storage.ULID(nil), ids...)
 	for i := 1; i < len(out); i++ {
 		for j := i; j > 0 && bytes.Compare(out[j][:], out[j-1][:]) > 0; j-- {
 			out[j], out[j-1] = out[j-1], out[j]
@@ -28,14 +30,14 @@ func ulidDesc(ids []ULID) []ULID {
 // same relevance lands in the same 0x10 bucket; the topK cut inside that
 // bucket used to walk ascending ULIDs and keep the OLDEST.
 func TestRecentActive_TiedBucketCutIsNewestFirst(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("recent-active-tie")
 	ctx := context.Background()
 	now := time.Now()
-	var ids []ULID
+	var ids []storage.ULID
 	for i := 0; i < 30; i++ {
 		created := now.Add(-time.Duration(30-i) * time.Hour)
-		id, err := store.WriteEngram(ctx, ws, &Engram{Concept: "c", Content: "c", CreatedAt: created, LastAccess: created})
+		id, err := store.WriteEngram(ctx, ws, &storage.Engram{Concept: "c", Content: "c", CreatedAt: created, LastAccess: created})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -55,26 +57,26 @@ func TestRecentActive_TiedBucketCutIsNewestFirst(t *testing.T) {
 // and the in-memory TransitionCache: equal transition counts at the topK cut
 // keep the newest targets.
 func TestGetTopTransitions_TiedCountsAreNewestFirst(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("transition-tie")
 	ctx := context.Background()
-	src := NewULID()
+	src := storage.NewULID()
 	now := time.Now()
-	var dsts []ULID
-	var sets []TransitionSet
+	var dsts []storage.ULID
+	var sets []storage.TransitionSet
 	for i := 0; i < 10; i++ {
-		d := NewULIDWithTime(now.Add(-time.Duration(10-i) * time.Hour))
+		d := storage.NewULIDWithTime(now.Add(-time.Duration(10-i) * time.Hour))
 		dsts = append(dsts, d)
-		sets = append(sets, TransitionSet{WS: ws, Src: src, Dst: d, Count: 3})
+		sets = append(sets, storage.TransitionSet{WS: ws, Src: src, Dst: d, Count: 3})
 	}
 	if err := store.SetTransitionBatch(ctx, sets); err != nil {
 		t.Fatal(err)
 	}
 	want := ulidDesc(dsts)[:4]
-	render := func(ts []TransitionTarget) []ULID {
-		out := make([]ULID, len(ts))
+	render := func(ts []storage.TransitionTarget) []storage.ULID {
+		out := make([]storage.ULID, len(ts))
 		for i, x := range ts {
-			out[i] = ULID(x.ID)
+			out[i] = storage.ULID(x.ID)
 		}
 		return out
 	}
@@ -85,7 +87,7 @@ func TestGetTopTransitions_TiedCountsAreNewestFirst(t *testing.T) {
 	if fmt.Sprint(render(got)) != fmt.Sprint(want) {
 		t.Errorf("pebble GetTopTransitions tied cut kept %v, want %v", render(got), want)
 	}
-	tc := NewTransitionCache(store, time.Now)
+	tc := storage.NewTransitionCache(store, time.Now)
 	defer tc.Close()
 	for run := 0; run < 10; run++ {
 		got, err := tc.GetTopTransitions(ctx, ws, src, 4)
@@ -102,14 +104,14 @@ func TestGetTopTransitions_TiedCountsAreNewestFirst(t *testing.T) {
 // oldest-first EngramIDsByCreatedRange stays as it is — retention purges
 // oldest-first through it — so recall uses the newest-first variant.
 func TestEngramIDsByCreatedRangeNewestFirst(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("created-range-desc")
 	ctx := context.Background()
 	now := time.Date(2024, 1, 12, 0, 0, 0, 0, time.UTC)
-	var ids []ULID
+	var ids []storage.ULID
 	for i := 0; i < 20; i++ {
 		created := now.Add(-time.Duration(20-i) * time.Hour)
-		id, err := store.WriteEngram(ctx, ws, &Engram{Concept: "c", Content: "c", CreatedAt: created})
+		id, err := store.WriteEngram(ctx, ws, &storage.Engram{Concept: "c", Content: "c", CreatedAt: created})
 		if err != nil {
 			t.Fatal(err)
 		}

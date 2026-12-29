@@ -11,15 +11,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
-
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
+	"github.com/stretchr/testify/require"
 )
 
 // Label pipeline (slice 2a) MCP-surface tests. Vault names, tokens and memory
@@ -157,7 +160,7 @@ func TestFeedback_FormValidation(t *testing.T) {
 
 type labelServer struct {
 	eng   *engine.Engine
-	store *storage.PebbleStore
+	store *v2bridge.Store
 	srv   *MCPServer
 }
 
@@ -167,10 +170,9 @@ func newLabelServer(t *testing.T, keys apiKeyValidator, caps capabilityValidator
 	t.Helper()
 	dir, err := os.MkdirTemp("", "muninndb-mcp-labels-*")
 	require.NoError(t, err)
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	require.NoError(t, err)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
-	ftsIdx := fts.New(db)
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 	embedder := activation.NewNoopEmbedder()
 	actEngine := activation.New(store, activation.NewFTSAdapter(ftsIdx), nil, embedder)
 	trigSystem := trigger.New(store, trigger.NewFTSAdapter(ftsIdx), nil, embedder)

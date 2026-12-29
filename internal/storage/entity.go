@@ -1156,3 +1156,10 @@ func (ps *PebbleStore) ScanVaultEntityNames(ctx context.Context, ws [8]byte, fn 
 	}
 	return nil
 }
+
+func (ps *PebbleStore) WriteInlineEntity(ctx context.Context, ws [8]byte, id ULID, r EntityRecord) error {
+	if err := ps.UpsertEntityRecord(ctx, ws, r, "inline"); err != nil {
+		return err
+	}
+	return ps.WriteEntityEngramLink(ctx, ws, id, r.Name)
+}

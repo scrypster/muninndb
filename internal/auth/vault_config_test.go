@@ -7,10 +7,12 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestRenameVaultConfig_Success(t *testing.T) {
-	s := auth.NewStore(openTestDB(t))
+	s := auth.NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	// Set a public config for "old-vault".
 	if err := s.SetVaultConfig(auth.VaultConfig{Name: "old-vault", Public: true}); err != nil {
@@ -45,7 +47,7 @@ func TestRenameVaultConfig_Success(t *testing.T) {
 }
 
 func TestRenameVaultConfig_NoConfig(t *testing.T) {
-	s := auth.NewStore(openTestDB(t))
+	s := auth.NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	// Rename a vault that has never been configured — should be a no-op.
 	if err := s.RenameVaultConfig("nonexistent", "new-name"); err != nil {
@@ -72,7 +74,7 @@ func TestRenameVaultConfig_NoConfig(t *testing.T) {
 }
 
 func TestRenameVaultConfig_PreservesFields(t *testing.T) {
-	s := auth.NewStore(openTestDB(t))
+	s := auth.NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	hopDepth := 4
 	semanticWeight := float32(0.8)
@@ -139,7 +141,11 @@ func TestRenameVaultConfig_PreservesFields(t *testing.T) {
 }
 
 func TestRenameVaultConfig_CorruptJSON(t *testing.T) {
-	db := openTestDB(t)
+	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
 
 	// Write corrupt (non-JSON) bytes directly to the vault config key.
 	// Key format: 0x14 prefix + vault name bytes (matches vaultConfigKey).
@@ -171,40 +177,14 @@ func TestRenameVaultConfig_CorruptJSON(t *testing.T) {
 	}
 }
 
-// TestRenameVaultConfig_SetVaultConfigError exercises the error path at
-// vault_config.go:75 where SetVaultConfig fails during a rename.
-//
-// Strategy: seed a vault config on a read-write DB, close it, then reopen the
-// same in-memory FS as read-only. db.Get still works (finds the config) but
-// db.Set inside SetVaultConfig returns pebble.ErrReadOnly.
 func TestRenameVaultConfig_SetVaultConfigError(t *testing.T) {
-	memfs := vfs.NewMem()
-
-	// Phase 1: open RW and seed a config.
-	db, err := pebble.Open("", &pebble.Options{FS: memfs})
-	if err != nil {
-		t.Fatalf("open pebble (rw): %v", err)
-	}
-	s := auth.NewStore(db)
+	db := &v2test.Publisher{Store: v2test.New(t)}
+	s := auth.NewV2Store(db, policy.NewSystemClock())
 	if err := s.SetVaultConfig(auth.VaultConfig{Name: "src", Public: true}); err != nil {
 		t.Fatalf("SetVaultConfig seed: %v", err)
 	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("close rw db: %v", err)
-	}
-
-	// Phase 2: reopen read-only on the same FS.
-	roDB, err := pebble.Open("", &pebble.Options{FS: memfs, ReadOnly: true})
-	if err != nil {
-		t.Fatalf("open pebble (ro): %v", err)
-	}
-	t.Cleanup(func() { _ = roDB.Close() })
-
-	roStore := auth.NewStore(roDB)
-
-	// RenameVaultConfig: db.Get succeeds (finds "src" config),
-	// but SetVaultConfig's db.Set returns ErrReadOnly.
-	err = roStore.RenameVaultConfig("src", "dst")
+	db.BeforeSubmit = func() error { return pebble.ErrReadOnly }
+	err := s.RenameVaultConfig("src", "dst")
 	if err == nil {
 		t.Fatal("expected error from RenameVaultConfig on read-only DB, got nil")
 	}
@@ -213,16 +193,10 @@ func TestRenameVaultConfig_SetVaultConfigError(t *testing.T) {
 	}
 }
 
-// NOTE: RenameVaultConfig uses an atomic Pebble batch (Set new + Delete old in
-// one commit). On a read-only DB, batch.Commit returns ErrReadOnly, which is
-// tested above. The individual Set/Delete error paths no longer exist.
-// The branch is defensive code for hypothetical storage backends where db.Set
-// can succeed but a subsequent db.Delete fails.
-
 // TestDeleteVaultConfig_DeletesExisting verifies that DeleteVaultConfig removes
 // a previously-stored vault config entry.
 func TestDeleteVaultConfig_DeletesExisting(t *testing.T) {
-	s := auth.NewStore(openTestDB(t))
+	s := auth.NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	// Set a config so there is something to delete.
 	if err := s.SetVaultConfig(auth.VaultConfig{Name: "to-delete", Public: true}); err != nil {
@@ -273,7 +247,7 @@ func TestDeleteVaultConfig_DeletesExisting(t *testing.T) {
 // TestDeleteVaultConfig_Idempotent verifies that calling DeleteVaultConfig on a
 // vault that has no config entry returns nil (no error).
 func TestDeleteVaultConfig_Idempotent(t *testing.T) {
-	s := auth.NewStore(openTestDB(t))
+	s := auth.NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	// Delete a vault that was never configured — must not error.
 	if err := s.DeleteVaultConfig("nonexistent"); err != nil {
@@ -289,7 +263,7 @@ func TestDeleteVaultConfig_Idempotent(t *testing.T) {
 // TestDeleteVaultConfig_Roundtrip verifies that after a Set → Delete cycle,
 // a subsequent SetVaultConfig on the same name works correctly.
 func TestDeleteVaultConfig_Roundtrip(t *testing.T) {
-	s := auth.NewStore(openTestDB(t))
+	s := auth.NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	// First write.
 	if err := s.SetVaultConfig(auth.VaultConfig{Name: "roundtrip-vault", Public: true}); err != nil {

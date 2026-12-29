@@ -6,15 +6,18 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestDedup_ConcurrentForgetOfRepresentativeSticks(t *testing.T) {
-	store, db, cleanup := testStoreWithDB(t)
+	store, _, cleanup := testStoreWithDB(t)
 	defer cleanup()
 
 	ctx := context.Background()
@@ -22,12 +25,12 @@ func TestDedup_ConcurrentForgetOfRepresentativeSticks(t *testing.T) {
 	wsPrefix := store.ResolveVaultPrefix(vault)
 	embed := []float32{0, 1, 0, 0}
 
-	repID := writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
+	repID := writeEngramWithEmbedding(t, ctx, store, nil, wsPrefix, &storage.Engram{
 		Concept: "rep", Content: "hive scale reading logged", Confidence: 0.9, Relevance: 0.9,
 		Stability: 30, Embedding: embed, AccessCount: 5,
 	})
 	for i := 0; i < 3; i++ {
-		writeEngramWithEmbedding(t, ctx, store, db, wsPrefix, &storage.Engram{
+		writeEngramWithEmbedding(t, ctx, store, nil, wsPrefix, &storage.Engram{
 			Concept: fmt.Sprintf("dup-%c", 'a'+i), Content: "hive scale reading logged",
 			Confidence: 0.5, Relevance: 0.5, Stability: 30, Embedding: embed,
 		})
@@ -64,9 +67,9 @@ func TestDedup_ConcurrentForgetOfRepresentativeSticks(t *testing.T) {
 
 func TestDedupOnlyAbsorbsLiveMembersOnce(t *testing.T) {
 	ctx := t.Context()
-	store, db, cleanup := testStoreWithDB(t)
+	store, _, cleanup := testStoreWithDB(t)
 	defer cleanup()
-	idx := fts.New(db)
+	idx := fts.NewV2Index(store)
 	eng := engine.NewEngine(engine.EngineConfig{Store: store, FTSIndex: idx})
 	defer eng.Stop()
 	const vault = "dedup"
@@ -129,12 +132,40 @@ func TestDedupOnlyAbsorbsLiveMembersOnce(t *testing.T) {
 	}
 }
 
+type unreadableMember struct {
+	*v2.Store
+	key storage.ULID
+}
+type memberView struct {
+	v2.View
+	key storage.ULID
+}
+type memberReader struct {
+	v2.MemoryReader
+	key storage.ULID
+}
+
+func (b *unreadableMember) Pin(ctx context.Context, g policy.Grant) (v2.View, error) {
+	v, err := b.Store.Pin(ctx, g)
+	if err != nil || b.key == (storage.ULID{}) {
+		return v, err
+	}
+	return memberView{v, b.key}, nil
+}
+func (v memberView) Memories() v2.MemoryReader { return memberReader{v.View.Memories(), v.key} }
+func (r memberReader) Get(id [16]byte) (*codec.HeaderV2, string, bool, error) {
+	if id == r.key {
+		return nil, "", false, codec.ErrMalformedPayload
+	}
+	return r.MemoryReader.Get(id)
+}
+
 func TestDedupArchiveRequiresCompleteClusterWrite(t *testing.T) {
 	for _, failure := range []string{"missing survivor", "unreadable last member"} {
 		t.Run(failure, func(t *testing.T) {
 			ctx := t.Context()
-			store, db, cleanup := testStoreWithDB(t)
-			defer cleanup()
+			backend := &unreadableMember{Store: v2test.New(t)}
+			store := v2bridge.New(backend, policy.NewSystemClock())
 			const vault = "dedup"
 			ws := store.ResolveVaultPrefix(vault)
 			for range 3 {
@@ -153,7 +184,7 @@ func TestDedupArchiveRequiresCompleteClusterWrite(t *testing.T) {
 			if failure == "missing survivor" {
 				_, err = store.DeleteEngram(ctx, ws, candidates[0].ID)
 			} else {
-				err = db.Set(keys.EngramKey(ws, candidates[2].ID), []byte("truncated"), pebble.Sync)
+				backend.key = candidates[2].ID
 			}
 			if err != nil {
 				t.Fatal(err)

@@ -57,7 +57,7 @@ func simulateStrippedEvolve(t *testing.T, eng *Engine, ws [8]byte, oldULID stora
 // successor, and funds the mention-count and co-occurrence ledgers exactly as
 // the write-path carry does.
 func TestEvolveEntityLinkRepair_HealsStrippedSuccessor(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 	defer cleanup()
 	ctx := context.Background()
 
@@ -132,7 +132,7 @@ func TestEvolveEntityLinkRepair_HealsStrippedSuccessor(t *testing.T) {
 // TestEvolveEntityLinkRepair_HealsChain: A→B→C where both hops were stripped.
 // Each round carries links one hop further; the fixpoint loop heals the chain.
 func TestEvolveEntityLinkRepair_HealsChain(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 	defer cleanup()
 
 	resp, err := eng.Write(context.Background(), &mbp.WriteRequest{
@@ -309,7 +309,7 @@ func strippedChainWithDescendingULIDs(t *testing.T, eng *Engine, ws [8]byte, hop
 // written at that point would strand the unrepaired tail forever, on every
 // future boot.
 func TestEvolveEntityLinkRepair_RoundCapExhaustionIsNotClean(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 	defer cleanup()
 
 	ws := eng.store.ResolveVaultPrefix("test")
@@ -337,7 +337,7 @@ func TestEvolveEntityLinkRepair_RoundCapExhaustionIsNotClean(t *testing.T) {
 // successor is deliberately left link-less so the has-links skip does NOT fire and
 // only the digest skip can prevent the double-fund.
 func TestEvolveEntityLinkRepair_SkipsAlreadyDigested(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 	defer cleanup()
 	ctx := context.Background()
 
@@ -375,7 +375,7 @@ func TestEvolveEntityLinkRepair_SkipsAlreadyDigested(t *testing.T) {
 }
 
 func TestEvolveEntityLinkRepair_AdvancesRelationshipStageRevAndUpdatedAtForCAS(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 	defer cleanup()
 	ctx := context.Background()
 
@@ -553,7 +553,7 @@ func TestEvolveEntityLinkRepair_ClearAndHardDeleteDoNotResurrect(t *testing.T) {
 	})
 
 	t.Run("repair skips vault when reset admission is already held", func(t *testing.T) {
-		eng, cleanup := testEnv(t)
+		eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 		defer cleanup()
 		ctx := context.Background()
 
@@ -579,7 +579,7 @@ func TestEvolveEntityLinkRepair_ClearAndHardDeleteDoNotResurrect(t *testing.T) {
 	})
 
 	t.Run("hard delete while repair paused before commit leaves zero resurrected records", func(t *testing.T) {
-		eng, cleanup := testEnv(t)
+		eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 		defer cleanup()
 		ctx := context.Background()
 
@@ -683,7 +683,7 @@ func TestEvolveEntityLinkRepair_ClearAndHardDeleteDoNotResurrect(t *testing.T) {
 	})
 
 	t.Run("hard delete while repair paused before acquiring locks leaves zero resurrected records", func(t *testing.T) {
-		eng, cleanup := testEnv(t)
+		eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 		defer cleanup()
 		ctx := context.Background()
 

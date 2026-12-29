@@ -193,11 +193,7 @@ func (e *Engine) linkInlineEntities(ctx context.Context, ws [8]byte, id storage.
 			typ = "other"
 		}
 		record := storage.EntityRecord{Name: entity.Name, Type: typ, Confidence: 1}
-		if err := e.store.UpsertEntityRecord(ctx, ws, record, "inline"); err != nil {
-			slog.Warn("engine: failed to store inline entity", "id", id.String(), "name", entity.Name, "err", err)
-			continue
-		}
-		if err := e.store.WriteEntityEngramLink(ctx, ws, id, entity.Name); err != nil {
+		if err := e.store.WriteInlineEntity(ctx, ws, id, record); err != nil {
 			slog.Warn("engine: failed to link inline entity", "id", id.String(), "name", entity.Name, "err", err)
 			continue
 		}
@@ -207,9 +203,11 @@ func (e *Engine) linkInlineEntities(ctx context.Context, ws [8]byte, id storage.
 	complete := len(linked) == len(entities)
 	for i, from := range linked {
 		for _, to := range linked[i+1:] {
-			if err := e.store.IncrementEntityCoOccurrence(ctx, ws, from, to); err != nil {
-				slog.Warn("engine: failed to count co-occurrence", "id", id.String(), "from", from, "to", to, "err", err)
-				complete = false
+			if e.legacyRepairs != nil {
+				if err := e.store.IncrementEntityCoOccurrence(ctx, ws, from, to); err != nil {
+					slog.Warn("engine: failed to count co-occurrence", "id", id.String(), "from", from, "to", to, "err", err)
+					complete = false
+				}
 			}
 			record := storage.RelationshipRecord{FromEntity: from, ToEntity: to, RelType: "co_occurs_with", Weight: 0.3, Source: "co-occurrence"}
 			if err := e.store.UpsertRelationshipRecord(ctx, ws, id, record); err != nil {

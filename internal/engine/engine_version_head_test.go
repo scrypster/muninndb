@@ -9,6 +9,8 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ---------------------------------------------------------------------------
@@ -32,6 +34,7 @@ import (
 // ---------------------------------------------------------------------------
 
 type versionHeadHarness struct {
+	db  *v2.Store
 	t   *testing.T
 	eng *Engine
 	ctx context.Context
@@ -40,8 +43,9 @@ type versionHeadHarness struct {
 
 func newVersionHeadHarness(t *testing.T) (*versionHeadHarness, func()) {
 	t.Helper()
-	eng, cleanup := testEnv(t)
-	return &versionHeadHarness{
+	db := v2test.New(t)
+	eng, _, cleanup := testEnvWithBackend(t, db)
+	return &versionHeadHarness{db: db,
 		t:   t,
 		eng: eng,
 		ctx: context.Background(),
@@ -286,12 +290,7 @@ func TestVersionHead_ForkRefusesAndAbstainsAmbiguous(t *testing.T) {
 	// second successor, so this is the on-disk shape a pre-guard store has.
 	b := h.write("retention policy alpha", "Aged instrumentation records compact into cold shards after one quarter.")
 	c := h.write("retention policy beta", "Stale measurement archives migrate to glacier storage each fiscal period.")
-	h.linkSupersedes(b, a)
-	if err := h.eng.store.WriteAssociation(h.ctx, h.ws, h.mustParse(c), h.mustParse(a), &storage.Association{
-		TargetID: h.mustParse(a), RelType: storage.RelSupersedes, Weight: 1, Confidence: 1, CreatedAt: time.Now(),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	h.seedConflict(a, a, b, a, c)
 	h.softDelete(a) // evolve's other half: the predecessor is hidden from the present
 
 	resp := h.recall(retentionQuery)
@@ -824,8 +823,7 @@ func TestVersionHead_SupersessionCycleIsAmbiguous(t *testing.T) {
 
 	a := h.write("retention policy", "Telemetry rows older than ninety days are purged nightly by the vacuum sweeper.")
 	b := h.write("retention policy v2", "Aged instrumentation records compact into cold shards after one quarter.")
-	h.linkSupersedes(b, a) // closes A's validity: A carries the shadow signature
-	h.linkSupersedes(a, b) // and the loop back closes B's — a genuine declared cycle
+	h.seedConflict(a, a, b, b, a)
 
 	resp := h.recall(retentionQuery)
 	for _, it := range resp.Activations {

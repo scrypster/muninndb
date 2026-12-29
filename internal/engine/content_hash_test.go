@@ -575,48 +575,57 @@ func TestRestoreKeepsIndependentRecordsOutOfContentLookup(t *testing.T) {
 	ctx := t.Context()
 	for _, kind := range []string{"upsert", "upsert-predecessor", "legacy", "legacy-alias", "tree"} {
 		t.Run(kind, func(t *testing.T) {
-			node := ffOpen(t, "journal", vfs.NewMem())
-			defer node.close(t)
-			ws := node.store.ResolveVaultPrefix(vault)
+			var eng *Engine
+			var legacy *ffNode
+			if kind == "legacy" || kind == "legacy-alias" {
+				legacy = ffOpen(t, "journal", vfs.NewMem())
+				defer legacy.close(t)
+				eng = legacy.eng
+			} else {
+				var cleanup func()
+				eng, cleanup = testEnv(t)
+				defer cleanup()
+			}
+			ws := eng.store.ResolveVaultPrefix(vault)
 			text := "quarry survey"
 			var id string
 			switch kind {
 			case "upsert", "upsert-predecessor":
 				req := writeReq(vault, "site", text)
 				req.UpsertMode, req.IdempotentID = true, "survey"
-				row, err := node.eng.Write(ctx, req)
+				row, err := eng.Write(ctx, req)
 				require.NoError(t, err)
 				id = row.ID
 				if kind == "upsert-predecessor" {
 					req.Content = "survey revised"
-					_, err = node.eng.Write(ctx, req)
+					_, err = eng.Write(ctx, req)
 					require.NoError(t, err)
 				}
 			case "legacy", "legacy-alias":
-				old, err := node.store.WriteEngram(ctx, ws, &storage.Engram{Content: text})
+				old, err := legacy.store.WriteEngram(ctx, ws, &storage.Engram{Content: text})
 				require.NoError(t, err)
 				id = old.String()
-				require.NoError(t, node.db.Set(keys.UpsertKeyKey(ws, sha256.Sum256([]byte("survey"))), old[:], nil))
+				require.NoError(t, legacy.db.Set(keys.UpsertKeyKey(ws, sha256.Sum256([]byte("survey"))), old[:], nil))
 				if kind == "legacy-alias" {
-					require.NoError(t, node.db.Set(keys.ContentHashKey(ws, storage.ContentHash(text)), old[:], nil))
+					require.NoError(t, legacy.db.Set(keys.ContentHashKey(ws, storage.ContentHash(text)), old[:], nil))
 				}
 			case "tree":
-				tree, err := node.eng.RememberTree(ctx, &RememberTreeRequest{Vault: vault, Root: TreeNodeInput{Concept: "site", Content: text}})
+				tree, err := eng.RememberTree(ctx, &RememberTreeRequest{Vault: vault, Root: TreeNodeInput{Concept: "site", Content: text}})
 				require.NoError(t, err)
 				id = tree.RootID
 			}
 			if kind != "upsert-predecessor" {
-				_, err := node.eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: id})
+				_, err := eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: id})
 				require.NoError(t, err)
 			}
-			_, err := node.eng.Restore(ctx, vault, id)
+			_, err := eng.Restore(ctx, vault, id)
 			require.NoError(t, err)
-			plain, err := node.eng.Write(ctx, writeReq(vault, "site", text))
+			plain, err := eng.Write(ctx, writeReq(vault, "site", text))
 			require.NoError(t, err)
 			require.NotEqual(t, id, plain.ID)
-			_, err = node.eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: id, Hard: true})
+			_, err = eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: id, Hard: true})
 			require.NoError(t, err)
-			replay, err := node.eng.Write(ctx, writeReq(vault, "site", text))
+			replay, err := eng.Write(ctx, writeReq(vault, "site", text))
 			require.NoError(t, err)
 			require.Equal(t, plain.ID, replay.ID)
 		})

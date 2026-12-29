@@ -158,7 +158,16 @@ func (s *Store) GetEntityClusters(ctx context.Context, ws [8]byte, minCount, lim
 		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
-	return v.GetEntityClusters(minCount, limit)
+	rows, err := v.GetEntityClusters(minCount, limit)
+	if err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		if err := resolveNames(v, &rows[i].EntityA, &rows[i].EntityB); err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
 }
 
 func (s *Store) GetRelationshipsForEntity(ctx context.Context, ws [8]byte, hash [8]byte, limit int) ([]codec.RelationshipRecord, error) {
@@ -167,7 +176,11 @@ func (s *Store) GetRelationshipsForEntity(ctx context.Context, ws [8]byte, hash 
 		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
-	return v.GetRelationshipsForEntity(hash, limit)
+	rows, err := v.GetRelationshipsForEntity(hash, limit)
+	if err != nil {
+		return nil, err
+	}
+	return rows, resolveRelationships(v, rows)
 }
 
 func (s *Store) EntityTimeline(ctx context.Context, ws [8]byte, hash [8]byte, limit int, after int64, key id) ([]v2.EntityTimelineEntry, error) {

@@ -1,21 +1,22 @@
 package engine
 
 import (
-	"encoding/binary"
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestFirstIndexPrecedesEditsAndMaintenance(t *testing.T) {
 	ctx := t.Context()
-	db := openMemPebble(t)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
-	e := NewEngine(EngineConfig{Store: store, FTSIndex: fts.New(db)})
+	e := NewEngine(EngineConfig{Store: store, FTSIndex: fts.NewV2Index(store)})
 	defer e.Stop()
 
 	for _, op := range []string{"retag", "forget", "delete", "rebuild", "clear"} {
@@ -29,6 +30,10 @@ func TestFirstIndexPrecedesEditsAndMaintenance(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			first, err := e.fts.V2Stats(ctx, ws)
+			if err != nil || first.TotalDocs != 1 {
+				t.Fatalf("first index: got %+v, %v, want one document", first, err)
+			}
 			var oldTag, newTag, body int
 			var documents uint64 = 1
 			switch op {
@@ -36,6 +41,7 @@ func TestFirstIndexPrecedesEditsAndMaintenance(t *testing.T) {
 				err = e.UpdateTags(ctx, op, id, []string{"meadow"})
 				newTag, body = 1, 1
 			case "forget", "delete":
+				documents = 0
 				_, err = e.Forget(ctx, &mbp.ForgetRequest{Vault: op, ID: resp.ID, Hard: op == "delete"})
 			case "rebuild":
 				_, err = e.ReindexFTSVault(ctx, op)
@@ -53,14 +59,11 @@ func TestFirstIndexPrecedesEditsAndMaintenance(t *testing.T) {
 					t.Errorf("%q hits = %d, want %d", term, got, want)
 				}
 			}
-			stats, err := storage.Get(db, keys.FTSStatsKey(ws))
+			stats, err := e.fts.V2Stats(ctx, ws)
 			if err != nil {
 				t.Fatal(err)
 			}
-			var count uint64
-			if len(stats) != 0 {
-				count = binary.BigEndian.Uint64(stats)
-			}
+			count := stats.TotalDocs
 			if count != documents {
 				t.Errorf("indexed documents = %d, want %d", count, documents)
 			}

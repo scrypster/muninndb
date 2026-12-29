@@ -6,18 +6,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func openKeyStore(tb testing.TB) *Store {
 	tb.Helper()
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		tb.Fatalf("open db: %v", err)
-	}
+	db := v2test.New(tb)
 	tb.Cleanup(func() { db.Close() })
-	return NewStore(db)
+	return NewV2Store(db, policy.NewSystemClock())
 }
 
 // TestAPIKeyStillValid pins what a long-lived session is told when it asks

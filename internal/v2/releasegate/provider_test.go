@@ -8,13 +8,14 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/provider"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -74,9 +75,8 @@ type outage struct {
 }
 
 func newOutage(t testing.TB) outage {
-	db, err := pebble.Open("db", &pebble.Options{FS: vfs.NewMem()})
-	require.NoError(t, err)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 64})
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	ws := store.VaultPrefix("sample")
 	now := time.Unix(1700000000, 0)
@@ -85,7 +85,7 @@ func newOutage(t testing.TB) outage {
 		Confidence: 1, Stability: 30, LastAccess: now, CreatedAt: now,
 	})
 	require.NoError(t, err)
-	reg := hnsw.NewRegistry(db)
+	reg := hnsw.NewV2Registry(store, nil)
 	t.Cleanup(reg.Close)
 	embedder := new(blockedEmbedder)
 	engine := activation.New(store, lexicalHit{id}, activation.NewHNSWAdapter(reg), embedder)

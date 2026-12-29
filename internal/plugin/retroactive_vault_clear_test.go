@@ -487,7 +487,7 @@ func TestRetroactiveProcessor_SameIDInAnotherVault(t *testing.T) {
 	ctx := t.Context()
 	store, registry, _ := openTestStoreWithHNSW(t)
 	t.Cleanup(registry.Close)
-	archived, active := [8]byte{1}, [8]byte{2}
+	archived, active := store.VaultPrefix("archived"), store.VaultPrefix("active")
 	id, err := store.WriteEngram(ctx, archived, &Engram{Concept: "retired", State: storage.StateArchived})
 	if err != nil {
 		t.Fatal(err)

@@ -538,3 +538,45 @@ func TestCanceledCatchUpPreservesFollowerStream(t *testing.T) {
 	net.disks["a"].prepare = nil
 	must(t, a.CatchUp(t.Context(), "c"))
 }
+
+func TestCommitWriteRequiresExplicitNoOp(t *testing.T) {
+	for _, kind := range []string{"zero", "stale"} {
+		t.Run(kind, func(t *testing.T) {
+			net := cluster(t)
+			net.start(t)
+			leader := net.nodes["c"]
+			head := write(t, leader, "initial")
+			a, err := leader.Admit()
+			must(t, err)
+			_, err = a.CommitWrite(t.Context(), func(State, AuthoritySnapshot, func() bool) (Position, error) {
+				if kind == "zero" {
+					return Position{}, nil
+				}
+				return head, nil
+			})
+			want(t, err, ErrUncertain)
+			want(t, err, ErrPosition)
+			_, err = leader.Admit()
+			want(t, err, ErrFenced)
+		})
+	}
+}
+
+func TestCommitWriteNoOpRechecksLease(t *testing.T) {
+	net := cluster(t)
+	net.start(t)
+	leader := net.nodes["c"]
+	head := write(t, leader, "initial")
+	a, err := leader.Admit()
+	must(t, err)
+	_, err = a.CommitWrite(t.Context(), func(State, AuthoritySnapshot, func() bool) (Position, error) {
+		net.advance(grant)
+		return head, ErrNoOp
+	})
+	want(t, err, ErrFenced)
+	state, _ := leader.Status()
+	if state.Head != head || state.Halted {
+		t.Fatal(state)
+	}
+	must(t, leader.Promote(t.Context(), 2))
+}

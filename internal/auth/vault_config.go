@@ -213,7 +213,7 @@ func (s *Store) SetVaultConfig(cfg VaultConfig) error {
 	}
 	defer release()
 	if s.v2 != nil {
-		return s.v2.putConfig(cfg)
+		return s.v2.putConfig(cfg, false)
 	}
 	record := VaultRecord{VaultConfig: cfg}
 	if !cfg.Public && IsWorkflowVaultName(cfg.Name) {
@@ -246,7 +246,7 @@ func (s *Store) ConfigureVault(name string, edit func(*VaultConfig)) error {
 	edit(&cfg)
 	if s.v2 != nil {
 		cfg.Name = name
-		return s.v2.putConfig(cfg)
+		return s.v2.putConfig(cfg, true)
 	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
@@ -283,9 +283,6 @@ func (s *Store) DeleteUnregisteredVault(name string) (bool, error) {
 		return false, ErrVaultBusy
 	}
 	defer release()
-	if s.v2 != nil {
-		return false, nil
-	}
 	if registry := s.vaults.registry; registry != nil {
 		_, registered, err := registry.ResolveVault(name)
 		if err != nil || registered {
@@ -294,6 +291,14 @@ func (s *Store) DeleteUnregisteredVault(name string) (bool, error) {
 	}
 	if _, found, err := s.lookupVaultRecord(name); err != nil || !found {
 		return false, err
+	}
+	if s.v2 != nil {
+		principals, err := s.v2.retire(name, "", nil)
+		if err != nil {
+			return false, err
+		}
+		s.NotifyPrincipalsRevoked(principals, "vault_retired")
+		return true, nil
 	}
 	batch := s.db.NewBatch()
 	defer batch.Close()

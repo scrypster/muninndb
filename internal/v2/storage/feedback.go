@@ -114,3 +114,15 @@ func ScanRecallMarkers(view View, from, until [16]byte, fn func(codec.RecallDayM
 		return false, fn(r)
 	})
 }
+
+func ScanRecallLabels(view View, fn func(codec.RecallLabel) error) error {
+	v := view.(*pinnedView)
+	bounds := prefix.VaultKindRange(prefix.VaultPrivateState, v.scope, prefix.KindPrivRecallLabel)
+	return scanView(v, bounds.Lower, bounds.Upper, false, func(key, raw []byte) (bool, error) {
+		r, err := codec.DecodeDomainRow(key, raw, codec.DecodeRecallLabel)
+		if err != nil {
+			return false, err
+		}
+		return false, fn(r)
+	})
+}

@@ -6,9 +6,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ---------------------------------------------------------------------------
@@ -86,12 +86,8 @@ func (e *recEngine) Subscribe(ctx context.Context, req *SubscribeRequest) (*Subs
 // and a "secret" vault configured locked.
 func newVaultAuthStore(t *testing.T) *auth.Store {
 	t.Helper()
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatalf("open test auth db: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	store := auth.NewStore(db)
+	db := v2test.New(t)
+	store := auth.NewV2Store(db, policy.NewSystemClock())
 	if err := store.SetVaultConfig(auth.VaultConfig{Name: "default", Public: true}); err != nil {
 		t.Fatalf("SetVaultConfig default: %v", err)
 	}

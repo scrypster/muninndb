@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/erf"
-	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 type benchmarkEmbedder struct {
@@ -51,34 +51,22 @@ func BenchmarkRetroactivePass(b *testing.B) {
 func benchmarkRetroactivePass(b *testing.B, history int, stage string) {
 	const pending = 64
 	ctx := b.Context()
-	db, err := storage.OpenPebble(b.TempDir(), storage.DefaultOptions())
-	if err != nil {
-		b.Fatal(err)
-	}
-	ws := keys.VaultPrefix("benchmark")
+	store := v2bridge.New(v2test.New(b), policy.NewSystemClock())
+	defer store.Close()
+	ws := store.VaultPrefix("benchmark")
 	created := time.Unix(1700000000, 0)
-	batch := db.NewBatch()
 	for i := range history {
-		eng := erf.Engram{Concept: "queue", Content: "The queue writes to the database.", State: uint8(storage.StateActive), CreatedAt: created}
-		binary.BigEndian.PutUint64(eng.ID[8:], uint64(i+1))
-		record, err := erf.EncodeV2(&eng)
+		var id ULID
+		binary.BigEndian.PutUint64(id[8:], uint64(i+1))
+		_, err := store.WriteEngram(ctx, ws, &Engram{ID: id, Concept: "queue", Content: "The queue writes to the database.", State: storage.StateActive, CreatedAt: created})
 		if err != nil {
 			b.Fatal(err)
 		}
-		if err := batch.Set(keys.EngramKey(ws, eng.ID), record, nil); err != nil {
-			b.Fatal(err)
-		}
-		if err := batch.Set(keys.DigestFlagsKey(eng.ID), []byte{DigestEmbed | DigestEnrich, 0}, nil); err != nil {
+		if err := store.SetDigestFlag(ctx, ws, id, DigestEmbed|DigestEnrich); err != nil {
 			b.Fatal(err)
 		}
 	}
-	if err := batch.Commit(nil); err != nil {
-		b.Fatal(err)
-	}
-	batch.Close()
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 10000})
-	defer store.Close()
-	registry := hnsw.NewRegistry(db)
+	registry := hnsw.NewV2Registry(store, nil)
 	defer registry.Close()
 	items := make([]storage.EngramBatchItem, pending)
 	for i := range items {
@@ -94,11 +82,6 @@ func benchmarkRetroactivePass(b *testing.B, history int, stage string) {
 		if err != nil {
 			b.Fatal(err)
 		}
-	}
-	store.DrainProvenance()
-	store.FlushCounters()
-	if err := db.Flush(); err != nil {
-		b.Fatal(err)
 	}
 
 	embed := &benchmarkEmbedder{mockPlugin: mockPlugin{name: "embed", tier: TierEmbed}}
@@ -191,17 +174,10 @@ func BenchmarkRetroactiveBacklog(b *testing.B) {
 
 func benchmarkRetroactiveBacklog(b *testing.B, n int) {
 	ctx := b.Context()
-	db, err := storage.OpenPebble(b.TempDir(), storage.DefaultOptions())
-	if err != nil {
-		b.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 10000})
+	store := v2bridge.New(v2test.New(b), policy.NewSystemClock())
 	defer store.Close()
-	ws := keys.VaultPrefix("backlog")
-	ids := seedPending(b, db, ws, 1, 1, n)
-	if err := db.Flush(); err != nil {
-		b.Fatal(err)
-	}
+	ws := store.VaultPrefix("backlog")
+	ids := seedPending(b, store, ws, 1, 1, n)
 	enrich := &enrichMockForRetro{
 		mockPlugin: mockPlugin{name: "enrich", tier: TierEnrich},
 		enrichFunc: func(_ context.Context, e *Engram) (*EnrichmentResult, error) {
@@ -234,29 +210,19 @@ func benchmarkRetroactiveBacklog(b *testing.B, n int) {
 	b.ReportMetric(float64(stats.Errors), "errors/op")
 }
 
-func seedPending(t testing.TB, db *pebble.DB, ws [8]byte, start, step, n int) []ULID {
+func seedPending(t testing.TB, store *v2bridge.Store, ws [8]byte, start, step, n int) []ULID {
 	t.Helper()
-	eng := erf.Engram{
-		CreatedAt: time.Unix(1700000000, 0), State: uint8(storage.StateActive),
-		Content: strings.Repeat("The queue writes to the database. ", 24), Tags: []string{"queue", "database"},
+	items := make([]storage.EngramBatchItem, n)
+	for i := range items {
+		var id ULID
+		binary.BigEndian.PutUint64(id[8:], uint64(start+i*step))
+		items[i] = storage.EngramBatchItem{WSPrefix: ws, Engram: &Engram{ID: id, CreatedAt: time.Unix(1700000000, 0), State: storage.StateActive, Concept: fmt.Sprintf("service %d", i), Content: strings.Repeat("The queue writes to the database. ", 24), Tags: []string{"queue", "database"}}}
 	}
-	batch := db.NewBatch()
-	defer batch.Close()
-	ids := make([]ULID, n)
-	for i := range ids {
-		binary.BigEndian.PutUint64(ids[i][8:], uint64(start+i*step))
-		eng.ID = ids[i]
-		eng.Concept = fmt.Sprintf("service %d", i)
-		raw, err := erf.EncodeV2(&eng)
+	ids, errs := store.WriteEngramBatch(t.Context(), items)
+	for _, err := range errs {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := batch.Set(keys.EngramKey(ws, eng.ID), raw, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := batch.Commit(nil); err != nil {
-		t.Fatal(err)
 	}
 	return ids
 }

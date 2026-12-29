@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/scrypster/muninndb/internal/auth"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -120,7 +120,7 @@ func TestAdminVaultChangesDuringReclamation(t *testing.T) {
 	expiry := start.Add(time.Hour)
 	_, cap, err := env.eng.CreateWorkflowVault(t.Context(), name, "worker", start, expiry)
 	require.NoError(t, err)
-	removed, err := env.store.ReclaimWorkflowVault(env.eng.Store().(auth.WorkflowVaultRegistry), name, expiry.Add(time.Second), func() (func(), error) {
+	removed, err := env.store.ReclaimWorkflowVault(nil, name, expiry.Add(time.Second), func() (func(), error) {
 		t.Run("revoke", func(t *testing.T) {
 			env.adminVaultRequest(t, http.MethodDelete, "vaults/"+name+"/capabilities/"+cap.ID, "", http.StatusConflict)
 		})
@@ -206,9 +206,8 @@ func TestActiveRESTVaultRequest(t *testing.T) {
 
 func TestStalePublicConfigCannotOpenRenamedVault(t *testing.T) {
 	env := newScopeEnv(t)
-	store := env.eng.Store().(*storage.PebbleStore)
-	ws := store.ResolveVaultPrefix(env.public)
-	require.NoError(t, store.RenameVault(ws, env.public, "archive"))
+	store := env.eng.Store().(*v2bridge.Store)
+	require.NoError(t, store.RenameVault(t.Context(), env.public, "archive"))
 	status, body := env.get(t, "/api/engrams?vault="+env.public, "", false)
 	require.Equal(t, http.StatusUnauthorized, status, string(body))
 	status, body = env.get(t, "/api/engrams?vault=archive", "", true)

@@ -6,7 +6,9 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func ftsID(i int) [16]byte {
@@ -22,29 +24,22 @@ func ftsID(i int) [16]byte {
 // retired version out-scores every live document.
 func liveFixture(t *testing.T) (*Index, [8]byte, map[[16]byte]bool, map[[16]byte]bool) {
 	t.Helper()
-	db, cleanup := openTestDB(t)
-	t.Cleanup(cleanup)
-	idx := New(db)
-	ws := keys.VaultPrefix("fts-live")
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
+	ws := store.VaultPrefix("fts-live")
 	live, retired := map[[16]byte]bool{}, map[[16]byte]bool{}
 	for i := 0; i < 20; i++ {
 		id := ftsID(i)
 		live[id] = true
-		if err := idx.IndexEngram(ws, id, fmt.Sprintf("shelter note %d", i), "", fmt.Sprintf("the lantern at shelter %d needs a new mantle", i), nil); err != nil {
-			t.Fatal(err)
-		}
+		writeDocument(t, store, ws, id, fmt.Sprintf("shelter note %d", i), "", fmt.Sprintf("the lantern at shelter %d needs a new mantle", i), nil)
 	}
 	for i := 0; i < 60; i++ {
 		id := ftsID(1000 + i)
 		retired[id] = true
-		if err := idx.IndexEngram(ws, id, "lantern lantern roster", "", fmt.Sprintf("rota version %d", i), nil); err != nil {
-			t.Fatal(err)
-		}
+		writeDocument(t, store, ws, id, "lantern lantern roster", "", fmt.Sprintf("rota version %d", i), nil)
 	}
 	for i := 0; i < 40; i++ {
-		if err := idx.IndexEngram(ws, ftsID(2000+i), fmt.Sprintf("culvert survey %d", i), "", "drainage check found the ditch clear", nil); err != nil {
-			t.Fatal(err)
-		}
+		writeDocument(t, store, ws, ftsID(2000+i), fmt.Sprintf("culvert survey %d", i), "", "drainage check found the ditch clear", nil)
 	}
 	return idx, ws, live, retired
 }

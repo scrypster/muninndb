@@ -4,23 +4,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
-func openTestDB(t *testing.T) *pebble.DB {
-	t.Helper()
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	return db
-}
-
 func TestChangeAdminPassword(t *testing.T) {
-	store := auth.NewStore(openTestDB(t))
+	store := auth.NewV2Store(v2test.New(t), policy.NewSystemClock())
 	if err := store.CreateAdmin("root", "oldpass"); err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +26,7 @@ func TestChangeAdminPassword(t *testing.T) {
 }
 
 func TestAdminCreateAndValidate(t *testing.T) {
-	s := auth.NewStore(openTestDB(t))
+	s := auth.NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	if err := s.CreateAdmin("root", "s3cr3t"); err != nil {
 		t.Fatalf("CreateAdmin: %v", err)
@@ -53,7 +43,7 @@ func TestAdminCreateAndValidate(t *testing.T) {
 }
 
 func TestAdminExists(t *testing.T) {
-	s := auth.NewStore(openTestDB(t))
+	s := auth.NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	if s.AdminExists() {
 		t.Error("expected no admin on empty db")
@@ -65,7 +55,7 @@ func TestAdminExists(t *testing.T) {
 }
 
 func TestAPIKeyGenerateAndValidate(t *testing.T) {
-	s := auth.NewStore(openTestDB(t))
+	s := auth.NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	token, key, err := s.GenerateAPIKey("default", "test-agent", "full", nil)
 	if err != nil {
@@ -88,7 +78,7 @@ func TestAPIKeyGenerateAndValidate(t *testing.T) {
 }
 
 func TestAPIKeyInvalidMode(t *testing.T) {
-	s := auth.NewStore(openTestDB(t))
+	s := auth.NewV2Store(v2test.New(t), policy.NewSystemClock())
 	_, _, err := s.GenerateAPIKey("default", "agent", "superuser", nil)
 	if err == nil {
 		t.Error("expected error for invalid mode")
@@ -96,7 +86,7 @@ func TestAPIKeyInvalidMode(t *testing.T) {
 }
 
 func TestAPIKeyList(t *testing.T) {
-	s := auth.NewStore(openTestDB(t))
+	s := auth.NewV2Store(v2test.New(t), policy.NewSystemClock())
 	s.GenerateAPIKey("vault-a", "agent-1", "full", nil)
 	s.GenerateAPIKey("vault-a", "agent-2", "observe", nil)
 	s.GenerateAPIKey("vault-b", "agent-3", "full", nil)
@@ -111,7 +101,7 @@ func TestAPIKeyList(t *testing.T) {
 }
 
 func TestAPIKeyRevoke(t *testing.T) {
-	s := auth.NewStore(openTestDB(t))
+	s := auth.NewV2Store(v2test.New(t), policy.NewSystemClock())
 	token, key, _ := s.GenerateAPIKey("default", "temp", "observe", nil)
 
 	if err := s.RevokeAPIKey("default", key.ID); err != nil {
@@ -123,7 +113,7 @@ func TestAPIKeyRevoke(t *testing.T) {
 }
 
 func TestVaultConfig(t *testing.T) {
-	s := auth.NewStore(openTestDB(t))
+	s := auth.NewV2Store(v2test.New(t), policy.NewSystemClock())
 
 	// Unknown vault defaults to fail-closed (not public) for security.
 	cfg, err := s.GetVaultConfig("default")

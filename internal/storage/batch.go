@@ -145,7 +145,7 @@ func (b *pebbleStoreBatch) WriteEngramOpDetails(ctx context.Context, wsPrefix [8
 	// scope; Commit has none.
 	b.pendingItems = append(b.pendingItems, batchPendingItem{
 		wsPrefix: wsPrefix, eng: eng, vectorSize: len(eng.Embedding),
-		operation: operation, details: stampWriterIdentity(ctx, details),
+		operation: operation, details: StampWriterIdentity(ctx, details),
 	})
 	return nil
 }

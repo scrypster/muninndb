@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/scrypster/muninndb/internal/auth"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 )
 
 func f32(v float32) *float32 { return &v }
@@ -33,7 +33,7 @@ func captureWarn(t *testing.T) *bytes.Buffer {
 // itself on a clean pass, so a test that also closes it is a double-close
 // panic; and waiting for it instead costs the 5s startup delay per test, which
 // the CI budget does not buy for a config assertion.
-func decayConfigEngine(t *testing.T, store *storage.PebbleStore, as *auth.Store) *Engine {
+func decayConfigEngine(t *testing.T, store *v2bridge.Store, as *auth.Store) *Engine {
 	t.Helper()
 	e := &Engine{store: store, authStore: as, assocWeightRepairDone: make(chan struct{})}
 	e.stopCtx, e.stopCancel = context.WithCancel(context.Background())

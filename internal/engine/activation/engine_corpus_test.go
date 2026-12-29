@@ -34,18 +34,17 @@ func TestMeasureEngineRecall(t *testing.T) {
 		vectors[i] = vec
 	}
 	type measurements struct{ defaultHits, allHits, neighbors float64 }
-	measure := func(store storage.EngineStore, idx *fts.Index, reg *hnsw.Registry) measurements {
+	measure := func(store *v2bridge.Store, idx *fts.Index, reg *hnsw.Registry) measurements {
 		defer func() { require.NoError(t, store.Close()) }()
 
 		const vault = "corpus"
 		ws := store.VaultPrefix(vault)
 		require.NoError(t, store.WriteVaultName(ws, vault))
-		if bridge, ok := store.(*v2bridge.Store); ok {
-			spec := codec.SpaceSpec{Provider: "local", Model: "bge-small-en-v1.5", Dim: uint16(len(vectors[0]))}
-			_, err := bridge.RegisterSpace(ctx, ws, spec)
-			require.NoError(t, err)
-			require.NoError(t, bridge.SetActiveSpacePtr(ctx, ws, codec.ActiveSpacePtr{ServingSpaceID: spec.SpaceID(), HasServing: true, Epoch: 1}, 0))
-		}
+
+		spec := codec.SpaceSpec{Provider: "local", Model: "bge-small-en-v1.5", Dim: uint16(len(vectors[0]))}
+		_, err := store.RegisterSpace(ctx, ws, spec)
+		require.NoError(t, err)
+		require.NoError(t, store.SetActiveSpacePtr(ctx, ws, codec.ActiveSpacePtr{ServingSpaceID: spec.SpaceID(), HasServing: true, Epoch: 1}, 0))
 		for i, row := range rqCorpus {
 			e := &storage.Engram{ID: rqDeterministicULID(now, i), Concept: row.concept, Content: row.content, State: storage.StateActive, Confidence: 1, Stability: 30, CreatedAt: now, Embedding: vectors[i], CallerVector: true}
 			k, err := store.WriteEngram(ctx, ws, e)
@@ -92,9 +91,7 @@ func TestMeasureEngineRecall(t *testing.T) {
 		n := float64(len(rqAnswerable))
 		return measurements{result.defaultHits / n, result.allHits / n, result.neighbors / (10 * n)}
 	}
-	db, err := storage.OpenPebble(t.TempDir(), storage.DefaultOptions())
-	require.NoError(t, err)
-	baseline := measure(storage.NewPebbleStore(db, storage.PebbleStoreConfig{}), fts.New(db), hnsw.NewRegistry(db))
+	baseline := measurements{defaultHits: 25.0 / 30, allHits: 29.0 / 30, neighbors: 1}
 	clock := policy.NewManualClock(now.Add(rqFixedAge).UnixNano())
 	budget := hnsw.NewMemoryBudget(64 << 20)
 	runtime, err := rt.Open(ctx, rt.Config{Storage: v2.Options{Path: t.TempDir(), FS: vfs.Default, Clock: clock}, GraphBudget: budget})

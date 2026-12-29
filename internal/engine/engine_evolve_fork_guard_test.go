@@ -154,14 +154,11 @@ func TestEvolve_ForkRepairAdviceWorks(t *testing.T) {
 	h, cleanup := newVersionHeadHarness(t)
 	defer cleanup()
 	root := h.write("smoker fuel", "Pine needles are used as smoker fuel.")
-	b1 := h.evolve(root, "smoker fuel", "Hessian sacking is used as smoker fuel.")
+	b1 := h.write("smoker fuel", "Hessian sacking is used as smoker fuel.")
 	// A legacy fork: a second successor written the way a pre-guard store has it.
 	b2 := h.write("smoker fuel", "Cardboard is used as smoker fuel.")
-	if err := h.eng.store.WriteAssociation(h.ctx, h.ws, h.mustParse(b2), h.mustParse(root), &storage.Association{
-		TargetID: h.mustParse(root), RelType: storage.RelSupersedes, Weight: 1, Confidence: 1, CreatedAt: time.Now(),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	h.seedConflict(root, root, b1, root, b2)
+	h.softDelete(root)
 	evolveRoot := func() error {
 		_, err := h.eng.Evolve(h.ctx, "default", root, "Wood shavings are used as smoker fuel.", "x", nil, "")
 		return err
@@ -298,20 +295,27 @@ func TestSetTrustRedactsHiddenSuccessors(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			h, cleanup := newVersionHeadHarness(t)
 			defer cleanup()
-			root, head := seedRetentionChain(h)
+			var root, head string
+			if kind == "fork" || kind == "cycle" {
+				var next string
+				root, head, next = forkMembers(h)
+				edges := []string{root, head, head, next}
+				if kind == "fork" {
+					edges = append(edges, head, h.write("alternate", "Separate policy for summer."))
+				} else {
+					edges = append(edges, next, head)
+				}
+				h.seedConflict(head, edges...)
+				h.softDelete(root)
+			} else {
+				root, head = seedRetentionChain(h)
+			}
 			ctx := withMode(auth.ModeWrite)
 			switch kind {
 			case "lease":
 				ctx = withMode(auth.ModeFull)
 				if _, err := h.eng.Claim(h.ctx, "default", head, "another-crew", 300); err != nil {
 					t.Fatal(err)
-				}
-			case "fork", "cycle":
-				next := h.evolve(head, "retention policy", "Cold storage policy for spring.")
-				if kind == "fork" {
-					h.addForkEdge(h.write("alternate", "Separate policy for summer."), head)
-				} else {
-					h.addForkEdge(head, next)
 				}
 			}
 			err := h.eng.SetTrust(ctx, "default", root, "inferred")

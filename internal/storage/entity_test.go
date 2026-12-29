@@ -1,20 +1,21 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"sync"
 	"testing"
 
+	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestUpsertEntityRecord_RoundTrip(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("entity-test")
 
-	record := EntityRecord{
+	record := storage.EntityRecord{
 		Name:       "PostgreSQL",
 		Type:       "database",
 		Confidence: 0.95,
@@ -38,7 +39,7 @@ func TestUpsertEntityRecord_RoundTrip(t *testing.T) {
 }
 
 func TestGetEntityRecord_NotFound(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("entity-test")
 
@@ -48,17 +49,15 @@ func TestGetEntityRecord_NotFound(t *testing.T) {
 }
 
 func TestWriteEntityEngramLink(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := store.VaultPrefix("entity-test")
-
-	ws = store.VaultPrefix("entity-link-vault")
+	ws := store.VaultPrefix("entity-link-vault")
 
 	// Write an entity first
-	err := store.UpsertEntityRecord(ctx, ws, EntityRecord{Name: "PostgreSQL", Type: "database", Confidence: 0.9}, "test")
+	err := store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{Name: "PostgreSQL", Type: "database", Confidence: 0.9}, "test")
 	require.NoError(t, err)
 
-	engramID := NewULID()
+	engramID := writeTestEngram(t, store, ws, "note", "sample")
 
 	// Write the link — should succeed without error
 	err = store.WriteEntityEngramLink(ctx, ws, engramID, "PostgreSQL")
@@ -68,18 +67,18 @@ func TestWriteEntityEngramLink(t *testing.T) {
 func TestUpsertRelationshipRecord(t *testing.T) {
 	for _, mode := range []string{"single", "batch"} {
 		t.Run(mode, func(t *testing.T) {
-			store := newTestStore(t)
+			store := newV2Store(t)
 			ctx := t.Context()
 			ws := store.VaultPrefix("relationship-vault")
-			id := NewULID()
+			id := writeTestEngram(t, store, ws, "note", "sample")
 			write := store.UpsertRelationshipRecord
-			var batch StoreBatch
+			var batch storage.StoreBatch
 			if mode == "batch" {
 				batch = store.NewBatch()
 				defer batch.Discard()
 				write = batch.WriteRelationshipRecord
 			}
-			for _, rec := range []RelationshipRecord{
+			for _, rec := range []storage.RelationshipRecord{
 				{RelType: "uses", Weight: 0.1},
 				{RelType: "Uses", Weight: 0.2},
 				{RelType: "deployed_on", Weight: 0.3},
@@ -94,7 +93,7 @@ func TestUpsertRelationshipRecord(t *testing.T) {
 			}
 
 			got := map[string]float32{}
-			require.NoError(t, store.ScanEngramRelationships(ctx, ws, id, func(rec RelationshipRecord) error {
+			require.NoError(t, store.ScanEngramRelationships(ctx, ws, id, func(rec storage.RelationshipRecord) error {
 				require.NotContains(t, got, rec.RelType)
 				got[rec.RelType] = rec.Weight
 				return nil
@@ -107,12 +106,12 @@ func TestUpsertRelationshipRecord(t *testing.T) {
 }
 
 func TestUpsertEntityRecord_UpdatePreservesName(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("entity-test")
 
 	// Write initial record
-	err := store.UpsertEntityRecord(ctx, ws, EntityRecord{
+	err := store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name:       "Redis",
 		Type:       "cache",
 		Confidence: 0.7,
@@ -120,7 +119,7 @@ func TestUpsertEntityRecord_UpdatePreservesName(t *testing.T) {
 	require.NoError(t, err)
 
 	// Overwrite with higher confidence
-	err = store.UpsertEntityRecord(ctx, ws, EntityRecord{
+	err = store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name:       "Redis",
 		Type:       "database",
 		Confidence: 0.95,
@@ -137,18 +136,18 @@ func TestUpsertEntityRecord_UpdatePreservesName(t *testing.T) {
 }
 
 func TestUpsertEntityRecord_KeepsHigherConfidence(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("entity-test")
 
 	// Write initial record with high confidence.
-	err := store.UpsertEntityRecord(ctx, ws, EntityRecord{
+	err := store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "PostgreSQL", Type: "technology", Confidence: 0.9,
 	}, "plugin:enrich")
 	require.NoError(t, err)
 
 	// Upsert with lower confidence — existing confidence must be preserved.
-	err = store.UpsertEntityRecord(ctx, ws, EntityRecord{
+	err = store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "PostgreSQL", Type: "technology", Confidence: 0.4,
 	}, "inline")
 	require.NoError(t, err)
@@ -160,17 +159,17 @@ func TestUpsertEntityRecord_KeepsHigherConfidence(t *testing.T) {
 }
 
 func TestUpsertEntityRecord_UpdatesWhenHigherConfidence(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("entity-test")
 
-	err := store.UpsertEntityRecord(ctx, ws, EntityRecord{
+	err := store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "PostgreSQL", Type: "technology", Confidence: 0.4,
 	}, "inline")
 	require.NoError(t, err)
 
 	// Upsert with higher confidence — should update.
-	err = store.UpsertEntityRecord(ctx, ws, EntityRecord{
+	err = store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "PostgreSQL", Type: "technology", Confidence: 0.9,
 	}, "plugin:enrich")
 	require.NoError(t, err)
@@ -182,20 +181,18 @@ func TestUpsertEntityRecord_UpdatesWhenHigherConfidence(t *testing.T) {
 }
 
 func TestEntityReverseIndex_WrittenOnLink(t *testing.T) {
-	ps := newTestStore(t)
+	ps := newV2Store(t)
 	ctx := context.Background()
-	ws := ps.VaultPrefix("entity-test")
+	ws := ps.VaultPrefix("test")
+	engID := writeTestEngram(t, ps, ws, "note", "sample")
 
-	ws = ps.VaultPrefix("test")
-	engID := NewULID()
-
-	require.NoError(t, ps.UpsertEntityRecord(ctx, ws, EntityRecord{
+	require.NoError(t, ps.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "PostgreSQL", Type: "technology", Confidence: 0.8,
 	}, "test"))
 	require.NoError(t, ps.WriteEntityEngramLink(ctx, ws, engID, "PostgreSQL"))
 
-	var found []ULID
-	err := ps.ScanEntityEngrams(ctx, "PostgreSQL", func(gotWS [8]byte, id ULID) error {
+	var found []storage.ULID
+	err := ps.ScanEntityEngrams(ctx, "PostgreSQL", func(gotWS [8]byte, id storage.ULID) error {
 		found = append(found, id)
 		return nil
 	})
@@ -205,21 +202,20 @@ func TestEntityReverseIndex_WrittenOnLink(t *testing.T) {
 }
 
 func TestEntityReverseIndex_MultipleEngrams(t *testing.T) {
-	ps := newTestStore(t)
+	ps := newV2Store(t)
 	ctx := context.Background()
-	ws := ps.VaultPrefix("entity-test")
-	ws = ps.VaultPrefix("test")
+	ws := ps.VaultPrefix("test")
 
-	require.NoError(t, ps.UpsertEntityRecord(ctx, ws, EntityRecord{
+	require.NoError(t, ps.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "Go", Type: "technology", Confidence: 0.7,
 	}, "test"))
 
-	id1, id2 := NewULID(), NewULID()
+	id1, id2 := writeTestEngram(t, ps, ws, "note", "sample"), writeTestEngram(t, ps, ws, "note", "sample")
 	require.NoError(t, ps.WriteEntityEngramLink(ctx, ws, id1, "Go"))
 	require.NoError(t, ps.WriteEntityEngramLink(ctx, ws, id2, "Go"))
 
-	var found []ULID
-	require.NoError(t, ps.ScanEntityEngrams(ctx, "Go", func(_ [8]byte, id ULID) error {
+	var found []storage.ULID
+	require.NoError(t, ps.ScanEntityEngrams(ctx, "Go", func(_ [8]byte, id storage.ULID) error {
 		found = append(found, id)
 		return nil
 	}))
@@ -227,11 +223,11 @@ func TestEntityReverseIndex_MultipleEngrams(t *testing.T) {
 }
 
 func TestEntityReverseIndex_EmptyForUnknownEntity(t *testing.T) {
-	ps := newTestStore(t)
+	ps := newV2Store(t)
 	ctx := context.Background()
 
-	var found []ULID
-	require.NoError(t, ps.ScanEntityEngrams(ctx, "NonExistentEntity", func(_ [8]byte, id ULID) error {
+	var found []storage.ULID
+	require.NoError(t, ps.ScanEntityEngrams(ctx, "NonExistentEntity", func(_ [8]byte, id storage.ULID) error {
 		found = append(found, id)
 		return nil
 	}))
@@ -239,12 +235,12 @@ func TestEntityReverseIndex_EmptyForUnknownEntity(t *testing.T) {
 }
 
 func TestEntityRecord_FirstSeenSetOnce(t *testing.T) {
-	ps := newTestStore(t)
+	ps := newV2Store(t)
 	ctx := context.Background()
 	ws := ps.VaultPrefix("entity-test")
 
 	// First upsert — FirstSeen should be set.
-	err := ps.UpsertEntityRecord(ctx, ws, EntityRecord{
+	err := ps.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "Go", Type: "technology", Confidence: 0.8,
 	}, "test")
 	require.NoError(t, err)
@@ -256,7 +252,7 @@ func TestEntityRecord_FirstSeenSetOnce(t *testing.T) {
 	firstSeen := got.FirstSeen
 
 	// Second upsert — FirstSeen must NOT change.
-	err = ps.UpsertEntityRecord(ctx, ws, EntityRecord{
+	err = ps.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "Go", Type: "technology", Confidence: 0.9,
 	}, "test")
 	require.NoError(t, err)
@@ -267,12 +263,12 @@ func TestEntityRecord_FirstSeenSetOnce(t *testing.T) {
 }
 
 func TestEntityRecord_MentionCountIncrementsOnUpsert(t *testing.T) {
-	ps := newTestStore(t)
+	ps := newV2Store(t)
 	ctx := context.Background()
 	ws := ps.VaultPrefix("entity-test")
 
 	for i := 0; i < 3; i++ {
-		err := ps.UpsertEntityRecord(ctx, ws, EntityRecord{
+		err := ps.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 			Name: "Python", Type: "technology", Confidence: 0.7,
 		}, "test")
 		require.NoError(t, err)
@@ -285,11 +281,11 @@ func TestEntityRecord_MentionCountIncrementsOnUpsert(t *testing.T) {
 }
 
 func TestEntityRecord_StateDefaultActive(t *testing.T) {
-	ps := newTestStore(t)
+	ps := newV2Store(t)
 	ctx := context.Background()
 	ws := ps.VaultPrefix("entity-test")
 
-	err := ps.UpsertEntityRecord(ctx, ws, EntityRecord{
+	err := ps.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "Rust", Type: "technology", Confidence: 0.8,
 	}, "test")
 	require.NoError(t, err)
@@ -300,12 +296,12 @@ func TestEntityRecord_StateDefaultActive(t *testing.T) {
 }
 
 func TestUpsertEntityRecord_ConcurrentPreservesHighestConfidence(t *testing.T) {
-	ps := newTestStore(t)
+	ps := newV2Store(t)
 	ctx := context.Background()
 	ws := ps.VaultPrefix("entity-test")
 
 	// Seed with a low baseline.
-	require.NoError(t, ps.UpsertEntityRecord(ctx, ws, EntityRecord{
+	require.NoError(t, ps.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "ConcurrentEntity", Type: "test", Confidence: 0.1,
 	}, "baseline"))
 
@@ -315,13 +311,13 @@ func TestUpsertEntityRecord_ConcurrentPreservesHighestConfidence(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_ = ps.UpsertEntityRecord(ctx, ws, EntityRecord{
+			_ = ps.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 				Name: "ConcurrentEntity", Type: "test", Confidence: 0.8,
 			}, "high")
 		}()
 		go func() {
 			defer wg.Done()
-			_ = ps.UpsertEntityRecord(ctx, ws, EntityRecord{
+			_ = ps.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 				Name: "ConcurrentEntity", Type: "test", Confidence: 0.7,
 			}, "mid")
 		}()
@@ -336,19 +332,19 @@ func TestUpsertEntityRecord_ConcurrentPreservesHighestConfidence(t *testing.T) {
 }
 
 func TestEntityRecord_MergedIntoPreservedOnUpsert(t *testing.T) {
-	ps := newTestPebbleStore(t)
+	ps := newV2Store(t)
 	ctx := context.Background()
 	ws := ps.VaultPrefix("entity-test")
 
 	// First write: entity is merged.
-	err := ps.UpsertEntityRecord(ctx, ws, EntityRecord{
+	err := ps.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "OldName", Type: "technology", Confidence: 0.8,
 		State: "merged", MergedInto: "CanonicalName",
 	}, "test")
 	require.NoError(t, err)
 
 	// Second write: caller doesn't set State or MergedInto.
-	err = ps.UpsertEntityRecord(ctx, ws, EntityRecord{
+	err = ps.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "OldName", Type: "technology", Confidence: 0.9,
 	}, "test")
 	require.NoError(t, err)
@@ -361,11 +357,11 @@ func TestEntityRecord_MergedIntoPreservedOnUpsert(t *testing.T) {
 }
 
 func TestEntityRecord_InvalidStateReturnsError(t *testing.T) {
-	ps := newTestPebbleStore(t)
+	ps := newV2Store(t)
 	ctx := context.Background()
 	ws := ps.VaultPrefix("entity-test")
 
-	err := ps.UpsertEntityRecord(ctx, ws, EntityRecord{
+	err := ps.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "X", Type: "technology", Confidence: 0.8,
 		State: "invalid_state",
 	}, "test")
@@ -373,34 +369,13 @@ func TestEntityRecord_InvalidStateReturnsError(t *testing.T) {
 }
 
 func TestEntityRecord_MergedIntoWithoutMergedStateReturnsError(t *testing.T) {
-	ps := newTestPebbleStore(t)
+	ps := newV2Store(t)
 	ctx := context.Background()
 	ws := ps.VaultPrefix("entity-test")
 
-	err := ps.UpsertEntityRecord(ctx, ws, EntityRecord{
+	err := ps.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 		Name: "X", Type: "technology", Confidence: 0.8,
 		State: "active", MergedInto: "Y",
 	}, "test")
 	assert.Error(t, err, "MergedInto without State=merged should return error")
-}
-
-// TestDigestFlagConstants_SyncWithPluginPackage asserts that the storage-local
-// digest flag constants stay in sync with the canonical values defined in
-// internal/plugin/types.go. If either set changes, this test will catch the
-// drift at compile time via untyped constant comparison.
-//
-// storage cannot import plugin (circular), so the constants are duplicated.
-// This test is the enforcement mechanism.
-func TestDigestFlagConstants_SyncWithPluginPackage(t *testing.T) {
-	// Canonical values from internal/plugin/types.go — update both if either changes.
-	const (
-		canonicalDigestClassified uint16 = 0x20
-		canonicalDigestSummarized uint16 = 0x40
-	)
-	if digestClassifiedFlag != canonicalDigestClassified {
-		t.Errorf("digestClassifiedFlag = 0x%02x, want 0x%02x (plugin.DigestClassified)", digestClassifiedFlag, canonicalDigestClassified)
-	}
-	if digestSummarizedFlag != canonicalDigestSummarized {
-		t.Errorf("digestSummarizedFlag = 0x%02x, want 0x%02x (plugin.DigestSummarized)", digestSummarizedFlag, canonicalDigestSummarized)
-	}
 }

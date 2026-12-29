@@ -13,7 +13,9 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/writetwin"
 	"github.com/stretchr/testify/require"
 )
@@ -50,7 +52,7 @@ func TestStartReembedVault_Success(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, eng.store.SetDigestFlag(ctx, ws, ids[i], plugin.DigestEmbed))
 	}
-	require.NoError(t, eng.store.(*storage.PebbleStore).SetEmbedModel(ws, "original"))
+	setTestModel(t, eng.store.(*v2bridge.Store), vault, "original", 384)
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
@@ -146,7 +148,7 @@ func TestStartReembedVault_ReplacesInFlightEmbedding(t *testing.T) {
 }
 
 func TestReembedReleasesVaultBeforePublishingCompletion(t *testing.T) {
-	e, _ := openSpaceEngine(t, t.TempDir(), "orchard", &spaceClient{dim: 2}, new(spaceClock), true)
+	e, _ := openV2SpaceEngine(t, t.TempDir(), "orchard", &spaceClient{dim: 2}, new(spaceClock), true)
 	const name = "library"
 	ws := e.store.ResolveVaultPrefix(name)
 	unlock, err := e.lockVaultForJob(name)
@@ -158,4 +160,14 @@ func TestReembedReleasesVaultBeforePublishingCompletion(t *testing.T) {
 	e.runReembed(job, ws, func() { status = job.GetStatus(); unlock() })
 	require.Equal(t, vaultjob.StatusRunning, status)
 	require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
+}
+
+func setTestModel(t *testing.T, store *v2bridge.Store, vault, model string, width int) {
+	t.Helper()
+	ws := store.VaultPrefix(vault)
+	require.NoError(t, store.WriteVaultName(ws, vault))
+	spec := codec.SpaceSpec{Provider: "local", Model: model, Dim: uint16(width)}
+	_, err := store.RegisterSpace(t.Context(), ws, spec)
+	require.NoError(t, err)
+	require.NoError(t, store.SetActiveSpacePtr(t.Context(), ws, codec.ActiveSpacePtr{ServingSpaceID: spec.SpaceID(), HasServing: true, Epoch: 1}, 0))
 }

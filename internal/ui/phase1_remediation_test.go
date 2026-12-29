@@ -21,9 +21,10 @@ import (
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/logging"
 	"github.com/scrypster/muninndb/internal/prefix"
-	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/transport/rest"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 type stubUIEngine struct {
@@ -43,15 +44,8 @@ func testStaticFS() fstest.MapFS {
 }
 
 func TestUIEvents_TerminatesOnAdminSessionExpiry(t *testing.T) {
-	opts := storage.DefaultOptions()
-	opts.FS = vfs.NewMem()
-	db, err := storage.OpenPebble("ui-expiry-test", opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	authStore := auth.NewStore(db)
+	db := &v2test.Publisher{Store: v2test.New(t)}
+	authStore := auth.NewV2Store(db, policy.NewSystemClock())
 	if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
 		t.Fatal(err)
 	}
@@ -128,15 +122,8 @@ func TestUIEvents_TerminatesOnAdminSessionExpiry(t *testing.T) {
 }
 
 func TestUILogout_BoundedAgainstForgedCookiesAndRevokesCheckEndpoint(t *testing.T) {
-	opts := storage.DefaultOptions()
-	opts.FS = vfs.NewMem()
-	db, err := storage.OpenPebble("ui-forged-logout-test", opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	authStore := auth.NewStore(db)
+	db := &v2test.Publisher{Store: v2test.New(t)}
+	authStore := auth.NewV2Store(db, policy.NewSystemClock())
 	if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
 		t.Fatal(err)
 	}
@@ -339,15 +326,8 @@ func (w *blockingUIWriter) BodyString() string {
 
 func TestUIEvents_MidBatchRevocationStopsBeforeNextFrame(t *testing.T) {
 	t.Run("revoke after first log entry stops before entry 2", func(t *testing.T) {
-		opts := storage.DefaultOptions()
-		opts.FS = vfs.NewMem()
-		db, err := storage.OpenPebble("ui-midbatch-log", opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
-
-		authStore := auth.NewStore(db)
+		db := &v2test.Publisher{Store: v2test.New(t)}
+		authStore := auth.NewV2Store(db, policy.NewSystemClock())
 		if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
 			t.Fatal(err)
 		}
@@ -409,15 +389,8 @@ func TestUIEvents_MidBatchRevocationStopsBeforeNextFrame(t *testing.T) {
 	})
 
 	t.Run("expiry after first log entry stops before entry 2 with auth_revoked", func(t *testing.T) {
-		opts := storage.DefaultOptions()
-		opts.FS = vfs.NewMem()
-		db, err := storage.OpenPebble("ui-midbatch-expiry", opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
-
-		authStore := auth.NewStore(db)
+		db := &v2test.Publisher{Store: v2test.New(t)}
+		authStore := auth.NewV2Store(db, policy.NewSystemClock())
 		if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
 			t.Fatal(err)
 		}
@@ -486,15 +459,8 @@ func TestUIEvents_MidBatchRevocationStopsBeforeNextFrame(t *testing.T) {
 	})
 
 	t.Run("revoke after gap frame stops before first log entry", func(t *testing.T) {
-		opts := storage.DefaultOptions()
-		opts.FS = vfs.NewMem()
-		db, err := storage.OpenPebble("ui-midbatch-gap", opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
-
-		authStore := auth.NewStore(db)
+		db := &v2test.Publisher{Store: v2test.New(t)}
+		authStore := auth.NewV2Store(db, policy.NewSystemClock())
 		if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
 			t.Fatal(err)
 		}
@@ -557,25 +523,12 @@ func TestUIEvents_MidBatchRevocationStopsBeforeNextFrame(t *testing.T) {
 }
 
 func TestUILogout_PersistenceFailureReturns500AndDoesNotAuditOKOrClearCookie(t *testing.T) {
-	mem := vfs.NewMem()
-	seedDB, err := pebble.Open("", &pebble.Options{FS: mem})
-	if err != nil {
-		t.Fatalf("open seed pebble: %v", err)
-	}
-	seedAuth := auth.NewStore(seedDB)
-	if err := seedAuth.CreateAdmin("admin", "secret-pass-123"); err != nil {
+	db := &v2test.Publisher{Store: v2test.New(t)}
+	authStore := auth.NewV2Store(db, policy.NewSystemClock())
+	if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
 		t.Fatal(err)
 	}
-	if err := seedDB.Close(); err != nil {
-		t.Fatalf("close seed pebble: %v", err)
-	}
-	db, err := pebble.Open("", &pebble.Options{FS: mem, ReadOnly: true})
-	if err != nil {
-		t.Fatalf("open readonly pebble: %v", err)
-	}
-	defer db.Close()
-
-	authStore := auth.NewStore(db)
+	db.BeforeSubmit = func() error { return pebble.ErrReadOnly }
 	secret := []byte("ui-logout-fail-secret-32-bytes!!")
 	tok, err := auth.NewSessionToken("admin", secret)
 	if err != nil {
@@ -664,15 +617,8 @@ func TestUILogout_PersistenceFailureReturns500AndDoesNotAuditOKOrClearCookie(t *
 
 func TestUIEvents_LogoutReasonDeterministicBetweenCommitAndNotify(t *testing.T) {
 	t.Run("ring frame check between commit and notify emits logout", func(t *testing.T) {
-		opts := storage.DefaultOptions()
-		opts.FS = vfs.NewMem()
-		db, err := storage.OpenPebble("ui-logout-window-ring", opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
-
-		authStore := auth.NewStore(db)
+		db := &v2test.Publisher{Store: v2test.New(t)}
+		authStore := auth.NewV2Store(db, policy.NewSystemClock())
 		if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
 			t.Fatal(err)
 		}
@@ -691,13 +637,12 @@ func TestUIEvents_LogoutReasonDeterministicBetweenCommitAndNotify(t *testing.T) 
 		srv.SetStreamRegistry(reg)
 
 		committed := make(chan struct{})
-		releaseReplicator := make(chan struct{})
+		releaseCommit := make(chan struct{})
 		var hooked sync.Once
-		authStore.SetReplicator(func(_ uint8, _, _ []byte) error {
+		db.AfterCommit = func() {
 			hooked.Do(func() { close(committed) })
-			<-releaseReplicator
-			return nil
-		})
+			<-releaseCommit
+		}
 
 		ts := httptest.NewServer(srv)
 		defer ts.Close()
@@ -738,7 +683,7 @@ func TestUIEvents_LogoutReasonDeterministicBetweenCommitAndNotify(t *testing.T) 
 		select {
 		case <-committed:
 		case <-time.After(2 * time.Second):
-			close(releaseReplicator)
+			close(releaseCommit)
 			t.Fatal("RevokeAdminSession did not reach replicator callback after commit")
 		}
 
@@ -747,23 +692,23 @@ func TestUIEvents_LogoutReasonDeterministicBetweenCommitAndNotify(t *testing.T) 
 		select {
 		case body := <-streamDone:
 			if strings.Contains(body, "post-commit-secret") {
-				close(releaseReplicator)
+				close(releaseCommit)
 				t.Fatalf("post-commit log entry was delivered after logout commit: %q", body)
 			}
 			if !strings.Contains(body, `"reason":"logout"`) {
-				close(releaseReplicator)
+				close(releaseCommit)
 				t.Fatalf("expected deterministic logout reason between commit and notify, got %q", body)
 			}
 			if strings.Contains(body, `"auth_revoked"`) {
-				close(releaseReplicator)
+				close(releaseCommit)
 				t.Fatalf("logout emitted auth_revoked instead of logout: %q", body)
 			}
 		case <-time.After(2 * time.Second):
-			close(releaseReplicator)
+			close(releaseCommit)
 			t.Fatal("/events stream did not close on ring check between commit and notify")
 		}
 
-		close(releaseReplicator)
+		close(releaseCommit)
 		select {
 		case err := <-revokeDone:
 			if err != nil {
@@ -775,15 +720,8 @@ func TestUIEvents_LogoutReasonDeterministicBetweenCommitAndNotify(t *testing.T) 
 	})
 
 	t.Run("heartbeat check between commit and notify emits logout", func(t *testing.T) {
-		opts := storage.DefaultOptions()
-		opts.FS = vfs.NewMem()
-		db, err := storage.OpenPebble("ui-logout-window-hb", opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
-
-		authStore := auth.NewStore(db)
+		db := &v2test.Publisher{Store: v2test.New(t)}
+		authStore := auth.NewV2Store(db, policy.NewSystemClock())
 		if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
 			t.Fatal(err)
 		}
@@ -802,13 +740,12 @@ func TestUIEvents_LogoutReasonDeterministicBetweenCommitAndNotify(t *testing.T) 
 		srv.SetStreamRegistry(reg)
 
 		committed := make(chan struct{})
-		releaseReplicator := make(chan struct{})
+		releaseCommit := make(chan struct{})
 		var hooked sync.Once
-		authStore.SetReplicator(func(_ uint8, _, _ []byte) error {
+		db.AfterCommit = func() {
 			hooked.Do(func() { close(committed) })
-			<-releaseReplicator
-			return nil
-		})
+			<-releaseCommit
+		}
 
 		ts := httptest.NewServer(srv)
 		defer ts.Close()
@@ -849,26 +786,26 @@ func TestUIEvents_LogoutReasonDeterministicBetweenCommitAndNotify(t *testing.T) 
 		select {
 		case <-committed:
 		case <-time.After(2 * time.Second):
-			close(releaseReplicator)
+			close(releaseCommit)
 			t.Fatal("RevokeAdminSession did not reach replicator callback")
 		}
 
 		select {
 		case body := <-streamDone:
 			if !strings.Contains(body, `"reason":"logout"`) {
-				close(releaseReplicator)
+				close(releaseCommit)
 				t.Fatalf("expected deterministic logout reason on heartbeat between commit and notify, got %q", body)
 			}
 			if strings.Contains(body, `"auth_revoked"`) {
-				close(releaseReplicator)
+				close(releaseCommit)
 				t.Fatalf("heartbeat emitted auth_revoked instead of logout: %q", body)
 			}
 		case <-time.After(2 * time.Second):
-			close(releaseReplicator)
+			close(releaseCommit)
 			t.Fatal("/events stream did not close on heartbeat between commit and notify")
 		}
 
-		close(releaseReplicator)
+		close(releaseCommit)
 		select {
 		case err := <-revokeDone:
 			if err != nil {

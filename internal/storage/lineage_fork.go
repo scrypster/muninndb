@@ -285,7 +285,7 @@ func auditForkMember(ctx context.Context, batch *pebble.Batch, ws [8]byte, id UL
 	entry := provenance.ProvenanceEntry{
 		Timestamp: now, Source: provenance.SourceHuman, Operation: "resolve-fork",
 		Note:    action + " at " + req.Root.String() + ", kept " + req.Keep.String(),
-		Details: stampWriterIdentity(ctx, &provenance.Details{EffectiveAt: &now}),
+		Details: StampWriterIdentity(ctx, &provenance.Details{EffectiveAt: &now}),
 	}
 	return provenance.AppendToBatch(batch, ws, id, entry)
 }

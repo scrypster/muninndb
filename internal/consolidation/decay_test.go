@@ -5,17 +5,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
-func testStore(t *testing.T) (*storage.PebbleStore, func()) {
+func testStore(t *testing.T) (*v2bridge.Store, func()) {
 	t.Helper()
-	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
 	return store, func() { store.Close() }
 }
 

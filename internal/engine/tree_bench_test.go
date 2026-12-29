@@ -9,7 +9,10 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // testEnvTB creates a test engine environment that accepts testing.TB so it can
@@ -22,14 +25,10 @@ func testEnvTB(tb testing.TB) (*Engine, func()) {
 		tb.Fatal(err)
 	}
 
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		os.RemoveAll(dir)
-		tb.Fatal(err)
-	}
+	db := v2test.Open(tb, v2.Options{Path: dir})
 
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 
 	embedder := &noopEmbedder{}
 	actEngine := activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder)

@@ -139,6 +139,11 @@ func splitInlineSupersedes(edges []storage.Association) (ordinary, declared []st
 		weights[edge.TargetID] = edge.Weight
 		declared = append(declared, edge)
 	}
+	for _, edge := range ordinary {
+		if weight, ok := weights[edge.TargetID]; ok && sameAssocKeyWeight(weight, edge.Weight) {
+			return nil, nil, engramWriteError(&storage.AssocRelTypeCollisionError{Existing: edge.RelType, ExistingWeight: edge.Weight, New: storage.RelSupersedes, Weight: weight, Dst: edge.TargetID})
+		}
+	}
 	return ordinary, declared, nil
 }
 

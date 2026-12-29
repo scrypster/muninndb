@@ -2,27 +2,32 @@ package hnsw_test
 
 import (
 	"context"
+	"errors"
 	"math"
 	"math/rand"
 	"testing"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/types"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
-// newTestDB opens a Pebble instance in a temp dir and registers cleanup.
-func newTestDB(t *testing.T) *pebble.DB {
+func newVectorStore(t *testing.T) *v2bridge.Store {
 	t.Helper()
-	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
-	if err != nil {
-		t.Fatalf("pebble.Open: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	return db
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	store.VaultPrefix("hnsw-test")
+	return store
 }
 
-// testWS returns a fixed 8-byte workspace prefix for tests.
 func testWS() [8]byte {
 	return keys.VaultPrefix("hnsw-test")
 }
@@ -52,13 +57,16 @@ func randomUnitVector(rng *rand.Rand, dim int) []float32 {
 	return v
 }
 
-// insertVector is a convenience helper: stores the vector in Pebble then calls Insert.
-func insertVector(t *testing.T, idx *hnsw.Index, db *pebble.DB, id [16]byte, vec []float32) {
+func insertVector(t *testing.T, idx *hnsw.Registry, store *v2bridge.Store, id [16]byte, vec []float32) {
 	t.Helper()
-	if err := idx.StoreVector(id, vec); err != nil {
-		t.Fatalf("StoreVector: %v", err)
+	ws := testWS()
+	_, err := store.WriteEngram(t.Context(), ws, &storage.Engram{ID: id, Concept: storage.ULID(id).String(), Content: "vector", Embedding: vec})
+	if err != nil {
+		t.Fatal(err)
 	}
-	idx.Insert(id, vec)
+	if err := idx.Insert(t.Context(), ws, id, vec); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestCosineSimilarityIdentical verifies that the similarity of a vector with
@@ -111,9 +119,9 @@ func TestCosineSimilarityZeroVector(t *testing.T) {
 // random unit vector, so it is always the unambiguous nearest neighbour and
 // HNSW's greedy descent reliably finds it even in small graphs.
 func TestInsertAndSearch(t *testing.T) {
-	db := newTestDB(t)
-	ws := testWS()
-	idx := hnsw.New(db, ws)
+	db := newVectorStore(t)
+
+	idx := hnsw.NewV2Registry(db, nil)
 	t.Cleanup(idx.Close)
 	rng := rand.New(rand.NewSource(42))
 	ctx := context.Background()
@@ -137,7 +145,7 @@ func TestInsertAndSearch(t *testing.T) {
 		insertVector(t, idx, db, ids[i], vecs[i])
 	}
 
-	results, err := idx.Search(ctx, vecs[target], 1)
+	results, err := idx.Search(ctx, testWS(), vecs[target], 1)
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
@@ -155,9 +163,9 @@ func TestInsertAndSearch(t *testing.T) {
 // TestSearchReturnsKResults inserts 50 vectors, searches with k=10 and verifies
 // exactly 10 results are returned.
 func TestSearchReturnsKResults(t *testing.T) {
-	db := newTestDB(t)
-	ws := testWS()
-	idx := hnsw.New(db, ws)
+	db := newVectorStore(t)
+
+	idx := hnsw.NewV2Registry(db, nil)
 	t.Cleanup(idx.Close)
 	rng := rand.New(rand.NewSource(99))
 	ctx := context.Background()
@@ -173,7 +181,7 @@ func TestSearchReturnsKResults(t *testing.T) {
 	}
 
 	query := randomUnitVector(rng, dim)
-	results, err := idx.Search(ctx, query, k)
+	results, err := idx.Search(ctx, testWS(), query, k)
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
@@ -186,8 +194,8 @@ func TestSearchReturnsKResults(t *testing.T) {
 // persistence, loads a fresh Index from the same Pebble DB and verifies that
 // searching on the fresh index returns a result matching the original insert.
 func TestPersistenceRoundTrip(t *testing.T) {
-	db := newTestDB(t)
-	ws := testWS()
+	db := newVectorStore(t)
+
 	ctx := context.Background()
 	rng := rand.New(rand.NewSource(7))
 
@@ -198,25 +206,28 @@ func TestPersistenceRoundTrip(t *testing.T) {
 	vecs := make([][]float32, n)
 
 	// First index: insert nodes.
-	idx1 := hnsw.New(db, ws)
+	idx1 := hnsw.NewV2Registry(db, nil)
 	for i := 0; i < n; i++ {
 		ids[i] = newID(rng)
 		vecs[i] = randomUnitVector(rng, dim)
 		insertVector(t, idx1, db, ids[i], vecs[i])
 	}
 
+	if err := idx1.RebuildVault(testWS()); err != nil {
+		t.Fatal(err)
+	}
 	idx1.Close()
 
 	// Second index: load from Pebble.
-	idx2 := hnsw.New(db, ws)
+	idx2 := hnsw.NewV2Registry(db, nil)
 	t.Cleanup(idx2.Close)
-	if err := idx2.LoadFromPebble(); err != nil {
-		t.Fatalf("LoadFromPebble: %v", err)
+	if got := idx2.VaultVectors(testWS()); got != n {
+		t.Fatalf("reloaded %d vectors, want %d", got, n)
 	}
 
 	// Search on the fresh index for the first vector; should get a valid result.
 	// We ask for k=3 to improve the chance of finding the exact vector.
-	results, err := idx2.Search(ctx, vecs[0], 3)
+	results, err := idx2.Search(ctx, testWS(), vecs[0], 3)
 	if err != nil {
 		t.Fatalf("Search on loaded index: %v", err)
 	}
@@ -246,13 +257,14 @@ func TestPersistenceRoundTrip(t *testing.T) {
 // TestSearchEmptyIndex verifies that searching an empty index returns nil/empty
 // without panicking.
 func TestSearchEmptyIndex(t *testing.T) {
-	db := newTestDB(t)
-	ws := testWS()
-	idx := hnsw.New(db, ws)
+	db := newVectorStore(t)
+
+	idx := hnsw.NewV2Registry(db, nil)
+	t.Cleanup(idx.Close)
 	ctx := context.Background()
 
 	query := []float32{1, 0, 0, 0}
-	results, err := idx.Search(ctx, query, 5)
+	results, err := idx.Search(ctx, testWS(), query, 5)
 	if err != nil {
 		t.Fatalf("Search on empty index returned unexpected error: %v", err)
 	}
@@ -269,9 +281,9 @@ func TestSearchEmptyIndex(t *testing.T) {
 // search with k equal to the full graph size so the overwritten node is guaranteed
 // to be visited regardless of where the entry-point lands.
 func TestInsertSameIDOverwrite(t *testing.T) {
-	db := newTestDB(t)
-	ws := testWS()
-	idx := hnsw.New(db, ws)
+	db := newVectorStore(t)
+
+	idx := hnsw.NewV2Registry(db, nil)
 	t.Cleanup(idx.Close)
 	rng := rand.New(rand.NewSource(13))
 	ctx := context.Background()
@@ -290,16 +302,10 @@ func TestInsertSameIDOverwrite(t *testing.T) {
 	vecB[1] = 1.0 // clearly different from vecA; only vecB matches the query
 
 	// Insert vecA, then overwrite with vecB.
-	if err := idx.StoreVector(id, vecA); err != nil {
-		t.Fatalf("StoreVector(vecA): %v", err)
+	insertVector(t, idx, db, id, vecA)
+	if err := idx.Insert(ctx, testWS(), id, vecB); err != nil {
+		t.Fatalf("overwrite: %v", err)
 	}
-	idx.Insert(id, vecA)
-
-	if err := idx.StoreVector(id, vecB); err != nil {
-		t.Fatalf("StoreVector(vecB): %v", err)
-	}
-	idx.Insert(id, vecB)
-
 	// Fill the graph with extra random vectors (each uses dims 2-15 mostly,
 	// so none is as close to vecB as id itself).
 	for i := 0; i < extra; i++ {
@@ -311,7 +317,7 @@ func TestInsertSameIDOverwrite(t *testing.T) {
 	// Search with k = extra+2 (cover the whole graph) so the overwritten node
 	// is found even if HNSW's greedy start drifts away from it.
 	k := extra + 2
-	results, err := idx.Search(ctx, vecB, k)
+	results, err := idx.Search(ctx, testWS(), vecB, k)
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
@@ -337,5 +343,92 @@ func TestInsertSameIDOverwrite(t *testing.T) {
 	// The top result must also be id (vecB is clearly the closest to itself).
 	if results[0].ID != id {
 		t.Errorf("expected id as top-1 result (vecB is unique direction), got different ID")
+	}
+}
+
+func seedVectorSpace(t *testing.T, db *v2bridge.Store, ws [8]byte, n byte, dim int) {
+	t.Helper()
+	id := storage.ULID{n}
+	_, err := db.WriteEngram(t.Context(), ws, &storage.Engram{ID: id, Concept: id.String(), Content: "vector", Embedding: dimTestVec(dim)})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+func dimTestVec(dim int) []float32 {
+	vec := make([]float32, dim)
+	for i := range vec {
+		vec[i] = float32(i%7) + 0.5
+	}
+	return vec
+}
+
+func TestRegistryInsertDimMismatch(t *testing.T) {
+	db := newVectorStore(t)
+	reg := hnsw.NewV2Registry(db, nil)
+	t.Cleanup(reg.Close)
+	ctx := context.Background()
+	ws := testWS()
+
+	seedVectorSpace(t, db, ws, 1, 384)
+	if err := reg.Insert(ctx, ws, [16]byte{1}, dimTestVec(384)); err != nil {
+		t.Fatalf("first insert into empty vault: %v", err)
+	}
+	seedVectorSpace(t, db, ws, 2, 0)
+	if err := reg.Insert(ctx, ws, [16]byte{2}, dimTestVec(384)); err != nil {
+		t.Fatalf("matching-dimension insert: %v", err)
+	}
+
+	err := reg.Insert(ctx, ws, [16]byte{3}, dimTestVec(768))
+	var dimErr *types.DimMismatchError
+	if !errors.As(err, &dimErr) {
+		t.Fatalf("expected *DimMismatchError, got %v", err)
+	}
+	if dimErr.Got != 768 || dimErr.Want != 384 {
+		t.Fatalf("DimMismatchError = got %d want %d; expected got 768 want 384", dimErr.Got, dimErr.Want)
+	}
+
+	if n := reg.VaultVectors(ws); n != 2 {
+		t.Errorf("live index holds %d vectors, want 2", n)
+	}
+	reg2 := hnsw.NewV2Registry(db, nil)
+	t.Cleanup(reg2.Close)
+	if n := reg2.VaultVectors(ws); n != 2 {
+		t.Errorf("reloaded index holds %d vectors, want 2", n)
+	}
+
+	other := db.VaultPrefix("another")
+	seedVectorSpace(t, db, other, 9, 768)
+	if err := reg.Insert(ctx, other, [16]byte{9}, dimTestVec(768)); err != nil {
+		t.Fatalf("768-dim insert into a different empty vault: %v", err)
+	}
+}
+
+func TestRegistrySearchDimMismatch(t *testing.T) {
+	db := newVectorStore(t)
+	reg := hnsw.NewV2Registry(db, nil)
+	t.Cleanup(reg.Close)
+	ctx := context.Background()
+	ws := testWS()
+
+	if _, err := reg.Search(ctx, ws, dimTestVec(768), 5); err != nil {
+		t.Fatalf("search on empty vault: %v", err)
+	}
+
+	seedVectorSpace(t, db, ws, 1, 384)
+	if err := reg.Insert(ctx, ws, [16]byte{1}, dimTestVec(384)); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	if _, err := reg.Search(ctx, ws, dimTestVec(384), 5); err != nil {
+		t.Fatalf("matching-dimension search: %v", err)
+	}
+
+	_, err := reg.Search(ctx, ws, dimTestVec(768), 5)
+	var dimErr *types.DimMismatchError
+	if !errors.As(err, &dimErr) {
+		t.Fatalf("expected *DimMismatchError, got %v", err)
+	}
+	if dimErr.Got != 768 || dimErr.Want != 384 {
+		t.Fatalf("DimMismatchError = got %d want %d; expected got 768 want 384", dimErr.Got, dimErr.Want)
 	}
 }

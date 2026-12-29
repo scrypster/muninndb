@@ -14,8 +14,9 @@ type bodyCacheKey struct {
 }
 
 type bodyCacheEntry struct {
-	key  bodyCacheKey
-	body string
+	key          bodyCacheKey
+	body         string
+	lastAccessNs int64
 }
 
 type bodyCache struct {

@@ -28,18 +28,17 @@ type digest struct {
 
 func readDigest(v v2.View, k id) (digest, error) {
 	var d digest
-	h, ok, err := v.Memories().GetHeader(k)
-	if err != nil || !ok {
-		return d, err
-	}
-	for flag := uint16(1); flag <= 128; flag <<= 1 {
-		row, ok, err := v.Memories().GetDigestState(k, uint8(flag), [32]byte{})
-		if err != nil {
-			return d, err
-		}
-		if !ok || row.InputRev != h.InputRev {
-			continue
-		}
+	err := v.Memories().ScanDigests((*[16]byte)(&k), func(_ *codec.HeaderV2, stages []v2.DigestStage) error {
+		d = stageDigest(stages)
+		return nil
+	})
+	return d, err
+}
+
+func stageDigest(stages []v2.DigestStage) digest {
+	var d digest
+	for _, row := range stages {
+		flag := uint16(row.Stage)
 		if row.Status == codec.DigestStatusFailed {
 			switch flag {
 			case embedFailedFlag:
@@ -57,16 +56,16 @@ func readDigest(v v2.View, k id) (digest, error) {
 		d.flags |= flag
 		switch flag {
 		case entityFlag:
-			d.revs.Entities = row.StageRev
+			d.revs.Entities = row.Rev
 		case relationFlag:
-			d.revs.Relationships = row.StageRev
+			d.revs.Relationships = row.Rev
 		case classifyFlag:
-			d.revs.Classification = row.StageRev
+			d.revs.Classification = row.Rev
 		case summaryFlag:
-			d.revs.Summary = row.StageRev
+			d.revs.Summary = row.Rev
 		}
 	}
-	return d, nil
+	return d
 }
 
 func (s *Store) digest(ctx context.Context, ws [8]byte, k id) (digest, error) {
@@ -100,12 +99,14 @@ func (s *Store) SetDigestFlag(ctx context.Context, ws [8]byte, k id, flags uint1
 }
 
 func (s *Store) SetDigestFlagLocked(ctx context.Context, ws [8]byte, k id, flags uint16) error {
-	_, err := s.ApplyEnrichmentAtomicLocked(ctx, ws, k, storage.EnrichmentBundle{ExtraDigestFlags: flags})
+	_, err := s.applyEnrichment(ctx, ws, k, storage.EnrichmentBundle{ExtraDigestFlags: flags}, false)
 	return err
 }
 
 func (s *Store) SetDigestFlagIfLive(ctx context.Context, ws [8]byte, k id, flags uint16, hash [32]byte) error {
-	_, err := s.ApplyEnrichmentAtomicWithOutcome(ctx, ws, k, storage.EnrichmentBundle{RequireLive: true, ExpectedInputHash: hash, ExtraDigestFlags: flags})
+	unlock := s.LockEngram(k)
+	defer unlock()
+	_, err := s.applyEnrichment(ctx, ws, k, storage.EnrichmentBundle{RequireLive: true, ExpectedInputHash: hash, ExtraDigestFlags: flags}, false)
 	return err
 }
 
@@ -143,13 +144,24 @@ func (s *Store) ApplyEnrichmentAtomicWithOutcome(ctx context.Context, ws [8]byte
 }
 
 func (s *Store) ApplyEnrichmentAtomicLocked(ctx context.Context, ws [8]byte, k id, b storage.EnrichmentBundle) (storage.EnrichmentApplyOutcome, error) {
+	return s.applyEnrichment(ctx, ws, k, b, true)
+}
+
+func (s *Store) applyEnrichment(ctx context.Context, ws [8]byte, k id, b storage.EnrichmentBundle, outcome bool) (storage.EnrichmentApplyOutcome, error) {
 	var out storage.EnrichmentApplyOutcome
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
 		return out, err
 	}
 	defer v.Close()
-	h, ok, err := v.Memories().GetHeader(k)
+	var h *codec.HeaderV2
+	var ok bool
+	var body string
+	if b.RequireLive && b.ExpectedInputHash != [32]byte{} {
+		h, body, ok, err = v.Memories().Get(k)
+	} else {
+		h, ok, err = v.Memories().GetHeader(k)
+	}
 	if err != nil {
 		return out, err
 	}
@@ -160,10 +172,7 @@ func (s *Store) ApplyEnrichmentAtomicLocked(ctx context.Context, ws [8]byte, k i
 		return out, storage.ErrNotFound
 	}
 	if b.RequireLive {
-		e, err := readEngram(v, k)
-		if err != nil {
-			return out, err
-		}
+		e := record(h, body)
 		if !storage.EnrichmentTargetLive(e, s.now()) || b.ExpectedInputHash != [32]byte{} && storage.EnrichmentInputHash(e) != b.ExpectedInputHash {
 			return out, storage.ErrSupersededDeleted
 		}
@@ -171,9 +180,12 @@ func (s *Store) ApplyEnrichmentAtomicLocked(ctx context.Context, ws [8]byte, k i
 	if !b.ExpectedUpdatedAt.IsZero() && b.ExpectedUpdatedAt.UnixNano() != h.UpdatedAtNs {
 		return out, storage.ErrEnrichmentConflict
 	}
-	d, err := readDigest(v, k)
-	if err != nil {
-		return out, err
+	var d digest
+	if !b.Explicit && (b.ApplyEntities || b.ApplyRelations || b.ApplyClassify || b.ApplySummary || b.ApplyDigest) {
+		d, err = readDigest(v, k)
+		if err != nil {
+			return out, err
+		}
 	}
 	var commands []v2.Prepared
 	applied := b.ExtraDigestFlags &^ (embedFailedFlag | enrichFailedFlag)
@@ -200,7 +212,7 @@ func (s *Store) ApplyEnrichmentAtomicLocked(ctx context.Context, ws [8]byte, k i
 				continue
 			}
 			for _, r := range b.Entities {
-				in.Entities = append(in.Entities, v2.InlineEntityInput{Name: r.Name, EntityType: r.Type, Confidence: r.Confidence})
+				in.Entities = append(in.Entities, v2.InlineEntityInput{Name: r.Name, Source: b.Source, Explicit: b.Explicit, EntityType: r.Type, Confidence: r.Confidence})
 			}
 		case relationFlag:
 			if !b.ApplyRelations || !b.Explicit && (d.flags|out.AppliedStages)&entityFlag == 0 {
@@ -225,6 +237,9 @@ func (s *Store) ApplyEnrichmentAtomicLocked(ctx context.Context, ws [8]byte, k i
 				if r.FromEntity == "" || r.ToEntity == "" {
 					out.SkippedRelationships++
 					continue
+				}
+				if r.Source == "" {
+					r.Source = b.Source
 				}
 				in.Relationships = append(in.Relationships, relationship(r))
 			}
@@ -266,9 +281,20 @@ func (s *Store) ApplyEnrichmentAtomicLocked(ctx context.Context, ws [8]byte, k i
 		commands = append(commands, p)
 		out.AppliedStages |= uint16(flag)
 	}
-	cmd, err := v2.PrepareBatch(commands...)
-	if err != nil {
-		return out, err
+	if len(commands) == 1 && (applied&storage.AllEnrichmentStageFlags != 0 || b.Explicit && b.ApplyRelations) {
+		stamp := max(h.UpdatedAtNs+1, s.clock.NowUnixNano())
+		touch, err := v2.PrepareUpdateMeta(v2.MetaUpdate{ID: k, UpdatedAtNs: &stamp})
+		if err != nil {
+			return out, err
+		}
+		commands = append(commands, touch)
+	}
+	cmd := guard
+	if len(commands) > 1 {
+		cmd, err = v2.PrepareBatch(commands...)
+		if err != nil {
+			return out, err
+		}
 	}
 	commit, err := s.SubmitPinned(ctx, v.Stamp(), cmd)
 	if errors.Is(err, v2.ErrTargetNotLive) {
@@ -280,8 +306,12 @@ func (s *Store) ApplyEnrichmentAtomicLocked(ctx context.Context, ws [8]byte, k i
 	if err != nil {
 		return out, err
 	}
-	for _, result := range commit.Result.([]any)[1:] {
-		if !result.(v2.ApplyEnrichmentResult).Applied {
+	if !outcome {
+		return out, nil
+	}
+	results, _ := commit.Result.([]any)
+	for _, result := range results {
+		if stage, ok := result.(v2.ApplyEnrichmentResult); ok && !stage.Applied {
 			return storage.EnrichmentApplyOutcome{}, storage.ErrSupersededDeleted
 		}
 	}
@@ -290,7 +320,7 @@ func (s *Store) ApplyEnrichmentAtomicLocked(ctx context.Context, ws [8]byte, k i
 	if err != nil {
 		return out, err
 	}
-	e, err := s.GetEngram(ctx, ws, k)
+	e, err := s.GetEngramUncached(ctx, ws, k)
 	if err == nil {
 		out.UpdatedAt = e.UpdatedAt
 	}

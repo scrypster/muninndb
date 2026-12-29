@@ -3,9 +3,11 @@ package storage
 import (
 	"bytes"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/oklog/ulid/v2"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/lineage"
 	"github.com/scrypster/muninndb/internal/v2/policy"
@@ -158,13 +160,16 @@ func (s *Store) execCreateVault(scratch *cmdScratch, grant policy.Grant, physica
 		return CreateVaultResult{}, ErrVaultExists
 	}
 	byNameKey := prefix.GlobalVaultByNameKey(physicalDatasetID, cmd.name)
-	if _, found, err := scratch.Get(byNameKey); err != nil {
+	if existing, found, err := scratchRow(scratch, byNameKey, codec.DecodeVaultRegistration); err != nil {
 		return CreateVaultResult{}, err
 	} else if found {
-		return CreateVaultResult{}, ErrVaultExists
+		if !existing.AuthOnly || existing.ReservedBy != [16]byte{} || cmd.authOnly || cmd.initial != nil {
+			return CreateVaultResult{}, ErrVaultExists
+		}
+		err := promoteVault(scratch, physicalDatasetID, existing)
+		return CreateVaultResult{Name: existing.Name, VaultID: existing.VaultID, IncarnationID: existing.IncarnationID}, err
 	}
-
-	reg := codec.VaultRegistration{
+	reg := codec.VaultRegistration{AuthOnly: cmd.authOnly,
 		VaultID:       cmd.vaultID,
 		IncarnationID: cmd.incarnationID,
 		Rev:           1,
@@ -209,6 +214,9 @@ func (s *Store) execCreateVault(scratch *cmdScratch, grant policy.Grant, physica
 }
 
 func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope prefix.Scope, cmd *PreparedRemember, nowNs int64) (RememberResult, error) {
+	if cmd.editRev != 0 {
+		return s.editInput(scratch, scope, cmd, nowNs)
+	}
 	if grant.Mode() == policy.ModeAppend && cmd.trust == codec.TrustVerified {
 		return RememberResult{}, policy.ErrPermissionDenied
 	}
@@ -300,7 +308,7 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 			if err != nil {
 				return RememberResult{}, err
 			}
-			if ok && !existing.State.IsRetired() {
+			if ok && !existing.State.IsRetired() && !existing.IsExpired(nowNs) && (cmd.initial == nil || cmd.initial.Provenance.Event != "evolve") {
 				if err := writeReceiptIfNeeded(scratch, scope, cmd, existing.ID, nowNs); err != nil {
 					return RememberResult{}, err
 				}
@@ -315,6 +323,33 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 		}
 	}
 
+	if cmd.initial != nil && cmd.initial.Provenance.Event == "create" && len(cmd.associations) > 0 && (grant.Mode() == policy.ModeFull || grant.Mode() == policy.ModeAdmin) {
+		existing, found, err := readHeaderScratch(scratch, scope, cmd.id)
+		if err != nil {
+			return RememberResult{}, err
+		}
+		if found {
+			body, ok, err := scratchRow(scratch, prefix.BodyV2Key(scope, cmd.id), codec.DecodeBodyV2)
+			if err != nil {
+				return RememberResult{}, err
+			}
+			if !ok || existing.State.IsRetired() || existing.IsExpired(nowNs) || !cmd.matchesAssociationSource(existing) || string(body.Content) != cmd.content {
+				return RememberResult{}, ErrConflict
+			}
+			for _, a := range cmd.associations {
+				if a.RelType == codec.RelSupersedes {
+					return RememberResult{}, ErrConflict
+				}
+				if _, ok, err := readHeaderScratch(scratch, scope, a.TargetID); err != nil {
+					return RememberResult{}, err
+				} else if !ok {
+					return RememberResult{}, ErrDanglingEndpoint
+				}
+			}
+			err = writeInlineAssociations(scratch, scope, cmd.id, cmd.associations, nowNs)
+			return RememberResult{ID: cmd.id, RecordRev: existing.RecordRev, BodyRev: existing.BodyRev, LineageID: existing.LineageID}, err
+		}
+	}
 	if err := checkFreshIdentityScratch(scratch, scope, cmd.id); err != nil {
 		return RememberResult{}, err
 	}
@@ -322,6 +357,15 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 	stats, err := readVaultStatsScratch(scratch, scope)
 	if err != nil {
 		return RememberResult{}, err
+	}
+	if stats.Total == 0 {
+		reg, err := registration(scratch, scope)
+		if err != nil {
+			return RememberResult{}, err
+		}
+		if err := promoteVault(scratch, scope.DatasetID, reg); err != nil {
+			return RememberResult{}, err
+		}
 	}
 	ordinal := stats.NextOrdinal
 	stats.NextOrdinal++
@@ -332,10 +376,7 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 		createdNs = cmd.createdAtNs
 	}
 
-	trust := cmd.trust
-	if trust == codec.TrustUnset {
-		trust = codec.TrustInferred
-	}
+	trust := cmd.recordTrust()
 	confidence := normalizeConfidence(cmd.confidence)
 
 	hdr := &codec.HeaderV2{
@@ -386,7 +427,7 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 	var supersedeAssocs []InlineAssocInput
 	var normalAssocs []InlineAssocInput
 	for _, a := range cmd.associations {
-		if a.RelType == codec.RelSupersedes {
+		if a.RelType == codec.RelSupersedes && cmd.initial == nil {
 			supersedeAssocs = append(supersedeAssocs, a)
 		} else {
 			normalAssocs = append(normalAssocs, a)
@@ -423,9 +464,9 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 			}
 			if err := writeAssocScratch(scratch, scope, hdr.ID, a.TargetID, codec.AssocEdge{
 				RelType:          codec.RelSupersedes,
-				Weight:           defaultFloat32(a.Weight, 1.0),
+				Weight:           a.Weight,
 				Confidence:       defaultFloat32(a.Confidence, 1.0),
-				PeakWeight:       defaultFloat32(a.Weight, 1.0),
+				PeakWeight:       a.Weight,
 				TimePresenceMask: codec.AssocTimeCreated,
 				CreatedAtNs:      nowNs,
 			}); err != nil {
@@ -478,17 +519,8 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 			return RememberResult{}, err
 		}
 	}
-	for _, a := range normalAssocs {
-		if err := writeAssocScratch(scratch, scope, hdr.ID, a.TargetID, codec.AssocEdge{
-			RelType:          a.RelType,
-			Weight:           defaultFloat32(a.Weight, 1.0),
-			Confidence:       defaultFloat32(a.Confidence, 1.0),
-			PeakWeight:       defaultFloat32(a.Weight, 1.0),
-			TimePresenceMask: codec.AssocTimeCreated,
-			CreatedAtNs:      nowNs,
-		}); err != nil {
-			return RememberResult{}, err
-		}
+	if err := writeInlineAssociations(scratch, scope, hdr.ID, normalAssocs, nowNs); err != nil {
+		return RememberResult{}, err
 	}
 	if cmd.hasVector {
 		vec := cmd.vector
@@ -500,6 +532,14 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 	}
 
 	if meta := cmd.initial; meta != nil {
+		for _, stage := range meta.Stages {
+			stage.InputRev = hdr.InputRev
+			raw, err := codec.EncodeDigestState(stage)
+			if err != nil {
+				return RememberResult{}, err
+			}
+			scratch.Set(prefix.DigestStateKey(scope, hdr.ID, stage.Stage, [32]byte{}), raw)
+		}
 		row := meta.Provenance
 		row.RecordedAtNs = nowNs
 		row.LineageID = hdr.LineageID
@@ -703,17 +743,8 @@ func (s *Store) execUpsertSupersede(scratch *cmdScratch, scope prefix.Scope, exi
 			return RememberResult{}, err
 		}
 	}
-	for _, a := range normalAssocs {
-		if err := writeAssocScratch(scratch, scope, succHdr.ID, a.TargetID, codec.AssocEdge{
-			RelType:          a.RelType,
-			Weight:           defaultFloat32(a.Weight, 1.0),
-			Confidence:       defaultFloat32(a.Confidence, 1.0),
-			PeakWeight:       defaultFloat32(a.Weight, 1.0),
-			TimePresenceMask: codec.AssocTimeCreated,
-			CreatedAtNs:      nowNs,
-		}); err != nil {
-			return RememberResult{}, err
-		}
+	if err := writeInlineAssociations(scratch, scope, succHdr.ID, normalAssocs, nowNs); err != nil {
+		return RememberResult{}, err
 	}
 	if cmd.hasVector {
 		vec := cmd.vector
@@ -734,7 +765,7 @@ func (s *Store) execUpsertSupersede(scratch *cmdScratch, scope prefix.Scope, exi
 }
 
 func eligibleForFTS(h *codec.HeaderV2) bool {
-	return !h.State.IsRetired() || h.CarriesSupersessionSignature()
+	return h.State != codec.StateSoftDeleted || h.CarriesSupersessionSignature()
 }
 
 func rebuildFTSScratch(w *cmdScratch, scope prefix.Scope, h *codec.HeaderV2) error {
@@ -817,6 +848,9 @@ func (s *Store) execSoftDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		}, nil
 	}
 
+	if hdr.State == codec.StateSoftDeleted {
+		return SoftDeleteResult{ID: hdr.ID, RecordRev: hdr.RecordRev}, nil
+	}
 	hdr.SetUpdatedAt(nowNs)
 	return softDeleteHeader(scratch, scope, hdr, nowNs)
 }
@@ -878,12 +912,13 @@ func (s *Store) execRestore(scratch *cmdScratch, scope prefix.Scope, cmd *Prepar
 	if !found {
 		return RestoreResult{}, ErrNotFound
 	}
-	if hdr.State != codec.StateSoftDeleted && !hdr.HasValidUntil() {
+	if !hdr.State.IsRetired() && !hdr.HasValidUntil() {
 		return RestoreResult{}, ErrInvalidRequest
 	}
 	wasEligible := eligibleForFTS(hdr)
-	wasSoftDeleted := hdr.State == codec.StateSoftDeleted
-	if wasSoftDeleted {
+	oldState := hdr.State
+	restoreState := oldState == codec.StateSoftDeleted || oldState == codec.StateArchived && !hdr.HasValidUntil()
+	if restoreState {
 		hdr.State = codec.StateActive
 		hdr.ClearDeletedAt()
 	}
@@ -894,8 +929,8 @@ func (s *Store) execRestore(scratch *cmdScratch, scope prefix.Scope, cmd *Prepar
 	if err := writeHeaderScratch(scratch, scope, hdr); err != nil {
 		return RestoreResult{}, err
 	}
-	if wasSoftDeleted {
-		scratch.Delete(prefix.StateIdxKey(scope, byte(codec.StateSoftDeleted), hdr.ID))
+	if restoreState {
+		scratch.Delete(prefix.StateIdxKey(scope, byte(oldState), hdr.ID))
 		scratch.Set(prefix.StateIdxKey(scope, byte(codec.StateActive), hdr.ID), codec.EncodeMarker())
 
 		stats, err := readVaultStatsScratch(scratch, scope)
@@ -988,6 +1023,20 @@ func (s *Store) execHardDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 	scratch.Delete(relevanceKey(scope, hdr))
 	if hdr.HasLastAccess() {
 		scratch.Delete(prefix.LastAccessIdxKey(scope, hdr.LastAccessNs, hdr.ID))
+	}
+	ordinals := prefix.VaultKindRange(prefix.VaultAuthoritative, scope, prefix.KindAuthOrdinal)
+	rows, err := scratch.ScanRange(ordinals.Lower, ordinals.Upper)
+	if err != nil {
+		return HardDeleteResult{}, err
+	}
+	for _, row := range rows {
+		_, parent, child, err := prefix.ParsePairKey(row.Key)
+		if err != nil {
+			return HardDeleteResult{}, err
+		}
+		if parent == hdr.ID || child == hdr.ID {
+			scratch.Delete(row.Key)
+		}
 	}
 	scratch.Delete(prefix.DenseOrdinalKey(scope, hdr.ID))
 	scratch.Delete(prefix.AdvisoryLeaseKey(scope, hdr.ID))
@@ -1271,6 +1320,13 @@ func (s *Store) execLink(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedL
 		return LinkResult{}, ErrDanglingEndpoint
 	}
 
+	edge := codec.AssocEdge{RelType: cmd.relType, Weight: cmd.weight, Confidence: cmd.confidence, PeakWeight: cmd.weight, TimePresenceMask: codec.AssocTimeCreated, CreatedAtNs: nowNs}
+	if cmd.edge != nil {
+		edge = *cmd.edge
+		if err := checkAssociationSlot(scratch, scope, cmd.sourceID, cmd.targetID, edge); err != nil {
+			return LinkResult{}, err
+		}
+	}
 	var lineageID [16]byte
 	var noOp bool
 	if cmd.relType == codec.RelSupersedes {
@@ -1307,14 +1363,7 @@ func (s *Store) execLink(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedL
 		}
 	}
 
-	if err := writeAssocScratch(scratch, scope, cmd.sourceID, cmd.targetID, codec.AssocEdge{
-		RelType:          cmd.relType,
-		Weight:           cmd.weight,
-		Confidence:       cmd.confidence,
-		PeakWeight:       cmd.weight,
-		TimePresenceMask: codec.AssocTimeCreated,
-		CreatedAtNs:      nowNs,
-	}); err != nil {
+	if err := writeAssocScratch(scratch, scope, cmd.sourceID, cmd.targetID, edge); err != nil {
 		return LinkResult{}, err
 	}
 
@@ -1351,8 +1400,10 @@ func (s *Store) execResolveFork(scratch *cmdScratch, grant policy.Grant, scope p
 		return ResolveForkResult{}, err
 	}
 
-	var provSeq uint64
 	for _, dk := range plan.DeleteDecls {
+		if req.Action == lineage.ResolveForkRetireOther && !slices.Contains(req.RetireBranchIDs, dk.SuccID) {
+			continue
+		}
 		if err := deleteAssocScratch(scratch, scope, dk.SuccID, codec.RelSupersedes, dk.PredID); err != nil {
 			return ResolveForkResult{}, err
 		}
@@ -1365,15 +1416,17 @@ func (s *Store) execResolveFork(scratch *cmdScratch, grant policy.Grant, scope p
 			RecordedAtNs: nowNs,
 			Detail:       string(req.Action),
 		}
-		encProv, err := codec.EncodeProvenance(prov)
-		if err != nil {
+		if err := appendProvenance(scratch, scope, dk.PredID, prov); err != nil {
 			return ResolveForkResult{}, err
 		}
-		provSeq++
-		scratch.Set(prefix.ProvenanceKey(scope, dk.PredID, nowNs, provSeq), encProv)
 		if dk.SuccID != dk.PredID {
-			provSeq++
-			scratch.Set(prefix.ProvenanceKey(scope, dk.SuccID, nowNs, provSeq), encProv)
+			if err := appendProvenance(scratch, scope, dk.SuccID, prov); err != nil {
+				return ResolveForkResult{}, err
+			}
+			note := string(req.Action) + " at " + ulid.ULID(dk.PredID).String() + ", kept " + ulid.ULID(req.KeepBranchID).String()
+			if err := appendProvenance(scratch, scope, dk.SuccID, codec.ProvenanceRecord{Event: "resolve-fork", Detail: note, RecordedAtNs: nowNs, LineageID: req.LineageID, Actor: grant.Principal()}); err != nil {
+				return ResolveForkResult{}, err
+			}
 		}
 	}
 
@@ -2019,7 +2072,9 @@ func applyLineagePlanScratch(scratch *cmdScratch, scope prefix.Scope, stats *cod
 			return err
 		}
 		hdr.RecordRev++
-		hdr.SetUpdatedAt(nowNs)
+		if patch.SoftDelete {
+			hdr.SetUpdatedAt(nowNs)
+		}
 		if err := writeHeaderScratch(scratch, scope, hdr); err != nil {
 			return err
 		}
@@ -2062,6 +2117,13 @@ func applyLineagePlanScratch(scratch *cmdScratch, scope prefix.Scope, stats *cod
 		scratch.Set(prefix.LineagePathKey(scope, p.LineageID, p.Order, p.MemberID), enc)
 	}
 	for _, h := range plan.PutHeads {
+		if slices.Contains(plan.Cycles, h.LineageID) {
+			raw, err := codec.EncodeLineageConflict(codec.LineageConflict{LineageID: h.LineageID, Kind: codec.ConflictCycle, Rev: h.HeadRev, ForkPointID: h.CanonicalHead, DetectedAtNs: nowNs})
+			if err != nil {
+				return err
+			}
+			scratch.Set(prefix.LineageConflictKey(scope, h.LineageID), raw)
+		}
 		enc, err := codec.EncodeLineageHead(h)
 		if err != nil {
 			return err
@@ -2392,6 +2454,11 @@ func addEntitiesScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte, cr
 	var newlyAdded []string
 	for _, e := range entities {
 		if existingSet[e.Name] {
+			if e.Explicit {
+				if _, err := upsertEntity(scratch, scope, nowNs, e); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		existingSet[e.Name] = true
@@ -2411,16 +2478,26 @@ func addEntitiesScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte, cr
 			if err != nil {
 				return err
 			}
-			rec.MentionCount++
+			if !e.referenceOnly {
+				rec.MentionCount++
+			}
 			rec.LastSeenNs = nowNs
-			if e.EntityType != "" && rec.EntityType == "" {
+			if e.Explicit || rec.DisplayName == "" {
+				if e.displayName != "" {
+					rec.DisplayName = e.displayName
+				}
+			}
+			if e.Source != "" && (e.Explicit || rec.Source == "") {
+				rec.Source = e.Source
+			}
+			if e.EntityType != "" && (e.Explicit || rec.EntityType == "") {
 				rec.EntityType = e.EntityType
 			}
 			if e.Confidence > rec.Confidence {
 				rec.Confidence = e.Confidence
 			}
 		} else {
-			rec = codec.EntityRecord{
+			rec = codec.EntityRecord{DisplayName: e.displayName, State: e.State, Source: e.Source, MergedInto: e.MergedInto,
 				Name:         e.Name,
 				EntityType:   e.EntityType,
 				Confidence:   defaultFloat32(e.Confidence, 1.0),
@@ -2512,7 +2589,7 @@ func decrementCoOccurrenceScratch(scratch *cmdScratch, scope prefix.Scope, a, b 
 func addRelationshipsScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte, nowNs int64, rels []InlineRelationshipInput) error {
 	marker := codec.EncodeMarker()
 	for _, r := range rels {
-		rec := codec.RelationshipRecord{
+		rec := codec.RelationshipRecord{Source: r.Source,
 			From:        r.From,
 			Predicate:   r.Predicate,
 			To:          r.To,
@@ -2860,4 +2937,46 @@ func defaultFloat32(v, fallback float32) float32 {
 		return fallback
 	}
 	return v
+}
+
+func (cmd *PreparedRemember) recordTrust() codec.TrustLevel {
+	if cmd.trust == codec.TrustUnset {
+		return codec.TrustInferred
+	}
+	return cmd.trust
+}
+
+func (cmd *PreparedRemember) matchesAssociationSource(h *codec.HeaderV2) bool {
+	return !cmd.hasVector && !cmd.hasUpsertKey && !cmd.hasOpID && len(cmd.entities) == 0 && len(cmd.relationships) == 0 &&
+		cmd.concept == h.Concept && cmd.createdBy == h.CreatedBy && cmd.summary == h.Summary &&
+		cmd.memoryType == h.MemoryType && cmd.typeLabel == h.TypeLabel && cmd.recordTrust() == h.Trust && cmd.classification == h.Classification &&
+		normalizeConfidence(cmd.confidence) == h.Confidence && cmd.stability == h.Stability && cmd.importance == h.Importance &&
+		cmd.validFromNs == h.ValidFromNs && cmd.validUntilNs == h.ValidUntilNs &&
+		cmd.initial.State == h.State && cmd.initial.Relevance == h.Relevance && cmd.initial.AccessCount == h.AccessCount &&
+		slices.Equal(cmd.tags, h.Tags) && slices.Equal(cmd.keyPoints, h.KeyPoints)
+}
+
+func writeInlineAssociations(scratch *cmdScratch, scope prefix.Scope, src [16]byte, normalAssocs []InlineAssocInput, nowNs int64) error {
+	for _, a := range normalAssocs {
+		createdAt := nowNs
+		if a.CreatedAtNs != 0 {
+			createdAt = a.CreatedAtNs
+		}
+		edge := codec.AssocEdge{
+			RelType:          a.RelType,
+			Weight:           a.Weight,
+			PeakWeight:       a.Weight,
+			Confidence:       defaultFloat32(a.Confidence, 1.0),
+			TimePresenceMask: codec.AssocTimeCreated,
+			CreatedAtNs:      createdAt,
+		}
+		if err := checkAssociationSlot(scratch, scope, src, a.TargetID, edge); err != nil {
+			return err
+		}
+		if err := writeAssocScratch(scratch, scope, src, a.TargetID, edge); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }

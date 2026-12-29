@@ -12,16 +12,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
-
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/scrypster/muninndb/internal/writetwin"
+	"github.com/stretchr/testify/require"
 )
 
 // Invented fixture domain: trail maintenance.
@@ -275,21 +278,20 @@ func TestWriteTwin_SerializedSizeCap(t *testing.T) {
 
 type twinServer struct {
 	eng   *engine.Engine
-	store *storage.PebbleStore
+	store *v2bridge.Store
 	srv   *MCPServer
 }
 
 func newTwinServer(t *testing.T, mode writetwin.Mode, optIn bool) *twinServer {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	require.NoError(t, err)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
-	ftsIdx := fts.New(db)
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 	embedder := activation.NewNoopEmbedder()
 	act := activation.New(store, activation.NewFTSAdapter(ftsIdx), nil, embedder)
 	trig := trigger.New(store, trigger.NewFTSAdapter(ftsIdx), nil, embedder)
-	as := auth.NewStore(db)
+	as := auth.NewV2Store(db, policy.NewSystemClock())
 	if optIn {
 		on := true
 		require.NoError(t, as.SetVaultConfig(auth.VaultConfig{Name: twinVault, Plasticity: &auth.PlasticityConfig{Version: 1, WriteTwinInline: &on}}))

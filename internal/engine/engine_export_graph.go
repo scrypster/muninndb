@@ -69,7 +69,7 @@ func (e *Engine) ExportGraph(ctx context.Context, vault string, includeEngrams b
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, e.vaultOpError(err)
 	}
 
 	edges := make([]GraphEdge, 0, len(edgeBest))
@@ -80,7 +80,7 @@ func (e *Engine) ExportGraph(ctx context.Context, vault string, includeEngrams b
 	nodes := make([]GraphNode, 0, len(nodeSet))
 	for name := range nodeSet {
 		if err := opCtx.Err(); err != nil {
-			return nil, err
+			return nil, e.vaultOpError(err)
 		}
 
 		node := GraphNode{ID: name}
@@ -88,7 +88,7 @@ func (e *Engine) ExportGraph(ctx context.Context, vault string, includeEngrams b
 			rec, recErr := e.store.GetEntityRecord(opCtx, ws, name)
 			if recErr != nil {
 				if errors.Is(recErr, context.Canceled) || errors.Is(recErr, context.DeadlineExceeded) {
-					return nil, recErr
+					return nil, e.vaultOpError(recErr)
 				}
 			} else if rec != nil {
 				node.Type = rec.Type

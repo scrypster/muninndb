@@ -3,8 +3,10 @@ package v2bridge
 import (
 	"cmp"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"hash/maphash"
 	"io"
 	"slices"
 	"sync"
@@ -43,11 +45,21 @@ func (s *Store) ReadSnapshot(ctx context.Context, ws [8]byte) (context.Context, 
 
 func (s *Store) LineageReadVersion(ctx context.Context) (uint64, bool) {
 	r, ok := ctx.Value(snapshotKey{}).(readSnapshot)
-	if !ok || r.store != s || r.view == nil {
+	if !ok {
+		v, err := s.catalog(ctx)
+		if err != nil {
+			return 0, false
+		}
+		defer v.Close()
+		return v.Stamp().Seq, true
+	}
+	if r.store != s || r.view == nil {
 		return 0, false
 	}
 	return r.view.Stamp().Seq, true
 }
+
+var contradictionSeed = maphash.MakeSeed()
 
 func (s *Store) ContradictsWriteGen(ws [8]byte) uint64 {
 	v, err := s.Pin(context.Background(), ws)
@@ -55,7 +67,11 @@ func (s *Store) ContradictsWriteGen(ws [8]byte) uint64 {
 		return 0
 	}
 	defer v.Close()
-	return v.Stamp().Seq
+	stamp := v.Stamp()
+	var key [24]byte
+	copy(key[:], stamp.IncarnationID[:])
+	binary.BigEndian.PutUint64(key[16:], stamp.ContradictsRev)
+	return maphash.Bytes(contradictionSeed, key[:])
 }
 
 func (s *Store) Metrics() *storage.Metrics {
@@ -133,6 +149,11 @@ func (s *Store) Get(ctx context.Context, ws [8]byte, key [16]byte) ([]provenance
 	out := make([]provenance.ProvenanceEntry, 0, len(rows))
 	for _, r := range rows {
 		entry := provenance.ProvenanceEntry{Timestamp: time.Unix(0, r.RecordedAtNs).UTC(), AgentID: r.Actor, Operation: r.Event}
+		if provenance.IsOriginOperation(r.Event) || r.Event == "resolve-fork" {
+			entry.Source = provenance.SourceHuman
+		} else if r.Event == "update-meta" {
+			entry.Source = provenance.SourceInferred
+		}
 		if r.Detail != "" && json.Unmarshal([]byte(r.Detail), &entry.Details) != nil {
 			entry.Note = r.Detail
 		}
@@ -177,9 +198,11 @@ func (s *Store) LockEngram(key id) func() {
 }
 
 func (s *Store) LockDuplicateCluster(c storage.DuplicateCluster) func() {
+	return s.lockEngrams(append([]id{c.Survivor}, c.Duplicates...))
+}
+func (s *Store) lockEngrams(ids []id) func() {
 	var stripes [256]bool
-	stripes[c.Survivor[15]] = true
-	for _, k := range c.Duplicates {
+	for _, k := range ids {
 		stripes[k[15]] = true
 	}
 	var held []*sync.Mutex
@@ -342,9 +365,9 @@ func (s *Store) RelinkProspectiveIntent(ctx context.Context, ws [8]byte, old, ne
 
 func (s *Store) MergeDuplicatesLocked(ctx context.Context, ws [8]byte, c storage.DuplicateCluster) (storage.DuplicateMerge, error) {
 	var result storage.DuplicateMerge
-	e, err := s.GetEngram(ctx, ws, c.Survivor)
+	e, err := s.GetEngramUncached(ctx, ws, c.Survivor)
 	if err != nil || e.State == storage.StateArchived {
-		return result, err
+		return storage.DuplicateMerge{}, err
 	}
 	old := e.Tags
 	e = e.Clone()
@@ -355,18 +378,18 @@ func (s *Store) MergeDuplicatesLocked(ctx context.Context, ws [8]byte, c storage
 			continue
 		}
 		seen[k] = true
-		row, err := s.GetEngram(ctx, ws, k)
+		row, err := s.GetEngramUncached(ctx, ws, k)
 		if errors.Is(err, storage.ErrNotFound) {
 			continue
 		}
 		if err != nil {
-			return result, err
+			return storage.DuplicateMerge{}, err
 		}
 		if row.State == storage.StateArchived || row.State == storage.StateSoftDeleted {
 			continue
 		}
 		if err := b.UpdateEngramState(ctx, ws, k, storage.StateArchived); err != nil {
-			return result, err
+			return storage.DuplicateMerge{}, err
 		}
 		result.Archived++
 		for _, tag := range row.Tags {
@@ -381,15 +404,18 @@ func (s *Store) MergeDuplicatesLocked(ctx context.Context, ws [8]byte, c storage
 	if len(e.Tags) > len(old) {
 		p, err := v2.PrepareUpdateTags(e.ID, e.Tags)
 		if err = b.add(ctx, ws, p, err); err != nil {
-			return result, err
+			return storage.DuplicateMerge{}, err
 		}
 		result.Tags = &storage.TagChange{Engram: e, PreviousTags: old}
 	}
 	touch, err := v2.PrepareTouchAccess(e.ID, s.clock.NowUnixNano(), uint32(result.Archived))
 	if err = b.add(ctx, ws, touch, err); err != nil {
-		return result, err
+		return storage.DuplicateMerge{}, err
 	}
-	return result, b.Commit()
+	if err := b.Commit(); err != nil {
+		return storage.DuplicateMerge{}, err
+	}
+	return result, nil
 }
 
 func (s *Store) RebuildFTS(ctx context.Context, ws [8]byte) (int64, error) {

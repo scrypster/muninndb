@@ -1121,3 +1121,35 @@ func TestHeaderV2AndLineagePathReserveLifecycleHeadroom(t *testing.T) {
 		t.Fatalf("ValidateReplicatedKeyAndEnvelope LineagePath over MaxLineagePathParents must fail ErrPayloadTooLarge, got %v", err)
 	}
 }
+
+func checkMetadataEnvelope[T comparable](t *testing.T, key []byte, row T, encode func(T) ([]byte, error), decode func([]byte) (T, error)) {
+	t.Helper()
+	raw, err := encode(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := codec.ValidateKeyAndEnvelope(key, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := codec.ValidateReplicatedKeyAndEnvelope(key, raw); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := decode(raw); err != nil || got != row {
+		t.Fatalf("round trip got %+v, %v, want %+v", got, err, row)
+	}
+}
+
+func TestOptionalMetadataEnvelopes(t *testing.T) {
+	s := prefix.Scope{DatasetID: prefix.ID16{1}, VaultID: prefix.ID16{2}, IncarnationID: prefix.ID16{3}}
+	entity := codec.EntityRecord{Name: "oak", Confidence: 1, MentionCount: 1}
+	relationship := codec.RelationshipRecord{From: "oak", Predicate: "is", To: "tree", Confidence: 1}
+	vault := codec.VaultRegistration{VaultID: s.VaultID, IncarnationID: s.IncarnationID, Rev: 1, Name: "garden"}
+	for range 2 {
+		checkMetadataEnvelope(t, prefix.EntityKey(s, entity.Name), entity, codec.EncodeEntityRecord, codec.DecodeEntityRecord)
+		checkMetadataEnvelope(t, prefix.RelationshipKey(s, prefix.ID16{4}, relationship.From, relationship.Predicate, relationship.To), relationship, codec.EncodeRelationshipRecord, codec.DecodeRelationshipRecord)
+		checkMetadataEnvelope(t, prefix.GlobalVaultByNameKey(s.DatasetID, vault.Name), vault, codec.EncodeVaultRegistration, codec.DecodeVaultRegistration)
+		entity.DisplayName, entity.Source, entity.State, entity.MergedInto = "Oak", "inline", "merged", "tree"
+		relationship.Source = "inline"
+		vault.AuthOnly, vault.ReservedBy = true, [16]byte{5}
+	}
+}

@@ -9,6 +9,10 @@ import (
 
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // noopFTS is an activation.FTSIndex that never matches anything — used so
@@ -30,18 +34,14 @@ func (noopEmbedder) Tokenize(text string) []string                          { re
 // openRealActivationEnv wires a real PebbleStore + real activation.ActivationEngine
 // in a temp dir (no FTS/HNSW matching — see noopFTS/noopEmbedder) so this test
 // exercises the actual production seeding path end to end, not a stub.
-func openRealActivationEnv(t *testing.T) (*storage.PebbleStore, *activation.ActivationEngine, func()) {
+func openRealActivationEnv(t *testing.T) (*v2bridge.Store, *activation.ActivationEngine, func()) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "muninndb-s1-test-*")
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		os.RemoveAll(dir)
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
 	actEngine := activation.New(store, noopFTS{}, nil, noopEmbedder{})
 	return store, actEngine, func() {
 		actEngine.Close()
@@ -277,7 +277,7 @@ func TestRawTagRange_SeedsDueItems_DefaultScoring(t *testing.T) {
 			defer cleanup()
 
 			ctx := context.Background()
-			ws := store.VaultPrefix(fmt.Sprintf("s1-due-vault-default-scoring-%g", threshold))
+			ws := store.VaultPrefix(fmt.Sprintf("s1-due-vault-default-scoring-%d", int(threshold*100)))
 			backdated := time.Now().Add(-30 * 24 * time.Hour)
 
 			const n = 12

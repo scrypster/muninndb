@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
-
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
@@ -33,7 +32,7 @@ import (
 type decayEnv struct {
 	t     *testing.T
 	eng   *Engine
-	store *storage.PebbleStore
+	store storage.EngineStore
 	as    *auth.Store
 	db    *pebble.DB
 	ctx   context.Context
@@ -127,7 +126,8 @@ func (d *decayEnv) rivalRefused(target storage.ULID) {
 // RED on develop: SupersedersOf is empty after the pass, the rival is linked,
 // and the restore forks the target.
 func TestDecay_ASupersedesLinkOutlivesDecay(t *testing.T) {
-	d, cleanup := newDecayEnv(t)
+	eng, as, store, cleanup := testEnvWithAuth(t)
+	d := &decayEnv{t: t, eng: eng, store: store, as: as, ctx: t.Context(), ws: store.ResolveVaultPrefix("default")}
 	defer cleanup()
 	target := d.write("Apples are picked when the seeds turn brown.")
 	succ := d.write("Apples are picked when the starch test reads six.")
@@ -242,7 +242,7 @@ func TestDecay_RestoresSupersedesEdgesAnOlderDecayArchived(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := d.store.SetAssocWeightRepairMark(d.ctx, d.ws, c.mark); err != nil {
+			if err := d.store.(*storage.PebbleStore).SetAssocWeightRepairMark(d.ctx, d.ws, c.mark); err != nil {
 				t.Fatal(err)
 			}
 			if c.decayOff {
@@ -292,10 +292,10 @@ func TestDecay_RestoresSupersedesEdgesAnOlderDecayArchived(t *testing.T) {
 			if warned != c.wantRestore {
 				t.Errorf("a WARN names the archived successor, the target and the rival: %v, want %v (%v)", warned, c.wantRestore, logs.msgs)
 			}
-			if mark, _ := d.store.GetSupersedesRestoreMark(d.ctx, d.ws); mark != c.wantMark {
+			if mark, _ := d.store.(*storage.PebbleStore).GetSupersedesRestoreMark(d.ctx, d.ws); mark != c.wantMark {
 				t.Errorf("restore watermark (0x31) = %d, want %d", mark, c.wantMark)
 			}
-			if mark, _ := d.store.GetAssocWeightRepairMark(d.ctx, d.ws); mark != c.mark {
+			if mark, _ := d.store.(*storage.PebbleStore).GetAssocWeightRepairMark(d.ctx, d.ws); mark != c.mark {
 				t.Errorf("the startup repair's watermark (0x2E) = %d, want it untouched at %d", mark, c.mark)
 			}
 			if !c.wantRestore {

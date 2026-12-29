@@ -10,7 +10,11 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/scrypster/muninndb/internal/index/fts"
+	"github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
@@ -74,6 +78,9 @@ func TestHNSWTombstone_HardDeletedNeverRecalledAcrossRestart(t *testing.T) {
 	env.stop()
 	env2 := openRCEnv(t, fs)
 	defer env2.stop()
+	if rawHNSWHas(t, env2, vec, target) {
+		t.Fatal("hard-deleted vector returned after restart")
+	}
 	if recallHas(env2.recallVec(vec, 10), target) {
 		t.Error("hard-deleted memory recalled after a restart")
 	}
@@ -88,7 +95,7 @@ func TestHNSWTombstone_HardDeletedNeverRecalledAcrossRestart(t *testing.T) {
 // delete (or persisting tombstones).
 func TestHNSWTombstone_KnownResidual_HardDeletedVectorIsAGraphHitAfterRestart(t *testing.T) {
 	fs := vfs.NewMem()
-	env := openRCEnv(t, fs)
+	env := openLegacyGraph(t, fs)
 	target, vec := tombstoneFixture(t, env)
 	if _, err := env.eng.Forget(env.ctx, &mbp.ForgetRequest{ID: target, Hard: true, Vault: "default"}); err != nil {
 		t.Fatal(err)
@@ -98,9 +105,21 @@ func TestHNSWTombstone_KnownResidual_HardDeletedVectorIsAGraphHitAfterRestart(t 
 		t.Error("before a restart the tombstoned node is returned by the vector index")
 	}
 	env.stop()
-	env2 := openRCEnv(t, fs)
+	env2 := openLegacyGraph(t, fs)
 	defer env2.stop()
 	if !rawHNSWHas(t, env2, vec, target) {
 		t.Error("KNOWN RESIDUAL FIXED? the hard-deleted vector is no longer a vector-index hit after a restart — update this pin and the decision record")
 	}
+}
+
+func openLegacyGraph(t *testing.T, fs vfs.FS) *rcEnv {
+	t.Helper()
+	db, err := pebble.Open("graph", &pebble.Options{FS: fs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 256})
+	reg := hnsw.NewRegistry(db)
+	eng := NewEngine(EngineConfig{Store: store, HNSWRegistry: reg, FTSIndex: fts.New(db), Embedder: &noopEmbedder{}})
+	return &rcEnv{t: t, eng: eng, reg: reg, ctx: t.Context(), ws: store.ResolveVaultPrefix("default"), stop: func() { eng.Stop(); reg.WaitPersisted(); store.Close() }}
 }

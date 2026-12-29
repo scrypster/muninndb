@@ -127,7 +127,7 @@ func BenchmarkHNSW651x2560ExactAndRebuild(b *testing.B) {
 	data := vectors(651, 2560)
 	ws := [8]byte{}
 	b.Run("Exact", func(b *testing.B) {
-		reg := newIndex(b, data)
+		reg, _, ws := newIndex(b, data)
 		exact := make(latencies, 0, samplesPerBatch)
 		for b.Loop() {
 			for i := range samplesPerBatch {
@@ -163,8 +163,7 @@ func BenchmarkHNSW651x2560ExactAndRebuild(b *testing.B) {
 
 func benchmarkLiveRebuild(b *testing.B) {
 	data := vectors(1100, 2560)
-	reg := newIndex(b, data)
-	ws := [8]byte{}
+	reg, _, ws := newIndex(b, data)
 	checkPacked := func() {
 		b.Helper()
 		id := vectorID(0)

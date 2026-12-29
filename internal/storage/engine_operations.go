@@ -47,6 +47,7 @@ type EngineOperations interface {
 		w io.Writer,
 	) (*ExportResult, error)
 	FailedStagesForEngram(ctx context.Context, ws [8]byte, eng *Engram) (uint16, error)
+	FindDuplicates(context.Context, [8]byte, []string, time.Time) (map[string]*Engram, error)
 	FindDuplicate(ctx context.Context, ws [8]byte, hash [32]byte, content string, now time.Time) (*Engram, error)
 	ForkKeepDescendants(ctx context.Context, ws [8]byte, root, keep ULID) ([]ULID, error)
 	GCArchivedEdges(ctx context.Context, wsPrefix [8]byte) (int, error)

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"cmp"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -42,7 +43,85 @@ func takeArchivedEdge(w *cmdScratch, s prefix.Scope, k AssociationKey) (codec.As
 	return codec.AssocEdge{}, false, nil
 }
 
+type AssociationCollision struct {
+	Source, Target     [16]byte
+	Existing, Incoming codec.AssocEdge
+}
+
+func (e *AssociationCollision) Error() string {
+	return "association weight already used by another relation"
+}
+
+type contradictionRevisions map[[16]byte]uint64
+
+func (base contradictionRevisions) reset(incarnations map[[16]byte][16]byte) contradictionRevisions {
+	next := make(contradictionRevisions, len(incarnations))
+	for vault := range incarnations {
+		next[vault] = base[vault] + 1
+	}
+	return next
+}
+
+func (base contradictionRevisions) apply(ops []codec.ReplicationOp, incarnations map[[16]byte][16]byte) contradictionRevisions {
+	var next contradictionRevisions
+	for _, op := range ops {
+		var vault [16]byte
+		if op.Kind == codec.ReplOpDeleteRange {
+			if len(op.Key) < 1+prefix.ScopeLen || op.Key[0] != prefix.VaultAuthoritative {
+				continue
+			}
+			scope, err := prefix.DecodeScope(op.Key[1 : 1+prefix.ScopeLen])
+			if err != nil {
+				continue
+			}
+			vault = scope.VaultID
+		} else {
+			scope, _, rel, _, err := prefix.ParseAssocEdgeKey(op.Key)
+			if err != nil || codec.RelType(rel) != codec.RelContradicts {
+				continue
+			}
+			vault = scope.VaultID
+		}
+		if next == nil {
+			next = maps.Clone(base)
+		}
+		if _, ok := incarnations[vault]; ok {
+			next[vault] = base[vault] + 1
+		} else {
+			delete(next, vault)
+		}
+	}
+	if next == nil {
+		return base
+	}
+	return next
+}
+
+func checkAssociationSlot(w *cmdScratch, s prefix.Scope, src, dst [16]byte, edge codec.AssocEdge) error {
+	key := prefix.AssocFwdSortedKey(s, src, edge.Weight, 0, dst)
+	lo := key[:len(key)-2-prefix.ID16Len]
+	rows, err := w.ScanRange(lo, prefix.PrefixUpperBound(lo))
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		_, _, _, rel, target, err := prefix.ParseAssocFwdSortedKey(row.Key)
+		if err != nil {
+			return err
+		}
+		if target == dst && codec.RelType(rel) != edge.RelType {
+			old, err := codec.DecodeAssocEdge(row.Value)
+			if err != nil {
+				return err
+			}
+			return &AssociationCollision{src, dst, old, edge}
+		}
+	}
+	return nil
+}
+
 type AssocWeightUpdate struct {
+	MatchPair bool
 	AssociationKey
 	Weight            float32
 	CountDelta        uint32
@@ -129,6 +208,10 @@ func (moves weightMoves) write(w *cmdScratch, s prefix.Scope, k AssociationKey, 
 	return writeAssocScratch(w, s, k.Src, k.Dst, e)
 }
 
+func preferWeightTarget(candidate, current codec.AssocEdge) bool {
+	return max(candidate.LastActivatedAtNs, candidate.CreatedAtNs) > max(current.LastActivatedAtNs, current.CreatedAtNs)
+}
+
 func updateWeights(w *cmdScratch, s prefix.Scope, now int64, updates []AssocWeightUpdate) (any, error) {
 	var result AssocUpdateResult
 	moves := stagedWeights(w, s)
@@ -154,6 +237,32 @@ func updateWeights(w *cmdScratch, s prefix.Scope, now int64, updates []AssocWeig
 			return nil, err
 		}
 
+		if u.MatchPair && !found {
+			lo := prefix.AssocFwdSortedPrefix(s, u.Src)
+			rows, err := w.ScanRange(lo, prefix.PrefixUpperBound(lo))
+			if err != nil {
+				return nil, err
+			}
+			for _, row := range rows {
+				_, _, _, _, dst, err := prefix.ParseAssocFwdSortedKey(row.Key)
+				if err != nil {
+					return nil, err
+				}
+				if dst == u.Dst {
+					candidate, err := codec.DecodeAssocEdge(row.Value)
+					if err != nil {
+						return nil, err
+					}
+					if candidate.RelType == codec.RelSupersedes {
+						continue
+					}
+					if !found || preferWeightTarget(candidate, edge) {
+						edge = candidate
+						u.RelType, found = edge.RelType, true
+					}
+				}
+			}
+		}
 		collision, err := moves.collides(w, s, u.AssociationKey, u.Weight)
 		if err != nil {
 			return nil, err
@@ -188,6 +297,9 @@ func updateWeights(w *cmdScratch, s prefix.Scope, now int64, updates []AssocWeig
 		edge.TimePresenceMask |= codec.AssocTimeLastActivated
 		old := edge.Weight
 		edge.Weight = u.Weight
+		if found && u.MatchPair && edge.CoActivationCount == 0 {
+			edge.CoActivationCount = 1
+		}
 		edge.CoActivationCount += min(u.CountDelta, math.MaxUint32-edge.CoActivationCount)
 		if edge.TimePresenceMask&codec.AssocTimeRestored != 0 && (edge.CoActivationCount >= 3 || u.Weight > edge.PeakWeight*0.375) {
 			edge.TimePresenceMask &^= codec.AssocTimeRestored
@@ -292,7 +404,8 @@ func decayWeights(w *cmdScratch, s prefix.Scope, now int64, p AssocDecay) (any, 
 		}
 		peak := max(e.PeakWeight, e.Weight)
 		ceiling := float32(float64(peak) * math.Exp2(-elapsed/float64(p.HalfLife)))
-		if ceiling >= old {
+		const decayWriteEpsilon = 0.001
+		if ceiling >= p.MinWeight && ceiling > float32(p.ArchiveThreshold) && float64(old-ceiling) < decayWriteEpsilon {
 			continue
 		}
 		days := max(1., elapsed/float64(24*time.Hour))
@@ -312,6 +425,9 @@ func decayWeights(w *cmdScratch, s prefix.Scope, now int64, p AssocDecay) (any, 
 			}
 			result.Archived++
 			continue
+		}
+		if ceiling < p.MinWeight {
+			e.Weight = min(old, peak*0.05)
 		}
 		if e.Weight >= old {
 			continue

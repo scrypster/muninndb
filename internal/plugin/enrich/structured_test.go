@@ -13,12 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/config"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/provider"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestOpenAI_StructuredSchemaAndFallbackToJSONObject(t *testing.T) {
@@ -1109,11 +1110,8 @@ func TestEnrichService_DoubledBudget2048Token400RunsMatchingCanaryAndDoesNotPois
 		t.Fatalf("InitSupervised: %v", err)
 	}
 
-	db, err := pebble.Open("budget-canary-test", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 64})
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 
 	ctx := context.Background()
@@ -1420,11 +1418,8 @@ func TestRetryEnrichment_LoopbackCanary429ReportsRateLimitAndDelay(t *testing.T)
 		t.Fatalf("InitSupervised: %v", err)
 	}
 
-	db, err := pebble.Open("retry-canary-429-test", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 64})
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 
 	ctx := context.Background()
@@ -1602,11 +1597,8 @@ func TestRetroactiveEnrichment_Delayed400AcrossSharedAccountRecoveryDoesNotLatch
 	})
 	defer embedMgr.Stop()
 
-	db, err := pebble.Open("r5-1-delayed-400-test", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 64})
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 
 	ctx := context.Background()
@@ -1872,11 +1864,8 @@ func TestRetryEnrichment_LoopbackCanary503PreservesRetryAfterAndFallbackBackoff(
 			t.Fatalf("InitSupervised: %v", err)
 		}
 
-		db, err := pebble.Open("retry-canary-503-test", &pebble.Options{FS: vfs.NewMem()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 64})
+		db := v2test.New(t)
+		store := v2bridge.New(db, policy.NewSystemClock())
 		defer store.Close()
 
 		ctx := context.Background()
@@ -1984,11 +1973,8 @@ func TestRetryEnrichment_LoopbackCanary503PreservesRetryAfterAndFallbackBackoff(
 				t.Fatalf("InitSupervised: %v", err)
 			}
 
-			db, err := pebble.Open("retry-overlap-429-503-test", &pebble.Options{FS: vfs.NewMem()})
-			if err != nil {
-				t.Fatal(err)
-			}
-			store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 64})
+			db := v2test.New(t)
+			store := v2bridge.New(db, policy.NewSystemClock())
 			defer store.Close()
 
 			ctx := context.Background()
@@ -2120,11 +2106,8 @@ func TestRetroactiveEnrich_SingleHeaderless429AdvancesBackoffOnce(t *testing.T) 
 		t.Fatalf("initial generation = %d, want 1", got)
 	}
 
-	db, err := pebble.Open("r6-5-enrich-worker-429", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 64})
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 
 	ws := store.ResolveVaultPrefix("r6-5-vault")

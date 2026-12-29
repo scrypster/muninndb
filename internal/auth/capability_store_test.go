@@ -3,11 +3,14 @@ package auth
 import (
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestCapability_GenerateValidateRoundtrip(t *testing.T) {
-	db := openAuthTestDB(t)
-	store := NewStore(db)
+	db := v2test.New(t)
+	store := NewV2Store(db, policy.NewSystemClock())
 	exp := time.Now().Add(time.Hour)
 	token, cap, err := store.GenerateCapability("wf-x", "agent", ModeFull, "workflow_vault", &exp)
 	if err != nil {
@@ -29,8 +32,8 @@ func TestCapability_GenerateValidateRoundtrip(t *testing.T) {
 }
 
 func TestCapability_ExpiredRejected(t *testing.T) {
-	db := openAuthTestDB(t)
-	store := NewStore(db)
+	db := v2test.New(t)
+	store := NewV2Store(db, policy.NewSystemClock())
 	past := time.Now().Add(-time.Minute)
 	token, _, err := store.GenerateCapability("wf-x", "agent", ModeFull, "workflow_vault", &past)
 	if err != nil {
@@ -42,8 +45,8 @@ func TestCapability_ExpiredRejected(t *testing.T) {
 }
 
 func TestCapability_Revoke(t *testing.T) {
-	db := openAuthTestDB(t)
-	store := NewStore(db)
+	db := v2test.New(t)
+	store := NewV2Store(db, policy.NewSystemClock())
 	exp := time.Now().Add(time.Hour)
 	token, cap, _ := store.GenerateCapability("wf-x", "agent", ModeFull, "workflow_vault", &exp)
 	if err := store.RevokeCapability("wf-x", cap.ID); err != nil {
@@ -55,8 +58,8 @@ func TestCapability_Revoke(t *testing.T) {
 }
 
 func TestCapability_NilExpiryForbidden(t *testing.T) {
-	db := openAuthTestDB(t)
-	store := NewStore(db)
+	db := v2test.New(t)
+	store := NewV2Store(db, policy.NewSystemClock())
 	if _, _, err := store.GenerateCapability("wf-x", "agent", ModeFull, "workflow_vault", nil); err == nil {
 		t.Error("workflow capabilities must have an expiry (nil ExpiresAt forbidden)")
 	}

@@ -74,7 +74,7 @@ func TestDream_DedupGuard(t *testing.T) {
 		{vault: "small", embedded: 9, eligible: 9},
 		{vault: "just-enough", embedded: 20, eligible: 20, wantMerges: 1},
 		{vault: "paralegal-notes", embedded: 20, eligible: 20, wantMerges: 1},
-		{vault: "legal/contracts", embedded: 20, eligible: 20, protected: true},
+		{vault: "legal", embedded: 20, eligible: 20, protected: true},
 		{vault: "below-limit", embedded: 15, minimum: 20, eligible: 15},
 		{vault: "above-limit", embedded: 15, minimum: 10, eligible: 15, wantMerges: 1},
 		{vault: "missing-embeddings", embedded: 8, withoutVector: 17, eligible: 8},

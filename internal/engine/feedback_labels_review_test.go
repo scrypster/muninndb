@@ -5,10 +5,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
-
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/stretchr/testify/require"
 )
 
 // Adversarial review of slice 2a, items 2, 3, 5, 7 and 9.
@@ -82,10 +82,10 @@ func TestFeedback_HardDeletedMemoryConsumesNoBump(t *testing.T) {
 	require.NoError(t, err)
 	le.label(ctx, vault, resp.QueryID, true, gone)
 	require.Equal(t, uint8(1), labelFor(le, vault, gone).Superseded)
-	mk, err := le.store.GetRecallDayMarker(context.Background(), le.store.ResolveVaultPrefix(vault), unixDay(time.Now()),
-		mustParseULID(t, gone), le.eng.qidKey.CredHash("tok-a"), storage.RecallPurposeLabel)
+	mk, found, err := le.store.GetRecallDayMarker(context.Background(), le.store.ResolveVaultPrefix(vault), keys.RecallDayEventID(unixDay(time.Now())),
+		mustParseULID(t, gone), le.eng.qidKey.CredHash("tok-a"))
 	require.NoError(t, err)
-	require.NotNil(t, mk)
+	require.True(t, found)
 	require.Zero(t, mk.BumpedAt, "a deleted memory never consumes the day's bump")
 }
 

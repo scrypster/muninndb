@@ -7,22 +7,19 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
-func openNoticeTestDB(t *testing.T) *pebble.DB {
+func openNoticeTestDB(t *testing.T) *v2.Store {
 	t.Helper()
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := v2test.New(t)
 	return db
 }
 
 func TestUnconfiguredVaults_ListsOnlyVaultsWithNoStoredConfig(t *testing.T) {
-	s := NewStore(openNoticeTestDB(t))
+	s := NewV2Store(openNoticeTestDB(t), policy.NewSystemClock())
 	for _, cfg := range []VaultConfig{{Name: "orchard", Public: true}, {Name: "ferry", Public: false}} {
 		if err := s.SetVaultConfig(cfg); err != nil {
 			t.Fatal(err)
@@ -52,7 +49,7 @@ func TestGetVaultConfig_UnconfiguredVaultIsLockedAndNotAWarning(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	defer slog.SetDefault(prev)
 
-	s := NewStore(openNoticeTestDB(t))
+	s := NewV2Store(openNoticeTestDB(t), policy.NewSystemClock())
 	const vault = "unconfigured-notice-fixture"
 	warnedUnconfiguredVaults.Delete(vault)
 	cfg, err := s.GetVaultConfig(vault)

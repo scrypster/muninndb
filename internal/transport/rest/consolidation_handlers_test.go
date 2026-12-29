@@ -7,16 +7,17 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // consolidationMockEngine implements both EngineAPI (via embedding MockEngine) and
 // consolidation.EngineInterface so the type assertion in handleConsolidate succeeds.
 type consolidationMockEngine struct {
 	MockEngine
-	store *storage.PebbleStore
+	store *v2bridge.Store
 }
 
 // Store implements consolidation.EngineInterface.
@@ -43,12 +44,8 @@ func (m *consolidationMockEngine) MergeDuplicates(ctx context.Context, vault str
 // newConsolidationTestEngine creates a consolidationMockEngine backed by an in-memory pebble DB.
 func newConsolidationTestEngine(t *testing.T) *consolidationMockEngine {
 	t.Helper()
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatalf("open pebble: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 64})
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
 	return &consolidationMockEngine{store: store}
 }
 

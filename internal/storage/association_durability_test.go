@@ -1,10 +1,14 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"math"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // TestAssocMetadata_LastActivated_PreservedOnUpdate verifies that calling
@@ -14,22 +18,23 @@ import (
 // Currently FAILS because UpdateAssocWeight calls
 // encodeAssocValue(0, 1.0, time.Time{}, 0), zeroing LastActivated.
 func TestAssocMetadata_LastActivated_PreservedOnUpdate(t *testing.T) {
-	store := newTestStore(t)
+	db := v2test.New(t)
+	store := bridgeStore(t, db, policy.NewSystemClock())
 
 	ctx := context.Background()
 	ws := store.VaultPrefix("assoc-meta-lastact")
 
-	src := NewULID()
-	dst := NewULID()
+	src := storage.NewULID()
+	dst := storage.NewULID()
 	seedEndpoints(t, store, ws, src, dst)
 
 	lastAct := int32(time.Now().Add(-2 * time.Hour).Unix())
 
 	// Write association with a specific LastActivated value.
-	if err := store.WriteAssociation(ctx, ws, src, dst, &Association{
+	if err := store.WriteAssociation(ctx, ws, src, dst, &storage.Association{
 		TargetID:      dst,
 		Weight:        0.5,
-		RelType:       RelSupports,
+		RelType:       storage.RelSupports,
 		Confidence:    0.8,
 		LastActivated: lastAct,
 	}); err != nil {
@@ -42,8 +47,8 @@ func TestAssocMetadata_LastActivated_PreservedOnUpdate(t *testing.T) {
 	}
 
 	// Read back on a fresh (cold-cache) store.
-	fresh := newFreshStore(t, store.db)
-	results, err := fresh.GetAssociations(ctx, ws, []ULID{src}, 10)
+	fresh := bridgeStore(t, db, policy.NewSystemClock())
+	results, err := fresh.GetAssociations(ctx, ws, []storage.ULID{src}, 10)
 	if err != nil {
 		t.Fatalf("GetAssociations: %v", err)
 	}
@@ -74,13 +79,14 @@ func TestAssocMetadata_LastActivated_PreservedOnUpdate(t *testing.T) {
 // encodeAssocValue(0, 1.0, time.Time{}, 0) when re-writing surviving edges,
 // destroying all metadata fields.
 func TestAssocMetadata_PreservedThroughDecay(t *testing.T) {
-	store := newTestStore(t)
+	db := v2test.New(t)
+	store := bridgeStore(t, db, policy.NewSystemClock())
 
 	ctx := context.Background()
 	ws := store.VaultPrefix("assoc-meta-decay")
 
-	src := NewULID()
-	dst := NewULID()
+	src := storage.NewULID()
+	dst := storage.NewULID()
 	seedEndpoints(t, store, ws, src, dst)
 
 	lastAct := int32(time.Now().Add(-30 * time.Minute).Unix())
@@ -88,10 +94,10 @@ func TestAssocMetadata_PreservedThroughDecay(t *testing.T) {
 	// Write association with rich metadata. dt=30min at H=197.3min → ceiling
 	// = 0.8*0.9 = 0.72 > minWeight 0.05 → survives. (H chosen so one 30-minute
 	// interval costs exactly the 0.9 factor this test was written around.)
-	if err := store.WriteAssociation(ctx, ws, src, dst, &Association{
+	if err := store.WriteAssociation(ctx, ws, src, dst, &storage.Association{
 		TargetID:      dst,
 		Weight:        0.8,
-		RelType:       RelType(5), // RelRelatesTo
+		RelType:       storage.RelType(5), // RelRelatesTo
 		Confidence:    0.75,
 		LastActivated: lastAct,
 	}); err != nil {
@@ -108,8 +114,8 @@ func TestAssocMetadata_PreservedThroughDecay(t *testing.T) {
 	}
 
 	// Read back on a fresh (cold-cache) store.
-	fresh := newFreshStore(t, store.db)
-	results, err := fresh.GetAssociations(ctx, ws, []ULID{src}, 10)
+	fresh := bridgeStore(t, db, policy.NewSystemClock())
+	results, err := fresh.GetAssociations(ctx, ws, []storage.ULID{src}, 10)
 	if err != nil {
 		t.Fatalf("GetAssociations: %v", err)
 	}
@@ -127,7 +133,7 @@ func TestAssocMetadata_PreservedThroughDecay(t *testing.T) {
 	}
 
 	// RelType must be preserved through decay rewrite.
-	if a.RelType != RelType(5) {
+	if a.RelType != storage.RelType(5) {
 		t.Errorf("RelType destroyed by DecayAssocWeights: got %v, want 5 — metadata destruction bug", a.RelType)
 	}
 
@@ -145,14 +151,15 @@ func TestAssocMetadata_PreservedThroughDecay(t *testing.T) {
 // TestAssocPeakWeight_TrackedAcrossUpdates verifies PeakWeight records
 // the historical maximum and is never reduced by subsequent lower updates.
 func TestAssocPeakWeight_TrackedAcrossUpdates(t *testing.T) {
-	store := newTestStore(t)
+	db := v2test.New(t)
+	store := bridgeStore(t, db, policy.NewSystemClock())
 	ctx := context.Background()
 	ws := store.VaultPrefix("peak-tracking")
-	src, dst := NewULID(), NewULID()
+	src, dst := storage.NewULID(), storage.NewULID()
 	seedEndpoints(t, store, ws, src, dst)
 
 	// Write at 0.4
-	if err := store.WriteAssociation(ctx, ws, src, dst, &Association{
+	if err := store.WriteAssociation(ctx, ws, src, dst, &storage.Association{
 		TargetID: dst, Weight: 0.4,
 	}); err != nil {
 		t.Fatalf("WriteAssociation: %v", err)
@@ -169,8 +176,8 @@ func TestAssocPeakWeight_TrackedAcrossUpdates(t *testing.T) {
 	}
 
 	// Open fresh store (bypass cache) to read from Pebble directly
-	fresh := newFreshStore(t, store.db)
-	assocs, err := fresh.GetAssociations(ctx, ws, []ULID{src}, 10)
+	fresh := bridgeStore(t, db, policy.NewSystemClock())
+	assocs, err := fresh.GetAssociations(ctx, ws, []storage.ULID{src}, 10)
 	if err != nil {
 		t.Fatalf("GetAssociations: %v", err)
 	}
@@ -188,20 +195,21 @@ func TestAssocPeakWeight_TrackedAcrossUpdates(t *testing.T) {
 
 // TestAssocPeakWeight_InitialWriteSetsPeak verifies WriteAssociation seeds PeakWeight = Weight.
 func TestAssocPeakWeight_InitialWriteSetsPeak(t *testing.T) {
-	store := newTestStore(t)
+	db := v2test.New(t)
+	store := bridgeStore(t, db, policy.NewSystemClock())
 	ctx := context.Background()
 	ws := store.VaultPrefix("peak-initial")
-	src, dst := NewULID(), NewULID()
+	src, dst := storage.NewULID(), storage.NewULID()
 	seedEndpoints(t, store, ws, src, dst)
 
-	if err := store.WriteAssociation(ctx, ws, src, dst, &Association{
+	if err := store.WriteAssociation(ctx, ws, src, dst, &storage.Association{
 		TargetID: dst, Weight: 0.7,
 	}); err != nil {
 		t.Fatalf("WriteAssociation: %v", err)
 	}
 
-	fresh := newFreshStore(t, store.db)
-	assocs, err := fresh.GetAssociations(ctx, ws, []ULID{src}, 10)
+	fresh := bridgeStore(t, db, policy.NewSystemClock())
+	assocs, err := fresh.GetAssociations(ctx, ws, []storage.ULID{src}, 10)
 	if err != nil {
 		t.Fatalf("GetAssociations: %v", err)
 	}
@@ -216,14 +224,15 @@ func TestAssocPeakWeight_InitialWriteSetsPeak(t *testing.T) {
 // TestAssocDecay_DynamicFloor verifies associations with earned PeakWeight are
 // clamped to PeakWeight*0.05 floor rather than deleted when below minWeight.
 func TestAssocDecay_DynamicFloor(t *testing.T) {
-	store := newTestStore(t)
+	db := v2test.New(t)
+	store := bridgeStore(t, db, policy.NewSystemClock())
 	ctx := context.Background()
 	ws := store.VaultPrefix("dynamic-floor")
-	src, dst := NewULID(), NewULID()
+	src, dst := storage.NewULID(), storage.NewULID()
 	seedEndpoints(t, store, ws, src, dst)
 
 	// Write at 0.8 — PeakWeight is seeded to 0.8 by WriteAssociation.
-	if err := store.WriteAssociation(ctx, ws, src, dst, &Association{
+	if err := store.WriteAssociation(ctx, ws, src, dst, &storage.Association{
 		TargetID: dst, Weight: 0.8,
 		LastActivated: int32(time.Now().Add(-30 * 24 * time.Hour).Unix()),
 	}); err != nil {
@@ -239,8 +248,8 @@ func TestAssocDecay_DynamicFloor(t *testing.T) {
 		}
 	}
 
-	fresh := newFreshStore(t, store.db)
-	assocs, err := fresh.GetAssociations(ctx, ws, []ULID{src}, 10)
+	fresh := bridgeStore(t, db, policy.NewSystemClock())
+	assocs, err := fresh.GetAssociations(ctx, ws, []storage.ULID{src}, 10)
 	if err != nil {
 		t.Fatalf("GetAssociations: %v", err)
 	}
@@ -265,14 +274,15 @@ func TestAssocDecay_DynamicFloor(t *testing.T) {
 // Note: After Task 5, all associations bootstrap peakWeight from oldW, so
 // the "no peak" scenario is only possible for legacy zero-weight entries.
 func TestAssocDecay_LowPeakEdgeClampsToVeryLowFloor(t *testing.T) {
-	store := newTestStore(t)
+	db := v2test.New(t)
+	store := bridgeStore(t, db, policy.NewSystemClock())
 	ctx := context.Background()
 	ws := store.VaultPrefix("low-floor")
-	src, dst := NewULID(), NewULID()
+	src, dst := storage.NewULID(), storage.NewULID()
 	seedEndpoints(t, store, ws, src, dst)
 
 	// Write at just above minWeight — peak bootstraps to this value.
-	if err := store.WriteAssociation(ctx, ws, src, dst, &Association{
+	if err := store.WriteAssociation(ctx, ws, src, dst, &storage.Association{
 		TargetID: dst, Weight: 0.06, // PeakWeight seeds to 0.06
 		LastActivated: int32(time.Now().Add(-24 * time.Hour).Unix()),
 	}); err != nil {
@@ -284,8 +294,8 @@ func TestAssocDecay_LowPeakEdgeClampsToVeryLowFloor(t *testing.T) {
 		t.Fatalf("DecayAssocWeights: %v", err)
 	}
 
-	fresh := newFreshStore(t, store.db)
-	assocs, err := fresh.GetAssociations(ctx, ws, []ULID{src}, 10)
+	fresh := bridgeStore(t, db, policy.NewSystemClock())
+	assocs, err := fresh.GetAssociations(ctx, ws, []storage.ULID{src}, 10)
 	if err != nil {
 		t.Fatalf("GetAssociations: %v", err)
 	}
@@ -304,21 +314,22 @@ func TestAssocDecay_LowPeakEdgeClampsToVeryLowFloor(t *testing.T) {
 // TestAssocPeakWeight_BatchUpdatePreservesPeak verifies UpdateAssocWeightBatch
 // correctly tracks PeakWeight across batch weight updates.
 func TestAssocPeakWeight_BatchUpdatePreservesPeak(t *testing.T) {
-	store := newTestStore(t)
+	db := v2test.New(t)
+	store := bridgeStore(t, db, policy.NewSystemClock())
 	ctx := context.Background()
 	ws := store.VaultPrefix("peak-batch")
-	src, dst := NewULID(), NewULID()
+	src, dst := storage.NewULID(), storage.NewULID()
 	seedEndpoints(t, store, ws, src, dst)
 
 	// Write initial association at 0.4
-	if err := store.WriteAssociation(ctx, ws, src, dst, &Association{
+	if err := store.WriteAssociation(ctx, ws, src, dst, &storage.Association{
 		TargetID: dst, Weight: 0.4,
 	}); err != nil {
 		t.Fatalf("WriteAssociation: %v", err)
 	}
 
 	// Batch-update to 0.9 — peak becomes 0.9
-	updates := []AssocWeightUpdate{{WS: ws, Src: src, Dst: dst, Weight: 0.9}}
+	updates := []storage.AssocWeightUpdate{{WS: ws, Src: src, Dst: dst, Weight: 0.9}}
 	if err := store.UpdateAssocWeightBatch(ctx, updates); err != nil {
 		t.Fatalf("UpdateAssocWeightBatch to 0.9: %v", err)
 	}
@@ -330,8 +341,8 @@ func TestAssocPeakWeight_BatchUpdatePreservesPeak(t *testing.T) {
 	}
 
 	// Read via fresh store to bypass cache
-	fresh := newFreshStore(t, store.db)
-	assocs, err := fresh.GetAssociations(ctx, ws, []ULID{src}, 10)
+	fresh := bridgeStore(t, db, policy.NewSystemClock())
+	assocs, err := fresh.GetAssociations(ctx, ws, []storage.ULID{src}, 10)
 	if err != nil {
 		t.Fatalf("GetAssociations: %v", err)
 	}
@@ -355,13 +366,14 @@ func TestAssocPeakWeight_BatchUpdatePreservesPeak(t *testing.T) {
 // equals peakWeight and the min() is a no-op. The user-visible property is
 // identical; there is one less undocumented cliff behind it.
 func TestAssocDecay_RecencySkip(t *testing.T) {
-	store := newTestStore(t)
+	db := v2test.New(t)
+	store := bridgeStore(t, db, policy.NewSystemClock())
 
 	ctx := context.Background()
 	ws := store.VaultPrefix("assoc-recency-skip")
 
-	src := NewULID()
-	dst := NewULID()
+	src := storage.NewULID()
+	dst := storage.NewULID()
 	seedEndpoints(t, store, ws, src, dst)
 
 	// LastActivated = right now — should be skipped by recency-aware decay.
@@ -369,10 +381,10 @@ func TestAssocDecay_RecencySkip(t *testing.T) {
 
 	const initialWeight = float32(0.8)
 
-	if err := store.WriteAssociation(ctx, ws, src, dst, &Association{
+	if err := store.WriteAssociation(ctx, ws, src, dst, &storage.Association{
 		TargetID:      dst,
 		Weight:        initialWeight,
-		RelType:       RelSupports,
+		RelType:       storage.RelSupports,
 		Confidence:    1.0,
 		LastActivated: recentlyActivated,
 	}); err != nil {

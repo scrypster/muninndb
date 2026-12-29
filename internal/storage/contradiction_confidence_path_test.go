@@ -1,9 +1,12 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 )
 
 // UpdateConfidenceWithContradiction was a second, unguarded 0x0A writer.
@@ -19,10 +22,9 @@ import (
 //     confidence adjustment — the plausible-wrong-value class again, on the
 //     exact field the contradiction surface just added.
 func TestUpdateConfidenceWithContradiction_PreservesDetectedAt(t *testing.T) {
-	store, cleanup := newTestStoreHelper(t)
-	defer cleanup()
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := [8]byte{9}
+	ws := store.VaultPrefix("contradictions")
 
 	a := writeConfPathEngram(t, store, ws, "the widget limit is ten")
 	b := writeConfPathEngram(t, store, ws, "the widget limit is forty")
@@ -57,10 +59,9 @@ func TestUpdateConfidenceWithContradiction_PreservesDetectedAt(t *testing.T) {
 // And the reverse order: a pair whose FIRST observation arrives via the
 // confidence path must get a real stamp, not a legacy unknown-forever value.
 func TestUpdateConfidenceWithContradiction_StampsFirstObservation(t *testing.T) {
-	store, cleanup := newTestStoreHelper(t)
-	defer cleanup()
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := [8]byte{9}
+	ws := store.VaultPrefix("contradictions")
 
 	a := writeConfPathEngram(t, store, ws, "the retention window is thirty days")
 	b := writeConfPathEngram(t, store, ws, "the retention window is ninety days")
@@ -74,7 +75,7 @@ func TestUpdateConfidenceWithContradiction_StampsFirstObservation(t *testing.T) 
 	}
 }
 
-func readDetectedAt(t *testing.T, store *PebbleStore, ws [8]byte, a, b ULID) time.Time {
+func readDetectedAt(t *testing.T, store *v2bridge.Store, ws [8]byte, a, b storage.ULID) time.Time {
 	t.Helper()
 	recs, err := store.GetContradictionRecords(context.Background(), ws)
 	if err != nil {
@@ -89,10 +90,10 @@ func readDetectedAt(t *testing.T, store *PebbleStore, ws [8]byte, a, b ULID) tim
 	return time.Time{}
 }
 
-func writeConfPathEngram(t *testing.T, store *PebbleStore, ws [8]byte, content string) ULID {
+func writeConfPathEngram(t *testing.T, store *v2bridge.Store, ws [8]byte, content string) storage.ULID {
 	t.Helper()
-	id, err := store.WriteEngram(context.Background(), ws, &Engram{
-		Concept: "conf-path fixture", Content: content, State: StateActive, Confidence: 1.0,
+	id, err := store.WriteEngram(context.Background(), ws, &storage.Engram{
+		Concept: "conf-path fixture", Content: content, State: storage.StateActive, Confidence: 1.0,
 	})
 	if err != nil {
 		t.Fatalf("WriteEngram: %v", err)

@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestClassifyHTTPStatus_501IsTransient(t *testing.T) {
@@ -320,14 +322,28 @@ func TestManager_OperatorPauseFencesLateSuccessAndPendingTimer(t *testing.T) {
 }
 
 func TestManager_PersistsPauseAndThrottleAcrossRestart(t *testing.T) {
-	db, err := pebble.Open("provider-state-test", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	checkPersistedPauseAndThrottle(t, NewPebbleStateStore(db), func() {
-		iter, err := db.NewIter(nil)
+	dir := t.TempDir()
+	db := v2test.Open(t, v2.Options{Path: dir + "/state"})
+	store := NewV2StateStore(db, policy.NewSystemClock())
+	checkPersistedPauseAndThrottle(t, store, func() {
+		grant, err := store.grant()
+		if err != nil {
+			t.Fatal(err)
+		}
+		view, err := db.Pin(t.Context(), grant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer view.Close()
+		if err := v2.Checkpoint(view, dir+"/checkpoint"); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := pebble.Open(dir+"/checkpoint", &pebble.Options{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snapshot.Close()
+		iter, err := snapshot.NewIter(nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -640,13 +656,9 @@ func TestManager_SiblingProbeStartedBefore402CannotClearNewerAccountPause(t *tes
 }
 
 func TestManager_LateBatchSuccessCannotErasePersisted429(t *testing.T) {
-	db, err := pebble.Open("late-429-test", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := v2test.New(t)
 
-	store := NewPebbleStateStore(db)
+	store := NewV2StateStore(db, policy.NewSystemClock())
 	clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 	backend := BackendID{
 		Endpoint:      "https://api.openai.com",
@@ -825,13 +837,9 @@ func TestManager_400ConfirmationCacheClearedAcrossOutageRecovery(t *testing.T) {
 
 func TestManager_Concurrent429MergesLongestDeadlineAndEscalatesTo402(t *testing.T) {
 	t.Run("concurrent 10s then 3600s 429 persists 3600s and fences stale success", func(t *testing.T) {
-		db, err := pebble.Open("merge-429-test", &pebble.Options{FS: vfs.NewMem()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
+		db := v2test.New(t)
 
-		store := NewPebbleStateStore(db)
+		store := NewV2StateStore(db, policy.NewSystemClock())
 		clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 		backend := BackendID{
 			Endpoint:      "https://api.openai.com",
@@ -989,13 +997,9 @@ func TestManager_ExplicitRetryEnforces429DeadlineAndConsistentShared402Recovery(
 	})
 
 	t.Run("shared 402 recovery via sibling Retry restores both live managers and persisted Pebble state", func(t *testing.T) {
-		db, err := pebble.Open("shared-402-recovery-test", &pebble.Options{FS: vfs.NewMem()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
+		db := v2test.New(t)
 
-		store := NewPebbleStateStore(db)
+		store := NewV2StateStore(db, policy.NewSystemClock())
 		clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 		accounts := NewAccountCoordinator()
 		cred := CredentialRef("sk-shared-402-recovery")
@@ -1312,13 +1316,9 @@ func TestManager_ConcurrentCanary402EscalatesBehindActive429(t *testing.T) {
 }
 
 func TestManager_429And402OrthogonalAcrossMemoryAccountAndPebble(t *testing.T) {
-	db, err := pebble.Open("orthogonal-429-402-test", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := v2test.New(t)
 
-	store := NewPebbleStateStore(db)
+	store := NewV2StateStore(db, policy.NewSystemClock())
 	clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 	accounts := NewAccountCoordinator()
 	cred := CredentialRef("sk-r4-4-orthogonal")
@@ -1419,13 +1419,9 @@ func TestManager_429And402OrthogonalAcrossMemoryAccountAndPebble(t *testing.T) {
 }
 
 func TestManager_DelayedPauseClearedCannotDeleteNewer402FromPebble(t *testing.T) {
-	db, err := pebble.Open("delayed-pause-clear-test", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := v2test.New(t)
 
-	store := NewPebbleStateStore(db)
+	store := NewV2StateStore(db, policy.NewSystemClock())
 	clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 	accounts := NewAccountCoordinator()
 	cred := CredentialRef("sk-r4-5-delayed")
@@ -1523,13 +1519,9 @@ func TestManager_DelayedPauseClearedCannotDeleteNewer402FromPebble(t *testing.T)
 
 func TestManager_AccountEpochChangeDuringRetryReconcilesLiveAndPebble(t *testing.T) {
 	t.Run("held flush canary 429 arriving during explicit retry keeps live and Pebble consistent", func(t *testing.T) {
-		db, err := pebble.Open("r5-2-held-canary-429-test", &pebble.Options{FS: vfs.NewMem()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
+		db := v2test.New(t)
 
-		store := NewPebbleStateStore(db)
+		store := NewV2StateStore(db, policy.NewSystemClock())
 		clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 		accounts := NewAccountCoordinator()
 		cred := CredentialRef("sk-r5-2-held-canary")
@@ -1637,13 +1629,9 @@ func TestManager_AccountEpochChangeDuringRetryReconcilesLiveAndPebble(t *testing
 	})
 
 	t.Run("sibling late 429 during explicit retry does not leave obsolete 402 in Pebble", func(t *testing.T) {
-		db, err := pebble.Open("r5-2-sibling-429-test", &pebble.Options{FS: vfs.NewMem()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
+		db := v2test.New(t)
 
-		store := NewPebbleStateStore(db)
+		store := NewV2StateStore(db, policy.NewSystemClock())
 		clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 		accounts := NewAccountCoordinator()
 		cred := CredentialRef("sk-r5-2-sibling-429")
@@ -1775,13 +1763,9 @@ func TestManager_AccountEpochChangeDuringRetryReconcilesLiveAndPebble(t *testing
 	})
 
 	t.Run("new 402 pause epoch superseding in-flight retry preserves pause in memory and Pebble", func(t *testing.T) {
-		db, err := pebble.Open("r5-2-superseding-402-test", &pebble.Options{FS: vfs.NewMem()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
+		db := v2test.New(t)
 
-		store := NewPebbleStateStore(db)
+		store := NewV2StateStore(db, policy.NewSystemClock())
 		clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 		accounts := NewAccountCoordinator()
 		cred := CredentialRef("sk-r5-2-new-402")
@@ -2091,13 +2075,9 @@ func TestManager_StaleFlushPreservesCurrentEpochPending400(t *testing.T) {
 func TestManager_Overlapping429And503PreserveLongestProviderRetryAfter(t *testing.T) {
 	runOverlap := func(t *testing.T, first503 bool) {
 		t.Helper()
-		db, err := pebble.Open("r6-4-overlap-test", &pebble.Options{FS: vfs.NewMem()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
+		db := v2test.New(t)
 
-		store := NewPebbleStateStore(db)
+		store := NewV2StateStore(db, policy.NewSystemClock())
 		clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 		var probes atomic.Int32
 		backend := BackendID{
@@ -2232,13 +2212,9 @@ func TestManager_Overlapping429And503PreserveLongestProviderRetryAfter(t *testin
 
 func TestManager_SiblingClearedThrottleKeepsInFlightLocalProbeAuthoritative(t *testing.T) {
 	t.Run("scheduled supervisor probe applies 1h 429 after sibling clears expired 60s 429", func(t *testing.T) {
-		db, err := pebble.Open("r7-1-scheduled-probe-test", &pebble.Options{FS: vfs.NewMem()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
+		db := v2test.New(t)
 
-		store := NewPebbleStateStore(db)
+		store := NewV2StateStore(db, policy.NewSystemClock())
 		clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 		accounts := NewAccountCoordinator()
 		cred := CredentialRef("sk-r7-1-scheduled")
@@ -2406,13 +2382,9 @@ func TestManager_SiblingClearedThrottleKeepsInFlightLocalProbeAuthoritative(t *t
 	})
 
 	t.Run("canceled explicit retry honors deferred sibling throttle clear", func(t *testing.T) {
-		db, err := pebble.Open("r7-1-canceled-retry-test", &pebble.Options{FS: vfs.NewMem()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
+		db := v2test.New(t)
 
-		store := NewPebbleStateStore(db)
+		store := NewV2StateStore(db, policy.NewSystemClock())
 		clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 		accounts := NewAccountCoordinator()
 		cred := CredentialRef("sk-r7-1-canceled")
@@ -2524,13 +2496,9 @@ func TestManager_SiblingClearedThrottleKeepsInFlightLocalProbeAuthoritative(t *t
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				db, err := pebble.Open("r7-1-explicit-retry-test", &pebble.Options{FS: vfs.NewMem()})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer db.Close()
+				db := v2test.New(t)
 
-				store := NewPebbleStateStore(db)
+				store := NewV2StateStore(db, policy.NewSystemClock())
 				clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 				accounts := NewAccountCoordinator()
 				cred := CredentialRef("sk-r7-1-explicit-" + tc.name)
@@ -2657,13 +2625,9 @@ func TestManager_SiblingClearedThrottleKeepsInFlightLocalProbeAuthoritative(t *t
 func TestManager_RestartKeepsBackend503SeparateFromAccount429(t *testing.T) {
 	runOrder := func(t *testing.T, first503 bool) {
 		t.Helper()
-		db, err := pebble.Open("r7-2-restart-503-429-test", &pebble.Options{FS: vfs.NewMem()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
+		db := v2test.New(t)
 
-		store := NewPebbleStateStore(db)
+		store := NewV2StateStore(db, policy.NewSystemClock())
 		clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 		accounts := NewAccountCoordinator()
 		cred := CredentialRef("sk-r7-2-separate")
@@ -2960,13 +2924,9 @@ func TestManager_SharedAccountAdmitReportsLongestApplicableDeadline(t *testing.T
 }
 
 func TestManager_Expired429Recovery503WithRetryAfterTransitionsToDegraded503(t *testing.T) {
-	db, err := pebble.Open("r7-4-expired-429-503-test", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := v2test.New(t)
 
-	store := NewPebbleStateStore(db)
+	store := NewV2StateStore(db, policy.NewSystemClock())
 	clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 	accounts := NewAccountCoordinator()
 	cred := CredentialRef("sk-r7-4-expired")
@@ -3120,12 +3080,8 @@ func TestManager_DeferredPauseClearWithProbeFailure(t *testing.T) {
 		{"superseding pause", 503, time.Hour, true, StatePausedOperatorAction, StatePausedOperatorAction},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db, err := pebble.Open("pause", &pebble.Options{FS: vfs.NewMem()})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
-			store := NewPebbleStateStore(db)
+			db := v2test.New(t)
+			store := NewV2StateStore(db, policy.NewSystemClock())
 			clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 			cfgA, cfgB := sharedProviderConfigs(clk, store)
 			b := NewManager(cfgB)
@@ -3317,12 +3273,8 @@ func TestManager_RestartRestoresMaskedTransient(t *testing.T) {
 
 func checkMaskedTransientRestart(t *testing.T, code, mask int, first bool, offset time.Duration) {
 	t.Helper()
-	db, err := pebble.Open("transient", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	store := NewPebbleStateStore(db)
+	db := v2test.New(t)
+	store := NewV2StateStore(db, policy.NewSystemClock())
 	clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 	cfg, _ := sharedProviderConfigs(clk, store)
 	m := NewManager(cfg)

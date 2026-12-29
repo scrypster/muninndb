@@ -6,8 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // TestConsolidation_DryRun verifies that DryRun mode produces no mutations.
@@ -52,12 +55,9 @@ func TestConsolidation_DecayAcceleration_Disabled(t *testing.T) {
 	ctx := context.Background()
 
 	tmpDir := t.TempDir()
-	db, err := pebble.Open(tmpDir, &pebble.Options{})
-	if err != nil {
-		t.Fatalf("failed to open pebble: %v", err)
-	}
+	db := v2test.Open(t, v2.Options{Path: tmpDir})
 
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 	vault := "test_vault"
 	wsPrefix := store.ResolveVaultPrefix(vault)
@@ -111,12 +111,9 @@ func TestConsolidation_SchemaPromotion(t *testing.T) {
 	ctx := context.Background()
 
 	tmpDir := t.TempDir()
-	db, err := pebble.Open(tmpDir, &pebble.Options{})
-	if err != nil {
-		t.Fatalf("failed to open pebble: %v", err)
-	}
+	db := v2test.Open(t, v2.Options{Path: tmpDir})
 
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 	vault := "test_vault"
 	wsPrefix := store.ResolveVaultPrefix(vault)
@@ -198,11 +195,8 @@ func TestConsolidation_SchemaPromotion(t *testing.T) {
 // during the observation window.
 func TestWorker_SchedulerStopsOnContextCancel(t *testing.T) {
 	tmpDir := t.TempDir()
-	db, err := pebble.Open(tmpDir, &pebble.Options{})
-	if err != nil {
-		t.Fatalf("failed to open pebble: %v", err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	db := v2test.Open(t, v2.Options{Path: tmpDir})
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 
 	var listVaultsCalls atomic.Int32
@@ -249,7 +243,7 @@ func TestWorker_SchedulerStopsOnContextCancel(t *testing.T) {
 type countingEngineInterface struct {
 	counter     *atomic.Int32
 	vaults      []string
-	pebbleStore *storage.PebbleStore
+	pebbleStore *v2bridge.Store
 }
 
 func (c *countingEngineInterface) Store() storage.EngineStore {
@@ -268,11 +262,8 @@ func (c *countingEngineInterface) MergeDuplicates(ctx context.Context, vault str
 // TestNewWorker verifies constructor defaults.
 func TestNewWorker(t *testing.T) {
 	tmpDir := t.TempDir()
-	db, err := pebble.Open(tmpDir, &pebble.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	db := v2test.Open(t, v2.Options{Path: tmpDir})
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 
 	mock := &mockEngineInterface{store: store}
@@ -300,11 +291,8 @@ func TestNewWorker(t *testing.T) {
 func TestRunOnce_ReportFields(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	db, err := pebble.Open(tmpDir, &pebble.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	db := v2test.Open(t, v2.Options{Path: tmpDir})
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 
 	vault := "report_test"
@@ -349,11 +337,8 @@ func TestRunOnce_ReportFields(t *testing.T) {
 func TestRunOnce_PhaseErrorsAreNonFatal(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
-	db, err := pebble.Open(tmpDir, &pebble.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	db := v2test.Open(t, v2.Options{Path: tmpDir})
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 
 	mock := &mockEngineInterface{store: store}
@@ -390,11 +375,8 @@ func TestSafeRunOnce_PanicRecovery(t *testing.T) {
 // TestSafeRunOnce_NormalExecution verifies the happy path passes through.
 func TestSafeRunOnce_NormalExecution(t *testing.T) {
 	tmpDir := t.TempDir()
-	db, err := pebble.Open(tmpDir, &pebble.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	db := v2test.Open(t, v2.Options{Path: tmpDir})
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 
 	mock := &mockEngineInterface{store: store}
@@ -429,7 +411,7 @@ func (p *panicEngineInterface) MergeDuplicates(ctx context.Context, vault string
 
 // mockEngineInterface implements EngineInterface for testing
 type mockEngineInterface struct {
-	store *storage.PebbleStore
+	store *v2bridge.Store
 }
 
 func (m *mockEngineInterface) Store() storage.EngineStore {

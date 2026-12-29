@@ -26,7 +26,11 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // The four classes a client frame can have, as far as a credential's mode is
@@ -184,7 +188,8 @@ type matrixEnv struct {
 
 	// The engine's own storage and trigger system, for tests that look at
 	// what is registered rather than at what a client was told.
-	pstore   *storage.PebbleStore
+	db       *v2.Store
+	pstore   *v2bridge.Store
 	triggers *trigger.TriggerSystem
 }
 
@@ -228,14 +233,11 @@ func newMatrixEnvListening(t testing.TB, tlsConfig *tls.Config, wrap func(net.Li
 	t.Helper()
 	opts := storage.DefaultOptions()
 	opts.FS = vfs.NewMem()
-	db, err := storage.OpenPebble("mbp-mode-matrix", opts)
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 	embedder := activation.NewNoopEmbedder()
-	authStore := auth.NewStore(db)
+	authStore := auth.NewV2Store(db, policy.NewSystemClock())
 	triggers := trigger.New(store, trigger.NewFTSAdapter(ftsIdx), nil, embedder)
 	eng := engine.NewEngine(engine.EngineConfig{
 		Store:            store,
@@ -278,7 +280,7 @@ func newMatrixEnvListening(t testing.TB, tlsConfig *tls.Config, wrap func(net.Li
 		case <-ctx.Done():
 		}
 	})
-	return &matrixEnv{eng: eng, rec: rec, store: authStore, srv: srv, addr: addr, pstore: store, triggers: triggers}
+	return &matrixEnv{eng: eng, rec: rec, store: authStore, srv: srv, addr: addr, db: db, pstore: store, triggers: triggers}
 }
 
 // ---------------------------------------------------------------------------
@@ -648,17 +650,15 @@ var matrixOps = []matrixOp{
 		name: "RESOLVE_FORK", frame: mbp.TypeResolveFork, okFrame: mbp.TypeResolveForkOK, engineCall: "ResolveFork", modifiesExisting: true,
 		request: func(c *cell) any {
 			c.seedPair()
-			keep, err := c.env.eng.Evolve(fullCtx(), c.vault, c.memory, "Berth reopened after repairs "+strconv.Itoa(c.n), "", nil, "")
+			ws := c.env.pstore.ResolveVaultPrefix(c.vault)
+			keep, err := c.env.pstore.WriteEngram(fullCtx(), ws, &storage.Engram{Content: "Berth reopened after repairs " + strconv.Itoa(c.n)})
 			if err != nil {
 				c.t.Fatal(err)
 			}
 			c.env.eng.WaitWriteTimeIdle()
-			ws := c.env.pstore.ResolveVaultPrefix(c.vault)
 			src, _ := storage.ParseULID(c.other)
 			dst, _ := storage.ParseULID(c.memory)
-			if err := c.env.pstore.WriteAssociation(fullCtx(), ws, src, dst, &storage.Association{TargetID: dst, RelType: storage.RelSupersedes, Weight: 0.9}); err != nil {
-				c.t.Fatal(err)
-			}
+			v2test.SeedFork(c.t, c.env.db, c.vault, dst, keep, src)
 			return &mbp.ResolveForkRequest{Vault: c.vault, LineageID: c.memory, KeepID: keep.String(), Action: "retire_other", RetireIDs: []string{c.other}}
 		},
 		check: func(c *cell, r reply, went bool) {

@@ -16,6 +16,7 @@ const MaxFrame = 16 << 20
 
 var (
 	ErrCorrupt   = errors.New("invalid replication frame")
+	ErrNoOp      = errors.New("write produced no mutations")
 	ErrGap       = errors.New("fetch missing entries before continuing")
 	ErrUncertain = errors.New("uncertain sync, reopen for recovery")
 	castagnoli   = crc32.MakeTable(crc32.Castagnoli)
@@ -155,6 +156,12 @@ func (a *Admission) CommitWrite(ctx context.Context, write LeaderWrite) (Positio
 	}
 	s := n.state
 	pos, err := write(s, n.authority, valid)
+	if errors.Is(err, ErrNoOp) {
+		if !valid() {
+			return Position{}, ErrFenced
+		}
+		return s.Head, nil
+	}
 	if err == nil && (pos.Seq != s.Head.Seq+1 || !pos.valid()) {
 		err = errors.Join(ErrUncertain, ErrPosition)
 	}

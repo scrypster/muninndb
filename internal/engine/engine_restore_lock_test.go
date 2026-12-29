@@ -2,12 +2,13 @@ package engine
 
 import (
 	"context"
-	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func writeApiaryCorpus(t *testing.T, eng *Engine, vault string) storage.ULID {
@@ -39,15 +40,23 @@ func writeApiaryCorpus(t *testing.T, eng *Engine, vault string) storage.ULID {
 	return id
 }
 
-// TestRestore_ReadsCommittedStateUnderLock is item 4 for Engine.Restore: it
-// read the memory (state check and every field it writes back), then wrote
-// those fields through UpdateMetadata — so a write committed between the read
-// and the write (here a confidence change) was reverted. The write is landed
-// right after Restore's read: at the cache fill seam if Restore reads through
-// the cache (the old code), at the read-modify-write seam if it reads under
-// the engram's lock (the fix, where the concurrent write must wait).
+type restoreProbe struct {
+	*v2.Store
+	beforeRestore func() error
+}
+
+func (p *restoreProbe) Submit(ctx context.Context, grant policy.Grant, cmd v2.Prepared) (v2.Commit, error) {
+	if _, ok := cmd.(*v2.PreparedRestore); ok {
+		if err := p.beforeRestore(); err != nil {
+			return v2.Commit{}, err
+		}
+	}
+	return p.Store.Submit(ctx, grant, cmd)
+}
+
 func TestRestore_ReadsCommittedStateUnderLock(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	db := &restoreProbe{Store: v2test.New(t)}
+	eng, _, cleanup := testEnvWithBackend(t, db)
 	defer cleanup()
 	ctx := context.Background()
 	const vault = "apiary-restore-lock"
@@ -57,36 +66,17 @@ func TestRestore_ReadsCommittedStateUnderLock(t *testing.T) {
 	if _, err := eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: id.String()}); err != nil {
 		t.Fatal(err)
 	}
-	eng.store.(*storage.PebbleStore).InvalidateAllCaches() // Restore's read must be a Pebble read
-
-	var fired atomic.Bool
-	var wg sync.WaitGroup
-	concurrent := func() {
-		if err := eng.store.UpdateConfidence(ctx, ws, id, 0.42); err != nil {
-			t.Errorf("UpdateConfidence: %v", err)
-		}
+	eng.WaitWriteTimeIdle()
+	var fired bool
+	db.beforeRestore = func() error {
+		fired = true
+		return eng.store.UpdateConfidence(ctx, ws, id, 0.42)
 	}
-	land := func(hws [8]byte, hid storage.ULID) {
-		if hws != ws || hid != id || !fired.CompareAndSwap(false, true) {
-			return
-		}
-		if !eng.store.(*storage.PebbleStore).EngramStripeHeldForTesting(id) {
-			concurrent()
-			return
-		}
-		wg.Add(1)
-		go func() { defer wg.Done(); concurrent() }()
-	}
-	restoreFill := storage.SetCacheFillHookForTesting(land)
-	restoreRMW := storage.SetRMWHookForTesting(func(_ string, hws [8]byte, hid storage.ULID) { land(hws, hid) })
 	_, err := eng.Restore(ctx, vault, id.String())
-	restoreFill()
-	restoreRMW()
-	wg.Wait()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !fired.Load() {
+	if !fired {
 		t.Fatal("fixture: no seam fired inside Restore")
 	}
 

@@ -1,4 +1,4 @@
-package storage
+package storage_test
 
 // coverage_boost_test.go — targeted tests to push coverage from 73.3% → 75%+.
 // Covers: EngramsByCreatedSince (pagination), CloneVaultData (empty source),
@@ -9,6 +9,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // ---------------------------------------------------------------------------
@@ -18,7 +20,7 @@ import (
 // TestEngramsByCreatedSince_Pagination writes 5 engrams and verifies that
 // offset and limit parameters correctly page through the results.
 func TestEngramsByCreatedSince_Pagination(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("since-page-test")
 	ctx := context.Background()
 
@@ -26,7 +28,7 @@ func TestEngramsByCreatedSince_Pagination(t *testing.T) {
 
 	// Write 5 engrams with distinct (spaced) timestamps so ULID order is stable.
 	for i := 0; i < 5; i++ {
-		if _, err := store.WriteEngram(ctx, ws, &Engram{
+		if _, err := store.WriteEngram(ctx, ws, &storage.Engram{
 			Concept:   "concept",
 			Content:   "body",
 			CreatedAt: base.Add(time.Duration(i) * time.Second),
@@ -77,7 +79,7 @@ func TestEngramsByCreatedSince_Pagination(t *testing.T) {
 // TestEngramsByCreatedSince_EmptyVault verifies EngramsByCreatedSince on a
 // vault with no engrams returns an empty slice without error.
 func TestEngramsByCreatedSince_EmptyVault(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("since-empty-vault")
 	ctx := context.Background()
 
@@ -97,10 +99,13 @@ func TestEngramsByCreatedSince_EmptyVault(t *testing.T) {
 // TestCloneVaultData_EmptySource clones an empty vault and verifies that the
 // target is also empty (count = 0, no error).
 func TestCloneVaultData_EmptySource(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 
 	wsSource := store.VaultPrefix("empty-src")
+	if err := store.WriteVaultName(wsSource, "empty-src"); err != nil {
+		t.Fatal(err)
+	}
 	wsTarget := store.VaultPrefix("empty-dst")
 
 	if err := store.WriteVaultName(wsTarget, "empty-dst"); err != nil {
@@ -125,7 +130,7 @@ func TestCloneVaultData_EmptySource(t *testing.T) {
 // TestCloneVaultData_WithOnCopyCallback verifies that the onCopy callback is
 // invoked after the batch commit and receives the correct running total.
 func TestCloneVaultData_WithOnCopyCallback(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 
 	wsSource := store.VaultPrefix("cb-src")
@@ -133,7 +138,7 @@ func TestCloneVaultData_WithOnCopyCallback(t *testing.T) {
 
 	// Write 2 engrams so the callback fires at least once.
 	for i := 0; i < 2; i++ {
-		if _, err := store.WriteEngram(ctx, wsSource, &Engram{
+		if _, err := store.WriteEngram(ctx, wsSource, &storage.Engram{
 			Concept: "concept",
 			Content: "body",
 		}); err != nil {
@@ -174,15 +179,18 @@ func TestCloneVaultData_WithOnCopyCallback(t *testing.T) {
 // TestMergeVaultData_EmptySource verifies that merging an empty source vault
 // into a non-empty target leaves the target unchanged.
 func TestMergeVaultData_EmptySource(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 
 	wsSource := store.VaultPrefix("merge-empty-src")
+	if err := store.WriteVaultName(wsSource, "merge-empty-src"); err != nil {
+		t.Fatal(err)
+	}
 	wsTarget := store.VaultPrefix("merge-empty-dst")
 
 	// Write 2 engrams to target.
 	for i := 0; i < 2; i++ {
-		if _, err := store.WriteEngram(ctx, wsTarget, &Engram{
+		if _, err := store.WriteEngram(ctx, wsTarget, &storage.Engram{
 			Concept: "target concept",
 			Content: "target body",
 		}); err != nil {
@@ -208,7 +216,7 @@ func TestMergeVaultData_EmptySource(t *testing.T) {
 // TestMergeVaultData_WithOnCopyCallback verifies the onCopy callback fires
 // with the correct running total during a non-trivial merge.
 func TestMergeVaultData_WithOnCopyCallback(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 
 	wsSrc := store.VaultPrefix("merge-cb-src")
@@ -216,7 +224,7 @@ func TestMergeVaultData_WithOnCopyCallback(t *testing.T) {
 
 	// Write 3 engrams to source.
 	for i := 0; i < 3; i++ {
-		if _, err := store.WriteEngram(ctx, wsSrc, &Engram{
+		if _, err := store.WriteEngram(ctx, wsSrc, &storage.Engram{
 			Concept: "src concept",
 			Content: "src body",
 		}); err != nil {
@@ -251,7 +259,7 @@ func TestMergeVaultData_WithOnCopyCallback(t *testing.T) {
 // TestListByCreatorInRange writes engrams with different CreatedBy values and
 // verifies that ListByCreatorInRange filters by creator and time window.
 func TestListByCreatorInRange(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("creator-range-test")
 	ctx := context.Background()
 
@@ -261,7 +269,7 @@ func TestListByCreatorInRange(t *testing.T) {
 	tOut := now.Add(-3 * time.Hour)
 
 	// Write engram outside the window for the target creator.
-	if _, err := store.WriteEngram(ctx, ws, &Engram{
+	if _, err := store.WriteEngram(ctx, ws, &storage.Engram{
 		Concept:   "outside window",
 		Content:   "body",
 		CreatedBy: "alice",
@@ -271,7 +279,7 @@ func TestListByCreatorInRange(t *testing.T) {
 	}
 
 	// Write two in-window engrams for "alice".
-	id1, err := store.WriteEngram(ctx, ws, &Engram{
+	id1, err := store.WriteEngram(ctx, ws, &storage.Engram{
 		Concept:   "in-window 1",
 		Content:   "body",
 		CreatedBy: "alice",
@@ -281,7 +289,7 @@ func TestListByCreatorInRange(t *testing.T) {
 		t.Fatalf("WriteEngram in1: %v", err)
 	}
 
-	id2, err := store.WriteEngram(ctx, ws, &Engram{
+	id2, err := store.WriteEngram(ctx, ws, &storage.Engram{
 		Concept:   "in-window 2",
 		Content:   "body",
 		CreatedBy: "alice",
@@ -292,7 +300,7 @@ func TestListByCreatorInRange(t *testing.T) {
 	}
 
 	// Write an in-window engram for a different creator — must not appear.
-	if _, err := store.WriteEngram(ctx, ws, &Engram{
+	if _, err := store.WriteEngram(ctx, ws, &storage.Engram{
 		Concept:   "bob engram",
 		Content:   "body",
 		CreatedBy: "bob",
@@ -313,7 +321,7 @@ func TestListByCreatorInRange(t *testing.T) {
 		t.Errorf("ListByCreatorInRange returned %d IDs, want 2", len(ids))
 	}
 
-	found := make(map[ULID]bool)
+	found := make(map[storage.ULID]bool)
 	for _, id := range ids {
 		found[id] = true
 	}
@@ -327,13 +335,13 @@ func TestListByCreatorInRange(t *testing.T) {
 
 // TestListByCreatorInRange_DefaultLimit verifies the default-limit path (limit <= 0).
 func TestListByCreatorInRange_DefaultLimit(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("creator-deflimit-test")
 	ctx := context.Background()
 
 	now := time.Now()
 	for i := 0; i < 3; i++ {
-		if _, err := store.WriteEngram(ctx, ws, &Engram{
+		if _, err := store.WriteEngram(ctx, ws, &storage.Engram{
 			Concept:   "concept",
 			Content:   "body",
 			CreatedBy: "charlie",
@@ -359,10 +367,10 @@ func TestListByCreatorInRange_DefaultLimit(t *testing.T) {
 
 func TestParseULID_ValidAndInvalid(t *testing.T) {
 	// Generate a valid ULID and round-trip it through string → ParseULID.
-	original := NewULID()
+	original := storage.NewULID()
 	s := original.String()
 
-	parsed, err := ParseULID(s)
+	parsed, err := storage.ParseULID(s)
 	if err != nil {
 		t.Fatalf("ParseULID valid string: %v", err)
 	}
@@ -371,7 +379,7 @@ func TestParseULID_ValidAndInvalid(t *testing.T) {
 	}
 
 	// Invalid string should return an error.
-	_, err = ParseULID("not-a-valid-ulid")
+	_, err = storage.ParseULID("not-a-valid-ulid")
 	if err == nil {
 		t.Error("ParseULID invalid string: expected error, got nil")
 	}
@@ -384,20 +392,20 @@ func TestParseULID_ValidAndInvalid(t *testing.T) {
 func TestParseLifecycleState(t *testing.T) {
 	cases := []struct {
 		input string
-		want  LifecycleState
+		want  storage.LifecycleState
 		ok    bool
 	}{
-		{"active", StateActive, true},
-		{"planning", StatePlanning, true},
-		{"paused", StatePaused, true},
-		{"blocked", StateBlocked, true},
-		{"completed", StateCompleted, true},
-		{"cancelled", StateCancelled, true},
-		{"archived", StateArchived, true},
+		{"active", storage.StateActive, true},
+		{"planning", storage.StatePlanning, true},
+		{"paused", storage.StatePaused, true},
+		{"blocked", storage.StateBlocked, true},
+		{"completed", storage.StateCompleted, true},
+		{"cancelled", storage.StateCancelled, true},
+		{"archived", storage.StateArchived, true},
 		{"unknown-xyz", 0, false},
 	}
 	for _, tc := range cases {
-		got, err := ParseLifecycleState(tc.input)
+		got, err := storage.ParseLifecycleState(tc.input)
 		if tc.ok {
 			if err != nil {
 				t.Errorf("ParseLifecycleState(%q): unexpected error %v", tc.input, err)
@@ -420,28 +428,28 @@ func TestParseLifecycleState(t *testing.T) {
 func TestParseMemoryType(t *testing.T) {
 	cases := []struct {
 		input string
-		want  MemoryType
+		want  storage.MemoryType
 		ok    bool
 	}{
-		{"fact", TypeFact, true},
-		{"decision", TypeDecision, true},
-		{"observation", TypeObservation, true},
-		{"preference", TypePreference, true},
-		{"issue", TypeIssue, true},
-		{"bugfix", TypeIssue, true},
-		{"bug_report", TypeIssue, true},
-		{"task", TypeTask, true},
-		{"procedure", TypeProcedure, true},
-		{"event", TypeEvent, true},
-		{"experience", TypeEvent, true},
-		{"goal", TypeGoal, true},
-		{"constraint", TypeConstraint, true},
-		{"identity", TypeIdentity, true},
-		{"reference", TypeReference, true},
-		{"not-a-type", TypeFact, false},
+		{"fact", storage.TypeFact, true},
+		{"decision", storage.TypeDecision, true},
+		{"observation", storage.TypeObservation, true},
+		{"preference", storage.TypePreference, true},
+		{"issue", storage.TypeIssue, true},
+		{"bugfix", storage.TypeIssue, true},
+		{"bug_report", storage.TypeIssue, true},
+		{"task", storage.TypeTask, true},
+		{"procedure", storage.TypeProcedure, true},
+		{"event", storage.TypeEvent, true},
+		{"experience", storage.TypeEvent, true},
+		{"goal", storage.TypeGoal, true},
+		{"constraint", storage.TypeConstraint, true},
+		{"identity", storage.TypeIdentity, true},
+		{"reference", storage.TypeReference, true},
+		{"not-a-type", storage.TypeFact, false},
 	}
 	for _, tc := range cases {
-		got, ok := ParseMemoryType(tc.input)
+		got, ok := storage.ParseMemoryType(tc.input)
 		if ok != tc.ok {
 			t.Errorf("ParseMemoryType(%q) ok=%v, want %v", tc.input, ok, tc.ok)
 		}
@@ -453,22 +461,22 @@ func TestParseMemoryType(t *testing.T) {
 
 func TestMemoryTypeString(t *testing.T) {
 	cases := []struct {
-		mt   MemoryType
+		mt   storage.MemoryType
 		want string
 	}{
-		{TypeFact, "fact"},
-		{TypeDecision, "decision"},
-		{TypeObservation, "observation"},
-		{TypePreference, "preference"},
-		{TypeIssue, "issue"},
-		{TypeTask, "task"},
-		{TypeProcedure, "procedure"},
-		{TypeEvent, "event"},
-		{TypeGoal, "goal"},
-		{TypeConstraint, "constraint"},
-		{TypeIdentity, "identity"},
-		{TypeReference, "reference"},
-		{MemoryType(255), "fact"}, // default / unknown
+		{storage.TypeFact, "fact"},
+		{storage.TypeDecision, "decision"},
+		{storage.TypeObservation, "observation"},
+		{storage.TypePreference, "preference"},
+		{storage.TypeIssue, "issue"},
+		{storage.TypeTask, "task"},
+		{storage.TypeProcedure, "procedure"},
+		{storage.TypeEvent, "event"},
+		{storage.TypeGoal, "goal"},
+		{storage.TypeConstraint, "constraint"},
+		{storage.TypeIdentity, "identity"},
+		{storage.TypeReference, "reference"},
+		{storage.MemoryType(255), "fact"}, // default / unknown
 	}
 	for _, tc := range cases {
 		got := tc.mt.String()

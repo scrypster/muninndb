@@ -9,6 +9,7 @@ import (
 
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestResolveForkRoute(t *testing.T) {
@@ -61,11 +62,7 @@ func TestResolveForkRoute(t *testing.T) {
 			post(auth.ModeFull, 404)
 			body.LineageID = root.String()
 			post(auth.ModeFull, 409)
-			for _, id := range []storage.ULID{keep, rival} {
-				if err := env.pstore.WriteAssociation(t.Context(), ws, id, root, &storage.Association{TargetID: root, RelType: storage.RelSupersedes, Weight: 1}); err != nil {
-					t.Fatal(err)
-				}
-			}
+			v2test.SeedFork(t, env.db, "default", root, keep, rival)
 			for _, mode := range []string{auth.ModeObserve, auth.ModeAppend, auth.ModeWrite} {
 				post(mode, 403)
 			}
@@ -93,11 +90,7 @@ func TestResolveForkAuthless(t *testing.T) {
 		}
 		ids = append(ids, id)
 	}
-	for _, id := range ids[1:] {
-		if err := env.pstore.WriteAssociation(t.Context(), ws, id, ids[0], &storage.Association{TargetID: ids[0], RelType: storage.RelSupersedes, Weight: 1}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	v2test.SeedFork(t, env.db, "default", ids[0], ids[1], ids[2])
 	raw, err := json.Marshal(ResolveForkRequest{Vault: "default", Action: "unlink", LineageID: ids[0].String(), KeepID: ids[1].String(), UnlinkIDs: []string{ids[2].String()}})
 	if err != nil {
 		t.Fatal(err)

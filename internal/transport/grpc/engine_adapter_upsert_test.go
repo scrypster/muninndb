@@ -7,6 +7,10 @@ import (
 
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	pb "github.com/scrypster/muninndb/proto/gen/go/muninn/v1"
 )
 
@@ -24,11 +28,8 @@ import (
 // Store-only EngineConfig suffices.
 func TestAdapter_Write_UpsertMode_ThreadsToEngine(t *testing.T) {
 	dir := t.TempDir()
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatalf("open pebble: %v", err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
 	// store.Close drains PebbleStore background workers AND closes the db —
 	// mirroring the engine test harness (a separate db.Close() double-closes).
 	defer store.Close()

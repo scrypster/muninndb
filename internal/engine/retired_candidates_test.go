@@ -264,14 +264,8 @@ func TestVersionHead_ForkPastFormerCapIsAmbiguous(t *testing.T) {
 	defer env.stop()
 	ids := oldWordingChain(env, 12)
 
-	rival, err := env.eng.Write(env.ctx, &mbp.WriteRequest{Vault: "default", Concept: "hive routine rival", Content: "A rival branch: rotate frames fortnightly."})
-	if err != nil {
-		t.Fatal(err)
-	}
 	forkAt := env.mustULID(ids[10])
-	if err := env.store.WriteAssociation(env.ctx, env.ws, env.mustULID(rival.ID), forkAt, &storage.Association{
-		TargetID: forkAt, RelType: storage.RelSupersedes, Weight: 1, Confidence: 1, CreatedAt: time.Now(),
-	}); err != nil {
+	if _, err := env.store.WriteEngram(env.ctx, env.ws, &storage.Engram{Concept: "hive routine rival", Content: "A rival branch: rotate frames fortnightly.", Associations: []storage.Association{{TargetID: forkAt, RelType: storage.RelSupersedes, Weight: 1, Confidence: 1, CreatedAt: time.Now()}}}); err != nil {
 		t.Fatal(err)
 	}
 	env.eng.waitWriteTimeIdle()

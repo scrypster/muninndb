@@ -21,6 +21,7 @@ import (
 
 type transferRecord struct {
 	memory        *storage.Engram
+	stages        []codec.DigestState
 	upsert        *[32]byte
 	edges         []v2.AssocRecord
 	ordinals      []storage.OrdinalEntry
@@ -29,9 +30,10 @@ type transferRecord struct {
 }
 
 type transfer struct {
-	space codec.SpaceSpec
-	ids   []id
-	read  func(id) (*transferRecord, error)
+	episodes v2.View
+	space    codec.SpaceSpec
+	ids      []id
+	read     func(id) (*transferRecord, error)
 }
 
 func pinnedTransfer(v v2.View) (transfer, error) {
@@ -68,6 +70,15 @@ func pinnedTransfer(v v2.View) (transfer, error) {
 			return nil, v2.ErrNotFound
 		}
 		r := &transferRecord{memory: e}
+		for bit := uint8(1); bit != 0; bit <<= 1 {
+			row, found, err := v.Memories().GetDigestState(key, bit, [32]byte{})
+			if err != nil {
+				return nil, err
+			}
+			if found && row.InputRev == h.InputRev && row.Status == codec.DigestStatusApplied {
+				r.stages = append(r.stages, row)
+			}
+		}
 		if h.Ownership == codec.OwnershipUpsert && h.HasOwnerHash {
 			owner, err := v2.LookupUpsertKey(v, h.OwnerHash)
 			if err != nil {
@@ -104,18 +115,21 @@ func pinnedTransfer(v v2.View) (transfer, error) {
 			return nil, err
 		}
 		for _, name := range names {
-			entity, _, err := v.Entities().GetEntity(name)
+			entity, ok, err := v.Entities().GetEntity(name)
 			if err != nil {
 				return nil, err
 			}
-			r.entities = append(r.entities, v2.InlineEntityInput{Name: name, EntityType: entity.EntityType, Confidence: entity.Confidence})
+			if !ok {
+				entity.Name = name
+			}
+			r.entities = append(r.entities, v2.InlineEntityInput{Name: displayName(entity), Source: entity.Source, State: entity.State, MergedInto: entity.MergedInto, EntityType: entity.EntityType, Confidence: entity.Confidence})
 		}
 		rels, err := v.Entities().ListRelationships(key)
 		if err != nil {
 			return nil, err
 		}
 		for _, rel := range rels {
-			r.relationships = append(r.relationships, v2.InlineRelationshipInput{From: rel.From, To: rel.To, Predicate: rel.Predicate, Confidence: rel.Confidence})
+			r.relationships = append(r.relationships, v2.InlineRelationshipInput{Source: rel.Source, From: rel.From, To: rel.To, Predicate: rel.Predicate, Confidence: rel.Confidence})
 		}
 		return r, nil
 	}
@@ -143,6 +157,7 @@ func (s *Store) copyVault(ctx context.Context, source, target [8]byte, merge boo
 	if err != nil {
 		return 0, err
 	}
+	t.episodes = v
 	result, err := s.receive(ctx, target, t, merge, false, onCopy)
 	return result.EngramCount, err
 }
@@ -225,7 +240,9 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 		in.Entities = r.entities
 		in.Relationships = r.relationships
-		p, err := v2.PrepareRecord(in, recordMetadata(e, codec.ProvenanceRecord{Event: "copy", Actor: e.CreatedBy}), s.clock)
+		meta := recordMetadata(e, codec.ProvenanceRecord{Event: "copy", Actor: e.CreatedBy})
+		meta.Stages = r.stages
+		p, err := v2.PrepareRecord(in, meta, s.clock)
 		if err != nil {
 			return result, err
 		}
@@ -300,7 +317,56 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		}
 		result.TotalKeys += int64(len(b.commands))
 	}
+	if t.episodes != nil {
+		if err := copyEpisodes(t.episodes, target, batch); err != nil {
+			return result, err
+		}
+	}
 	return result, nil
+}
+
+func copyEpisodes(source, target v2.View, batch func() *StoreBatch) error {
+	episodes, err := source.ListEpisodes(0)
+	if err != nil {
+		return err
+	}
+	for _, ep := range episodes {
+		if _, exists, err := target.GetEpisode(ep.ID); err != nil {
+			return err
+		} else if exists {
+			continue
+		}
+		frames, err := source.ListEpisodeFrames(ep.ID)
+		if err != nil {
+			return err
+		}
+		b := batch()
+		open := ep
+		open.ClosedAt = nil
+		create, err := v2.PreparePutEpisode(open)
+		if err != nil {
+			return err
+		}
+		b.commands = append(b.commands, create)
+		for _, frame := range frames {
+			row, err := v2.PreparePutEpisodeFrame(frame)
+			if err != nil {
+				return err
+			}
+			b.commands = append(b.commands, row)
+		}
+		if ep.ClosedAt != nil {
+			closeEpisode, err := v2.PreparePutEpisode(ep)
+			if err != nil {
+				return err
+			}
+			b.commands = append(b.commands, closeEpisode)
+		}
+		if err := b.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) ExportVaultData(ctx context.Context, ws [8]byte, name string, opts storage.ExportOpts, w io.Writer) (*storage.ExportResult, error) {
@@ -547,7 +613,7 @@ func transferOrder(keys []id, copied map[id]bool, parents map[id][]id) ([]id, er
 }
 
 func archiveEdge(a storage.Association) codec.AssocEdge {
-	e := codec.AssocEdge{RelType: codec.RelType(a.RelType), Weight: a.Weight, Confidence: a.Confidence, PeakWeight: a.PeakWeight, CoActivationCount: a.CoActivationCount}
+	e := codec.AssocEdge{RelType: codec.RelType(a.RelType), Weight: min(a.Weight, 1), Confidence: a.Confidence, PeakWeight: min(a.PeakWeight, 1), CoActivationCount: a.CoActivationCount}
 	if !a.CreatedAt.IsZero() {
 		e.TimePresenceMask |= codec.AssocTimeCreated
 		e.CreatedAtNs = a.CreatedAt.UnixNano()

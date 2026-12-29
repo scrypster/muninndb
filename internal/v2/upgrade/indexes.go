@@ -101,7 +101,19 @@ func checkHistoricalEntry(db pebble.Reader, k, v []byte) error {
 		if err != nil || d.Op != codec.VectorDeltaDelete {
 			break
 		}
-		if _, err := get(db, prefix.HardDeleteFenceKey(s, id)); err != nil {
+		if _, err := get(db, prefix.HardDeleteFenceKey(s, id)); errors.Is(err, pebble.ErrNotFound) {
+			raw, err := get(db, prefix.HeaderV2Key(s, id))
+			if err != nil {
+				return err
+			}
+			h, err := codec.DecodeHeaderV2(raw)
+			if err != nil {
+				return err
+			}
+			if h.InputRev <= 1 {
+				return errors.New("vector deletion without an input edit or hard delete")
+			}
+		} else if err != nil {
 			return err
 		}
 		if _, err := get(db, prefix.VectorKey(s, space, id)); !errors.Is(err, pebble.ErrNotFound) {

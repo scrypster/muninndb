@@ -95,7 +95,7 @@ func PrepareCleanup(receipts bool, age time.Duration) Prepared {
 type mention string
 
 func PrepareIncrementMention(name string) Prepared {
-	return newMutation(cmdDomain, mention(name), len(name), func(w *cmdScratch, s prefix.Scope, now int64, n mention) (any, error) {
+	return newMutation(cmdDomain, mention(normalizeEntityName(name)), len(name), func(w *cmdScratch, s prefix.Scope, now int64, n mention) (any, error) {
 		key := prefix.EntityKey(s, string(n))
 		r, found, err := scratchRow(w, key, codec.DecodeEntityRecord)
 		if err != nil || !found {
@@ -122,7 +122,6 @@ func PrepareRebuildFTS() Prepared {
 		if err != nil {
 			return nil, err
 		}
-		var indexed int64
 		for _, row := range rows {
 			h, err := codec.DecodeHeaderV2(row.Value)
 			if err != nil {
@@ -134,8 +133,7 @@ func PrepareRebuildFTS() Prepared {
 			if err := rebuildFTSScratch(w, s, h); err != nil {
 				return nil, err
 			}
-			indexed++
 		}
-		return indexed, nil
+		return int64(len(rows)), nil
 	})
 }

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"os"
 	"testing"
 
@@ -91,4 +92,30 @@ func openTestStore(t testing.TB) *PebbleStore {
 		os.RemoveAll(dir)
 	})
 	return store
+}
+
+func writeLeaseTestEngram(t *testing.T, store *PebbleStore, ws [8]byte) ULID {
+	t.Helper()
+	id, err := store.WriteEngram(context.Background(), ws, &Engram{
+		Concept: "work item",
+		Content: "a unit of ongoing work",
+		State:   StateActive,
+	})
+	if err != nil {
+		t.Fatalf("WriteEngram: %v", err)
+	}
+	return id
+}
+
+func TestDigestFlagConstants_SyncWithPluginPackage(t *testing.T) {
+	const (
+		canonicalDigestClassified uint16 = 0x20
+		canonicalDigestSummarized uint16 = 0x40
+	)
+	if digestClassifiedFlag != canonicalDigestClassified {
+		t.Errorf("digestClassifiedFlag = 0x%02x, want 0x%02x (plugin.DigestClassified)", digestClassifiedFlag, canonicalDigestClassified)
+	}
+	if digestSummarizedFlag != canonicalDigestSummarized {
+		t.Errorf("digestSummarizedFlag = 0x%02x, want 0x%02x (plugin.DigestSummarized)", digestSummarizedFlag, canonicalDigestSummarized)
+	}
 }

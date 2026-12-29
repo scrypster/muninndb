@@ -8,12 +8,18 @@ import (
 
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // supersedeTestHarness seeds engrams and returns helpers for building recall
 // result sets and asserting supersession ranking behaviour.
 type supersedeTestHarness struct {
+	db  *v2.Store
 	t   *testing.T
 	eng *Engine
 	ctx context.Context
@@ -21,13 +27,20 @@ type supersedeTestHarness struct {
 }
 
 func newSupersedeHarness(t *testing.T) (*supersedeTestHarness, func()) {
-	eng, cleanup := testEnv(t)
-	return &supersedeTestHarness{
+	db := v2test.New(t)
+	eng, _, cleanup := testEnvWithBackend(t, db)
+	return &supersedeTestHarness{db: db,
 		t:   t,
 		eng: eng,
 		ctx: context.Background(),
 		ws:  eng.store.ResolveVaultPrefix("default"),
 	}, cleanup
+}
+
+func (h *supersedeTestHarness) seedConflict(root string, pairs ...string) {
+	h.t.Helper()
+	vh := versionHeadHarness{db: h.db, t: h.t, eng: h.eng, ctx: h.ctx, ws: h.ws}
+	vh.seedConflict(root, pairs...)
 }
 
 func (h *supersedeTestHarness) write(concept, content string) string {
@@ -47,28 +60,6 @@ func (h *supersedeTestHarness) supersede(newID, oldID string) {
 		RelType: uint16(storage.RelSupersedes), Weight: 1.0,
 	}); err != nil {
 		h.t.Fatalf("Link supersedes %s->%s: %v", newID, oldID, err)
-	}
-}
-
-// supersedeLegacy writes a supersedes edge at the store level, bypassing
-// Link's fork guard — the on-disk shape a pre-guard store can hold (a second
-// superseder of one engram). Only for fixtures that pin how recall treats
-// such legacy data.
-func (h *supersedeTestHarness) supersedeLegacy(newID, oldID string) {
-	h.t.Helper()
-	n, err := storage.ParseULID(newID)
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	o, err := storage.ParseULID(oldID)
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	ws := h.eng.store.ResolveVaultPrefix("default")
-	if err := h.eng.store.WriteAssociation(h.ctx, ws, n, o, &storage.Association{
-		TargetID: o, RelType: storage.RelSupersedes, Weight: 1, Confidence: 1, CreatedAt: time.Now(),
-	}); err != nil {
-		h.t.Fatal(err)
 	}
 }
 
@@ -245,8 +236,7 @@ func TestApplySupersession_CycleLeavesUnchanged(t *testing.T) {
 
 	a := h.write("A", "a")
 	b := h.write("B", "b")
-	h.supersede(a, b) // a supersedes b
-	h.supersede(b, a) // b supersedes a  -> cycle
+	h.seedConflict(a, a, b, b, a)
 
 	got := h.apply(h.scored(a, 1.00, b, 0.90))
 	as, _ := scoreOf(got, a)
@@ -387,14 +377,19 @@ func TestApplySupersession_DiamondLeavesUnchanged(t *testing.T) {
 	x := h.write("contested", "x")
 	b := h.write("superseder one", "b")
 	c := h.write("superseder two", "c")
-	h.supersede(b, x)
-	h.supersedeLegacy(c, x) // x now has two active superseders (legacy shape; Link refuses it)
+	h.seedConflict(x, x, b, x, c)
 
 	got := h.apply(h.scored(x, 1.00))
 	xs, _ := scoreOf(got, x)
 	if xs != 1.00 {
 		t.Errorf("ambiguous (multi-superseder) engram must be left unchanged, got %v", xs)
 	}
+}
+
+type selfLoopStore struct{ storage.EngineStore }
+
+func (s selfLoopStore) SupersedersOf(_ context.Context, _ [8]byte, id storage.ULID) ([]storage.ULID, error) {
+	return []storage.ULID{id}, nil
 }
 
 // TestApplySupersession_SelfLoop: supersede(a,a) is a self-cycle; must be treated
@@ -404,9 +399,9 @@ func TestApplySupersession_SelfLoop(t *testing.T) {
 	defer cleanup()
 
 	a := h.write("self", "a")
-	h.supersede(a, a)
-
-	got := h.apply(h.scored(a, 1.00))
+	eng := NewEngine(EngineConfig{Store: selfLoopStore{h.eng.store}})
+	defer eng.Stop()
+	got, _ := eng.applySupersession(h.ctx, h.ws, h.scored(a, 1.0), &activation.ActivateRequest{}, time.Now())
 	as, _ := scoreOf(got, a)
 	if as != 1.00 {
 		t.Errorf("self-loop must leave score unchanged, got %v", as)
@@ -971,12 +966,13 @@ func TestApplySupersession_InjectionCountsInTotalFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse head: %v", err)
 	}
-	if err := eng.store.WriteAssociation(ctx, ws, headULID, staleULID, &storage.Association{
-		TargetID: staleULID, RelType: storage.RelSupersedes, Weight: 1.0, Confidence: 1.0,
-	}); err != nil {
+	edge, err := v2.PrepareImportAssociation(v2.AssocRecord{SourceID: headULID, TargetID: staleULID, Edge: codec.AssocEdge{RelType: codec.RelSupersedes, Weight: 1, PeakWeight: 1, Confidence: 1}}, policy.NewSystemClock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.store.(*v2bridge.Store).Submit(ctx, ws, edge); err != nil {
 		t.Fatalf("write supersedes association: %v", err)
 	}
-
 	after, err := eng.Activate(ctx, query)
 	if err != nil {
 		t.Fatalf("activate (after): %v", err)

@@ -8,22 +8,11 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 )
 
 const liveDim = 64
-
-func memDB(t *testing.T) *pebble.DB {
-	t.Helper()
-	db, err := pebble.Open("hnsw-live", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	return db
-}
 
 func nearVec(rng *rand.Rand, base []float32, eps float32) []float32 {
 	n := randomUnitVector(rng, len(base))
@@ -51,30 +40,30 @@ func normalize(v []float32, s float64) []float32 {
 // (eps 0.8) and dup near-duplicates on the topic (eps 0.25) — the shape an
 // evolve chain of dup versions leaves in the graph. It returns the index, the
 // relevant ids, the duplicate ids and a query on the topic.
-func starvationIndex(t *testing.T, bg, rel, dup int) (*hnsw.Index, map[[16]byte]bool, map[[16]byte]bool, []float32) {
+func starvationIndex(t *testing.T, bg, rel, dup int) (*hnsw.Registry, *v2bridge.Store, map[[16]byte]bool, map[[16]byte]bool, []float32) {
 	t.Helper()
-	db := memDB(t)
-	idx := hnsw.NewWithParams(db, testWS(), 64, 0)
+	db := newVectorStore(t)
+	idx := hnsw.NewV2Registry(db, nil)
 	t.Cleanup(idx.Close)
 	rng := rand.New(rand.NewSource(42))
 	topic := randomUnitVector(rng, liveDim)
 	for i := 0; i < bg; i++ {
-		idx.Insert(newID(rng), randomUnitVector(rng, liveDim))
+		insertVector(t, idx, db, newID(rng), randomUnitVector(rng, liveDim))
 	}
 	relIDs := map[[16]byte]bool{}
 	for i := 0; i < rel; i++ {
 		id := newID(rng)
 		relIDs[id] = true
-		idx.Insert(id, nearVec(rng, topic, 0.8))
+		insertVector(t, idx, db, id, nearVec(rng, topic, 0.8))
 	}
 	dupIDs := map[[16]byte]bool{}
 	for i := 0; i < dup; i++ {
 		id := newID(rng)
 		dupIDs[id] = true
-		idx.Insert(id, nearVec(rng, topic, 0.25))
+		insertVector(t, idx, db, id, nearVec(rng, topic, 0.25))
 	}
-	idx.ForceGraphForTest(t)
-	return idx, relIDs, dupIDs, nearVec(rand.New(rand.NewSource(7)), topic, 0.25)
+	idx.ForceGraphForTest(t, testWS(), 64)
+	return idx, db, relIDs, dupIDs, nearVec(rand.New(rand.NewSource(7)), topic, 0.25)
 }
 
 func countIn(hits []hnsw.ScoredID, set map[[16]byte]bool) int {
@@ -94,17 +83,17 @@ func TestSearchLive_NoRetiredMatchesSearch(t *testing.T) {
 	// Hermetic (its own seeded corpus, store and index; no package state), so it
 	// runs in parallel and its -race cost overlaps the package's other heavy tests.
 	t.Parallel()
-	idx, _, _, _ := starvationIndex(t, 1500, 0, 0)
+	idx, _, _, _, _ := starvationIndex(t, 1500, 0, 0)
 	rng := rand.New(rand.NewSource(9))
 	ctx := context.Background()
 	for q := 0; q < 40; q++ {
 		query := randomUnitVector(rng, liveDim)
 		for _, k := range []int{10, 45, 200} {
-			want, err := idx.Search(ctx, query, k)
+			want, err := idx.Search(ctx, testWS(), query, k)
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, shadows, stats, err := idx.SearchLive(ctx, query, k, func([16]byte) bool { return false }, 16)
+			got, shadows, stats, err := idx.SearchLive(ctx, testWS(), query, k, func([16]byte) bool { return false }, 16)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -126,15 +115,15 @@ func TestSearchLive_RetiredClusterDoesNotTakeSlots(t *testing.T) {
 	// Hermetic (its own seeded corpus, store and index; no package state), so it
 	// runs in parallel and its -race cost overlaps the package's other heavy tests.
 	t.Parallel()
-	idx, rel, dup, q := starvationIndex(t, 1980, 20, 500)
+	idx, _, rel, dup, q := starvationIndex(t, 1980, 20, 500)
 	ctx := context.Background()
 	retired := func(id [16]byte) bool { return dup[id] }
 
-	plain, err := idx.Search(ctx, q, 45)
+	plain, err := idx.Search(ctx, testWS(), q, 45)
 	if err != nil {
 		t.Fatal(err)
 	}
-	live, shadows, stats, err := idx.SearchLive(ctx, q, 45, retired, 16)
+	live, shadows, stats, err := idx.SearchLive(ctx, testWS(), q, 45, retired, 16)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,11 +163,14 @@ func TestSearchLive_RetiredClusterDoesNotTakeSlots(t *testing.T) {
 // Tombstoned (hard-deleted) nodes route but are never results and never
 // shadows.
 func TestSearchLive_TombstonedNeverReturned(t *testing.T) {
-	idx, _, dup, q := starvationIndex(t, 300, 20, 40)
+	idx, db, _, dup, q := starvationIndex(t, 300, 20, 40)
 	for id := range dup {
-		idx.Tombstone(id)
+		if err := db.SoftDelete(t.Context(), testWS(), id); err != nil {
+			t.Fatal(err)
+		}
+		idx.TombstoneNode(testWS(), id)
 	}
-	live, shadows, _, err := idx.SearchLive(context.Background(), q, 30, func([16]byte) bool { return false }, 16)
+	live, shadows, _, err := idx.SearchLive(context.Background(), testWS(), q, 30, func([16]byte) bool { return false }, 16)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,8 +191,8 @@ func TestSearchLive_ChainAimedRecallAgainstExact(t *testing.T) {
 	// Hermetic (its own seeded corpus, store and index; no package state), so it
 	// runs in parallel and its -race cost overlaps the package's other heavy tests.
 	t.Parallel()
-	db := memDB(t)
-	idx := hnsw.NewWithParams(db, testWS(), 64, 0)
+	db := newVectorStore(t)
+	idx := hnsw.NewV2Registry(db, nil)
 	t.Cleanup(idx.Close)
 	rng := rand.New(rand.NewSource(1))
 	type node struct {
@@ -226,13 +218,13 @@ func TestSearchLive_ChainAimedRecallAgainstExact(t *testing.T) {
 	rng.Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
 	ret := map[[16]byte]bool{}
 	for _, n := range all {
-		idx.Insert(n.id, n.v)
+		insertVector(t, idx, db, n.id, n.v)
 		if n.ret {
 			ret[n.id] = true
 		}
 	}
 	ctx := context.Background()
-	idx.ForceGraphForTest(t)
+	idx.ForceGraphForTest(t, testWS(), 64)
 	qr := rand.New(rand.NewSource(2))
 	sum, nq := 0.0, 0
 	for c := range topics {
@@ -253,7 +245,7 @@ func TestSearchLive_ChainAimedRecallAgainstExact(t *testing.T) {
 			for _, e := range ex[:10] {
 				truth[e.id] = true
 			}
-			live, _, _, err := idx.SearchLive(ctx, q, 63, func(id [16]byte) bool { return ret[id] }, 16)
+			live, _, _, err := idx.SearchLive(ctx, testWS(), q, 63, func(id [16]byte) bool { return ret[id] }, 16)
 			if err != nil {
 				t.Fatal(err)
 			}

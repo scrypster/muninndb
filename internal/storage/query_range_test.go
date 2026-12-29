@@ -1,16 +1,18 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // TestListByStateInRange writes 3 engrams with CreatedAt values spanning a range,
 // then calls ListByStateInRange with a window that covers only 2 of them.
 // Verifies that exactly 2 IDs are returned.
 func TestListByStateInRange(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("range-test")
 	ctx := context.Background()
 
@@ -22,7 +24,7 @@ func TestListByStateInRange(t *testing.T) {
 	tIn2 := now.Add(-1 * time.Hour)
 
 	// Write engram outside the window.
-	engOld := &Engram{
+	engOld := &storage.Engram{
 		Concept:   "old engram",
 		Content:   "outside the range window",
 		CreatedAt: tOld,
@@ -33,7 +35,7 @@ func TestListByStateInRange(t *testing.T) {
 	}
 
 	// Write two engrams inside the window.
-	engIn1 := &Engram{
+	engIn1 := &storage.Engram{
 		Concept:   "in-window engram 1",
 		Content:   "inside the range window first",
 		CreatedAt: tIn1,
@@ -43,7 +45,7 @@ func TestListByStateInRange(t *testing.T) {
 		t.Fatalf("WriteEngram (in1): %v", err)
 	}
 
-	engIn2 := &Engram{
+	engIn2 := &storage.Engram{
 		Concept:   "in-window engram 2",
 		Content:   "inside the range window second",
 		CreatedAt: tIn2,
@@ -58,7 +60,7 @@ func TestListByStateInRange(t *testing.T) {
 	since := tIn1.Add(-time.Millisecond)
 	until := tIn2.Add(time.Millisecond)
 
-	ids, err := store.ListByStateInRange(ctx, ws, StateActive, since, until, 100)
+	ids, err := store.ListByStateInRange(ctx, ws, storage.StateActive, since, until, 100)
 	if err != nil {
 		t.Fatalf("ListByStateInRange: %v", err)
 	}
@@ -68,7 +70,7 @@ func TestListByStateInRange(t *testing.T) {
 	}
 
 	// Verify the returned IDs are the two in-window engrams.
-	found := make(map[ULID]bool)
+	found := make(map[storage.ULID]bool)
 	for _, id := range ids {
 		found[id] = true
 	}
@@ -83,7 +85,7 @@ func TestListByStateInRange(t *testing.T) {
 // TestEngramIDsByCreatedRange writes engrams at distinct timestamps and verifies
 // that EngramIDsByCreatedRange returns only those within the specified window.
 func TestEngramIDsByCreatedRange(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("ids-by-range-test")
 	ctx := context.Background()
 
@@ -93,7 +95,7 @@ func TestEngramIDsByCreatedRange(t *testing.T) {
 	tIn2 := now.Add(-1 * time.Hour)
 
 	// Write one engram outside the window.
-	if _, err := store.WriteEngram(ctx, ws, &Engram{
+	if _, err := store.WriteEngram(ctx, ws, &storage.Engram{
 		Concept:   "old",
 		Content:   "outside window",
 		CreatedAt: tOld,
@@ -102,7 +104,7 @@ func TestEngramIDsByCreatedRange(t *testing.T) {
 	}
 
 	// Write two engrams inside the window.
-	id1, err := store.WriteEngram(ctx, ws, &Engram{
+	id1, err := store.WriteEngram(ctx, ws, &storage.Engram{
 		Concept:   "in-window-1",
 		Content:   "first in window",
 		CreatedAt: tIn1,
@@ -110,7 +112,7 @@ func TestEngramIDsByCreatedRange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WriteEngram (in1): %v", err)
 	}
-	id2, err := store.WriteEngram(ctx, ws, &Engram{
+	id2, err := store.WriteEngram(ctx, ws, &storage.Engram{
 		Concept:   "in-window-2",
 		Content:   "second in window",
 		CreatedAt: tIn2,
@@ -130,7 +132,7 @@ func TestEngramIDsByCreatedRange(t *testing.T) {
 		t.Errorf("EngramIDsByCreatedRange returned %d IDs, want 2", len(ids))
 	}
 
-	found := make(map[ULID]bool)
+	found := make(map[storage.ULID]bool)
 	for _, id := range ids {
 		found[id] = true
 	}
@@ -147,7 +149,7 @@ func TestEngramIDsByCreatedRange(t *testing.T) {
 // newest-first, that truncation sacrifices the oldest entries (not the newest),
 // and that the since/until window bounds the scan.
 func TestListByTagInRange_NewestFirst(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("tag-range-test")
 	ctx := context.Background()
 
@@ -160,9 +162,9 @@ func TestListByTagInRange_NewestFirst(t *testing.T) {
 		now.Add(-2 * time.Hour),
 		now.Add(-1 * time.Hour),
 	}
-	ids := make([]ULID, len(times))
+	ids := make([]storage.ULID, len(times))
 	for i, ts := range times {
-		id, err := store.WriteEngram(ctx, ws, &Engram{
+		id, err := store.WriteEngram(ctx, ws, &storage.Engram{
 			Concept:   "tagged",
 			Content:   "content",
 			Tags:      []string{"t"},
@@ -182,7 +184,7 @@ func TestListByTagInRange_NewestFirst(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListByTagInRange full: %v", err)
 	}
-	wantFull := []ULID{ids[4], ids[3], ids[2], ids[1], ids[0]}
+	wantFull := []storage.ULID{ids[4], ids[3], ids[2], ids[1], ids[0]}
 	if len(got) != len(wantFull) {
 		t.Fatalf("full scan: got %d IDs, want %d", len(got), len(wantFull))
 	}
@@ -198,7 +200,7 @@ func TestListByTagInRange_NewestFirst(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListByTagInRange truncated: %v", err)
 	}
-	wantTrunc := []ULID{ids[4], ids[3], ids[2]}
+	wantTrunc := []storage.ULID{ids[4], ids[3], ids[2]}
 	if len(gotTrunc) != len(wantTrunc) {
 		t.Fatalf("truncated scan: got %d IDs, want %d", len(gotTrunc), len(wantTrunc))
 	}
@@ -215,7 +217,7 @@ func TestListByTagInRange_NewestFirst(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListByTagInRange windowed: %v", err)
 	}
-	wantWin := []ULID{ids[4], ids[3], ids[2]}
+	wantWin := []storage.ULID{ids[4], ids[3], ids[2]}
 	if len(gotWin) != len(wantWin) {
 		t.Fatalf("windowed scan: got %d IDs, want %d", len(gotWin), len(wantWin))
 	}
@@ -233,14 +235,14 @@ func TestListByTagInRange_NewestFirst(t *testing.T) {
 // both tags. A K-way stream intersection must still find it, because the limit
 // bounds intersection OUTPUT, not the per-stream input scan.
 func TestListByTagsAllInRange_AllTruncated(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("tags-all-truncated")
 	ctx := context.Background()
 
 	base := time.Now().Add(-24 * time.Hour)
 
 	// Oldest engram, carries both tags — the true positive.
-	target, err := store.WriteEngram(ctx, ws, &Engram{
+	target, err := store.WriteEngram(ctx, ws, &storage.Engram{
 		Concept: "target", Content: "old, both tags", Tags: []string{"A", "B"}, CreatedAt: base,
 	})
 	if err != nil {
@@ -250,12 +252,12 @@ func TestListByTagsAllInRange_AllTruncated(t *testing.T) {
 	// Three newer A-only and three newer B-only decoys. With limit 3, each tag's
 	// newest-first window is entirely decoys and never reaches the target.
 	for i := 0; i < 3; i++ {
-		if _, err := store.WriteEngram(ctx, ws, &Engram{
+		if _, err := store.WriteEngram(ctx, ws, &storage.Engram{
 			Concept: "a-decoy", Content: "A only", Tags: []string{"A"}, CreatedAt: base.Add(time.Duration(i+1) * time.Hour),
 		}); err != nil {
 			t.Fatalf("WriteEngram(a-decoy %d): %v", i, err)
 		}
-		if _, err := store.WriteEngram(ctx, ws, &Engram{
+		if _, err := store.WriteEngram(ctx, ws, &storage.Engram{
 			Concept: "b-decoy", Content: "B only", Tags: []string{"B"}, CreatedAt: base.Add(time.Duration(i+1) * time.Hour),
 		}); err != nil {
 			t.Fatalf("WriteEngram(b-decoy %d): %v", i, err)
@@ -277,16 +279,16 @@ func TestListByTagsAllInRange_AllTruncated(t *testing.T) {
 // TestListByTagsAllInRange_LimitOnOutput verifies that limit bounds the number of
 // emitted intersection results (the newest ones), not the per-tag input scan.
 func TestListByTagsAllInRange_LimitOnOutput(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("tags-all-limit")
 	ctx := context.Background()
 
 	base := time.Now().Add(-24 * time.Hour)
 
 	// Five engrams carrying BOTH tags, ascending in time.
-	both := make([]ULID, 5)
+	both := make([]storage.ULID, 5)
 	for i := 0; i < 5; i++ {
-		id, err := store.WriteEngram(ctx, ws, &Engram{
+		id, err := store.WriteEngram(ctx, ws, &storage.Engram{
 			Concept: "both", Content: "carries both", Tags: []string{"A", "B"}, CreatedAt: base.Add(time.Duration(i) * time.Hour),
 		})
 		if err != nil {
@@ -296,7 +298,7 @@ func TestListByTagsAllInRange_LimitOnOutput(t *testing.T) {
 	}
 	// Some single-tag decoys interleaved so the streams are not pure.
 	for i := 0; i < 4; i++ {
-		if _, err := store.WriteEngram(ctx, ws, &Engram{
+		if _, err := store.WriteEngram(ctx, ws, &storage.Engram{
 			Concept: "a-only", Content: "A only", Tags: []string{"A"}, CreatedAt: base.Add(time.Duration(i)*time.Hour + 30*time.Minute),
 		}); err != nil {
 			t.Fatalf("WriteEngram(a-only %d): %v", i, err)
@@ -311,7 +313,7 @@ func TestListByTagsAllInRange_LimitOnOutput(t *testing.T) {
 		t.Fatalf("ListByTagsAllInRange: %v", err)
 	}
 	// Expect the 3 NEWEST both-tag engrams, newest-first: both[4], both[3], both[2].
-	want := []ULID{both[4], both[3], both[2]}
+	want := []storage.ULID{both[4], both[3], both[2]}
 	if len(got) != len(want) {
 		t.Fatalf("got %d IDs, want %d (limit must bound output to the newest matches)", len(got), len(want))
 	}
@@ -327,18 +329,18 @@ func TestListByTagsAllInRange_LimitOnOutput(t *testing.T) {
 // duplicated tag must not open a redundant iterator over the same stream); there
 // is no behavioral difference to assert, so this locks in result-equivalence.
 func TestListByTagsAllInRange_DuplicateTagsEquivalent(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("tags-all-dupe")
 	ctx := context.Background()
 
 	base := time.Now().Add(-24 * time.Hour)
 	for i := 0; i < 3; i++ {
-		if _, err := store.WriteEngram(ctx, ws, &Engram{
+		if _, err := store.WriteEngram(ctx, ws, &storage.Engram{
 			Concept: "both", Content: "A and B", Tags: []string{"A", "B"}, CreatedAt: base.Add(time.Duration(i) * time.Hour),
 		}); err != nil {
 			t.Fatalf("WriteEngram(both %d): %v", i, err)
 		}
-		if _, err := store.WriteEngram(ctx, ws, &Engram{
+		if _, err := store.WriteEngram(ctx, ws, &storage.Engram{
 			Concept: "a", Content: "A only", Tags: []string{"A"}, CreatedAt: base.Add(time.Duration(i)*time.Hour + 10*time.Minute),
 		}); err != nil {
 			t.Fatalf("WriteEngram(a %d): %v", i, err)
@@ -348,7 +350,7 @@ func TestListByTagsAllInRange_DuplicateTagsEquivalent(t *testing.T) {
 	epoch := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	far := time.Now().Add(time.Hour)
 
-	eq := func(a, b []ULID) bool {
+	eq := func(a, b []storage.ULID) bool {
 		if len(a) != len(b) {
 			return false
 		}
@@ -391,7 +393,7 @@ func TestListByTagsAllInRange_DuplicateTagsEquivalent(t *testing.T) {
 // LowestRelevanceIDs(ctx, ws, 3), and verifies that 3 IDs are returned and they
 // correspond to the 3 lowest-relevance engrams.
 func TestLowestRelevanceIDs(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("lowest-relevance-test")
 	ctx := context.Background()
 
@@ -408,9 +410,9 @@ func TestLowestRelevanceIDs(t *testing.T) {
 		{0.9, "very high relevance"},
 	}
 
-	writtenIDs := make([]ULID, len(engrams))
+	writtenIDs := make([]storage.ULID, len(engrams))
 	for i, e := range engrams {
-		eng := &Engram{
+		eng := &storage.Engram{
 			Concept:   e.concept,
 			Content:   "content for relevance test",
 			Relevance: e.relevance,
@@ -433,7 +435,7 @@ func TestLowestRelevanceIDs(t *testing.T) {
 	}
 
 	// The 3 lowest relevance engrams are at indices 0, 1, 2 (scores 0.0, 0.1, 0.2).
-	lowestSet := map[ULID]bool{
+	lowestSet := map[storage.ULID]bool{
 		writtenIDs[0]: true,
 		writtenIDs[1]: true,
 		writtenIDs[2]: true,
@@ -445,7 +447,7 @@ func TestLowestRelevanceIDs(t *testing.T) {
 	}
 
 	// The 2 highest relevance engrams (indices 3, 4) must NOT appear in results.
-	highSet := map[ULID]bool{
+	highSet := map[storage.ULID]bool{
 		writtenIDs[3]: true,
 		writtenIDs[4]: true,
 	}

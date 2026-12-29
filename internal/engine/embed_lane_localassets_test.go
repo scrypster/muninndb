@@ -16,8 +16,10 @@ import (
 	"github.com/scrypster/muninndb/internal/index/fts"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	embedpkg "github.com/scrypster/muninndb/internal/plugin/embed"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // providerEmbedder adapts the bundled LocalProvider straight to
@@ -39,14 +41,11 @@ func laneEnv(t *testing.T) (*Engine, *embedpkg.LocalProvider) {
 	if _, err := p.Init(context.Background(), embedpkg.ProviderHTTPConfig{DataDir: dir}); err != nil {
 		t.Skipf("local embed provider init failed (assets missing? run make fetch-assets): %v", err)
 	}
-	db, err := storage.OpenPebble(dir+"/db", storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 	emb := providerEmbedder{p}
-	hnswReg := hnswpkg.NewRegistry(db)
+	hnswReg := hnswpkg.NewV2Registry(store, nil)
 	actEngine := activation.New(store, activation.NewFTSAdapter(ftsIdx), activation.NewHNSWAdapter(hnswReg), emb)
 	eng := NewEngine(EngineConfig{
 		Store: store, FTSIndex: ftsIdx, ActivationEngine: actEngine,

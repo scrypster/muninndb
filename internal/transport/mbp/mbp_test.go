@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ---------------------------------------------------------------------------
@@ -73,12 +73,8 @@ func (e *stubEngine) Stat(_ context.Context, _ *StatRequest) (*StatResponse, err
 // vault) operate without an API key. Vault-isolation behaviour is covered
 // separately in vault_scope_test.go.
 func newTestServer(t *testing.T, eng EngineAPI) *Server {
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		panic("open test auth db: " + err.Error())
-	}
-	t.Cleanup(func() { db.Close() })
-	store := auth.NewStore(db)
+	db := v2test.New(t)
+	store := auth.NewV2Store(db, policy.NewSystemClock())
 	if err := store.SetVaultConfig(auth.VaultConfig{Name: "default", Public: true}); err != nil {
 		panic("set default vault config: " + err.Error())
 	}

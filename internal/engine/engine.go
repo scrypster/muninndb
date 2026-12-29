@@ -1033,6 +1033,13 @@ func (e *Engine) endVaultOp() {
 // context is done or the engine begins shutting down. Long-running synchronous
 // vault operations should use this so Stop() can actively interrupt them rather
 // than only waiting for the fixed vaultOpWG drain timeout.
+func (e *Engine) vaultOpError(err error) error {
+	if errors.Is(err, context.Canceled) && e.stopCtx != nil && e.stopCtx.Err() != nil {
+		return fmt.Errorf("engine is shutting down: %w", err)
+	}
+	return err
+}
+
 func (e *Engine) vaultOpContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		if e.stopCtx != nil {
@@ -1655,7 +1662,7 @@ func (e *Engine) Read(ctx context.Context, req *mbp.ReadRequest) (*mbp.ReadRespo
 		// land AccessCount at N.
 		if e.ResolveVaultPlasticity(req.Vault).ReinforceOnRead {
 			e.spawnFireAndForget(func() {
-				_ = e.store.TouchAccess(e.stopCtx, wsPrefix, id)
+				_ = e.store.TouchAccess(context.WithoutCancel(e.stopCtx), wsPrefix, id)
 			})
 		}
 	}
@@ -1772,6 +1779,7 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 	// Pin a Pebble snapshot so all read phases see a consistent point-in-time view.
 	ctx, snap, err := e.store.ReadSnapshot(ctx, wsPrefix)
 	if err != nil {
+		countRecallError(req.Vault, err)
 		return nil, err
 	}
 	defer snap.Close()
@@ -1925,17 +1933,7 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 	// Run activation
 	result, err := e.activation.Run(ctx, actReq)
 	if err != nil {
-		// #606: hard-failure counter, labelled by a coarse reason so an
-		// operator can separate a caller-side cancellation/timeout (expected
-		// under load, not an embed/activation defect) from an actual
-		// activation error.
-		reason := "activation_error"
-		if errors.Is(err, context.DeadlineExceeded) {
-			reason = "timeout"
-		} else if errors.Is(err, context.Canceled) {
-			reason = "canceled"
-		}
-		metrics.RecallErrorsTotal.WithLabelValues(req.Vault, reason).Inc()
+		countRecallError(req.Vault, err)
 		return nil, fmt.Errorf("activation: %w", err)
 	}
 	result.Calibration.UncalibratedBasis = calibrationBasis
@@ -3655,9 +3653,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 	// records for the successor, so every evolved memory silently vanished
 	// from FindByEntity and entity scoring from the moment it was evolved.
 	// The link and relationship keys are queued into the same atomic batch as
-	// the engram writes; the mention-count and co-occurrence ledgers are funded
-	// post-commit (see below). Caller-supplied inline entities suppress the
-	// carry entirely — they replace the set rather than merging with it.
+	// the engram writes.
 	var carriedEntities []string
 	var carriedRels []storage.RelationshipRecord
 	if len(entities) == 0 {
@@ -3734,41 +3730,28 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		return nil, fmt.Errorf("evolve: batch commit: %w", clientEmbeddingError(err))
 	}
 
-	// Fund the ledgers for the carried links. The mention-count and
-	// co-occurrence ledgers are one increment per link key created, one
-	// decrement per link key destroyed: DeleteEngram decrements both
-	// unconditionally for every link it removes, so a carried link with no
-	// matching increment becomes an unfunded liability that the pruner cashes
-	// in — hard-delete the predecessor and MentionCount under-reads while the
-	// successor is still linked, and a co-occurrence pair drops to zero and
-	// vanishes from ScanEntityClusters while both entities are still mentioned
-	// together. Done post-commit, mirroring DeleteEngram's post-commit
-	// decrements: a crash here leaves counts slightly low with the links
-	// intact, the mirror image of DeleteEngram's slightly-high stale case.
-	for _, name := range carriedEntities {
-		if err := e.store.IncrementEntityMentionCount(ctx, wsPrefix, name); err != nil {
-			slog.Warn("engine: evolve: failed to increment mention count for carried entity", "entity", name, "engram", newULID.String(), "err", err)
-		}
-	}
-	// Cap mirrors DeleteEngram's maxCoOccurrenceEntities. Beyond the cap the
-	// ledger is best-effort on both sides — DeleteEngram's first-50 comes from
-	// map iteration, so the truncated subsets need not be identical — matching
-	// the pre-existing behaviour for >50-entity engrams rather than fixing it.
-	const maxCoOccurrenceEntities = 50
-	coNames := carriedEntities
-	if len(coNames) > maxCoOccurrenceEntities {
-		slog.Warn("engine: evolve: engram has unusually many carried entities, co-occurrence funding capped",
-			"engram", newULID.String(), "entity_count", len(carriedEntities), "cap", maxCoOccurrenceEntities)
-		coNames = coNames[:maxCoOccurrenceEntities]
-	}
-	for i := 0; i < len(coNames); i++ {
-		for j := i + 1; j < len(coNames); j++ {
-			if err := e.store.IncrementEntityCoOccurrence(ctx, wsPrefix, coNames[i], coNames[j]); err != nil {
-				slog.Warn("engine: evolve: failed to increment co-occurrence for carried pair", "a", coNames[i], "b", coNames[j], "engram", newULID.String(), "err", err)
+	if e.legacyRepairs != nil {
+		for _, name := range carriedEntities {
+			if err := e.store.IncrementEntityMentionCount(ctx, wsPrefix, name); err != nil {
+				slog.Warn("engine: evolve: failed to increment mention count for carried entity", "entity", name, "engram", newULID.String(), "err", err)
 			}
 		}
-	}
+		const maxCoOccurrenceEntities = 50
+		coNames := carriedEntities
+		if len(coNames) > maxCoOccurrenceEntities {
+			slog.Warn("engine: evolve: engram has unusually many carried entities, co-occurrence funding capped",
+				"engram", newULID.String(), "entity_count", len(carriedEntities), "cap", maxCoOccurrenceEntities)
+			coNames = coNames[:maxCoOccurrenceEntities]
+		}
+		for i := 0; i < len(coNames); i++ {
+			for j := i + 1; j < len(coNames); j++ {
+				if err := e.store.IncrementEntityCoOccurrence(ctx, wsPrefix, coNames[i], coNames[j]); err != nil {
+					slog.Warn("engine: evolve: failed to increment co-occurrence for carried pair", "a", coNames[i], "b", coNames[j], "engram", newULID.String(), "err", err)
+				}
+			}
+		}
 
+	}
 	// Caller-supplied inline entities replace the carry: the update changed what
 	// the memory is about. These are genuinely new mentions, so they take the
 	// same path remember's inline entities do — record upsert (which funds the
@@ -3785,11 +3768,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 				Type:       typ,
 				Confidence: 1.0,
 			}
-			if err := e.store.UpsertEntityRecord(ctx, wsPrefix, record, "inline"); err != nil {
-				slog.Warn("engine: evolve: failed to store inline entity", "name", ent.Name, "err", err)
-				continue
-			}
-			if err := e.store.WriteEntityEngramLink(ctx, wsPrefix, newULID, ent.Name); err != nil {
+			if err := e.store.WriteInlineEntity(ctx, wsPrefix, newULID, record); err != nil {
 				slog.Warn("engine: evolve: failed to link inline entity", "name", ent.Name, "err", err)
 				continue
 			}
@@ -3797,8 +3776,10 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		}
 		for i := 0; i < len(linkedEntityNames); i++ {
 			for j := i + 1; j < len(linkedEntityNames); j++ {
-				if err := e.store.IncrementEntityCoOccurrence(ctx, wsPrefix, linkedEntityNames[i], linkedEntityNames[j]); err != nil {
-					slog.Warn("engine: evolve: failed to increment co-occurrence", "vault", vault, "engram", newULID.String(), "entity_a", linkedEntityNames[i], "entity_b", linkedEntityNames[j], "err", err)
+				if e.legacyRepairs != nil {
+					if err := e.store.IncrementEntityCoOccurrence(ctx, wsPrefix, linkedEntityNames[i], linkedEntityNames[j]); err != nil {
+						slog.Warn("engine: evolve: failed to increment co-occurrence", "vault", vault, "engram", newULID.String(), "entity_a", linkedEntityNames[i], "entity_b", linkedEntityNames[j], "err", err)
+					}
 				}
 				if err := e.store.UpsertRelationshipRecord(ctx, wsPrefix, newULID, storage.RelationshipRecord{
 					FromEntity: linkedEntityNames[i],
@@ -5165,4 +5146,14 @@ func resolveScoringPlan(req *mbp.ActivateRequest, resolved *auth.ResolvedPlastic
 	}
 
 	return w, threshold, hopDepth
+}
+
+func countRecallError(vault string, err error) {
+	reason := "activation_error"
+	if errors.Is(err, context.DeadlineExceeded) {
+		reason = "timeout"
+	} else if errors.Is(err, context.Canceled) {
+		reason = "canceled"
+	}
+	metrics.RecallErrorsTotal.WithLabelValues(vault, reason).Inc()
 }

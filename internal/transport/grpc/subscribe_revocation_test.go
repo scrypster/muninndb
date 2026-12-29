@@ -15,8 +15,11 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	transportgrpc "github.com/scrypster/muninndb/internal/transport/grpc"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	pb "github.com/scrypster/muninndb/proto/gen/go/muninn/v1"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -32,7 +35,7 @@ import (
 type pushServer struct {
 	eng      *engine.Engine
 	store    *auth.Store
-	pstore   *storage.PebbleStore
+	pstore   *v2bridge.Store
 	triggers *trigger.TriggerSystem
 	addr     string
 }
@@ -41,14 +44,11 @@ func newPushServer(t *testing.T, configure func(*transportgrpc.Server)) *pushSer
 	t.Helper()
 	opts := storage.DefaultOptions()
 	opts.FS = vfs.NewMem()
-	db, err := storage.OpenPebble("grpc-push", opts)
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 	embedder := activation.NewNoopEmbedder()
-	authStore := auth.NewStore(db)
+	authStore := auth.NewV2Store(db, policy.NewSystemClock())
 	triggers := trigger.New(store, trigger.NewFTSAdapter(ftsIdx), nil, embedder)
 	ctx, cancel := context.WithCancel(context.Background())
 	go triggers.Start(ctx)

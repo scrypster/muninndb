@@ -8,6 +8,7 @@ import (
 	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestResolveForkTool(t *testing.T) {
@@ -24,11 +25,7 @@ func TestResolveForkTool(t *testing.T) {
 	for _, action := range []string{"unlink", "retire_other"} {
 		t.Run(action, func(t *testing.T) {
 			root, keep, rival := write("origin "+action), write("keep "+action), write("rival "+action)
-			for _, id := range []storage.ULID{keep, rival} {
-				if err := env.pstore.WriteAssociation(t.Context(), ws, id, root, &storage.Association{TargetID: root, RelType: storage.RelSupersedes, Weight: 1}); err != nil {
-					t.Fatal(err)
-				}
-			}
+			v2test.SeedFork(t, env.db, "default", root, keep, rival)
 			args := map[string]any{"lineage_id": root.String(), "keep_id": keep.String(), "action": action}
 			call := func(mode string, want int) {
 				t.Helper()

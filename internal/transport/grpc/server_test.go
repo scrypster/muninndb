@@ -8,13 +8,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/storage"
 	transportgrpc "github.com/scrypster/muninndb/internal/transport/grpc"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	pb "github.com/scrypster/muninndb/proto/gen/go/muninn/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -154,12 +154,8 @@ func (m *mockEngine) AdjustConfidence(ctx context.Context, req *pb.AdjustConfide
 // newTestAuthStore opens an in-memory pebble database and returns an auth.Store.
 func newTestAuthStore(t *testing.T) *auth.Store {
 	t.Helper()
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatalf("open test auth db: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	return auth.NewStore(db)
+	db := v2test.New(t)
+	return auth.NewV2Store(db, policy.NewSystemClock())
 }
 
 // freePort returns an available TCP port on localhost.

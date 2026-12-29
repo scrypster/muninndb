@@ -12,6 +12,7 @@ import (
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // TestMCPEngineAdapterRetryEnrichNoPlugin verifies that RetryEnrich returns
@@ -182,7 +183,7 @@ func TestRetryEnrich_PersistsInRequestedVault(t *testing.T) {
 	defer cleanup()
 	ctx := t.Context()
 	store := eng.Store()
-	other, target := [8]byte{1}, [8]byte{2}
+	other, target := store.VaultPrefix("other"), store.VaultPrefix("target")
 	if err := store.WriteVaultName(target, "target"); err != nil {
 		t.Fatal(err)
 	}
@@ -263,40 +264,34 @@ func TestRetryEnrich_VaultWriteAdmissionBlocksClearResurrection(t *testing.T) {
 
 	paused := make(chan struct{})
 	resume := make(chan struct{})
-	restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, hookID storage.ULID) {
-		if op == "ApplyManualEnrichment:afterRead" && hookID == id {
-			close(paused)
-			<-resume
-		}
-	})
+	commitCtx := v2test.BeforeBatch(ctx, func() { close(paused); <-resume })
 
 	adapter := NewEngineAdapter(eng, entityOnlyMCPEnricher{}, plugin.NewStoreAdapter(store, nil))
 	done := make(chan error, 1)
 	go func() {
-		_, rErr := adapter.RetryEnrich(ctx, vault, id.String())
+		_, rErr := adapter.RetryEnrich(commitCtx, vault, id.String())
 		done <- rErr
 	}()
 
 	select {
 	case <-paused:
 	case <-time.After(2 * time.Second):
-		restore()
+
 		close(resume)
-		t.Fatal("MCP RetryEnrich did not reach ApplyManualEnrichment:afterRead")
+		t.Fatal("MCP RetryEnrich did not reach batch submission")
 	}
 
 	if err := eng.ClearVault(ctx, vault); !errors.Is(err, auth.ErrVaultBusy) {
 		close(resume)
-		restore()
+
 		t.Fatalf("ClearVault during MCP RetryEnrich = %v, want auth.ErrVaultBusy", err)
 	}
 
 	close(resume)
 	if err := <-done; err != nil {
-		restore()
+
 		t.Fatalf("MCP RetryEnrich after resume: %v", err)
 	}
-	restore()
 
 	if err := eng.ClearVault(ctx, vault); err != nil {
 		t.Fatalf("ClearVault after MCP RetryEnrich: %v", err)

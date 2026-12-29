@@ -13,7 +13,10 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestChangeAdminPassword_NotFoundReturns404(t *testing.T) {
@@ -101,18 +104,15 @@ func TestRESTCanonicalAliases_EvolveAndLink(t *testing.T) {
 
 func TestRESTEntityTimeline_UnknownEntityReturns200Empty(t *testing.T) {
 	dir := t.TempDir()
-	db, err := storage.OpenPebble(dir+"/pebble", storage.DefaultOptions())
-	if err != nil {
-		t.Fatalf("open pebble: %v", err)
-	}
-	pebbleStore := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
+	db := v2test.Open(t, v2.Options{Path: dir + "/pebble"})
+	pebbleStore := v2bridge.New(db, policy.NewSystemClock())
 	t.Cleanup(func() { _ = pebbleStore.Close() })
-	authStore := auth.NewStore(db)
+	authStore := auth.NewV2Store(db, policy.NewSystemClock())
 	if err := authStore.SetVaultConfig(auth.VaultConfig{Name: "default", Public: true}); err != nil {
 		t.Fatalf("SetVaultConfig: %v", err)
 	}
-	ftsIdx := fts.New(db)
-	hnswReg := hnswpkg.NewRegistry(db)
+	ftsIdx := fts.NewV2Index(pebbleStore)
+	hnswReg := hnswpkg.NewV2Registry(pebbleStore, nil)
 	act := activation.New(pebbleStore, activation.NewFTSAdapter(ftsIdx), activation.NewHNSWAdapter(hnswReg), activation.NewNoopEmbedder())
 	eng := engine.NewEngine(engine.EngineConfig{
 		Store:            pebbleStore,

@@ -17,7 +17,10 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,7 +30,7 @@ import (
 type pushEnv struct {
 	eng      *engine.Engine
 	store    *auth.Store
-	pstore   *storage.PebbleStore
+	pstore   *v2bridge.Store
 	triggers *trigger.TriggerSystem
 	url      string
 	session  string
@@ -39,14 +42,11 @@ func newPushEnv(t *testing.T, keepalive time.Duration) *pushEnv {
 	t.Helper()
 	opts := storage.DefaultOptions()
 	opts.FS = vfs.NewMem()
-	db, err := storage.OpenPebble("rest-push", opts)
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 	embedder := activation.NewNoopEmbedder()
-	authStore := auth.NewStore(db)
+	authStore := auth.NewV2Store(db, policy.NewSystemClock())
 	triggers := trigger.New(store, trigger.NewFTSAdapter(ftsIdx), nil, embedder)
 	ctx, cancel := context.WithCancel(context.Background())
 	go triggers.Start(ctx)

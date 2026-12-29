@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -172,16 +173,25 @@ func (t *productionTarget) entity(r Record, s prefix.Scope, out rowSink) error {
 				err = msgpack.Unmarshal(f[1], &e)
 			}
 		}
-		if err != nil || e.Name == "" {
+		rec := codec.EntityRecord{Name: strings.ToLower(strings.TrimSpace(e.Name)), Source: e.Source, State: e.State, MergedInto: e.MergedInto, EntityType: e.Type, Confidence: e.Confidence, FirstSeenNs: e.First, LastSeenNs: e.Last, MentionCount: uint64(max(e.Count, 0))}
+		if err != nil || rec.Name == "" {
 			return t.seal(r, out)
 		}
-		rec := codec.EntityRecord{Name: e.Name, EntityType: e.Type, Confidence: e.Confidence, FirstSeenNs: e.First, LastSeenNs: e.Last, MentionCount: uint64(max(e.Count, 0))}
+		if rec.Name != e.Name {
+			rec.DisplayName = e.Name
+		}
+		if rec.Source == "inline" {
+			rec.Source = ""
+		}
+		if rec.State == "active" {
+			rec.State = ""
+		}
 		if extra || e.Count < 0 || (e.Source != "" && e.Source != "inline") || (e.State != "" && e.State != "active") || e.MergedInto != "" {
 			if err := t.seal(r, out); err != nil {
 				return err
 			}
 		}
-		return t.uniqueRows(r, out).at(prefix.EntityKey(s, e.Name))(codec.EncodeEntityRecord(rec))
+		return t.uniqueRows(r, out).at(prefix.EntityKey(s, rec.Name))(codec.EncodeEntityRecord(rec))
 	case "EntityEngramLink":
 		exists, err := t.hasMemory([8]byte(r.Vault), memoryID(f[0]))
 		if err != nil {
@@ -199,10 +209,11 @@ func (t *productionTarget) entity(r Record, s prefix.Scope, out rowSink) error {
 			return err
 		}
 		e, ok := parseEntity(append([]byte{v1.Entity}, f[1]...), raw)
-		if !ok {
+		name := strings.ToLower(strings.TrimSpace(e.Name))
+		if !ok || name == "" {
 			return t.seal(r, out)
 		}
-		return out(prefix.EntityMentionKey(s, memoryID(f[0]), e.Name), codec.EncodeMarker())
+		return out(prefix.EntityMentionKey(s, memoryID(f[0]), name), codec.EncodeMarker())
 	case "Relationship":
 		var rel struct {
 			Weight  float32 `msgpack:"weight"`
@@ -217,7 +228,7 @@ func (t *productionTarget) entity(r Record, s prefix.Scope, out rowSink) error {
 				return err
 			}
 		}
-		rec := codec.RelationshipRecord{From: string(f[1]), Predicate: string(f[2]), To: string(f[3]), Confidence: rel.Weight, CreatedAtNs: rel.Updated}
+		rec := codec.RelationshipRecord{Source: rel.Source, From: string(f[1]), Predicate: string(f[2]), To: string(f[3]), Confidence: rel.Weight, CreatedAtNs: rel.Updated}
 		return t.uniqueRows(r, out).at(prefix.RelationshipKey(s, memoryID(f[0]), rec.From, rec.Predicate, rec.To))(codec.EncodeRelationshipRecord(rec))
 	case "CoOccurrence":
 		a, b := string(f[0]), string(f[1])

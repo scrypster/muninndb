@@ -12,8 +12,10 @@ import (
 	"github.com/scrypster/muninndb/internal/index/fts"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/provider"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 type fixedClock struct {
@@ -48,14 +50,11 @@ func (h *hungCountingEmbedder) Embed(ctx context.Context, _ []string) ([]float32
 func (h *hungCountingEmbedder) Tokenize(text string) []string { return strings.Fields(text) }
 
 func TestActivate_HungEmbedderFastFailAndLexicalRedistribution(t *testing.T) {
-	dir := t.TempDir()
-	db, err := storage.OpenPebble(dir+"/db", storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
-	hnswReg := hnswpkg.NewRegistry(db)
+
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
+	hnswReg := hnswpkg.NewV2Registry(store, nil)
 	emb := &hungCountingEmbedder{}
 	clk := &fixedClock{now: time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC)}
 	cb := provider.NewQueryCircuitBreaker(provider.QueryBreakerConfig{Clock: clk})

@@ -7,16 +7,14 @@ import (
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func newClusterTestStore(t *testing.T) *Store {
 	t.Helper()
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatalf("pebble.Open: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	return NewStore(db)
+	db := v2test.New(t)
+	return NewV2Store(db, policy.NewSystemClock())
 }
 
 var errTestNotLeader = errors.New("test: not the cortex")
@@ -62,7 +60,12 @@ func TestAuthStore_FollowerRefusesConfigWrites(t *testing.T) {
 // auth write bypassed it, so engrams replicated and configuration did not —
 // and a failover served the old defaults.
 func TestAuthStore_ConfigWritesReplicate(t *testing.T) {
-	s := newClusterTestStore(t)
+	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := NewStore(db)
 	type entry struct {
 		op  uint8
 		key []byte

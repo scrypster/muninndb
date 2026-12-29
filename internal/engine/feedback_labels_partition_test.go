@@ -6,10 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
-
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/stretchr/testify/require"
 )
 
 // Security reviews 2 and 3: no in-memory bound may decide an effect on
@@ -29,12 +30,13 @@ func (le *labelEnv) seedN(ctx context.Context, vault string, n int) []string {
 	return ids
 }
 
-func markerFor(le *labelEnv, vault, mem, token string) *storage.RecallDayMarker {
+func markerFor(le *labelEnv, vault, mem, token string) *codec.RecallDayMarker {
 	le.t.Helper()
-	m, err := le.store.GetRecallDayMarker(context.Background(), le.store.ResolveVaultPrefix(vault), unixDay(time.Now()),
-		mustParseULID(le.t, mem), le.eng.qidKey.CredHash(token), storage.RecallPurposeLabel)
+	m, found, err := le.store.GetRecallDayMarker(context.Background(), le.store.ResolveVaultPrefix(vault), keys.RecallDayEventID(unixDay(time.Now())),
+		mustParseULID(le.t, mem), le.eng.qidKey.CredHash(token))
 	require.NoError(le.t, err)
-	return m
+	require.True(le.t, found)
+	return &m
 }
 
 // TestFeedback_MetricBucketExhaustionChangesNothingForOthers: the in-memory

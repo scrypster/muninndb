@@ -7,6 +7,9 @@ import (
 
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	pb "github.com/scrypster/muninndb/proto/gen/go/muninn/v1"
 )
 
@@ -21,11 +24,8 @@ import (
 //
 // Fixtures are invented (a pottery studio).
 func TestAdapter_Write_InlineSupersedesIsHonouredOrRefused(t *testing.T) {
-	db, err := storage.OpenPebble(t.TempDir(), storage.DefaultOptions())
-	if err != nil {
-		t.Fatalf("open pebble: %v", err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 	eng := engine.NewEngine(engine.EngineConfig{Store: store})
 	defer eng.Stop()

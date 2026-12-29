@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
-
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/activation"
@@ -22,8 +20,13 @@ import (
 	"github.com/scrypster/muninndb/internal/plugin"
 	embedpkg "github.com/scrypster/muninndb/internal/plugin/embed"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/scrypster/muninndb/internal/writetwin"
+	"github.com/stretchr/testify/require"
 )
 
 // TestWriteTwin_WritePathLatency is a MEASUREMENT, not a gate: it reports the
@@ -54,15 +57,14 @@ func measureRememberLatency(t *testing.T, mode writetwin.Mode, fixture, samples 
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	require.NoError(t, err)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 4096})
-	ftsIdx := fts.New(db)
-	reg := hnsw.NewRegistry(db)
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
+	reg := hnsw.NewV2Registry(store, nil)
 	noop := activation.NewNoopEmbedder()
 	act := activation.New(store, activation.NewFTSAdapter(ftsIdx), nil, noop)
 	trig := trigger.New(store, trigger.NewFTSAdapter(ftsIdx), nil, noop)
-	as := auth.NewStore(db)
+	as := auth.NewV2Store(db, policy.NewSystemClock())
 	on := true
 	require.NoError(t, as.SetVaultConfig(auth.VaultConfig{Name: twinVault, Plasticity: &auth.PlasticityConfig{Version: 1, WriteTwinInline: &on}}))
 	eng := engine.NewEngine(engine.EngineConfig{Store: store, AuthStore: as, FTSIndex: ftsIdx, ActivationEngine: act,

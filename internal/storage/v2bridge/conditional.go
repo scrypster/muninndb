@@ -25,6 +25,8 @@ func leaseValue(l *storage.Lease) (*codec.AdvisoryLease, error) {
 }
 
 func (s *Store) CompareAndSet(ctx context.Context, ws [8]byte, key id, cond storage.CASCondition, mut storage.CASMutation) (storage.CASOutcome, error) {
+	unlock := s.LockEngram(key)
+	defer unlock()
 	prev, err := leaseValue(cond.Lease)
 	if err != nil {
 		return storage.CASOutcome{}, err

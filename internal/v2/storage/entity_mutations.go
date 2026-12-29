@@ -54,11 +54,12 @@ func PrepareIncrementCoOccurrence(a, b string) (*PreparedIncrementCoOccurrence, 
 type PreparedRelinkRelationships = mutation[entityPair]
 
 func PrepareRelinkRelationships(from, to string) (*PreparedRelinkRelationships, error) {
+	target := normalizeEntities([]InlineEntityInput{{Name: to}})
 	from, to = strings.Clone(normalizeEntityName(from)), strings.Clone(normalizeEntityName(to))
 	if from == "" || to == "" {
 		return nil, ErrInvalidRequest
 	}
-	return newMutation(cmdDomain, entityPair{from, to}, len(from)+len(to), func(w *cmdScratch, s prefix.Scope, _ int64, p entityPair) (any, error) {
+	return newMutation(cmdDomain, entityPair{from, to}, len(from)+len(to)+int(entitySliceBytes(target)), func(w *cmdScratch, s prefix.Scope, now int64, p entityPair) (any, error) {
 		r := prefix.VaultKindRange(prefix.VaultAuthoritative, s, prefix.KindAuthRelationship)
 		rows, err := w.ScanRange(r.Lower, r.Upper)
 		if err != nil {
@@ -86,7 +87,14 @@ func PrepareRelinkRelationships(from, to string) (*PreparedRelinkRelationships, 
 			if b == p.a {
 				b = p.b
 			}
-			if err := addRelationshipsScratch(w, s, id, rec.CreatedAtNs, []InlineRelationshipInput{{From: a, Predicate: pred, To: b, Confidence: rec.Confidence}}); err != nil {
+			if _, ok, err := w.Get(prefix.EntityKey(s, p.b)); err != nil {
+				return nil, err
+			} else if !ok {
+				if _, err := upsertEntity(w, s, now, target[0]); err != nil {
+					return nil, err
+				}
+			}
+			if err := addRelationshipsScratch(w, s, id, rec.CreatedAtNs, []InlineRelationshipInput{{Source: rec.Source, From: a, Predicate: pred, To: b, Confidence: rec.Confidence}}); err != nil {
 				return nil, err
 			}
 		}

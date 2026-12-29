@@ -1,13 +1,15 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 func TestCountEngramsByDay(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("activity-test")
 	ctx := context.Background()
 
@@ -19,7 +21,7 @@ func TestCountEngramsByDay(t *testing.T) {
 
 	// Write two engrams on day0.
 	for i := 0; i < 2; i++ {
-		_, err := store.WriteEngram(ctx, ws, &Engram{
+		_, err := store.WriteEngram(ctx, ws, &storage.Engram{
 			Concept:   "day0 engram",
 			Content:   "content",
 			CreatedAt: day0.Add(time.Duration(i) * time.Hour),
@@ -29,7 +31,7 @@ func TestCountEngramsByDay(t *testing.T) {
 		}
 	}
 	// Write one engram on day1.
-	_, err := store.WriteEngram(ctx, ws, &Engram{
+	_, err := store.WriteEngram(ctx, ws, &storage.Engram{
 		Concept:   "day1 engram",
 		Content:   "content",
 		CreatedAt: day1,
@@ -39,7 +41,7 @@ func TestCountEngramsByDay(t *testing.T) {
 	}
 	// Write three engrams on day2, including one at the very start of day (boundary).
 	for i := 0; i < 3; i++ {
-		_, err := store.WriteEngram(ctx, ws, &Engram{
+		_, err := store.WriteEngram(ctx, ws, &storage.Engram{
 			Concept:   "day2 engram",
 			Content:   "content",
 			CreatedAt: day2.Truncate(24 * time.Hour).Add(time.Duration(i) * time.Minute),
@@ -114,13 +116,13 @@ func TestCountEngramsByDay(t *testing.T) {
 // location of the since argument: the same engram lands in different calendar
 // days depending on the requested timezone.
 func TestCountEngramsByDay_Timezone(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("activity-tz-test")
 	ctx := context.Background()
 
 	// 02:00 UTC on 2025-03-15 is still the evening of 2025-03-14 in a UTC-8 zone.
 	instant := time.Date(2025, 3, 15, 2, 0, 0, 0, time.UTC)
-	if _, err := store.WriteEngram(ctx, ws, &Engram{
+	if _, err := store.WriteEngram(ctx, ws, &storage.Engram{
 		Concept:   "tz engram",
 		Content:   "content",
 		CreatedAt: instant,

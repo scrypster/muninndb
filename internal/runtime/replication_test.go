@@ -648,3 +648,46 @@ func TestSentinelLocalProviderHealth(t *testing.T) {
 	_, err = sentinel.Submit(t.Context(), admin, create)
 	require.ErrorIs(t, err, replication.ErrFenced)
 }
+
+func TestClusterNoOpKeepsLeaderLive(t *testing.T) {
+	for _, kind := range []string{"decay", "digest"} {
+		t.Run(kind, func(t *testing.T) {
+			n, cfg, clock := cluster(t)
+			ctx := t.Context()
+			leader, follower := n.nodes["a"], n.nodes["b"]
+			require.NoError(t, leader.Replication.Promote(ctx, 1))
+			g := vault(t, leader, cfg["a"], "replicated")
+			var cmd storage.Prepared
+			var result any
+			var err error
+			if kind == "digest" {
+				id := remember(t, leader, cfg["a"], g, [32]byte{}, 1, nil)
+				cmd, err = storage.PrepareDigestUpdate(storage.DigestUpdate{ID: id, InputRev: 1, Applied: storage.DigestEmbed, Live: true})
+				require.NoError(t, err)
+				submit(t, leader, g, cmd)
+			} else {
+				cmd, err = storage.PrepareDecayAssocWeights(storage.AssocDecay{HalfLife: time.Hour})
+				require.NoError(t, err)
+				result = storage.AssocDecayResult{}
+			}
+			before, _ := leader.Replication.Status()
+			commit, err := leader.Submit(ctx, g, cmd)
+			after, status := leader.Replication.Status()
+			require.NoError(t, err)
+			require.Equal(t, 200, status)
+			require.Equal(t, before.Head, after.Head)
+			require.Equal(t, before.Head.Seq, commit.Seq)
+			require.NotZero(t, commit.Ticket)
+			require.Equal(t, result, commit.Result)
+
+			id := remember(t, leader, cfg["a"], g, [32]byte{}, 2, nil)
+			require.NoError(t, follower.Replication.CatchUp(ctx, "a"))
+			require.Equal(t, id, resolve(t, follower, g, id).ResolvedID)
+			state, _ := follower.Replication.Status()
+			require.Equal(t, before.Head.Seq+1, state.Applied.Seq)
+			clock.Advance(2 * time.Second)
+			_, err = leader.Submit(ctx, g, cmd)
+			require.ErrorIs(t, err, replication.ErrFenced)
+		})
+	}
+}

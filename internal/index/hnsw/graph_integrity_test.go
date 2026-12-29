@@ -1,4 +1,4 @@
-package hnsw
+package hnsw_test
 
 import (
 	"context"
@@ -6,26 +6,18 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/index/hnsw"
 )
 
 func TestBulkInsertSelfQuery(t *testing.T) {
 	// Hermetic (its own seeded corpus, store and index; no package state), so it
 	// runs in parallel and its -race cost overlaps the package's other heavy tests.
 	t.Parallel()
-	dir := t.TempDir()
-	db, err := pebble.Open(dir, &pebble.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	reg := NewRegistry(db)
-	// Closed before the database (defers run last-in first-out), so no
-	// background work outlives the test and competes with the next one.
+	db := newVectorStore(t)
+	reg := hnsw.NewV2Registry(db, nil)
 	defer reg.Close()
-	var ws [8]byte
-	copy(ws[:], []byte("REPROTST"))
+
+	ws := testWS()
 
 	// Sized to finish well inside CI's package timeout under -race while still
 	// overflowing layer-0 maxConn so the pruning path is exercised. The original
@@ -45,12 +37,10 @@ func TestBulkInsertSelfQuery(t *testing.T) {
 			v[j] = rng.Float32()*2 - 1
 		}
 		ids[i], vecs[i] = id, v
-		if err := reg.Insert(ctx, ws, id, v); err != nil {
-			t.Fatalf("insert %d: %v", i, err)
-		}
+		insertVector(t, reg, db, id, v)
 	}
 
-	reg.get(ws).ForceGraphForTest(t)
+	reg.ForceGraphForTest(t, ws, 0)
 	hist := map[int]int{}
 	selfHits := 0
 	top1 := map[[16]byte]int{}
@@ -80,16 +70,10 @@ func TestBulkInsertReloadSelfQuery(t *testing.T) {
 	// Hermetic (its own seeded corpus, store and index; no package state), so it
 	// runs in parallel and its -race cost overlaps the package's other heavy tests.
 	t.Parallel()
-	dir := t.TempDir()
-	db, err := pebble.Open(dir, &pebble.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	reg := NewRegistry(db)
-	var ws [8]byte
-	copy(ws[:], []byte("RELOADTS"))
+	db := newVectorStore(t)
+	reg := hnsw.NewV2Registry(db, nil)
+	t.Cleanup(reg.Close)
+	ws := testWS()
 
 	rng := rand.New(rand.NewSource(7))
 	const N = 500
@@ -105,14 +89,12 @@ func TestBulkInsertReloadSelfQuery(t *testing.T) {
 			v[j] = rng.Float32()*2 - 1
 		}
 		ids[i], vecs[i] = id, v
-		if err := reg.Insert(ctx, ws, id, v); err != nil {
-			t.Fatal(err)
-		}
+		insertVector(t, reg, db, id, v)
 	}
-	reg.get(ws).ForceGraphForTest(t)
+	reg.ForceGraphForTest(t, ws, 0)
 	reg.Close()
 
-	reg2 := graphRegistry(db)
+	reg2 := hnsw.NewV2Registry(db, nil)
 	// Closed before the database: loading may start a background repair,
 	// which must not outlive the test.
 	defer reg2.Close()

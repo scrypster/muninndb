@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"strings"
 	"testing"
@@ -10,8 +9,8 @@ import (
 
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
+	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/stretchr/testify/require"
 )
@@ -589,10 +588,9 @@ func TestVaultCopyIndexesEachRecordOnce(t *testing.T) {
 		require.EqualValues(t, want, status.IndexTotal)
 		require.EqualValues(t, want, status.IndexCurrent)
 		ws := env.store.VaultPrefix(name)
-		stats, err := storage.Get(env.db, keys.FTSStatsKey(ws))
+		stats, err := fts.NewV2Index(env.store).V2Stats(ctx, ws)
 		require.NoError(t, err)
-		require.GreaterOrEqual(t, len(stats), 8)
-		require.EqualValues(t, want, binary.BigEndian.Uint64(stats), op)
+		require.EqualValues(t, want, stats.TotalDocs, op)
 		require.Equal(t, want, env.reg.VaultVectors(ws))
 	}
 }
@@ -612,11 +610,12 @@ func TestDeletingMergePreservesIncompatibleVaults(t *testing.T) {
 						model = "second"
 					}
 				}
+				setTestModel(t, env.store, name, model, width)
 				vec := make([]float32, width)
 				vec[0] = 1
 				_, err := env.eng.Write(ctx, &mbp.WriteRequest{Vault: name, Concept: "fruit", Content: name, Embedding: vec})
 				require.NoError(t, err)
-				require.NoError(t, env.store.SetEmbedModel(env.store.VaultPrefix(name), model))
+
 			}
 			env.eng.WaitWriteTimeIdle()
 			job, err := env.eng.StartMerge(ctx, "orchard", "grove", true)

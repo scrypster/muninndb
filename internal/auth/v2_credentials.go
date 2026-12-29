@@ -80,7 +80,21 @@ func (s *v2Store) keyByHash(hash [32]byte) (APIKey, error) {
 	}
 	defer v.Close()
 	row, err := lookupCredential(hash, v.GetAPIKeyByHash)
-	return keyFromRow(row), err
+	if err != nil {
+		return APIKey{}, err
+	}
+	return registeredKey(v, row)
+}
+
+func registeredKey(v storage.View, row codec.APIKey) (APIKey, error) {
+	reg, ok, err := v.GetVaultRegistration(row.Vault)
+	if err != nil {
+		return APIKey{}, err
+	}
+	if !ok || reg.ReservedBy != [16]byte{} {
+		return APIKey{}, ErrKeyNoLongerValid
+	}
+	return keyFromRow(row), nil
 }
 
 func (s *v2Store) capabilityByHash(hash [32]byte) (Capability, error) {
@@ -110,7 +124,7 @@ func (s *v2Store) currentKey(key *APIKey) (APIKey, error) {
 	if err != nil || !found || row.RevokedAt != nil || !bytes.Equal(row.StorageHash, key.StorageHash) {
 		return APIKey{}, ErrKeyNoLongerValid
 	}
-	return keyFromRow(row), nil
+	return registeredKey(v, row)
 }
 
 func (s *v2Store) listKeys(name string) ([]APIKey, error) {

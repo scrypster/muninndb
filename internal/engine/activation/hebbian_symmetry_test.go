@@ -8,8 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ---------------------------------------------------------------------------
@@ -33,13 +35,10 @@ import (
 // newRealStoreEngine builds an ActivationEngine over a REAL PebbleStore, with
 // no logCh/drainLog goroutine — phase4HebbianBoost only reads assocLog and the
 // store, and Record() writes the log synchronously.
-func newRealStoreEngine(t *testing.T) (*ActivationEngine, *storage.PebbleStore) {
+func newRealStoreEngine(t *testing.T) (*ActivationEngine, *v2bridge.Store) {
 	t.Helper()
-	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
-	if err != nil {
-		t.Fatalf("pebble.Open: %v", err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
 	t.Cleanup(func() { _ = store.Close() })
 	return &ActivationEngine{store: store, assocLog: &ActivationLog{}}, store
 }
@@ -50,7 +49,7 @@ func newRealStoreEngine(t *testing.T) (*ActivationEngine, *storage.PebbleStore) 
 // — would otherwise fail at the write, long before reaching the symmetry
 // behaviour they exist to measure. It is also the more faithful fixture: the
 // Hebbian worker only ever co-activates engrams that exist.
-func seedEndpoints(t *testing.T, store *storage.PebbleStore, ws [8]byte, ids ...storage.ULID) {
+func seedEndpoints(t *testing.T, store *v2bridge.Store, ws [8]byte, ids ...storage.ULID) {
 	t.Helper()
 	for _, id := range ids {
 		if _, err := store.WriteEngram(context.Background(), ws, &storage.Engram{
@@ -103,18 +102,19 @@ func bothArms(
 
 	seedEndpoints(t, store, ws, src, dst)
 
-	// The canonical Hebbian write shape: WriteAssociation seeds the pair, then
-	// UpdateAssocWeight (what UpdateAssocWeightBatch does per pair) sets the
-	// co-activation weight. Both write 0x03 AND 0x04 — the reverse index has
-	// been fully maintained all along, which is why this fix is retroactive
-	// and needs no migration.
+	weight := float32(0.01)
+	if relType == storage.RelSupersedes {
+		weight = seedWeight
+	}
 	if err := store.WriteAssociation(ctx, ws, src, dst, &storage.Association{
-		TargetID: dst, Weight: 0.01, RelType: relType,
+		TargetID: dst, Weight: weight, RelType: relType,
 	}); err != nil {
 		t.Fatalf("WriteAssociation: %v", err)
 	}
-	if err := store.UpdateAssocWeight(ctx, ws, src, dst, seedWeight, 1); err != nil {
-		t.Fatalf("UpdateAssocWeight: %v", err)
+	if relType != storage.RelSupersedes {
+		if err := store.UpdateAssocWeight(ctx, ws, src, dst, seedWeight, 1); err != nil {
+			t.Fatalf("UpdateAssocWeight: %v", err)
+		}
 	}
 
 	e.assocLog.Record(LogEntry{

@@ -1,4 +1,4 @@
-package storage
+package storage_test
 
 import (
 	"context"
@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // TestWriteAssociation_ConcurrentRelTypeCollisionNeverBothSucceed pins STO-15
@@ -21,7 +23,7 @@ import (
 // Exactly one of the two may succeed; the other must get
 // ErrAssocRelTypeCollision; and the edge on disk must be the winner's.
 func TestWriteAssociation_ConcurrentRelTypeCollisionNeverBothSucceed(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("reltype-race")
 	now := time.Now()
@@ -29,10 +31,10 @@ func TestWriteAssociation_ConcurrentRelTypeCollisionNeverBothSucceed(t *testing.
 	const rounds = 400
 	bothOK, neitherOK, wrongSurvivor := 0, 0, 0
 	for i := 0; i < rounds; i++ {
-		src, dst := NewULID(), NewULID()
+		src, dst := storage.NewULID(), storage.NewULID()
 		seedEndpoints(t, store, ws, src, dst)
 
-		rels := [2]RelType{RelSupersedes, RelRefines}
+		rels := [2]storage.RelType{storage.RelSupersedes, storage.RelRefines}
 		var errs [2]error
 		start := make(chan struct{})
 		var wg sync.WaitGroup
@@ -41,7 +43,7 @@ func TestWriteAssociation_ConcurrentRelTypeCollisionNeverBothSucceed(t *testing.
 			go func(w int) {
 				defer wg.Done()
 				<-start
-				errs[w] = store.WriteAssociation(ctx, ws, src, dst, &Association{
+				errs[w] = store.WriteAssociation(ctx, ws, src, dst, &storage.Association{
 					TargetID: dst, RelType: rels[w], Weight: 1.0, Confidence: 1.0, CreatedAt: now,
 				})
 			}(w)
@@ -50,7 +52,7 @@ func TestWriteAssociation_ConcurrentRelTypeCollisionNeverBothSucceed(t *testing.
 		wg.Wait()
 
 		for w := 0; w < 2; w++ {
-			if errs[w] != nil && !errors.Is(errs[w], ErrAssocRelTypeCollision) {
+			if errs[w] != nil && !errors.Is(errs[w], storage.ErrAssocRelTypeCollision) {
 				t.Fatalf("round %d: writer %d: unexpected error %v", i, w, errs[w])
 			}
 		}
@@ -87,38 +89,38 @@ func TestWriteAssociation_ConcurrentRelTypeCollisionNeverBothSucceed(t *testing.
 // be replaced by the batch with no error from either write. No goroutines are
 // needed to show it.
 func TestBatchWriteAssociation_CollisionCommittedInBetweenIsRefused(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("reltype-batch-race")
 	now := time.Now()
 
-	src, dst := NewULID(), NewULID()
+	src, dst := storage.NewULID(), storage.NewULID()
 	seedEndpoints(t, store, ws, src, dst)
 
 	batch := store.NewBatch()
 	defer batch.Discard()
-	if err := batch.WriteAssociation(ctx, ws, src, dst, &Association{
-		TargetID: dst, RelType: RelSupersedes, Weight: 1.0, Confidence: 1.0, CreatedAt: now,
+	if err := batch.WriteAssociation(ctx, ws, src, dst, &storage.Association{
+		TargetID: dst, RelType: storage.RelSupersedes, Weight: 1.0, Confidence: 1.0, CreatedAt: now,
 	}); err != nil {
 		t.Fatalf("queue supersedes in the batch: %v", err)
 	}
 
 	// Another writer commits a different RelType on the same key first.
-	if err := store.WriteAssociation(ctx, ws, src, dst, &Association{
-		TargetID: dst, RelType: RelRefines, Weight: 1.0, Confidence: 1.0, CreatedAt: now,
+	if err := store.WriteAssociation(ctx, ws, src, dst, &storage.Association{
+		TargetID: dst, RelType: storage.RelRefines, Weight: 1.0, Confidence: 1.0, CreatedAt: now,
 	}); err != nil {
 		t.Fatalf("direct refines write: %v", err)
 	}
 
 	err := batch.Commit()
-	if !errors.Is(err, ErrAssocRelTypeCollision) {
+	if !errors.Is(err, storage.ErrAssocRelTypeCollision) {
 		t.Fatalf("batch.Commit err = %v; want ErrAssocRelTypeCollision — the committed refines edge was silently replaced", err)
 	}
 	rev, gerr := store.GetReverseAssociations(ctx, ws, dst, 0)
 	if gerr != nil {
 		t.Fatalf("GetReverseAssociations: %v", gerr)
 	}
-	if len(rev) != 1 || rev[0].RelType != RelRefines {
+	if len(rev) != 1 || rev[0].RelType != storage.RelRefines {
 		t.Fatalf("edges after the refused commit: %+v; want exactly the committed refines edge", rev)
 	}
 }
@@ -131,7 +133,7 @@ func TestBatchWriteAssociation_CollisionCommittedInBetweenIsRefused(t *testing.T
 // too, which is the widest form of the window: Commit then applies, replicates
 // and only afterwards releases.
 func TestBatchCommit_HoldsRelTypeGuardThroughCommit(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("reltype-batch-commit-race")
 	now := time.Now()
@@ -139,15 +141,15 @@ func TestBatchCommit_HoldsRelTypeGuardThroughCommit(t *testing.T) {
 	const rounds = 400
 	bothOK := 0
 	for i := 0; i < rounds; i++ {
-		src, dst := NewULID(), NewULID()
+		src, dst := storage.NewULID(), storage.NewULID()
 		seedEndpoints(t, store, ws, src, dst)
 
 		batch := store.NewBatch()
-		if err := batch.UpdateEngramState(ctx, ws, src, StatePaused); err != nil {
+		if err := batch.UpdateEngramState(ctx, ws, src, storage.StatePaused); err != nil {
 			t.Fatalf("round %d: queue mutation: %v", i, err)
 		}
-		if err := batch.WriteAssociation(ctx, ws, src, dst, &Association{
-			TargetID: dst, RelType: RelSupersedes, Weight: 1.0, Confidence: 1.0, CreatedAt: now,
+		if err := batch.WriteAssociation(ctx, ws, src, dst, &storage.Association{
+			TargetID: dst, RelType: storage.RelSupersedes, Weight: 1.0, Confidence: 1.0, CreatedAt: now,
 		}); err != nil {
 			t.Fatalf("round %d: queue supersedes: %v", i, err)
 		}
@@ -164,8 +166,8 @@ func TestBatchCommit_HoldsRelTypeGuardThroughCommit(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			directErr = store.WriteAssociation(ctx, ws, src, dst, &Association{
-				TargetID: dst, RelType: RelRefines, Weight: 1.0, Confidence: 1.0, CreatedAt: now,
+			directErr = store.WriteAssociation(ctx, ws, src, dst, &storage.Association{
+				TargetID: dst, RelType: storage.RelRefines, Weight: 1.0, Confidence: 1.0, CreatedAt: now,
 			})
 		}()
 		close(start)
@@ -173,7 +175,7 @@ func TestBatchCommit_HoldsRelTypeGuardThroughCommit(t *testing.T) {
 		batch.Discard()
 
 		for name, err := range map[string]error{"batch commit": commitErr, "direct write": directErr} {
-			if err != nil && !errors.Is(err, ErrAssocRelTypeCollision) {
+			if err != nil && !errors.Is(err, storage.ErrAssocRelTypeCollision) {
 				t.Fatalf("round %d: %s: unexpected error %v", i, name, err)
 			}
 		}

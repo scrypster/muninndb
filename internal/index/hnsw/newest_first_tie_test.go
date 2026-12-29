@@ -16,8 +16,8 @@ import (
 // nodes the approximate walk VISITS depends on graph order; the rule then
 // applies among those visited.)
 func TestSearch_ExactDistanceTiesAreNewestFirst(t *testing.T) {
-	db := newTestDB(t)
-	idx := hnsw.New(db, testWS())
+	db := newVectorStore(t)
+	idx := hnsw.NewV2Registry(db, nil)
 	defer idx.Close()
 
 	vec := []float32{0.3, 0.4, 0.5, 0.7}
@@ -27,7 +27,7 @@ func TestSearch_ExactDistanceTiesAreNewestFirst(t *testing.T) {
 		insertVector(t, idx, db, id, vec)
 	}
 	for call := 0; call < 10; call++ {
-		got, err := idx.Search(context.Background(), vec, k)
+		got, err := idx.Search(context.Background(), testWS(), vec, k)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -3,16 +3,17 @@ package grpc_test
 import (
 	"context"
 	"fmt"
-	"os"
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	transportgrpc "github.com/scrypster/muninndb/internal/transport/grpc"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	pb "github.com/scrypster/muninndb/proto/gen/go/muninn/v1"
 )
 
@@ -23,18 +24,9 @@ import (
 // the adapter never opted out, up to three ids were recorded as served, and
 // the label was accepted. Fixtures are invented (trail maintenance).
 func TestGRPCActivate_RecordsNoUndeliveredAssociatedIDs(t *testing.T) {
-	dir, err := os.MkdirTemp("", "muninndb-grpc-associated-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
 	defer store.Close()
-	ftsIdx := fts.New(db)
+	ftsIdx := fts.NewV2Index(store)
 	emb := activation.NewNoopEmbedder()
 	eng := engine.NewEngine(engine.EngineConfig{Store: store, FTSIndex: ftsIdx,
 		ActivationEngine: activation.New(store, activation.NewFTSAdapter(ftsIdx), nil, emb),

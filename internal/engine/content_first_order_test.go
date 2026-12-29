@@ -15,7 +15,11 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ---------------------------------------------------------------------------
@@ -45,7 +49,7 @@ type cfEnv struct {
 	// fourth decimal.
 	now   time.Time
 	dir   string
-	store *storage.PebbleStore
+	store *v2bridge.Store
 	fts   *fts.Index
 	as    *auth.Store
 	eng   *Engine
@@ -93,13 +97,10 @@ func newCFEnv(t *testing.T) *cfEnv {
 
 func (c *cfEnv) open() {
 	c.t.Helper()
-	db, err := storage.OpenPebble(c.dir, storage.DefaultOptions())
-	if err != nil {
-		c.t.Fatal(err)
-	}
-	c.store = storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	c.fts = fts.New(db)
-	c.as = auth.NewStore(db)
+	db := v2test.Open(c.t, v2.Options{Path: c.dir})
+	c.store = v2bridge.New(db, policy.NewSystemClock())
+	c.fts = fts.NewV2Index(c.store)
+	c.as = auth.NewV2Store(db, policy.NewSystemClock())
 	embedder := &noopEmbedder{}
 	act := activation.New(c.store, &ftsAdapter{c.fts}, nil, embedder)
 	act.SetTransitionStore(c.trans)

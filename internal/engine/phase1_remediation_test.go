@@ -19,6 +19,7 @@ import (
 	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestApplyEnrichment_RepeatedSummaryReplacementsAdvanceStageRevAndRejectStale(t *testing.T) {
@@ -208,7 +209,7 @@ func TestApplyEnrichment_EntityRelationshipAndEmptyStagesAdvanceUpdatedAt(t *tes
 }
 
 func TestApplyEnrichment_CancelledContextCommitsNothingAtomically(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, store, cleanup := testEnvWithBackend(t, v2test.Publisher{Store: v2test.New(t)})
 	defer cleanup()
 
 	ctx := context.Background()
@@ -231,13 +232,7 @@ func TestApplyEnrichment_CancelledContextCommitsNothingAtomically(t *testing.T) 
 	applyCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var stagedBeforeCommit atomic.Bool
-	restoreHook := storage.SetRMWHookForTesting(func(op string, _ [8]byte, hookID storage.ULID) {
-		if op == "ApplyManualEnrichment:beforeCommit" && hookID == id1 {
-			stagedBeforeCommit.Store(true)
-			cancel()
-		}
-	})
-	defer restoreHook()
+	applyCtx = v2test.BeforeBatch(applyCtx, func() { stagedBeforeCommit.Store(true); cancel() })
 
 	_, err = eng.ApplyEnrichment(applyCtx, "default", &EnrichmentApplyRequest{
 		ID:                w1.ID,
@@ -252,7 +247,7 @@ func TestApplyEnrichment_CancelledContextCommitsNothingAtomically(t *testing.T) 
 		StagesCompleted: []string{"summary", "entities", "relationships"},
 	})
 	if !stagedBeforeCommit.Load() {
-		t.Fatal("ApplyManualEnrichment:beforeCommit hook never fired — rollback path was not exercised after staging")
+		t.Fatal("enrichment batch never submitted — rollback path was not exercised after staging")
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("ApplyEnrichment with post-stage cancelled ctx err = %v, want context.Canceled", err)
@@ -269,8 +264,18 @@ func TestApplyEnrichment_CancelledContextCommitsNothingAtomically(t *testing.T) 
 		t.Fatalf("UpdatedAt mutated on mid-batch rollback: %v -> %v", before.UpdatedAt, after.UpdatedAt)
 	}
 	flags, revs, err := eng.store.GetDigestState(ctx, wsPrefix, id1)
-	if !errors.Is(err, pebble.ErrNotFound) {
-		t.Fatalf("expected pebble.ErrNotFound for uncommitted digest state, got flags=%d revs=%+v err=%v", flags, revs, err)
+	if err != nil || flags != 0 || revs != (storage.DigestStageRevs{}) {
+		t.Fatalf("unexpected digest state after rollback: flags=%d revs=%+v err=%v", flags, revs, err)
+	}
+	view, err := store.Pin(ctx, wsPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	for stage := uint8(1); stage != 0; stage <<= 1 {
+		if _, ok, err := view.Memories().GetDigestState(id1, stage, [32]byte{}); ok || err != nil {
+			t.Fatalf("unexpected digest row for stage %d: found=%t err=%v", stage, ok, err)
+		}
 	}
 	tl, err := eng.GetEntityTimeline(ctx, "default", "GhostEntity", 10)
 	if err != nil {
@@ -413,7 +418,7 @@ func TestReplayEnrichment_RejectsSupersededManualEditAndAdvancesRevisions(t *tes
 }
 
 func TestApplyEnrichment_VaultWriteAdmissionBlocksClearResurrection(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, cleanup := testEnvWithBackend(t, v2test.Publisher{Store: v2test.New(t)})
 	defer cleanup()
 
 	ctx := context.Background()
@@ -461,40 +466,34 @@ func TestApplyEnrichment_VaultWriteAdmissionBlocksClearResurrection(t *testing.T
 
 			paused := make(chan struct{})
 			resume := make(chan struct{})
-			restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, hookID storage.ULID) {
-				if op == "ApplyManualEnrichment:afterRead" && hookID == id {
-					close(paused)
-					<-resume
-				}
-			})
+			commitCtx := v2test.BeforeBatch(ctx, func() { close(paused); <-resume })
 
 			applyDone := make(chan error, 1)
 			go func() {
-				_, aErr := eng.ApplyEnrichment(ctx, "default", tc.req(w.ID, before.UpdatedAt))
+				_, aErr := eng.ApplyEnrichment(commitCtx, "default", tc.req(w.ID, before.UpdatedAt))
 				applyDone <- aErr
 			}()
 
 			select {
 			case <-paused:
 			case <-time.After(2 * time.Second):
-				restore()
+
 				close(resume)
-				t.Fatal("ApplyEnrichment did not reach afterRead hook")
+				t.Fatal("ApplyEnrichment did not reach batch submission")
 			}
 
 			clearErr := eng.ClearVault(ctx, "default")
 			if !errors.Is(clearErr, auth.ErrVaultBusy) {
 				close(resume)
-				restore()
+
 				t.Fatalf("ClearVault while ApplyEnrichment in flight = %v, want auth.ErrVaultBusy", clearErr)
 			}
 
 			close(resume)
 			if err := <-applyDone; err != nil {
-				restore()
+
 				t.Fatalf("ApplyEnrichment failed after resume: %v", err)
 			}
-			restore()
 
 			if err := eng.ClearVault(ctx, "default"); err != nil {
 				t.Fatalf("ClearVault after ApplyEnrichment completed: %v", err)
@@ -686,10 +685,6 @@ func TestTraverse_FiltersRelationsBeforeTop20Truncation(t *testing.T) {
 }
 
 func TestCloneClassification_DoesNotLeakIntoSourceRevisionsOrSelection(t *testing.T) {
-	db := openMemPebble(t)
-	eng, _, _, cleanup := newEngineOverDB(t, db)
-	defer cleanup()
-
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name       string
@@ -699,8 +694,18 @@ func TestCloneClassification_DoesNotLeakIntoSourceRevisionsOrSelection(t *testin
 		{name: "legacy global 0x11 summary record", seedLegacy: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srcVault := "p2-1-src-" + tc.name
-			cloneVault := "p2-1-clone-" + tc.name
+			var eng *Engine
+			var db *pebble.DB
+			var cleanup func()
+			if tc.seedLegacy {
+				db = openMemPebble(t)
+				eng, _, _, cleanup = newEngineOverDB(t, db)
+			} else {
+				eng, cleanup = testEnv(t)
+			}
+			defer cleanup()
+			const srcVault = "p2-1-src"
+			const cloneVault = "p2-1-clone"
 			w, err := eng.Write(ctx, &mbp.WriteRequest{
 				Vault:   srcVault,
 				Concept: "clone-isolation-p2-1",
@@ -898,7 +903,7 @@ func TestEnrichment_DoesNotRestoreClearedEmbedBitAfterReembedReset(t *testing.T)
 		t.Fatalf("UpdateDigest v1: %v", err)
 	}
 
-	if _, err := eng.store.(*storage.PebbleStore).ClearEmbedFlagsForVault(ctx, ws); err != nil {
+	if _, err := eng.store.ResetEmbeddings(ctx, ws); err != nil {
 		t.Fatalf("ClearEmbedFlagsForVault: %v", err)
 	}
 
@@ -939,7 +944,7 @@ func (entityOnlyRetryPlugin) Enrich(_ context.Context, _ *plugin.Engram, _ plugi
 }
 
 func TestRetryEnrichment_VaultWriteAdmissionBlocksClearResurrection(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, cleanup := testEnvWithBackend(t, v2test.Publisher{Store: v2test.New(t)})
 	defer cleanup()
 
 	ctx := context.Background()
@@ -957,40 +962,34 @@ func TestRetryEnrichment_VaultWriteAdmissionBlocksClearResurrection(t *testing.T
 
 	paused := make(chan struct{})
 	resume := make(chan struct{})
-	restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, hookID storage.ULID) {
-		if op == "ApplyManualEnrichment:afterRead" && hookID == id {
-			close(paused)
-			<-resume
-		}
-	})
+	commitCtx := v2test.BeforeBatch(ctx, func() { close(paused); <-resume })
 
 	pStore := plugin.NewStoreAdapter(eng.store, nil)
 	retryDone := make(chan error, 1)
 	go func() {
-		retryDone <- eng.RetryEnrichment(ctx, vault, id, pStore, entityOnlyRetryPlugin{})
+		retryDone <- eng.RetryEnrichment(commitCtx, vault, id, pStore, entityOnlyRetryPlugin{})
 	}()
 
 	select {
 	case <-paused:
 	case <-time.After(2 * time.Second):
-		restore()
+
 		close(resume)
-		t.Fatal("RetryEnrichment did not reach ApplyManualEnrichment:afterRead hook")
+		t.Fatal("RetryEnrichment did not reach batch submission")
 	}
 
 	clearErr := eng.ClearVault(ctx, vault)
 	if !errors.Is(clearErr, auth.ErrVaultBusy) {
 		close(resume)
-		restore()
+
 		t.Fatalf("ClearVault while RetryEnrichment in flight = %v, want auth.ErrVaultBusy", clearErr)
 	}
 
 	close(resume)
 	if err := <-retryDone; err != nil {
-		restore()
+
 		t.Fatalf("RetryEnrichment failed after resume: %v", err)
 	}
-	restore()
 
 	if err := eng.ClearVault(ctx, vault); err != nil {
 		t.Fatalf("ClearVault after RetryEnrichment completed: %v", err)
@@ -1485,8 +1484,7 @@ func TestRetroactiveEnrichProcessor_ClonedVaultsEnrichIndependently(t *testing.T
 	})
 
 	t.Run("permanent failure on first vault does not suppress sibling clone", func(t *testing.T) {
-		db := openMemPebble(t)
-		eng, _, _, cleanup := newEngineOverDB(t, db)
+		eng, cleanup := testEnv(t)
 		defer cleanup()
 		ctx := context.Background()
 

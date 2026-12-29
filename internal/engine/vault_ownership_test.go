@@ -224,7 +224,7 @@ func TestFailedImportPreservesAdoptedVault(t *testing.T) {
 }
 
 func TestWorkflowReclamationDoesNotBlockUnrelatedVaults(t *testing.T) {
-	eng, as, store, cleanup := testEnvWithAuth(t)
+	eng, as, _, cleanup := testEnvWithAuth(t)
 	defer cleanup()
 	ctx := t.Context()
 	start := time.Date(2099, 4, 2, 10, 0, 0, 0, time.UTC)
@@ -238,7 +238,7 @@ func TestWorkflowReclamationDoesNotBlockUnrelatedVaults(t *testing.T) {
 	defer calls.Wait()
 	defer close(resume)
 	calls.Go(func() {
-		reclaimed, err := as.ReclaimWorkflowVault(store, name, expiry.Add(time.Second), func() (func(), error) {
+		reclaimed, err := as.ReclaimWorkflowVault(nil, name, expiry.Add(time.Second), func() (func(), error) {
 			close(waiting)
 			<-resume
 			return func() {}, nil

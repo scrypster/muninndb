@@ -1,4 +1,4 @@
-package storage
+package storage_test
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 // TestIncrementEntityCoOccurrence_PairCanonical verifies that writing (B,A) and
 // (A,B) for the same entity pair produces a single entry with count=2.
 func TestIncrementEntityCoOccurrence_PairCanonical(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("cooccurrence-canonical")
 
@@ -42,7 +42,7 @@ func TestIncrementEntityCoOccurrence_PairCanonical(t *testing.T) {
 
 // TestScanEntityClusters_MinCount verifies that only pairs with count >= minCount are returned.
 func TestScanEntityClusters_MinCount(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("cooccurrence-mincount")
 
@@ -76,7 +76,7 @@ func TestScanEntityClusters_MinCount(t *testing.T) {
 // TestScanEntityClusters_MultipleVaults verifies that co-occurrences from other
 // vaults are not returned when scanning a specific vault.
 func TestScanEntityClusters_MultipleVaults(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 
 	wsA := store.VaultPrefix("vault-alpha")

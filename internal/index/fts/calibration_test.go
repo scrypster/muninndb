@@ -5,7 +5,9 @@ import (
 	"math"
 	"testing"
 
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // Calibration pins for issue #711: Search.Score is an absolute, IDF-weighted
@@ -17,22 +19,19 @@ import (
 // a multi-term query where only ONE common term matches and the rest are
 // corpus-absent must score low, not saturate to ~1.0.
 func TestCalibration_SingleCommonTokenLowRelevance(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
 	ws := store.VaultPrefix("cal")
 	ctx := context.Background()
 
 	// "system" is common: put it in most of a 20-doc corpus so its IDF is low.
 	for i := 0; i < 19; i++ {
 		id := [16]byte{byte(i + 1)}
-		_ = idx.IndexEngram(ws, id, "some topic", "", "this system handles requests reliably", nil)
+		writeDocument(t, store, ws, id, "some topic", "", "this system handles requests reliably", nil)
 	}
 	// Target doc: contains "system" once, nothing else query-relevant.
 	targetID := [16]byte{20}
-	_ = idx.IndexEngram(ws, targetID, "unrelated topic", "", "the system logs an event", nil)
+	writeDocument(t, store, ws, targetID, "unrelated topic", "", "the system logs an event", nil)
 
 	// Query has 1 common term ("system") + 2 corpus-absent terms.
 	results, err := idx.Search(ctx, ws, "system zyxquux plarfnog", 10)
@@ -60,21 +59,18 @@ func TestCalibration_SingleCommonTokenLowRelevance(t *testing.T) {
 // whose every term is covered by the doc (prominently, e.g. in the concept
 // field) must score high.
 func TestCalibration_FullCoverageHighRelevance(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
 	ws := store.VaultPrefix("cal")
 	ctx := context.Background()
 
 	// Filler corpus so idf isn't degenerate (N=1).
 	for i := 0; i < 19; i++ {
 		id := [16]byte{byte(i + 1)}
-		_ = idx.IndexEngram(ws, id, "filler doc", "", "generic unrelated filler content here", nil)
+		writeDocument(t, store, ws, id, "filler doc", "", "generic unrelated filler content here", nil)
 	}
 	targetID := [16]byte{20}
-	_ = idx.IndexEngram(ws, targetID, "alpha beta gamma", "", "alpha beta gamma appear here prominently", nil)
+	writeDocument(t, store, ws, targetID, "alpha beta gamma", "", "alpha beta gamma appear here prominently", nil)
 
 	results, err := idx.Search(ctx, ws, "alpha beta gamma", 10)
 	if err != nil {
@@ -96,18 +92,15 @@ func TestCalibration_FullCoverageHighRelevance(t *testing.T) {
 // query term with NO corpus term-stats entry must be charged the maximum-
 // rarity IDF (df=0 evaluated at the corpus's own N), not skipped (idf=0).
 func TestCalibration_AbsentTermUsesIdfMax(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
 	ws := store.VaultPrefix("cal")
 	ctx := context.Background()
 
 	const nDocs = 9
 	for i := 0; i < nDocs; i++ {
 		id := [16]byte{byte(i + 1)}
-		_ = idx.IndexEngram(ws, id, "widget", "", "a widget appears in every doc", nil)
+		writeDocument(t, store, ws, id, "widget", "", "a widget appears in every doc", nil)
 	}
 	// 10th doc distinguishes nothing new; N should be 9 after the loop above.
 	N := float64(nDocs)
@@ -128,7 +121,7 @@ func TestCalibration_AbsentTermUsesIdfMax(t *testing.T) {
 	// doc) + the absent term. Score = idf_widget*cov / (idf_widget + idfMax).
 	// Verify the denominator actually reflects idfMax by checking the score
 	// is close to idf_widget*cov/(idf_widget+idfMax) computed independently.
-	idfWidget := mustIDF(t, idx, ws, "widget", N)
+	idfWidget := math.Log((N + 1) / (N + 0.5))
 	results2, err := idx.Search(ctx, ws, "widget zyxquuxplarf", 10)
 	if err != nil {
 		t.Fatalf("Search: %v", err)
@@ -157,23 +150,20 @@ func TestCalibration_AbsentTermUsesIdfMax(t *testing.T) {
 // per-query-max normalization (dividing every score by the top score), this
 // pin would fail.
 func TestCalibration_ScoreIndependentOfOtherResults(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
 	ws := store.VaultPrefix("cal")
 	ctx := context.Background()
 
 	// Filler so idf isn't degenerate.
 	for i := 0; i < 8; i++ {
 		id := [16]byte{byte(i + 1)}
-		_ = idx.IndexEngram(ws, id, "filler", "", "generic unrelated filler content here", nil)
+		writeDocument(t, store, ws, id, "filler", "", "generic unrelated filler content here", nil)
 	}
 	lowID := [16]byte{9}
-	_ = idx.IndexEngram(ws, lowID, "unrelated", "", "widget mentioned once in passing", nil)
+	writeDocument(t, store, ws, lowID, "unrelated", "", "widget mentioned once in passing", nil)
 	highID := [16]byte{10}
-	_ = idx.IndexEngram(ws, highID, "widget widget widget", "", "widget widget widget widget widget", nil)
+	writeDocument(t, store, ws, highID, "widget widget widget", "", "widget widget widget widget widget", nil)
 
 	results, err := idx.Search(ctx, ws, "widget", 10)
 	if err != nil {
@@ -201,7 +191,7 @@ func TestCalibration_ScoreIndependentOfOtherResults(t *testing.T) {
 	// equal-to-1.0 alone isn't conclusive — the real proof is lowScore below,
 	// computed independently of highScore's existence.
 	N := float64(10)
-	idfWidget := mustIDF(t, idx, ws, "widget", N)
+	idfWidget := math.Log((N + 1) / (N + 0.5))
 	if idfWidget <= 0 {
 		t.Fatal("test setup: expected widget to have a real idf")
 	}

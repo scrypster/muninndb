@@ -13,7 +13,11 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ---------------------------------------------------------------------------
@@ -30,7 +34,7 @@ import (
 type hcEnv struct {
 	t     *testing.T
 	dir   string
-	store *storage.PebbleStore
+	store *v2bridge.Store
 	fts   *fts.Index
 	eng   *Engine
 }
@@ -49,12 +53,9 @@ func newHCEnv(t *testing.T) *hcEnv {
 
 func (h *hcEnv) open() {
 	h.t.Helper()
-	db, err := storage.OpenPebble(h.dir, storage.DefaultOptions())
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	h.store = storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	h.fts = fts.New(db)
+	db := v2test.Open(h.t, v2.Options{Path: h.dir})
+	h.store = v2bridge.New(db, policy.NewSystemClock())
+	h.fts = fts.NewV2Index(h.store)
 	embedder := &noopEmbedder{}
 	act := activation.New(h.store, &ftsAdapter{h.fts}, nil, embedder)
 	trig := trigger.New(h.store, &ftsTrigAdapter{h.fts}, nil, embedder)

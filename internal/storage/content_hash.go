@@ -39,6 +39,20 @@ func (ps *PebbleStore) FindDuplicate(ctx context.Context, ws [8]byte, hash [32]b
 	return ps.currentDuplicate(ctx, ws, id, content, now)
 }
 
+func (ps *PebbleStore) FindDuplicates(ctx context.Context, ws [8]byte, contents []string, now time.Time) (map[string]*Engram, error) {
+	found := make(map[string]*Engram)
+	for _, body := range contents {
+		row, err := ps.FindDuplicate(ctx, ws, ContentHash(body), body, now)
+		if err != nil {
+			return nil, err
+		}
+		if row != nil {
+			found[body] = row
+		}
+	}
+	return found, nil
+}
+
 func (ps *PebbleStore) currentDuplicate(ctx context.Context, ws [8]byte, id ULID, content string, now time.Time) (*Engram, error) {
 	eng, err := ps.GetEngram(ctx, ws, id)
 	if errors.Is(err, ErrNotFound) {

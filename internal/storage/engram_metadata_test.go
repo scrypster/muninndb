@@ -1,9 +1,10 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"testing"
 
+	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/stretchr/testify/require"
 )
 
@@ -15,11 +16,11 @@ import (
 // calls UpdateRelevance with a new value, reads the engram back, and verifies
 // the relevance changed to the new value.
 func TestUpdateRelevance_PersistsValue(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("update-relevance-persist")
 
-	eng := &Engram{
+	eng := &storage.Engram{
 		Concept:   "relevance-concept",
 		Content:   "relevance-content",
 		Relevance: 0.3,
@@ -33,7 +34,7 @@ func TestUpdateRelevance_PersistsValue(t *testing.T) {
 	require.NoError(t, store.UpdateRelevance(ctx, ws, id, newRelevance, newStability))
 
 	// Read back via GetMetadata (bypasses cache because UpdateRelevance invalidates it).
-	metas, err := store.GetMetadata(ctx, ws, []ULID{id})
+	metas, err := store.GetMetadata(ctx, ws, []storage.ULID{id})
 	require.NoError(t, err)
 	require.Len(t, metas, 1)
 	require.NotNil(t, metas[0])
@@ -44,11 +45,11 @@ func TestUpdateRelevance_PersistsValue(t *testing.T) {
 // TestUpdateRelevance_ReflectedInGetEngram verifies that after UpdateRelevance
 // the full GetEngram read also shows the new relevance.
 func TestUpdateRelevance_ReflectedInGetEngram(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("update-relevance-getengram")
 
-	id, err := store.WriteEngram(ctx, ws, &Engram{
+	id, err := store.WriteEngram(ctx, ws, &storage.Engram{
 		Concept:   "r-concept",
 		Content:   "r-content",
 		Relevance: 0.1,
@@ -65,11 +66,11 @@ func TestUpdateRelevance_ReflectedInGetEngram(t *testing.T) {
 // TestUpdateRelevance_NotFound verifies that UpdateRelevance returns an error
 // when the engram does not exist.
 func TestUpdateRelevance_NotFound(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("update-relevance-notfound")
 
-	ghost := NewULID()
+	ghost := storage.NewULID()
 	err := store.UpdateRelevance(ctx, ws, ghost, 0.5, 30.0)
 	require.Error(t, err, "UpdateRelevance must return an error for a non-existent engram")
 }
@@ -82,11 +83,11 @@ func TestUpdateRelevance_NotFound(t *testing.T) {
 // new summary and key points, reads the engram back, and verifies the fields
 // were updated.
 func TestUpdateDigest_PersistsValue(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("update-digest-persist")
 
-	eng := &Engram{
+	eng := &storage.Engram{
 		Concept: "digest-concept",
 		Content: "digest-content",
 		Summary: "original summary",
@@ -110,11 +111,11 @@ func TestUpdateDigest_PersistsValue(t *testing.T) {
 // overwrites the provided fields; unrelated fields such as Concept and Content
 // are not clobbered.
 func TestUpdateDigest_PreservesUnchangedFields(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("update-digest-preserve")
 
-	eng := &Engram{
+	eng := &storage.Engram{
 		Concept: "my-concept",
 		Content: "my-content",
 		Summary: "old",
@@ -134,11 +135,11 @@ func TestUpdateDigest_PreservesUnchangedFields(t *testing.T) {
 // TestUpdateDigest_Idempotent verifies that calling UpdateDigest twice in
 // succession does not panic and the last call wins.
 func TestUpdateDigest_Idempotent(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("update-digest-idempotent")
 
-	id, err := store.WriteEngram(ctx, ws, &Engram{
+	id, err := store.WriteEngram(ctx, ws, &storage.Engram{
 		Concept: "idem-concept",
 		Content: "idem-content",
 	})
@@ -156,11 +157,11 @@ func TestUpdateDigest_Idempotent(t *testing.T) {
 // TestUpdateDigest_PreservesEmbedDim verifies that digest rewrites do not wipe
 // the embedding metadata patched by UpdateEmbedding.
 func TestUpdateDigest_PreservesEmbedDim(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("update-digest-preserve-embed-dim")
 
-	id, err := store.WriteEngram(ctx, ws, &Engram{
+	id, err := store.WriteEngram(ctx, ws, &storage.Engram{
 		Concept: "embed-digest-concept",
 		Content: "embed-digest-content",
 	})
@@ -172,22 +173,22 @@ func TestUpdateDigest_PreservesEmbedDim(t *testing.T) {
 
 	before, err := store.GetEngram(ctx, ws, id)
 	require.NoError(t, err)
-	require.Equal(t, EmbedDimension(255), before.EmbedDim, "precondition: EmbedDim should reflect EmbedOther before digest update")
+	require.Equal(t, storage.EmbedDimension(255), before.EmbedDim, "precondition: EmbedDim should reflect EmbedOther before digest update")
 
 	require.NoError(t, store.UpdateDigest(ctx, ws, id, "summary", []string{"kp"}, "", ""))
 
 	after, err := store.GetEngram(ctx, ws, id)
 	require.NoError(t, err)
-	require.Equal(t, EmbedDimension(255), after.EmbedDim, "UpdateDigest must preserve EmbedDim")
+	require.Equal(t, storage.EmbedDimension(255), after.EmbedDim, "UpdateDigest must preserve EmbedDim")
 }
 
 // TestUpdateDigest_NotFound verifies that UpdateDigest returns an error when
 // the engram ID does not exist in any vault.
 func TestUpdateDigest_NotFound(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 
-	ghost := NewULID()
+	ghost := storage.NewULID()
 	err := store.UpdateDigest(ctx, [8]byte{}, ghost, "summary", []string{"kp"}, "", "")
 	require.Error(t, err, "UpdateDigest must return an error for a non-existent engram ID")
 }
@@ -199,14 +200,14 @@ func TestUpdateDigest_NotFound(t *testing.T) {
 // TestUpdateTrust_PersistsValue writes an engram with TrustInferred, calls
 // UpdateTrust to set TrustVerified, reads back, and asserts the change.
 func TestUpdateTrust_PersistsValue(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("update-trust-persist")
 
-	eng := &Engram{
+	eng := &storage.Engram{
 		Concept: "trust-concept",
 		Content: "trust-content",
-		Trust:   TrustInferred,
+		Trust:   storage.TrustInferred,
 	}
 	id, err := store.WriteEngram(ctx, ws, eng)
 	require.NoError(t, err)
@@ -214,19 +215,19 @@ func TestUpdateTrust_PersistsValue(t *testing.T) {
 	// Verify initial trust level is preserved after write.
 	got, err := store.GetEngram(ctx, ws, id)
 	require.NoError(t, err)
-	require.Equal(t, TrustInferred, got.Trust, "initial Trust must be TrustInferred")
+	require.Equal(t, storage.TrustInferred, got.Trust, "initial Trust must be TrustInferred")
 
 	// Prime metaCache before update so we can verify invalidation below.
-	metas, err := store.GetMetadata(ctx, ws, []ULID{id})
+	metas, err := store.GetMetadata(ctx, ws, []storage.ULID{id})
 	require.NoError(t, err)
 	require.Len(t, metas, 1)
 	require.NotNil(t, metas[0])
 
 	// Update trust to Verified.
-	require.NoError(t, store.UpdateTrust(ctx, ws, id, TrustVerified))
+	require.NoError(t, store.UpdateTrust(ctx, ws, id, storage.TrustVerified))
 
 	// Verify metaCache was invalidated — GetMetadata must not return a stale cached entry.
-	metas2, err := store.GetMetadata(ctx, ws, []ULID{id})
+	metas2, err := store.GetMetadata(ctx, ws, []storage.ULID{id})
 	require.NoError(t, err)
 	require.Len(t, metas2, 1)
 	require.NotNil(t, metas2[0])
@@ -235,17 +236,17 @@ func TestUpdateTrust_PersistsValue(t *testing.T) {
 	// Read back — cache was invalidated by UpdateTrust.
 	got2, err := store.GetEngram(ctx, ws, id)
 	require.NoError(t, err)
-	require.Equal(t, TrustVerified, got2.Trust, "Trust must reflect the updated value")
+	require.Equal(t, storage.TrustVerified, got2.Trust, "Trust must reflect the updated value")
 }
 
 // TestUpdateTrust_NotFound verifies that UpdateTrust returns an error when the
 // engram does not exist.
 func TestUpdateTrust_NotFound(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("update-trust-notfound")
 
-	ghost := NewULID()
-	err := store.UpdateTrust(ctx, ws, ghost, TrustVerified)
+	ghost := storage.NewULID()
+	err := store.UpdateTrust(ctx, ws, ghost, storage.TrustVerified)
 	require.Error(t, err, "UpdateTrust must return an error for a non-existent engram")
 }

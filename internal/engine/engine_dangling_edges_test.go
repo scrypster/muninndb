@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
-
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
@@ -20,7 +19,13 @@ import (
 	"github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	mbp "github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/prefix"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/upgrade"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // STO-12 machine check: every association writer REFUSES an edge unless BOTH of
@@ -120,13 +125,41 @@ func danglingEnv(t *testing.T) (*Engine, *storage.PebbleStore, *pebble.DB) {
 	return eng, store, db
 }
 
+func TestSTO12_LegacyFullWeightRepair(t *testing.T) {
+	eng, store, db := danglingEnv(t)
+	const vault = "legacy-repair"
+	const sharedTag = "quarterly-planning"
+	ws := store.VaultPrefix(vault)
+	if err := store.WriteVaultName(ws, vault); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	w := danglingWriter(t, eng, vault, sharedTag)
+	source := w("seed neighbour", "planning notes that keep the tag alive")
+	target := w("archive rotation policy", "rotate the planning archive every quarter")
+
+	seedLegacyFullWeightRows(t, db, ws, source, target)
+	if _, err := eng.Forget(ctx, &mbp.ForgetRequest{
+		Vault: vault, ID: target.String(), Hard: true,
+	}); err != nil {
+		t.Fatalf("hard forget: %v", err)
+	}
+	if _, err := store.RepairLegacyFullWeightAssocKeys(ctx, ws); err != nil {
+		t.Fatalf("RepairLegacyFullWeightAssocKeys: %v", err)
+	}
+	eng.WaitWriteTimeIdle()
+	if bad := danglingCensus(t, db, ws); len(bad) > 0 {
+		t.Errorf("STO-12 violated: %d dangling association row(s)\n  %s", len(bad), joinLines(bad))
+	}
+}
+
 func TestSTO12_NoDanglingAssociationEdges(t *testing.T) {
 	const sharedTag = "quarterly-planning"
 
 	cases := []struct {
 		name string
 		// run drives a delete path and then resumes ordinary use.
-		run func(t *testing.T, eng *Engine, store *storage.PebbleStore, db *pebble.DB, vault string, ws [8]byte)
+		run func(t *testing.T, eng *Engine, store *v2bridge.Store, vault string, ws [8]byte)
 	}{
 		{
 			// Leak 1: Engine.Forget's HARD branch never cleaned the FTS index
@@ -134,7 +167,7 @@ func TestSTO12_NoDanglingAssociationEdges(t *testing.T) {
 			// autoassoc's tag search kept returning the dead ID and minting a
 			// RelRelatesTo edge to it on every later write sharing a tag.
 			name: "hard forget then ordinary writes on the same tag",
-			run: func(t *testing.T, eng *Engine, store *storage.PebbleStore, db *pebble.DB, vault string, ws [8]byte) {
+			run: func(t *testing.T, eng *Engine, store *v2bridge.Store, vault string, ws [8]byte) {
 				w := danglingWriter(t, eng, vault, sharedTag)
 				victim := w("archive rotation policy", "rotate the planning archive every quarter")
 				w("seed neighbour", "planning notes that keep the tag alive")
@@ -155,7 +188,7 @@ func TestSTO12_NoDanglingAssociationEdges(t *testing.T) {
 			// nothing reaped it — DecayAssocWeights never reads 0x01, so 24
 			// passes with real `default` preset parameters deleted zero.
 			name: "hard forget then sustained use, with association decay running",
-			run: func(t *testing.T, eng *Engine, store *storage.PebbleStore, db *pebble.DB, vault string, ws [8]byte) {
+			run: func(t *testing.T, eng *Engine, store *v2bridge.Store, vault string, ws [8]byte) {
 				ctx := context.Background()
 				w := danglingWriter(t, eng, vault, sharedTag)
 				victim := w("archive rotation policy", "rotate the planning archive every quarter")
@@ -180,7 +213,7 @@ func TestSTO12_NoDanglingAssociationEdges(t *testing.T) {
 			// NEITHER FTS nor HNSW, so the pruner leaked through both
 			// amplifiers with no operator action at all.
 			name: "background pruner (MaxEngrams) then ordinary writes",
-			run: func(t *testing.T, eng *Engine, store *storage.PebbleStore, db *pebble.DB, vault string, ws [8]byte) {
+			run: func(t *testing.T, eng *Engine, store *v2bridge.Store, vault string, ws [8]byte) {
 				ctx := context.Background()
 				w := danglingWriter(t, eng, vault, sharedTag)
 				for i := 0; i < 6; i++ {
@@ -207,18 +240,18 @@ func TestSTO12_NoDanglingAssociationEdges(t *testing.T) {
 			// stamping restoredAt, which permanently exempts it from
 			// GCArchivedEdges. FTS-independent: fixing leak 1 does not fix it.
 			name: "archived edge whose target is hard-deleted, then recall restores",
-			run: func(t *testing.T, eng *Engine, store *storage.PebbleStore, db *pebble.DB, vault string, ws [8]byte) {
+			run: func(t *testing.T, eng *Engine, store *v2bridge.Store, vault string, ws [8]byte) {
 				ctx := context.Background()
 				w := danglingWriter(t, eng, vault, sharedTag)
 				target := w("archive rotation policy", "rotate the planning archive every quarter")
 				source := w("seed neighbour", "planning notes that keep the tag alive")
 
-				// Force the live edge into the 0x25 archive.
+				// Force the live edge into the archive.
 				if _, err := store.DecayAssocWeights(ctx, ws, time.Nanosecond, 0.001, 0.05); err != nil {
 					t.Fatalf("archiving decay: %v", err)
 				}
-				if countPrefix(t, db, ws, 0x25) == 0 {
-					t.Fatal("precondition: no edge reached the 0x25 archive")
+				if !hasArchivedEdge(t, store, ws) {
+					t.Fatal("precondition: no edge reached the archive")
 				}
 				if _, err := eng.Forget(ctx, &mbp.ForgetRequest{
 					Vault: vault, ID: target.String(), Hard: true,
@@ -241,7 +274,7 @@ func TestSTO12_NoDanglingAssociationEdges(t *testing.T) {
 			// Nothing clamps Weight on the way in, so `weight: 0.001` on an
 			// ordinary muninn_link / REST link is all it takes.
 			name: "client link below the 1/256 weight boundary, then hard forget",
-			run: func(t *testing.T, eng *Engine, store *storage.PebbleStore, db *pebble.DB, vault string, ws [8]byte) {
+			run: func(t *testing.T, eng *Engine, store *v2bridge.Store, vault string, ws [8]byte) {
 				ctx := context.Background()
 				w := danglingWriter(t, eng, vault, sharedTag)
 				source := w("seed neighbour", "planning notes that keep the tag alive")
@@ -260,48 +293,21 @@ func TestSTO12_NoDanglingAssociationEdges(t *testing.T) {
 				}
 			},
 		},
-		{
-			// Leak 4, legacy arm. Complement 0xFFFFFFFF is both the weight-0
-			// position AND the position every PRE-FIX weight-1.0 edge was
-			// written at (legacyFullWeightComplement). Those rows are on disk in
-			// real vaults, the startup repair pass exists because of them, and
-			// that pass scans with a CORRECT bound — so a cascade that cannot
-			// reach the legacy position hands the repair a stranded row to
-			// promote into a fully-reachable dangling edge at the true 1.0
-			// position. Both halves are exercised: hard-delete, then repair.
-			name: "legacy full-weight edge, hard forget, then the startup repair pass",
-			run: func(t *testing.T, eng *Engine, store *storage.PebbleStore, db *pebble.DB, vault string, ws [8]byte) {
-				ctx := context.Background()
-				w := danglingWriter(t, eng, vault, sharedTag)
-				source := w("seed neighbour", "planning notes that keep the tag alive")
-				target := w("archive rotation policy", "rotate the planning archive every quarter")
-
-				seedLegacyFullWeightRows(t, db, ws, source, target)
-				if _, err := eng.Forget(ctx, &mbp.ForgetRequest{
-					Vault: vault, ID: target.String(), Hard: true,
-				}); err != nil {
-					t.Fatalf("hard forget: %v", err)
-				}
-				if _, err := store.RepairLegacyFullWeightAssocKeys(ctx, ws); err != nil {
-					t.Fatalf("RepairLegacyFullWeightAssocKeys: %v", err)
-				}
-			},
-		},
 	}
 
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			eng, store, db := danglingEnv(t)
+			eng, store := indexedEngine(t)
 			vault := fmt.Sprintf("sto31-%d", i)
 			ws := store.VaultPrefix(vault)
 			if err := store.WriteVaultName(ws, vault); err != nil {
 				t.Fatal(err)
 			}
 
-			tc.run(t, eng, store, db, vault, ws)
+			tc.run(t, eng, store, vault, ws)
 			eng.WaitWriteTimeIdle()
 
-			if bad := danglingCensus(t, db, ws); len(bad) > 0 {
+			if bad := danglingV2(t, store); len(bad) > 0 {
 				t.Errorf("STO-12 violated: %d dangling association row(s)\n  %s",
 					len(bad), joinLines(bad))
 			}
@@ -320,7 +326,7 @@ func TestSTO12_NoDanglingAssociationEdges(t *testing.T) {
 // alias of mbp.WriteRequest), gRPC, MBP and the embedded library — no
 // hostile actor required, just a client that holds an ID across a delete.
 //
-// Asserted against the same danglingCensus as the delete-path table so the two
+// Asserted against the same census as the delete-path table so the two
 // layers are pinned by the same definition of the invariant.
 //
 // #817: Relationships used to take a THIRD route — Engine.Write's post-write
@@ -346,7 +352,7 @@ func TestSTO12_InlineAssociationsCannotNameADeadEngram(t *testing.T) {
 	}
 
 	t.Run("Engine.Write", func(t *testing.T) {
-		eng, store, db := danglingEnv(t)
+		eng, store := indexedEngine(t)
 		vault := "sto12-inline-write"
 		ws := store.VaultPrefix(vault)
 		if err := store.WriteVaultName(ws, vault); err != nil {
@@ -367,14 +373,14 @@ func TestSTO12_InlineAssociationsCannotNameADeadEngram(t *testing.T) {
 			t.Errorf("want the refusal to reach the transports as ErrInvalidID (400), got %v", err)
 		}
 		eng.WaitWriteTimeIdle()
-		if bad := danglingCensus(t, db, ws); len(bad) > 0 {
+		if bad := danglingV2(t, store); len(bad) > 0 {
 			t.Errorf("STO-12 violated via the inline-association path: %d dangling row(s)\n  %s",
 				len(bad), joinLines(bad))
 		}
 	})
 
 	t.Run("Engine.WriteBatch", func(t *testing.T) {
-		eng, store, db := danglingEnv(t)
+		eng, store := indexedEngine(t)
 		vault := "sto12-inline-batch"
 		ws := store.VaultPrefix(vault)
 		if err := store.WriteVaultName(ws, vault); err != nil {
@@ -395,7 +401,7 @@ func TestSTO12_InlineAssociationsCannotNameADeadEngram(t *testing.T) {
 			t.Fatal("Engine.WriteBatch ACCEPTED an inline association naming a hard-deleted engram")
 		}
 		eng.WaitWriteTimeIdle()
-		if bad := danglingCensus(t, db, ws); len(bad) > 0 {
+		if bad := danglingV2(t, store); len(bad) > 0 {
 			t.Errorf("STO-12 violated via the batched inline-association path: %d dangling row(s)\n  %s",
 				len(bad), joinLines(bad))
 		}
@@ -421,7 +427,7 @@ func TestSTO12_InlineRelationshipsCannotNameADeadEngram(t *testing.T) {
 	}
 
 	t.Run("Engine.Write", func(t *testing.T) {
-		eng, store, db := danglingEnv(t)
+		eng, store := indexedEngine(t)
 		vault := "sto12-inline-rel-write"
 		ws := store.VaultPrefix(vault)
 		if err := store.WriteVaultName(ws, vault); err != nil {
@@ -440,14 +446,14 @@ func TestSTO12_InlineRelationshipsCannotNameADeadEngram(t *testing.T) {
 			t.Errorf("want the refusal to reach the transports as ErrInvalidID (400), got %v", err)
 		}
 		eng.WaitWriteTimeIdle()
-		if bad := danglingCensus(t, db, ws); len(bad) > 0 {
+		if bad := danglingV2(t, store); len(bad) > 0 {
 			t.Errorf("STO-12 violated via the inline-relationship path: %d dangling row(s)\n  %s",
 				len(bad), joinLines(bad))
 		}
 	})
 
 	t.Run("Engine.WriteBatch", func(t *testing.T) {
-		eng, store, db := danglingEnv(t)
+		eng, store := indexedEngine(t)
 		vault := "sto12-inline-rel-batch"
 		ws := store.VaultPrefix(vault)
 		if err := store.WriteVaultName(ws, vault); err != nil {
@@ -471,7 +477,7 @@ func TestSTO12_InlineRelationshipsCannotNameADeadEngram(t *testing.T) {
 			t.Errorf("want the refusal to reach the transports as ErrInvalidID (400), got %v", errs[1])
 		}
 		eng.WaitWriteTimeIdle()
-		if bad := danglingCensus(t, db, ws); len(bad) > 0 {
+		if bad := danglingV2(t, store); len(bad) > 0 {
 			t.Errorf("STO-12 violated via the batched inline-relationship path: %d dangling row(s)\n  %s",
 				len(bad), joinLines(bad))
 		}
@@ -529,19 +535,70 @@ func seedLegacyFullWeightRows(t *testing.T, db *pebble.DB, ws [8]byte, src, dst 
 	}
 }
 
-func countPrefix(t *testing.T, db *pebble.DB, ws [8]byte, p byte) int {
+func hasArchivedEdge(t *testing.T, store *v2bridge.Store, ws [8]byte) bool {
 	t.Helper()
-	lo := append([]byte{p}, ws[:]...)
-	it, err := db.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: keys.PrefixUpperBound(lo)})
+	v, err := store.Pin(t.Context(), ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	rows, err := v.ExportAuthoritative(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if _, _, _, _, err := prefix.ParseArchiveAssocKey(row.Key); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func danglingV2(t *testing.T, store *v2bridge.Store) []string {
+	t.Helper()
+	dir := t.TempDir()
+	path := dir + "/checkpoint"
+	if err := store.Checkpoint(path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := pebble.Open(path, &pebble.Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := upgrade.NewTarget().CheckIndexes(dir, db); err != nil {
+		t.Fatal(err)
+	}
+	it, err := db.NewIter(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer it.Close()
-	n := 0
+	var bad []string
 	for it.First(); it.Valid(); it.Next() {
-		n++
+		scope, src, _, dst, err := prefix.ParseAssocEdgeKey(it.Key())
+		if err != nil {
+			scope, src, _, dst, err = prefix.ParseArchiveAssocKey(it.Key())
+			if err != nil {
+				continue
+			}
+		}
+		for _, id := range []prefix.ID16{src, dst} {
+			_, closer, err := db.Get(prefix.HeaderV2Key(scope, id))
+			if errors.Is(err, pebble.ErrNotFound) {
+				bad = append(bad, fmt.Sprintf("%x missing endpoint %x", it.Key(), id))
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			closer.Close()
+		}
 	}
-	return n
+	if err := it.Error(); err != nil {
+		t.Fatal(err)
+	}
+	return bad
 }
 
 func joinLines(s []string) string {
@@ -609,11 +666,11 @@ func TestSTO12_HardDeletePathsCleanTheSearchIndexes(t *testing.T) {
 		name string
 		// run seeds the vault and drives one hard-delete caller, returning every
 		// id it seeded. Survivors are filtered out by the assertions.
-		run func(t *testing.T, eng *Engine, store *storage.PebbleStore, vault string) []storage.ULID
+		run func(t *testing.T, eng *Engine, store *v2bridge.Store, vault string) []storage.ULID
 	}{
 		{
 			name: "Forget(hard=true)",
-			run: func(t *testing.T, eng *Engine, store *storage.PebbleStore, vault string) []storage.ULID {
+			run: func(t *testing.T, eng *Engine, store *v2bridge.Store, vault string) []storage.ULID {
 				victim := write(t, eng, vault, "depth profile", "the "+distinctive+" sits near twelve metres", nil)
 				if _, err := eng.Forget(context.Background(), &mbp.ForgetRequest{
 					Vault: vault, ID: victim.String(), Hard: true,
@@ -625,7 +682,7 @@ func TestSTO12_HardDeletePathsCleanTheSearchIndexes(t *testing.T) {
 		},
 		{
 			name: "PruneVault(MaxEngrams)",
-			run: func(t *testing.T, eng *Engine, store *storage.PebbleStore, vault string) []storage.ULID {
+			run: func(t *testing.T, eng *Engine, store *v2bridge.Store, vault string) []storage.ULID {
 				var ids []storage.ULID
 				for i := 0; i < 5; i++ {
 					ids = append(ids, write(t, eng, vault, fmt.Sprintf("depth profile %d", i),
@@ -649,7 +706,7 @@ func TestSTO12_HardDeletePathsCleanTheSearchIndexes(t *testing.T) {
 			// ULID carries it, which is what EngramIDsByCreatedRange scans) —
 			// never from waiting on a clock.
 			name: "PruneVault(RetentionDays)",
-			run: func(t *testing.T, eng *Engine, store *storage.PebbleStore, vault string) []storage.ULID {
+			run: func(t *testing.T, eng *Engine, store *v2bridge.Store, vault string) []storage.ULID {
 				old := time.Now().AddDate(0, 0, -90)
 				var ids []storage.ULID
 				for i := 0; i < 3; i++ {
@@ -672,7 +729,7 @@ func TestSTO12_HardDeletePathsCleanTheSearchIndexes(t *testing.T) {
 
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			eng, store, _ := danglingEnv(t)
+			eng, store := indexedEngine(t)
 			vault := fmt.Sprintf("sto12-search-idx-%d", i)
 			ws := store.VaultPrefix(vault)
 			if err := store.WriteVaultName(ws, vault); err != nil {
@@ -706,4 +763,26 @@ func TestSTO12_HardDeletePathsCleanTheSearchIndexes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func indexedEngine(t *testing.T) (*Engine, *v2bridge.Store) {
+	t.Helper()
+	dir := t.TempDir()
+	session, err := upgrade.EnsureV2(dir, upgrade.Options{Target: upgrade.NewTarget(), AppliedAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db := v2test.Open(t, v2.Options{Path: dir + "/pebble-v2"})
+	store := v2bridge.New(db, policy.NewSystemClock())
+	idx := fts.NewV2Index(store)
+	reg := hnsw.NewV2Registry(store, nil)
+	embedder := &noopEmbedder{}
+	eng := NewEngine(EngineConfig{Store: store, AuthStore: auth.NewV2Store(db, policy.NewSystemClock()), FTSIndex: idx, HNSWRegistry: reg,
+		ActivationEngine: activation.New(store, &ftsAdapter{idx}, nil, embedder),
+		TriggerSystem:    trigger.New(store, &ftsTrigAdapter{idx}, nil, embedder), Embedder: embedder})
+	t.Cleanup(func() { eng.Stop(); reg.Close(); store.Close() })
+	return eng, store
 }

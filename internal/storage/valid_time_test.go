@@ -1,9 +1,11 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // TestValidTime_PredicateSemantics pins the shared half-open [ValidFrom,
@@ -14,7 +16,7 @@ func TestValidTime_PredicateSemantics(t *testing.T) {
 	from := base
 	until := base.Add(time.Hour)
 
-	eng := &Engram{CreatedAt: base.Add(-time.Minute), ValidFrom: from, ValidUntil: until}
+	eng := &storage.Engram{CreatedAt: base.Add(-time.Minute), ValidFrom: from, ValidUntil: until}
 
 	if eng.ValidAt(from.Add(-time.Nanosecond)) {
 		t.Error("ValidAt just before ValidFrom = true, want false")
@@ -37,7 +39,7 @@ func TestValidTime_PredicateSemantics(t *testing.T) {
 	}
 
 	// Legacy defaults: zero ValidFrom falls back to CreatedAt, zero ValidUntil is open.
-	legacy := &Engram{CreatedAt: base}
+	legacy := &storage.Engram{CreatedAt: base}
 	if legacy.ValidAt(base.Add(-time.Second)) {
 		t.Error("legacy ValidAt before CreatedAt = true, want false")
 	}
@@ -49,7 +51,7 @@ func TestValidTime_PredicateSemantics(t *testing.T) {
 	}
 
 	// Future ValidFrom: not valid yet, but NOT expired — default recall keeps it.
-	future := &Engram{CreatedAt: base, ValidFrom: base.Add(time.Hour)}
+	future := &storage.Engram{CreatedAt: base, ValidFrom: base.Add(time.Hour)}
 	if future.ValidAt(base) {
 		t.Error("future-ValidFrom ValidAt(now) = true, want false")
 	}
@@ -61,14 +63,14 @@ func TestValidTime_PredicateSemantics(t *testing.T) {
 // TestValidTime_StoreRoundTrip verifies validity fields survive
 // WriteEngram → GetEngram and appear in GetMetadata.
 func TestValidTime_StoreRoundTrip(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("validtime-roundtrip")
 
 	created := time.Unix(0, 1700000000000000000).UTC()
 	from := created.Add(-2 * time.Hour)
 	until := created.Add(2 * time.Hour)
-	eng := &Engram{
+	eng := &storage.Engram{
 		Concept:    "validity store roundtrip",
 		Content:    "content",
 		CreatedAt:  created,
@@ -95,7 +97,7 @@ func TestValidTime_StoreRoundTrip(t *testing.T) {
 		t.Errorf("GetEngram Importance = %v, want 0.9", got.Importance)
 	}
 
-	metas, err := store.GetMetadata(ctx, ws, []ULID{id})
+	metas, err := store.GetMetadata(ctx, ws, []storage.ULID{id})
 	if err != nil || len(metas) == 0 || metas[0] == nil {
 		t.Fatalf("GetMetadata: %v (metas=%v)", err, metas)
 	}
@@ -111,7 +113,7 @@ func TestValidTime_StoreRoundTrip(t *testing.T) {
 // respects onlyIfOpen against an already-closed window, and clears with the
 // zero time (the restore path).
 func TestStampValidUntil(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("validtime-stamp")
 
@@ -134,7 +136,7 @@ func TestStampValidUntil(t *testing.T) {
 		t.Errorf("ValidUntil = %v, want %v", got.ValidUntil, until)
 	}
 	// The record must NOT be deleted — invalidation is a stamp (COG-19).
-	if got.State == StateSoftDeleted {
+	if got.State == storage.StateSoftDeleted {
 		t.Error("StampValidUntil soft-deleted the engram — invalidation must never delete")
 	}
 
@@ -173,7 +175,7 @@ func TestStampValidUntil(t *testing.T) {
 // read-modify-write path (decay, CAS, restore-meta) does not clobber a
 // validity stamp: UpdateMetadata patches in place and must leave bytes 72-91 alone.
 func TestUpdateMetadata_PreservesValidityStamp(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("validtime-updatemeta")
 
@@ -183,7 +185,7 @@ func TestUpdateMetadata_PreservesValidityStamp(t *testing.T) {
 		t.Fatalf("StampValidUntil: %v", err)
 	}
 
-	metas, err := store.GetMetadata(ctx, ws, []ULID{id})
+	metas, err := store.GetMetadata(ctx, ws, []storage.ULID{id})
 	if err != nil || len(metas) == 0 || metas[0] == nil {
 		t.Fatalf("GetMetadata: %v", err)
 	}
@@ -210,7 +212,7 @@ func TestUpdateMetadata_PreservesValidityStamp(t *testing.T) {
 // already-closed window is preserved (evolve of an already-expired fact
 // must not destroy the earlier window end).
 func TestBatchSupersedeEngram(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("validtime-supersede")
 
@@ -230,7 +232,7 @@ func TestBatchSupersedeEngram(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetEngram: %v", err)
 	}
-	if got.State != StateSoftDeleted {
+	if got.State != storage.StateSoftDeleted {
 		t.Errorf("State = %v, want StateSoftDeleted", got.State)
 	}
 	if !got.ValidUntil.Equal(until) {
@@ -255,7 +257,7 @@ func TestBatchSupersedeEngram(t *testing.T) {
 	if !got2.ValidUntil.Equal(firstUntil) {
 		t.Errorf("ValidUntil = %v, want earlier stamp %v preserved", got2.ValidUntil, firstUntil)
 	}
-	if got2.State != StateSoftDeleted {
+	if got2.State != storage.StateSoftDeleted {
 		t.Errorf("State = %v, want StateSoftDeleted", got2.State)
 	}
 }

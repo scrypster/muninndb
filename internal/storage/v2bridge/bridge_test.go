@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
@@ -24,6 +25,7 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/spaces"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 	"github.com/scrypster/muninndb/internal/v2/upgrade"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -871,4 +873,241 @@ func TestRepairSpaceEmbeddingAfterHardDelete(t *testing.T) {
 	applied, err := f.RepairSpaceEmbedding(t.Context(), f.ws, key, []float32{1, 0}, [32]byte{}, nil)
 	require.ErrorIs(t, err, storage.ErrSupersededDeleted)
 	require.False(t, applied)
+}
+
+func TestResolveForkReplicatesResidualCycle(t *testing.T) {
+	ctx := t.Context()
+	clock := policy.NewManualClock(1700000000000000000)
+	initial := open(t, t.TempDir())
+	dataset, history := initial.db.DatasetID(), initial.db.HistoryID()
+	dir := filepath.Join(initial.dir, "pebble-v2")
+	require.NoError(t, initial.Close())
+	until := clock.MonotonicNano() + int64(time.Hour)
+	node := func(role v2.RoleKind, path string) *v2.Store {
+		return v2test.Open(t, v2.Options{Path: path, Clock: clock, DatasetID: dataset, HistoryID: history, InitialRole: v2.RoleFence{
+			Role: role, LeaderID: "leader", Term: 1, HistoryID: history, LeaseValidUntilNs: until, LeaseCheck: func(int64) bool { return true },
+		}})
+	}
+	leader := node(v2.RoleLeader, t.TempDir())
+	follower := node(v2.RoleFollower, dir)
+	s := v2bridge.New(leader, clock)
+	f := fixture{Store: s, ws: s.VaultPrefix("sample")}
+	root, keep, rival, child := f.write(t, "fork"), f.write(t, "keep"), f.write(t, "rival"), f.write(t, "child")
+	v2test.SeedConflict(t, leader, "sample", root, [2][16]byte{root, keep}, [2][16]byte{root, rival}, [2][16]byte{rival, child}, [2][16]byte{child, rival})
+	require.NoError(t, f.ResolveFork(ctx, f.ws, storage.ForkResolution{Root: root, Keep: keep, Rivals: []storage.ULID{rival}}))
+	peer, err := policy.IssuePeerGrant("leader", 1, history, until)
+	require.NoError(t, err)
+	meta, err := leader.ReplicationMeta()
+	require.NoError(t, err)
+	for seq := uint64(1); seq <= meta.HeadSeq; seq++ {
+		entry, ok, err := leader.ReplicationEntry(seq)
+		require.NoError(t, err)
+		require.True(t, ok)
+		_, err = follower.Apply(ctx, peer, entry)
+		require.NoError(t, err, "sequence %d of %d", seq, meta.HeadSeq)
+	}
+	view, err := v2bridge.New(follower, clock).Pin(ctx, f.ws)
+	require.NoError(t, err)
+	member, ok, err := view.Lineage().GetMember(rival)
+	require.NoError(t, err)
+	require.True(t, ok)
+	conflict, ok, err := view.Lineage().GetConflict(member.LineageID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, codec.ConflictCycle, conflict.Kind)
+	require.Equal(t, member.LineageID, conflict.LineageID)
+	require.NoError(t, view.Close())
+	require.NoError(t, follower.Close())
+	db, err := pebble.Open(dir, &pebble.Options{ReadOnly: true})
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, upgrade.NewTarget().CheckIndexes(t.TempDir(), db))
+}
+
+func TestEditInputInvalidatesPreviousAndServingVectors(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	key := f.write(t, "original")
+	for i, model := range []string{"previous", "current"} {
+		reg, err := f.RegisterSpace(ctx, ws, codec.SpaceSpec{Provider: "local", Model: model, Dim: 2})
+		require.NoError(t, err)
+		require.NoError(t, f.SetActiveSpacePtr(ctx, ws, codec.ActiveSpacePtr{HasServing: true, ServingSpaceID: reg.SpaceID, Epoch: uint64(i + 1)}, uint64(i)))
+		_, err = f.PutVector(ctx, ws, key, reg.SpaceID, codec.Vector{InputRev: 1, Dim: 2, Origin: codec.VectorOriginGenerated, Codec: codec.VectorCodecRawFloat32, Float32: []float32{1, 0}})
+		require.NoError(t, err)
+	}
+	require.NoError(t, f.EditInput(ctx, ws, &storage.Engram{ID: key, Concept: "after", Content: "edited content"}))
+	f.check(t)
+}
+
+func TestBatchAccessCache(t *testing.T) {
+	ctx := t.Context()
+	clock := policy.NewManualClock(1700000000000000000)
+	db := v2test.Open(t, v2.Options{Path: t.TempDir(), Clock: clock, BodyCacheCapacity: 4})
+	s := v2bridge.New(db, clock)
+	f := fixture{Store: s, ws: s.VaultPrefix("sample")}
+	var ids []storage.ULID
+	for i := range 8 {
+		ids = append(ids, f.write(t, fmt.Sprint(i)))
+	}
+	warm, cold := ids[:4], ids[4:]
+	clock.Advance(time.Second)
+	_, err := f.GetEngrams(ctx, f.ws, warm)
+	require.NoError(t, err)
+	for _, id := range warm {
+		assert.Equal(t, clock.NowUnixNano(), f.EngramLastAccessNs(f.ws, id))
+		_, err = f.GetEngram(ctx, f.ws, id)
+		require.NoError(t, err)
+	}
+	snap, closer, err := f.ReadSnapshot(ctx, f.ws)
+	require.NoError(t, err)
+	defer closer.Close()
+	for _, base := range []context.Context{snap, ctx} {
+		_, err = f.GetEngrams(storage.ContextWithNoAccessCacheStamp(base), f.ws, cold)
+		require.NoError(t, err)
+		for _, id := range warm {
+			assert.Equal(t, clock.NowUnixNano(), f.EngramLastAccessNs(f.ws, id))
+		}
+	}
+}
+
+func TestNormalizedInlineWeights(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	target := f.write(t, "target")
+	_, err := f.WriteEngram(ctx, ws, &storage.Engram{Concept: "conflicting", Content: "text", Associations: []storage.Association{{TargetID: target, RelType: storage.RelSupports}, {TargetID: target, RelType: storage.RelContradicts, Weight: 1}}})
+	assert.ErrorIs(t, err, storage.ErrAssocRelTypeCollision)
+	src, err := f.WriteEngram(ctx, ws, &storage.Engram{Concept: "bounded", Content: "text", Associations: []storage.Association{{TargetID: target, RelType: storage.RelSupports, Weight: 2}}})
+	require.NoError(t, err)
+	weight, err := f.GetAssocWeight(ctx, ws, src, target)
+	require.NoError(t, err)
+	require.Equal(t, float32(1), weight)
+}
+
+func TestPairLearningPreservesSupersession(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	a, b := f.write(t, "before"), f.write(t, "after")
+	require.NoError(t, f.WriteAssociation(ctx, ws, b, a, &storage.Association{RelType: storage.RelSupersedes, Weight: 1}))
+	require.NoError(t, f.UpdateAssocWeightBatch(ctx, []storage.AssocWeightUpdate{{WS: ws, Src: b, Dst: a, Weight: .4, CountDelta: 1}}))
+	v, err := f.Pin(ctx, ws)
+	require.NoError(t, err)
+	defer v.Close()
+	for rel, w := range map[codec.RelType]float32{codec.RelSupersedes: 1, codec.RelCoActivated: .4} {
+		edge, ok, err := v.Relations().GetEdge(b, rel, a)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, w, edge.Weight)
+	}
+}
+
+func TestEntitySourceSurvivesPartialUpdate(t *testing.T) {
+	f := open(t, t.TempDir())
+	rec := storage.EntityRecord{Name: "Pear", Type: "fruit"}
+	for _, source := range []string{"enrichment", ""} {
+		require.NoError(t, f.UpsertEntityRecord(t.Context(), f.ws, rec, source))
+	}
+	got, err := f.GetEntityRecord(t.Context(), f.ws, rec.Name)
+	require.NoError(t, err)
+	require.Equal(t, "enrichment", got.Source)
+}
+
+func TestBatchCommitsAndIsolatesConflictingRecords(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	makeItem := func(concept string) storage.EngramBatchItem {
+		return storage.EngramBatchItem{WSPrefix: ws, Engram: &storage.Engram{Concept: concept, Content: "batch"}}
+	}
+	seq := func() uint64 {
+		v, err := f.Pin(ctx, ws)
+		require.NoError(t, err)
+		defer v.Close()
+		return v.Stamp().Seq
+	}
+	f.write(t, "existing")
+	before := seq()
+	items := []storage.EngramBatchItem{makeItem("one"), makeItem("two")}
+	ids, errs := f.WriteEngramBatch(ctx, items)
+	require.NoError(t, errors.Join(errs...))
+	assert.Equal(t, before+1, seq())
+	items = []storage.EngramBatchItem{makeItem("three"), makeItem("conflict"), makeItem("four")}
+	items[1].Engram.ID = ids[0]
+	ids, errs = f.WriteEngramBatch(ctx, items)
+	require.ErrorIs(t, errs[1], v2.ErrConflict)
+	require.Zero(t, ids[1])
+	for _, i := range []int{0, 2} {
+		require.NoError(t, errs[i])
+		e, err := f.GetEngram(ctx, ws, ids[i])
+		require.NoError(t, err)
+		require.Equal(t, items[i].Engram.Concept, e.Concept)
+	}
+}
+
+func TestV2GraphSurvivesOverlayAndEvictionDuringSearch(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	a, b := f.write(t, "first", 1, 0), f.write(t, "second", 0, 1)
+	reg := hnsw.NewV2Registry(f.Store, nil)
+	defer reg.Close()
+	require.NoError(t, reg.RebuildVault(ws))
+	reg.ResetVault(ws)
+	q := []float32{1, 0}
+	search := func(want ...storage.ULID) {
+		t.Helper()
+		hits, err := reg.Search(ctx, ws, q, 10)
+		require.NoError(t, err)
+		require.Len(t, hits, len(want))
+		for i, k := range want {
+			require.Equal(t, [16]byte(k), hits[i].ID)
+		}
+	}
+	search(a, b)
+	require.NoError(t, f.WriteAssociation(ctx, ws, a, b, &storage.Association{RelType: storage.RelContradicts, Weight: .6}))
+	search(a, b)
+	require.Nil(t, reg.RebuildStatus(ws))
+	c := f.write(t, "third", .6, .8)
+	ptr, ok, err := f.ActiveSpacePtr(ctx, ws)
+	require.NoError(t, err)
+	require.True(t, ok)
+	_, err = f.PutVector(ctx, ws, a, ptr.ServingSpaceID, codec.Vector{Dim: 2, InputRev: 1, Origin: codec.VectorOriginCaller, Codec: codec.VectorCodecRawFloat32, Float32: []float32{-1, 0}})
+	require.NoError(t, err)
+	search(c, b, a)
+	_, err = f.DeleteEngram(ctx, ws, b)
+	require.NoError(t, err)
+	search(c, a)
+	require.Equal(t, 2, reg.VaultVectors(ws))
+	require.Nil(t, reg.RebuildStatus(ws))
+	entered, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		var once sync.Once
+		hits, _, _, err := reg.SearchLive(ctx, ws, q, 2, func([16]byte) bool {
+			once.Do(func() { close(entered); <-release })
+			return false
+		}, 0)
+		if err == nil && (len(hits) != 2 || hits[0].ID != c || hits[1].ID != a) {
+			err = fmt.Errorf("pinned results %v", hits)
+		}
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("search ended before visiting a vector: %v", err)
+	case <-time.After(5 * time.Second):
+		close(release)
+		<-done
+		t.Fatal("search did not start")
+	}
+	evicted := make(chan struct{})
+	go func() { reg.ResetVault(ws); close(evicted) }()
+	select {
+	case <-evicted:
+		assert.Positive(t, reg.ResidentBytes())
+	case <-time.After(5 * time.Second):
+		t.Error("eviction blocked on a reader")
+	}
+	close(release)
+	require.NoError(t, <-done)
+	<-evicted
+	require.Zero(t, reg.ResidentBytes())
 }

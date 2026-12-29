@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
-
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
@@ -304,4 +304,15 @@ func newEngineOverDB(t *testing.T, db *pebble.DB) (*Engine, *auth.Store, *storag
 			t.Errorf("store.Close: %v", err)
 		}
 	}
+}
+
+func openMemPebble(t testing.TB) *pebble.DB {
+	t.Helper()
+	opts := storage.DefaultOptions()
+	opts.FS = vfs.NewMem()
+	db, err := storage.OpenPebble("engine-test-db", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db
 }

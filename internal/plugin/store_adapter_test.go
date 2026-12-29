@@ -7,22 +7,22 @@ import (
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // openTestStore returns a PebbleStore backed by a temp directory.
 // It registers t.Cleanup to close and remove the directory.
-func openTestStore(t *testing.T) *storage.PebbleStore {
+func openTestStore(t *testing.T) *v2bridge.Store {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "muninndb-plugin-test-*")
 	if err != nil {
 		t.Fatalf("create temp dir: %v", err)
 	}
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		os.RemoveAll(dir)
-		t.Fatalf("open pebble: %v", err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
 	t.Cleanup(func() {
 		store.Close()
 		os.RemoveAll(dir)

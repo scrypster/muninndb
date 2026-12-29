@@ -1,19 +1,22 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 )
 
 // writeLeaseTestEngram stores a minimal active engram and returns its ID.
-func writeLeaseTestEngram(t *testing.T, store *PebbleStore, ws [8]byte) ULID {
+func writeLeaseTestEngram(t *testing.T, store *v2bridge.Store, ws [8]byte) storage.ULID {
 	t.Helper()
-	id, err := store.WriteEngram(context.Background(), ws, &Engram{
+	id, err := store.WriteEngram(context.Background(), ws, &storage.Engram{
 		Concept: "work item",
 		Content: "a unit of ongoing work",
-		State:   StateActive,
+		State:   storage.StateActive,
 	})
 	if err != nil {
 		t.Fatalf("WriteEngram: %v", err)
@@ -26,34 +29,34 @@ func TestLeaseExpiryAndLiveness(t *testing.T) {
 
 	tests := []struct {
 		name       string
-		lease      Lease
+		lease      storage.Lease
 		wantLive   bool
 		wantExpire bool
 	}{
-		{"unleased", Lease{}, false, true},
+		{"unleased", storage.Lease{}, false, true},
 		{
 			"fresh",
-			Lease{Owner: "host:sess", Heartbeat: now.UnixNano(), TTLSeconds: 60},
+			storage.Lease{Owner: "host:sess", Heartbeat: now.UnixNano(), TTLSeconds: 60},
 			true, false,
 		},
 		{
 			"within ttl",
-			Lease{Owner: "host:sess", Heartbeat: now.Add(-30 * time.Second).UnixNano(), TTLSeconds: 60},
+			storage.Lease{Owner: "host:sess", Heartbeat: now.Add(-30 * time.Second).UnixNano(), TTLSeconds: 60},
 			true, false,
 		},
 		{
 			"exactly at ttl is still live",
-			Lease{Owner: "host:sess", Heartbeat: now.Add(-60 * time.Second).UnixNano(), TTLSeconds: 60},
+			storage.Lease{Owner: "host:sess", Heartbeat: now.Add(-60 * time.Second).UnixNano(), TTLSeconds: 60},
 			true, false,
 		},
 		{
 			"past ttl",
-			Lease{Owner: "host:sess", Heartbeat: now.Add(-61 * time.Second).UnixNano(), TTLSeconds: 60},
+			storage.Lease{Owner: "host:sess", Heartbeat: now.Add(-61 * time.Second).UnixNano(), TTLSeconds: 60},
 			false, true,
 		},
 		{
 			"zero ttl is never live",
-			Lease{Owner: "host:sess", Heartbeat: now.UnixNano(), TTLSeconds: 0},
+			storage.Lease{Owner: "host:sess", Heartbeat: now.UnixNano(), TTLSeconds: 0},
 			false, true,
 		},
 	}
@@ -70,8 +73,7 @@ func TestLeaseExpiryAndLiveness(t *testing.T) {
 }
 
 func TestLeaseRoundtrip(t *testing.T) {
-	store, cleanup := newTestStoreHelper(t)
-	defer cleanup()
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("lease-roundtrip")
 	id := writeLeaseTestEngram(t, store, ws)
@@ -85,8 +87,8 @@ func TestLeaseRoundtrip(t *testing.T) {
 		t.Fatalf("expected zero lease, got %+v", got)
 	}
 
-	want := Lease{Owner: "hostA:sess1", Heartbeat: time.Now().UnixNano(), TTLSeconds: 120}
-	out, err := store.CompareAndSet(ctx, ws, id, CASCondition{}, CASMutation{Lease: &want})
+	want := storage.Lease{Owner: "hostA:sess1", Heartbeat: time.Now().UnixNano(), TTLSeconds: 120}
+	out, err := store.CompareAndSet(ctx, ws, id, storage.CASCondition{}, storage.CASMutation{Lease: &want})
 	if err != nil {
 		t.Fatalf("CompareAndSet put lease: %v", err)
 	}
@@ -102,7 +104,7 @@ func TestLeaseRoundtrip(t *testing.T) {
 	}
 
 	// Clearing via an empty-owner mutation removes the sidecar.
-	if _, err := store.CompareAndSet(ctx, ws, id, CASCondition{}, CASMutation{Lease: &Lease{}}); err != nil {
+	if _, err := store.CompareAndSet(ctx, ws, id, storage.CASCondition{}, storage.CASMutation{Lease: &storage.Lease{}}); err != nil {
 		t.Fatalf("CompareAndSet clear lease: %v", err)
 	}
 	got, err = store.GetLease(ctx, ws, id)
@@ -115,72 +117,70 @@ func TestLeaseRoundtrip(t *testing.T) {
 }
 
 func TestCompareAndSetStateGuard(t *testing.T) {
-	store, cleanup := newTestStoreHelper(t)
-	defer cleanup()
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("cas-state")
 	id := writeLeaseTestEngram(t, store, ws)
 
-	active := StateActive
-	completed := StateCompleted
-	blocked := StateBlocked
+	active := storage.StateActive
+	completed := storage.StateCompleted
+	blocked := storage.StateBlocked
 
 	// Guard mismatch: engram is active, expect blocked -> not applied, current returned.
 	out, err := store.CompareAndSet(ctx, ws, id,
-		CASCondition{State: &blocked},
-		CASMutation{State: &completed})
+		storage.CASCondition{State: &blocked},
+		storage.CASMutation{State: &completed})
 	if err != nil {
 		t.Fatalf("CompareAndSet: %v", err)
 	}
 	if out.Applied {
 		t.Fatalf("expected guard mismatch to not apply")
 	}
-	if out.State != StateActive {
+	if out.State != storage.StateActive {
 		t.Fatalf("current state = %v, want active", out.State)
 	}
 
 	// Guard match: expect active -> transition to completed.
 	out, err = store.CompareAndSet(ctx, ws, id,
-		CASCondition{State: &active},
-		CASMutation{State: &completed})
+		storage.CASCondition{State: &active},
+		storage.CASMutation{State: &completed})
 	if err != nil {
 		t.Fatalf("CompareAndSet: %v", err)
 	}
-	if !out.Applied || out.State != StateCompleted {
+	if !out.Applied || out.State != storage.StateCompleted {
 		t.Fatalf("expected applied completed, got applied=%v state=%v", out.Applied, out.State)
 	}
 
-	metas, err := store.GetMetadata(ctx, ws, []ULID{id})
+	metas, err := store.GetMetadata(ctx, ws, []storage.ULID{id})
 	if err != nil || len(metas) == 0 || metas[0] == nil {
 		t.Fatalf("GetMetadata: %v", err)
 	}
-	if metas[0].State != StateCompleted {
+	if metas[0].State != storage.StateCompleted {
 		t.Fatalf("persisted state = %v, want completed", metas[0].State)
 	}
 }
 
 func TestCompareAndSetLeaseGuardDetectsChange(t *testing.T) {
-	store, cleanup := newTestStoreHelper(t)
-	defer cleanup()
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("cas-lease")
 	id := writeLeaseTestEngram(t, store, ws)
 
-	first := Lease{Owner: "hostA:sess1", Heartbeat: 1000, TTLSeconds: 60}
-	if _, err := store.CompareAndSet(ctx, ws, id, CASCondition{Lease: &Lease{}}, CASMutation{Lease: &first}); err != nil {
+	first := storage.Lease{Owner: "hostA:sess1", Heartbeat: 1000, TTLSeconds: 60}
+	if _, err := store.CompareAndSet(ctx, ws, id, storage.CASCondition{Lease: &storage.Lease{}}, storage.CASMutation{Lease: &first}); err != nil {
 		t.Fatalf("initial claim: %v", err)
 	}
 
 	// A refresh advances the heartbeat.
-	refreshed := Lease{Owner: "hostA:sess1", Heartbeat: 2000, TTLSeconds: 60}
-	if _, err := store.CompareAndSet(ctx, ws, id, CASCondition{Lease: &first}, CASMutation{Lease: &refreshed}); err != nil {
+	refreshed := storage.Lease{Owner: "hostA:sess1", Heartbeat: 2000, TTLSeconds: 60}
+	if _, err := store.CompareAndSet(ctx, ws, id, storage.CASCondition{Lease: &first}, storage.CASMutation{Lease: &refreshed}); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
 
 	// A reclaim attempt that guards the stale (pre-refresh) lease must fail —
 	// full-lease equality catches the heartbeat change (guards against ABA).
-	takeover := Lease{Owner: "hostB:sess9", Heartbeat: 3000, TTLSeconds: 60}
-	out, err := store.CompareAndSet(ctx, ws, id, CASCondition{Lease: &first}, CASMutation{Lease: &takeover})
+	takeover := storage.Lease{Owner: "hostB:sess9", Heartbeat: 3000, TTLSeconds: 60}
+	out, err := store.CompareAndSet(ctx, ws, id, storage.CASCondition{Lease: &first}, storage.CASMutation{Lease: &takeover})
 	if err != nil {
 		t.Fatalf("reclaim CompareAndSet: %v", err)
 	}
@@ -193,8 +193,7 @@ func TestCompareAndSetLeaseGuardDetectsChange(t *testing.T) {
 }
 
 func TestCompareAndSetConcurrentSingleWinner(t *testing.T) {
-	store, cleanup := newTestStoreHelper(t)
-	defer cleanup()
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("cas-concurrent")
 	id := writeLeaseTestEngram(t, store, ws)
@@ -208,9 +207,9 @@ func TestCompareAndSetConcurrentSingleWinner(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			owner := Lease{Owner: "agent", Heartbeat: int64(i + 1), TTLSeconds: 60}
+			owner := storage.Lease{Owner: "agent", Heartbeat: int64(i + 1), TTLSeconds: 60}
 			// Every goroutine expects the unleased state; exactly one can win.
-			out, err := store.CompareAndSet(ctx, ws, id, CASCondition{Lease: &Lease{}}, CASMutation{Lease: &owner})
+			out, err := store.CompareAndSet(ctx, ws, id, storage.CASCondition{Lease: &storage.Lease{}}, storage.CASMutation{Lease: &owner})
 			if err != nil {
 				t.Errorf("CompareAndSet: %v", err)
 				return

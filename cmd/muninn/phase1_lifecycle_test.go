@@ -20,12 +20,15 @@ import (
 	"github.com/scrypster/muninndb/internal/logging"
 	"github.com/scrypster/muninndb/internal/mcp"
 	"github.com/scrypster/muninndb/internal/plugin"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/stream"
 	grpcpkg "github.com/scrypster/muninndb/internal/transport/grpc"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/transport/rest"
 	"github.com/scrypster/muninndb/internal/ui"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	webui "github.com/scrypster/muninndb/web"
 )
 
@@ -95,14 +98,11 @@ func TestPreBindListeners_RetriesEADDRINUSEAndUnwindsOnPartialFailure(t *testing
 
 func TestRunGracefulShutdown_200OpenSSEStreamsSubSecondAndPhaseOrdering(t *testing.T) {
 	dir := t.TempDir()
-	db, err := storage.OpenPebble(dir+"/pebble", storage.DefaultOptions())
-	if err != nil {
-		t.Fatalf("open pebble: %v", err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 256})
-	authStore := auth.NewStore(db)
-	ftsIndex := fts.New(db)
-	hnswReg := hnswpkg.NewRegistry(db)
+	db := v2test.Open(t, v2.Options{Path: dir + "/pebble"})
+	store := v2bridge.New(db, policy.NewSystemClock())
+	authStore := auth.NewV2Store(db, policy.NewSystemClock())
+	ftsIndex := fts.NewV2Index(store)
+	hnswReg := hnswpkg.NewV2Registry(store, nil)
 	actEngine := activation.New(store, activation.NewFTSAdapter(ftsIndex), activation.NewHNSWAdapter(hnswReg), activation.NewNoopEmbedder())
 	eng := engine.NewEngine(engine.EngineConfig{
 		Store:            store,

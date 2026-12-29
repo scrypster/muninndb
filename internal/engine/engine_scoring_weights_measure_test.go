@@ -138,7 +138,7 @@ package engine
 //
 // USAGE:
 //
-//	MUNINN_SCOREW_DATA_DIR=<clone dir containing pebble/> \
+//	MUNINN_SCOREW_DATA_DIR=<clone dir containing pebble-v2/> \
 //	MUNINN_SCOREW_VAULT=<vault name> \
 //	go test -tags 'localassets scoringmeasure' -run TestMeasureContentMatchCombiners \
 //	    -timeout 60m -v ./internal/engine/
@@ -163,6 +163,10 @@ import (
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/plugin/embed"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 const (
@@ -260,8 +264,8 @@ func scwGuardDataDir(t *testing.T, dataDir string) {
 			"  muninn backup --data-dir <live> --output <clone>   # with the server stopped\n"+
 			"then point %s at <clone>.", dataDir, envSCWDataDir)
 	}
-	if _, err := os.Stat(filepath.Join(dataDir, "pebble")); err != nil {
-		t.Fatalf("%q does not contain a pebble/ subdirectory — point %s at a data dir, not at the pebble dir itself",
+	if _, err := os.Stat(filepath.Join(dataDir, "pebble-v2")); err != nil {
+		t.Fatalf("%q does not contain a pebble-v2/ subdirectory — point %s at a data dir, not at the pebble dir itself",
 			dataDir, envSCWDataDir)
 	}
 }
@@ -339,14 +343,11 @@ func TestMeasureContentMatchCombiners(t *testing.T) {
 	maxUnembedded := scwEnvFloat(t, envSCWMaxUnembedded, maxUnembeddedFrac)
 	rng := rand.New(rand.NewSource(int64(scwEnvInt(t, envSCWSeed, 1))))
 
-	db, err := storage.OpenPebble(filepath.Join(dataDir, "pebble"), storage.DefaultOptions())
-	if err != nil {
-		t.Fatalf("open pebble (is a muninn process holding the LOCK?): %v", err)
-	}
-	defer db.Close()
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 10000})
+	db := v2test.Open(t, v2.Options{Path: filepath.Join(dataDir, "pebble-v2"), ReadOnly: true})
+	store := v2bridge.New(db, policy.NewSystemClock())
+	defer store.Close()
 	ws := store.ResolveVaultPrefix(vault)
-	ftsIdx := fts.New(db) // read path only — Search never writes
+	ftsIdx := fts.NewV2Index(store) // read path only — Search never writes
 
 	// Embedder: the bundled local model, extracting its assets to a TEMP dir.
 	// Nothing is written to the vault clone.

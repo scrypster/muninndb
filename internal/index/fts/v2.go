@@ -32,7 +32,7 @@ func (idx *Index) searchV2(ctx context.Context, ws [8]byte, query string, k, sha
 	}
 	defer v.Close()
 	if !liveOnly {
-		hits, err := v.Keywords().Search(query, k)
+		hits, err := v.Keywords().SearchIncludingArchived(query, k)
 		return keywordHits(hits), nil, err
 	}
 	live, shadows, err := v2.SearchKeywordsLive(v, query, k, shadowBudget, retired)

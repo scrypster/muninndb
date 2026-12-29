@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/scrypster/muninndb/internal/auth"
+	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
@@ -13,7 +14,7 @@ import (
 // Activate's phase 4.75 lazy archive restore had NO gate on the resolved
 // actReq.ReadOnly (COG-11's single resolved decision). A read_only:true
 // Activate could therefore mint a live 0x03/0x04/0x14 association row out of
-// an archived (0x25) edge, contradicting COG-11's "a read must not mutate
+// an archived edge, contradicting COG-11's "a read must not mutate
 // learning state" text verbatim.
 //
 // This reproduces the defect: an archived edge between two tag-linked
@@ -25,7 +26,7 @@ import (
 // ---------------------------------------------------------------------------
 
 func TestActivate_ReadOnly_DoesNotRestoreArchivedEdge(t *testing.T) {
-	eng, store, db := danglingEnv(t)
+	eng, store := indexedEngine(t)
 	ctx := context.Background()
 	const vault = "readonly-archive-restore-probe"
 	const sharedTag = "quarterly-notes"
@@ -33,22 +34,29 @@ func TestActivate_ReadOnly_DoesNotRestoreArchivedEdge(t *testing.T) {
 	w := danglingWriter(t, eng, vault, sharedTag)
 	target := w("archive rotation policy", "rotate the planning archive every quarter")
 	source := w("seed neighbour", "planning notes that keep the tag alive")
-	_, _ = target, source
 
 	ws := store.VaultPrefix(vault)
+	liveRows := func() int {
+		t.Helper()
+		rows, err := store.GetAssociations(ctx, ws, []storage.ULID{target, source}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(rows[target]) + len(rows[source])
+	}
 
-	// Force the live edge into the 0x25 archive (mirrors the STO-12 dangling
+	// Force the live edge into the archive (mirrors the STO-12 dangling
 	// test's own archiving setup).
 	if _, err := store.DecayAssocWeights(ctx, ws, time.Nanosecond, 0.001, 0.05); err != nil {
 		t.Fatalf("archiving decay: %v", err)
 	}
-	// Direction-agnostic check: the live weight-index (0x14) must be empty
-	// once the edge is archived, and the archive namespace (0x25) non-empty.
-	if n := countPrefix(t, db, ws, 0x14); n != 0 {
+	// Direction-agnostic check: the live weight-index must be empty
+	// once the edge is archived, and the archive namespace non-empty.
+	if n := liveRows(); n != 0 {
 		t.Fatalf("precondition: edge is not archived, %d live weight-index row(s) remain", n)
 	}
-	if n := countPrefix(t, db, ws, 0x25); n == 0 {
-		t.Fatal("precondition: no edge reached the 0x25 archive")
+	if !hasArchivedEdge(t, store, ws) {
+		t.Fatal("precondition: no edge reached the archive")
 	}
 
 	// A read_only:true Activate whose context matches BOTH engrams, so the
@@ -66,7 +74,7 @@ func TestActivate_ReadOnly_DoesNotRestoreArchivedEdge(t *testing.T) {
 	}
 	eng.WaitWriteTimeIdle()
 
-	if n := countPrefix(t, db, ws, 0x14); n != 0 {
+	if n := liveRows(); n != 0 {
 		t.Fatalf("COG-11 violated: a read_only:true Activate restored an archived "+
 			"edge — %d live weight-index row(s) now present; phase 4.75 must gate "+
 			"on the resolved actReq.ReadOnly", n)
@@ -81,7 +89,7 @@ func TestActivate_ReadOnly_DoesNotRestoreArchivedEdge(t *testing.T) {
 	}
 	eng.WaitWriteTimeIdle()
 
-	if n := countPrefix(t, db, ws, 0x14); n == 0 {
+	if n := liveRows(); n == 0 {
 		t.Fatal("a subsequent non-read-only Activate should have lazily restored the archived edge, no live weight-index rows present")
 	}
 }

@@ -10,7 +10,11 @@ import (
 
 	"github.com/scrypster/muninndb/internal/cognitive"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,10 +28,9 @@ func TestHebbian_WeightStrengthenAfterCoActivation(t *testing.T) {
 	require.NoError(t, err)
 	defer os.RemoveAll(dir)
 
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	require.NoError(t, err)
+	db := v2test.Open(t, v2.Options{Path: dir})
 
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 
 	ctx := context.Background()

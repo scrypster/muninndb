@@ -65,8 +65,11 @@ func (s *Store) Close() error {
 	return nil
 }
 
-func (s *Store) grant(id, inc [16]byte, op policy.OpClass) (policy.Grant, error) {
+func (s *Store) grant(ctx context.Context, id, inc [16]byte, op policy.OpClass) (policy.Grant, error) {
 	mode := policy.ModeFull
+	if op == policy.OpRead && storage.NoAccessCacheStampFromContext(ctx) {
+		mode = policy.ModeObserve
+	}
 	if op == policy.OpAdmin {
 		mode = policy.ModeAdmin
 	}
@@ -74,7 +77,7 @@ func (s *Store) grant(id, inc [16]byte, op policy.OpClass) (policy.Grant, error)
 }
 
 func (s *Store) catalog(ctx context.Context) (v2.View, error) {
-	g, err := s.grant([16]byte{}, [16]byte{}, policy.OpAdmin)
+	g, err := s.grant(ctx, [16]byte{}, [16]byte{}, policy.OpAdmin)
 	if err != nil {
 		return nil, err
 	}
@@ -115,8 +118,19 @@ func (s *Store) ResolveVault(name string) ([8]byte, bool, error) {
 	if err != nil {
 		return [8]byte{}, false, err
 	}
-	_, _, found := s.backend.LookupVault(registered)
-	return ws, found, nil
+	v, err := s.catalog(context.Background())
+	if err != nil {
+		return ws, false, err
+	}
+	defer v.Close()
+	reg, found, err := v.GetVaultRegistration(registered)
+	if err != nil {
+		return ws, false, err
+	}
+	if reg.ReservedBy != [16]byte{} {
+		return ws, false, storage.ErrVaultNameCollision
+	}
+	return ws, found && !reg.AuthOnly, nil
 }
 
 func (s *Store) list(ctx context.Context) ([]string, error) {
@@ -131,6 +145,9 @@ func (s *Store) list(ctx context.Context) ([]string, error) {
 	}
 	names := make([]string, 0, len(rows))
 	for _, row := range rows {
+		if row.AuthOnly {
+			continue
+		}
 		s.VaultPrefix(row.Name)
 		names = append(names, row.Name)
 	}
@@ -169,7 +186,7 @@ func (s *Store) CreateVault(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	g, err := s.grant([16]byte{}, [16]byte{}, policy.OpAdmin)
+	g, err := s.grant(ctx, [16]byte{}, [16]byte{}, policy.OpAdmin)
 	if err != nil {
 		return err
 	}
@@ -185,7 +202,14 @@ func (s *Store) WriteVaultName(ws [8]byte, name string) error {
 		return storage.ErrVaultNameCollision
 	}
 	s.VaultPrefix(name)
-	_, err := s.resolve(context.Background(), ws, policy.OpMutate, true)
+	_, registered, err := s.ResolveVault(name)
+	if err != nil || registered {
+		return err
+	}
+	err = s.CreateVault(context.Background(), name)
+	if errors.Is(err, v2.ErrVaultExists) {
+		_, _, err = s.ResolveVault(name)
+	}
 	return err
 }
 
@@ -202,9 +226,14 @@ func (s *Store) resolve(ctx context.Context, ws [8]byte, op policy.OpClass, crea
 		id, inc, ok = s.backend.LookupVault(name)
 	}
 	if !ok {
+		view, err := s.catalog(ctx)
+		if err != nil {
+			return policy.Grant{}, err
+		}
+		view.Close()
 		return policy.Grant{}, v2.ErrVaultNotFound
 	}
-	return s.grant(id, inc, op)
+	return s.grant(ctx, id, inc, op)
 }
 
 func (s *Store) Pin(ctx context.Context, ws [8]byte) (v2.View, error) {
@@ -212,7 +241,7 @@ func (s *Store) Pin(ctx context.Context, ws [8]byte) (v2.View, error) {
 		if snap.view == nil {
 			return nil, v2.ErrVaultNotFound
 		}
-		return v2.Retain(snap.view)
+		return v2.Retain(snap.view, storage.NoAccessCacheStampFromContext(ctx))
 	}
 	g, err := s.resolve(ctx, ws, policy.OpRead, false)
 	if err != nil {
@@ -248,7 +277,7 @@ func (s *Store) createAndSubmit(ctx context.Context, ws [8]byte, p v2.Prepared) 
 	if err != nil {
 		return v2.Commit{}, err
 	}
-	admin, err := s.grant([16]byte{}, [16]byte{}, policy.OpAdmin)
+	admin, err := s.grant(ctx, [16]byte{}, [16]byte{}, policy.OpAdmin)
 	if err != nil {
 		return v2.Commit{}, err
 	}
@@ -276,7 +305,7 @@ func (s *Store) SubmitPinned(ctx context.Context, stamp v2.Stamp, p v2.Prepared)
 	if s.backend.DatasetID() != stamp.DatasetID {
 		return v2.Commit{}, v2.ErrIncarnationMismatch
 	}
-	g, err := s.grant(stamp.VaultID, stamp.IncarnationID, policy.OpMutate)
+	g, err := s.grant(ctx, stamp.VaultID, stamp.IncarnationID, policy.OpMutate)
 	if err != nil {
 		return v2.Commit{}, err
 	}
@@ -289,6 +318,10 @@ func (s *Store) commit(ctx context.Context, g policy.Grant, p v2.Prepared) (v2.C
 }
 
 func writeError(err error) error {
+	var collision *v2.AssociationCollision
+	if errors.As(err, &collision) {
+		return &storage.AssocRelTypeCollisionError{Existing: storage.RelType(collision.Existing.RelType), New: storage.RelType(collision.Incoming.RelType), ExistingWeight: collision.Existing.Weight, Weight: collision.Incoming.Weight, Src: collision.Source, Dst: collision.Target}
+	}
 	switch {
 	case err == nil:
 		return nil

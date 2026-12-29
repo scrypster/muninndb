@@ -18,16 +18,15 @@ import (
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/prefix"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func newRemediationAuthStore(t *testing.T) *auth.Store {
 	t.Helper()
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatalf("open pebble: %v", err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	return auth.NewStore(db)
+	db := v2test.New(t)
+	return auth.NewV2Store(db, policy.NewSystemClock())
 }
 
 func TestSessionTokensUniqueWithinSameSecondAndIndependentRevocation(t *testing.T) {
@@ -179,11 +178,8 @@ func TestRevokeAdminSession_PersistsAcrossStoreReopenAndPrunesExpired(t *testing
 	dir := t.TempDir()
 	secret := []byte("restart-persistent-secret-32byt!")
 
-	db1, err := pebble.Open(dir, &pebble.Options{})
-	if err != nil {
-		t.Fatalf("open db1: %v", err)
-	}
-	store1 := auth.NewStore(db1)
+	db1 := v2test.Open(t, v2.Options{Path: dir})
+	store1 := auth.NewV2Store(db1, policy.NewSystemClock())
 	if err := store1.SetVaultConfig(auth.VaultConfig{Name: "locked", Public: false}); err != nil {
 		t.Fatalf("SetVaultConfig: %v", err)
 	}
@@ -208,12 +204,9 @@ func TestRevokeAdminSession_PersistsAcrossStoreReopenAndPrunesExpired(t *testing
 		t.Fatalf("close db1: %v", err)
 	}
 
-	db2, err := pebble.Open(dir, &pebble.Options{})
-	if err != nil {
-		t.Fatalf("open db2: %v", err)
-	}
+	db2 := v2test.Open(t, v2.Options{Path: dir})
 	defer db2.Close()
-	store2 := auth.NewStore(db2)
+	store2 := auth.NewV2Store(db2, policy.NewSystemClock())
 
 	if !store2.AdminExists() {
 		t.Fatal("AdminExists returned false after reopen")
@@ -250,40 +243,16 @@ func TestRevokeAdminSession_PersistsAcrossStoreReopenAndPrunesExpired(t *testing
 	}
 }
 
-type stubWorkflowRegistry struct {
-	db      *pebble.DB
-	created bool
-}
-
-func (r *stubWorkflowRegistry) CreateVaultIfAbsent(_ string, batch *pebble.Batch) (bool, error) {
-	if err := batch.Commit(pebble.Sync); err != nil {
-		return false, err
-	}
-	r.created = true
-	return true, nil
-}
-
-func (r *stubWorkflowRegistry) DeleteVaultIfEmpty(_ string, batch *pebble.Batch, _ func() (func(), error)) (bool, error) {
-	if err := batch.Commit(pebble.Sync); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
 func TestWorkflowVaultRetirement_NotifiesRevocationHooks(t *testing.T) {
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatalf("open pebble: %v", err)
-	}
-	defer db.Close()
+	db := v2test.New(t)
 
-	store := auth.NewStore(db)
-	reg := &stubWorkflowRegistry{db: db}
+	store := auth.NewV2Store(db, policy.NewSystemClock())
+
 	now := time.Now().UTC()
 	expiry := now.Add(time.Hour)
 
 	const vault = "wf-retire-notify"
-	_, capMeta, err := store.CreateWorkflowVault(reg, vault, "wf-cap", now, expiry)
+	_, capMeta, err := store.CreateWorkflowVault(nil, vault, "wf-cap", now, expiry)
 	if err != nil {
 		t.Fatalf("CreateWorkflowVault: %v", err)
 	}
@@ -295,7 +264,7 @@ func TestWorkflowVaultRetirement_NotifiesRevocationHooks(t *testing.T) {
 		gotReason = reason
 	})
 
-	reclaimed, err := store.ReclaimWorkflowVault(reg, vault, expiry.Add(time.Minute), nil)
+	reclaimed, err := store.ReclaimWorkflowVault(nil, vault, expiry.Add(time.Minute), nil)
 	if err != nil {
 		t.Fatalf("ReclaimWorkflowVault: %v", err)
 	}
@@ -315,21 +284,8 @@ func TestRevokeAdminSession_PersistenceFailureAndFailClosedReads(t *testing.T) {
 	secret := []byte("fail-closed-revocation-secret32!")
 
 	t.Run("commit failure returns error without silent success", func(t *testing.T) {
-		mem := vfs.NewMem()
-		seedDB, err := pebble.Open("", &pebble.Options{FS: mem})
-		if err != nil {
-			t.Fatalf("open seed pebble: %v", err)
-		}
-		if err := seedDB.Close(); err != nil {
-			t.Fatalf("close seed pebble: %v", err)
-		}
-		db, err := pebble.Open("", &pebble.Options{FS: mem, ReadOnly: true})
-		if err != nil {
-			t.Fatalf("open readonly pebble: %v", err)
-		}
-		defer db.Close()
-
-		store := auth.NewStore(db)
+		db := v2test.Publisher{Store: v2test.New(t), BeforeSubmit: func() error { return pebble.ErrReadOnly }}
+		store := auth.NewV2Store(db, policy.NewSystemClock())
 		tok, err := auth.NewSessionTokenWithTTL("admin", secret, 2*time.Hour)
 		if err != nil {
 			t.Fatalf("NewSessionTokenWithTTL: %v", err)

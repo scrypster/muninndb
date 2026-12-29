@@ -9,17 +9,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/prometheus/client_golang/prometheus/testutil"
-	"github.com/stretchr/testify/require"
-
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/metrics"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
+	"github.com/stretchr/testify/require"
 )
 
 // Label pipeline (slice 2a) engine tests. Every vault name, token, session id
@@ -31,8 +33,8 @@ type labelEnv struct {
 	t      *testing.T
 	dir    string
 	secret []byte
-	db     *pebble.DB
-	store  *storage.PebbleStore
+	db     *v2.Store
+	store  *v2bridge.Store
 	eng    *Engine
 }
 
@@ -46,10 +48,9 @@ func newLabelEnv(t *testing.T, secret []byte) *labelEnv {
 
 func (le *labelEnv) open() {
 	le.t.Helper()
-	db, err := storage.OpenPebble(le.dir, storage.DefaultOptions())
-	require.NoError(le.t, err)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	db := v2test.Open(le.t, v2.Options{Path: le.dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 	embedder := &noopEmbedder{}
 	actEngine := activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder)
 	trigSystem := trigger.New(store, &ftsTrigAdapter{ftsIdx}, nil, embedder)
@@ -139,18 +140,24 @@ func (le *labelEnv) accessCount(vault, id string) uint32 {
 func (le *labelEnv) snapshotKV() []byte {
 	le.t.Helper()
 	le.eng.WaitWriteTimeIdle()
-	le.store.DrainProvenance()
-	le.store.FlushCounters() // a seed write's coalesced vault count must not land mid-comparison
-	require.NoError(le.t, le.db.Flush())
-	iter, err := le.db.NewIter(nil)
+	le.eng.WaitWriteTimeIdle()
+	snap, err := le.db.ExportSnapshot(le.t.Context())
+	require.NoError(le.t, err)
+	defer snap.Close()
+	iter, err := snap.OpenIterator()
 	require.NoError(le.t, err)
 	defer iter.Close()
 	var buf bytes.Buffer
-	for iter.First(); iter.Valid(); iter.Next() {
+	for {
+		kv, ok, err := iter.Next()
+		require.NoError(le.t, err)
+		if !ok {
+			break
+		}
 		buf.WriteString("K")
-		buf.Write(iter.Key())
+		buf.Write(kv.Key)
 		buf.WriteString("V")
-		buf.Write(iter.Value())
+		buf.Write(kv.Value)
 	}
 	return buf.Bytes()
 }
@@ -435,9 +442,9 @@ func TestFeedback_BatchGroupsMixedVerifiedAndUnverified(t *testing.T) {
 			t.Fatalf("unexpected label for %s", r.EngramID)
 		}
 	}
-	h, err := le.store.GetRecallROHeader(context.Background(), le.store.ResolveVaultPrefix(vault), mustParseULID(t, ro.QueryID[4:30]), storage.RecallPurposeLabel)
+	h, found, err := le.store.GetRecallReadOnlyHeader(context.Background(), le.store.ResolveVaultPrefix(vault), mustParseULID(t, ro.QueryID[4:30]))
 	require.NoError(t, err)
-	require.NotNil(t, h, "the first label for a read-only id writes the header")
+	require.True(t, found, "the first label for a read-only id writes the header")
 	require.Equal(t, uint8(1), h.Unverified)
 }
 
@@ -494,7 +501,7 @@ func TestFeedback_SelfLabellingFromProvenanceSession(t *testing.T) {
 	anon, err := le.eng.Write(withMode(auth.ModeFull), &mbp.WriteRequest{Vault: vault, Concept: "switchback", Content: "ridge trail drainage switchback inventory"})
 	require.NoError(t, err)
 	awaitFTS(t, le.eng)
-	le.store.DrainProvenance()
+	le.eng.WaitWriteTimeIdle()
 
 	ctx := caller("tok-a", "sess-mine")
 	resp := le.recall(ctx, vault, false)
@@ -634,13 +641,13 @@ func TestLabels_ROHeaderWrittenOnlyByFeedback(t *testing.T) {
 	ro := le.recall(ctx, vault, true)
 	ws := le.store.ResolveVaultPrefix(vault)
 	eid := mustParseULID(t, ro.QueryID[4:30])
-	h, err := le.store.GetRecallROHeader(context.Background(), ws, eid, storage.RecallPurposeLabel)
+	h, found, err := le.store.GetRecallReadOnlyHeader(context.Background(), ws, eid)
 	require.NoError(t, err)
-	require.Nil(t, h, "the recall wrote no header")
+	require.False(t, found, "the recall wrote no header")
 	le.label(ctx, vault, ro.QueryID, true, ro.Activations[0].ID)
-	h, err = le.store.GetRecallROHeader(context.Background(), ws, eid, storage.RecallPurposeLabel)
+	h, found, err = le.store.GetRecallReadOnlyHeader(context.Background(), ws, eid)
 	require.NoError(t, err)
-	require.NotNil(t, h)
+	require.True(t, found)
 	rc := le.eng.qidKey.CredHash("tok-a")
 	require.Equal(t, rc[:], h.RecallCred)
 	require.Equal(t, int64(ulidTimeMs(eid)), h.At)

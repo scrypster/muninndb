@@ -11,9 +11,8 @@ import (
 // dispatchCompressed runs one frame flagged compressed through dispatchFrame on
 // a connection with the given mode ("" = none) and returns the error payload it
 // was answered with, or nil if it was not answered with an error.
-func dispatchCompressed(t *testing.T, mode string, frameType uint8, payload []byte) *ErrorPayload {
+func dispatchCompressed(t *testing.T, s *Server, mode string, frameType uint8, payload []byte) *ErrorPayload {
 	t.Helper()
-	s := newTestServer(t, &stubEngine{})
 	ctx := context.Background()
 	if mode != "" {
 		ctx = context.WithValue(ctx, auth.ContextMode, mode)
@@ -47,6 +46,7 @@ func dispatchCompressed(t *testing.T, mode string, frameType uint8, payload []by
 // tells the sender its frame was looked at), and one with a valid payload
 // costs what it decodes to: both halves below fail.
 func TestDispatch_ARefusedFrameIsNeverDecompressed(t *testing.T) {
+	s := newTestServer(t, &stubEngine{})
 	garbage := []byte("flagged as compressed, and nothing of the kind")
 
 	refused := []struct {
@@ -70,7 +70,7 @@ func TestDispatch_ARefusedFrameIsNeverDecompressed(t *testing.T) {
 	for _, tc := range refused {
 		t.Run(tc.name, func(t *testing.T) {
 			// Garbage: were it decoded first, the answer would be about that.
-			ep := dispatchCompressed(t, tc.mode, tc.frameType, garbage)
+			ep := dispatchCompressed(t, s, tc.mode, tc.frameType, garbage)
 			if ep == nil || ep.Code != tc.wantCode || ep.Message != tc.wantMsg {
 				t.Errorf("garbage payload: answered %+v; want %d %q", ep, tc.wantCode, tc.wantMsg)
 			}
@@ -78,7 +78,7 @@ func TestDispatch_ARefusedFrameIsNeverDecompressed(t *testing.T) {
 			// A valid payload that decodes to 8 MiB: were it decoded at all,
 			// 8 MiB would be allocated for it.
 			valid := zstdDeclared(t, 8*testMiB)
-			allocated := allocatedDuring(func() { ep = dispatchCompressed(t, tc.mode, tc.frameType, valid) })
+			allocated := allocatedDuring(func() { ep = dispatchCompressed(t, s, tc.mode, tc.frameType, valid) })
 			if ep == nil || ep.Code != tc.wantCode || ep.Message != tc.wantMsg {
 				t.Errorf("valid payload: answered %+v; want %d %q", ep, tc.wantCode, tc.wantMsg)
 			}
@@ -92,7 +92,7 @@ func TestDispatch_ARefusedFrameIsNeverDecompressed(t *testing.T) {
 	// says so. Without this the cases above would pass on a server that never
 	// decompressed anything.
 	t.Run("an admitted frame is decompressed", func(t *testing.T) {
-		ep := dispatchCompressed(t, auth.ModeFull, TypePing, garbage)
+		ep := dispatchCompressed(t, s, auth.ModeFull, TypePing, garbage)
 		if ep == nil || ep.Code != ErrInternal || !strings.HasPrefix(ep.Message, "decompression failed") {
 			t.Errorf("answered %+v; want the decompression failure", ep)
 		}

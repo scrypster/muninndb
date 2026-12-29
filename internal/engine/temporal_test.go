@@ -288,7 +288,7 @@ func TestCustomCreatedAt_RoundTrip(t *testing.T) {
 	pastTime := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
 
 	writeResp, err := eng.Write(ctx, &mbp.WriteRequest{
-		Vault:     "createdAt-test",
+		Vault:     "created-at-test",
 		Concept:   "custom timestamp engram",
 		Content:   "this engram has a custom creation timestamp from the past",
 		CreatedAt: &pastTime,
@@ -302,7 +302,7 @@ func TestCustomCreatedAt_RoundTrip(t *testing.T) {
 
 	// Read back the engram by ID
 	readResp, err := eng.Read(ctx, &mbp.ReadRequest{
-		Vault: "createdAt-test",
+		Vault: "created-at-test",
 		ID:    writeResp.ID,
 	})
 	if err != nil {

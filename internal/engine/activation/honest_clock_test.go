@@ -4,13 +4,15 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ---------------------------------------------------------------------------
@@ -190,18 +192,8 @@ func TestHonestClock_AccessNeverLessFindableThanNone(t *testing.T) {
 // run BEFORE the final sort. The newest must come back, newest first, on every
 // fusion path.
 func TestHonestClock_NewestFirstAtTheCandidateCut(t *testing.T) {
-	dir, err := os.MkdirTemp("", "muninndb-honest-clock-cut-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		os.RemoveAll(dir)
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 256})
-	t.Cleanup(func() { store.Close(); os.RemoveAll(dir) })
-	idx := fts.New(db)
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := fts.NewV2Index(store)
 	ws := store.VaultPrefix("honest-clock-cut")
 	ctx := context.Background()
 
@@ -219,9 +211,6 @@ func TestHonestClock_NewestFirstAtTheCandidateCut(t *testing.T) {
 		id, err := store.WriteEngram(ctx, ws, eng)
 		if err != nil {
 			t.Fatalf("WriteEngram: %v", err)
-		}
-		if err := idx.IndexEngram(ws, [16]byte(id), eng.Concept, "", eng.Content, nil); err != nil {
-			t.Fatalf("IndexEngram: %v", err)
 		}
 		ids = append(ids, id)
 	}

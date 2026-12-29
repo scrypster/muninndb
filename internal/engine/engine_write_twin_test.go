@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"math"
 	"math/rand"
 	"strings"
@@ -10,8 +11,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"log/slog"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -23,7 +22,11 @@ import (
 	"github.com/scrypster/muninndb/internal/metrics"
 	embedpkg "github.com/scrypster/muninndb/internal/plugin/embed"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/scrypster/muninndb/internal/writetwin"
 )
 
@@ -44,7 +47,7 @@ func (c *countingQueryEmbedder) Tokenize(text string) []string { return strings.
 type twinTestEnv struct {
 	t     *testing.T
 	eng   *Engine
-	store *storage.PebbleStore
+	store *v2bridge.Store
 	as    *auth.Store
 	reg   *hnsw.Registry
 	emb   *countingQueryEmbedder
@@ -53,17 +56,14 @@ type twinTestEnv struct {
 func newTwinEnv(t *testing.T, mode writetwin.Mode, model string) *twinTestEnv {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
-	reg := hnsw.NewRegistry(db)
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
+	reg := hnsw.NewV2Registry(store, nil)
 	emb := &countingQueryEmbedder{}
 	act := activation.New(store, &ftsAdapter{ftsIdx}, nil, emb)
 	trig := trigger.New(store, &ftsTrigAdapter{ftsIdx}, nil, emb)
-	as := auth.NewStore(db)
+	as := auth.NewV2Store(db, policy.NewSystemClock())
 	eng := NewEngine(EngineConfig{Store: store, AuthStore: as, FTSIndex: ftsIdx, ActivationEngine: act,
 		TriggerSystem: trig, Embedder: emb, HNSWRegistry: reg, EmbedModelName: model, WriteTwinMode: mode})
 	t.Cleanup(func() { eng.Stop(); store.Close() })
@@ -427,6 +427,7 @@ func TestWriteTwin_HomogeneousVaultGoesShadowAndSaysSo(t *testing.T) {
 		env := newTwinEnv(t, writetwin.Inline, "bge-small-en-v1.5")
 		env.optIn("layout", true, nil)
 		env.eng.SetWriteTwinFeed(idleFeed{})
+		setTestModel(t, env.store, "layout", "bge-small-en-v1.5", twinDim)
 		env.eng.twin.guardMinSample = 20 // the store wiring, not the 500 constant, is under test
 		base := twinUnit(40)
 		for i := 0; i < 30; i++ {

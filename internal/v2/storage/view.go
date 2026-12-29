@@ -21,6 +21,7 @@ type pinnedView struct {
 	root            *snapshotRoot
 	grant           policy.Grant
 	scope           prefix.Scope
+	observe         bool
 	closed          atomic.Bool
 	entityIndexOnce sync.Once
 	entityNames     map[[8]byte]string
@@ -29,12 +30,13 @@ type pinnedView struct {
 
 func (v *pinnedView) Stamp() Stamp {
 	return Stamp{
-		DatasetID:     v.root.datasetID,
-		VaultID:       v.scope.VaultID,
-		IncarnationID: v.scope.IncarnationID,
-		Seq:           v.root.seq,
-		PolicyRev:     v.root.policyRev,
-		SpaceRev:      v.root.spaceRev,
+		DatasetID:      v.root.datasetID,
+		VaultID:        v.scope.VaultID,
+		IncarnationID:  v.scope.IncarnationID,
+		Seq:            v.root.seq,
+		PolicyRev:      v.root.policyRev,
+		SpaceRev:       v.root.spaceRev,
+		ContradictsRev: v.root.contradictsRev[v.scope.VaultID],
 	}
 }
 
@@ -143,6 +145,21 @@ func (m *viewMemories) GetHeader(id [16]byte) (*codec.HeaderV2, bool, error) {
 	return h, decErr == nil, decErr
 }
 
+func (m *viewMemories) ScanBodies(visit func([16]byte, string) (bool, error)) error {
+	r := prefix.VaultKindRange(prefix.VaultAuthoritative, m.scope, prefix.KindAuthBodyV2)
+	return scanView((*pinnedView)(m), r.Lower, r.Upper, true, func(key, raw []byte) (bool, error) {
+		_, id, err := prefix.ParseBodyV2Key(key)
+		if err != nil {
+			return false, err
+		}
+		body, err := codec.DecodeBodyV2(raw)
+		if err != nil {
+			return false, err
+		}
+		return visit(id, string(body.Content))
+	})
+}
+
 func (m *viewMemories) GetBody(id [16]byte) (string, bool, error) {
 	hdr, found, err := m.GetHeader(id)
 	if err != nil || !found {
@@ -151,15 +168,33 @@ func (m *viewMemories) GetBody(id [16]byte) (string, bool, error) {
 	return m.getBodyWithRev(id, hdr.BodyRev)
 }
 
-func (m *viewMemories) getBodyWithRev(id [16]byte, bodyRev uint64) (string, bool, error) {
-	key := bodyCacheKey{
+func (m *viewMemories) cacheKey(id [16]byte, bodyRev uint64) bodyCacheKey {
+	return bodyCacheKey{
 		CacheGen:      m.root.cacheGen,
 		DatasetID:     m.scope.DatasetID,
 		IncarnationID: m.scope.IncarnationID,
 		EngramID:      id,
 		BodyRev:       bodyRev,
 	}
-	readOnly := m.grant.ReadOnly()
+}
+func CacheAccessTime(view View, h *codec.HeaderV2, stamp int64) int64 {
+	m := (*viewMemories)(view.(*pinnedView))
+	cache := m.store.bodyCache
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	elem := cache.entries[m.cacheKey(h.ID, h.BodyRev)]
+	if elem == nil {
+		return 0
+	}
+	entry := elem.Value.(*bodyCacheEntry)
+	if stamp != 0 && !m.observe && !m.grant.ReadOnly() {
+		entry.lastAccessNs = stamp
+	}
+	return entry.lastAccessNs
+}
+func (m *viewMemories) getBodyWithRev(id [16]byte, bodyRev uint64) (string, bool, error) {
+	key := m.cacheKey(id, bodyRev)
+	readOnly := m.observe || m.grant.ReadOnly()
 	if cached, ok := m.store.bodyCache.Get(key, readOnly); ok {
 		return cached, true, nil
 	}
@@ -203,6 +238,59 @@ func (m *viewMemories) GetLease(id [16]byte) (codec.AdvisoryLease, bool, error) 
 	l, decErr := codec.DecodeAdvisoryLease(raw)
 	closer.Close()
 	return l, decErr == nil, decErr
+}
+
+type DigestStage struct {
+	Stage  uint8
+	Status uint8
+	Rev    uint64
+}
+
+func (m *viewMemories) ScanDigests(only *[16]byte, visit func(*codec.HeaderV2, []DigestStage) error) (err error) {
+	headers := prefix.VaultKindRange(prefix.VaultAuthoritative, m.scope, prefix.KindAuthHeaderV2)
+	states := prefix.VaultKindRange(prefix.VaultAuthoritative, m.scope, prefix.KindAuthDigestState)
+	if only != nil {
+		headers.Lower = prefix.HeaderV2Key(m.scope, *only)
+		headers.Upper = prefix.PrefixUpperBound(headers.Lower)
+		states.Lower = prefix.DigestStateEngramPrefix(m.scope, *only)
+		states.Upper = prefix.PrefixUpperBound(states.Lower)
+	}
+	it, err := m.root.snap.NewIter(&pebble.IterOptions{LowerBound: states.Lower, UpperBound: states.Upper})
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, it.Close()) }()
+	it.First()
+	return scanView((*pinnedView)(m), headers.Lower, headers.Upper, false, func(_, raw []byte) (bool, error) {
+		h, err := codec.DecodeHeaderV2(raw)
+		if err != nil {
+			return false, err
+		}
+		var stages []DigestStage
+		for ; it.Valid(); it.Next() {
+			_, id, stage, space, err := prefix.ParseDigestStateKey(it.Key())
+			if err != nil {
+				return false, err
+			}
+			if bytes.Compare(id[:], h.ID[:]) > 0 {
+				break
+			}
+			if id != h.ID || space != [32]byte{} || stage == 0 || stage&(stage-1) != 0 {
+				continue
+			}
+			row, err := codec.DecodeDigestState(it.Value())
+			if err != nil {
+				return false, err
+			}
+			if row.InputRev == h.InputRev && (row.Status == codec.DigestStatusApplied || row.Status == codec.DigestStatusFailed) {
+				stages = append(stages, DigestStage{stage, row.Status, row.StageRev})
+			}
+		}
+		if err := it.Error(); err != nil {
+			return false, err
+		}
+		return false, visit(h, stages)
+	})
 }
 
 func (m *viewMemories) GetDigestState(id [16]byte, stage uint8, spaceID [32]byte) (codec.DigestState, bool, error) {
@@ -695,6 +783,21 @@ func (r *viewRelations) GetRankingNeighbors(id [16]byte, limit int) ([]AssocReco
 type viewKeywords pinnedView
 
 func (k *viewKeywords) Search(query string, topK int) ([]ScoredID, error) {
+	live, _, err := searchFTS(k.root.snap, k.scope, query, topK, func(id [16]byte) (bool, error) {
+		v := (*pinnedView)(k)
+		retired, err := v.isRetiredByID(id)
+		if err != nil || !retired {
+			return false, err
+		}
+		h, ok, err := v.Memories().GetHeader(id)
+		if err != nil || !ok {
+			return true, err
+		}
+		return !h.CarriesSupersessionSignature(), nil
+	}, 0)
+	return live, err
+}
+func (k *viewKeywords) SearchIncludingArchived(query string, topK int) ([]ScoredID, error) {
 	live, _, err := searchFTS(k.root.snap, k.scope, query, topK, nil, 0)
 	return live, err
 }
@@ -1106,6 +1209,10 @@ func (e *viewEntities) ListLiveCoOccurrences(entity string) ([]CoOccurrencePair,
 	return filtered, nil
 }
 
+func (e *viewEntities) MentionIDs(name string) ([][16]byte, error) {
+	lo := prefix.EntityTimelineRevPrefix(e.scope, normalizeEntityName(name))
+	return scanTrailingIDs(e.root.snap, lo, prefix.PrefixUpperBound(lo))
+}
 func (e *viewEntities) Timeline(entity string, limit int) ([]EntityTimelineEntry, error) {
 	return (*pinnedView)(e).timeline(normalizeEntityName(entity), limit, 0, [16]byte{})
 }
@@ -1190,7 +1297,7 @@ func SearchKeywordsLive(v View, query string, topK, shadowBudget int, retired fu
 	}, shadowBudget)
 }
 
-func Retain(v View) (View, error) {
+func Retain(v View, observe bool) (View, error) {
 	p, ok := v.(*pinnedView)
 	if !ok {
 		return nil, ErrInvalidRequest
@@ -1201,7 +1308,7 @@ func Retain(v View) (View, error) {
 		return nil, ErrStoreClosed
 	}
 	p.root.refs++
-	return &pinnedView{store: p.store, root: p.root, grant: p.grant, scope: p.scope}, nil
+	return &pinnedView{store: p.store, root: p.root, grant: p.grant, scope: p.scope, observe: p.observe || observe}, nil
 }
 
 func Metrics(v View) *pebble.Metrics { return v.(*pinnedView).store.db.Metrics() }

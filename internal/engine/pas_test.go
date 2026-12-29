@@ -10,7 +10,11 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,13 +26,10 @@ func testPASEnv(t *testing.T) (*Engine, func()) {
 	t.Helper()
 	dir := t.TempDir()
 
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := v2test.Open(t, v2.Options{Path: dir})
 
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 
 	embedder := &noopEmbedder{}
 	ftsA := &ftsAdapter{ftsIdx}
@@ -37,7 +38,7 @@ func testPASEnv(t *testing.T) (*Engine, func()) {
 
 	trigSystem := trigger.New(store, &ftsTrigAdapter{ftsIdx}, nil, embedder)
 
-	authStore := auth.NewStore(db)
+	authStore := auth.NewV2Store(db, policy.NewSystemClock())
 
 	eng := NewEngine(EngineConfig{Store: store, AuthStore: authStore, FTSIndex: ftsIdx, ActivationEngine: actEngine, TriggerSystem: trigSystem, Embedder: embedder})
 
@@ -47,7 +48,7 @@ func testPASEnv(t *testing.T) (*Engine, func()) {
 	// Configure the test vault with PAS enabled.
 	pasEnabled := true
 	maxInj := 10
-	err = authStore.SetVaultConfig(auth.VaultConfig{
+	err := authStore.SetVaultConfig(auth.VaultConfig{
 		Name:   "test",
 		Public: true,
 		Plasticity: &auth.PlasticityConfig{

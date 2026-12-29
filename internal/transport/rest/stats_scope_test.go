@@ -17,7 +17,10 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // scopeEnv is a REST server over a real engine and auth store, served on a
@@ -37,14 +40,11 @@ func newScopeEnv(t *testing.T) *scopeEnv {
 	t.Helper()
 	opts := storage.DefaultOptions()
 	opts.FS = vfs.NewMem()
-	db, err := storage.OpenPebble("rest-scope", opts)
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 	embedder := activation.NewNoopEmbedder()
-	authStore := auth.NewStore(db)
+	authStore := auth.NewV2Store(db, policy.NewSystemClock())
 	eng := engine.NewEngine(engine.EngineConfig{
 		Store: store, AuthStore: authStore, FTSIndex: ftsIdx,
 		ActivationEngine: activation.New(store, activation.NewFTSAdapter(ftsIdx), nil, embedder),
@@ -78,6 +78,7 @@ func newScopeEnv(t *testing.T) *scopeEnv {
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	env.url = ts.URL
+	var err error
 	if env.session, err = auth.NewSessionToken("admin", secret); err != nil {
 		t.Fatalf("NewSessionToken: %v", err)
 	}

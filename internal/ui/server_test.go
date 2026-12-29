@@ -13,8 +13,6 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/cognitive"
 	"github.com/scrypster/muninndb/internal/engine"
@@ -26,6 +24,9 @@ import (
 	mbp "github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/transport/rest"
 	"github.com/scrypster/muninndb/internal/ui"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // mockEngine satisfies rest.EngineAPI for testing.
@@ -418,13 +419,9 @@ func TestHandleLogs_ReturnsSnapshot(t *testing.T) {
 }
 
 // openTestPebble opens an in-memory Pebble DB for testing.
-func openTestPebble(t *testing.T) *pebble.DB {
+func openTestPebble(t *testing.T) *v2.Store {
 	t.Helper()
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := v2test.New(t)
 	return db
 }
 
@@ -432,7 +429,7 @@ func openTestPebble(t *testing.T) *pebble.DB {
 func newAuthServer(t *testing.T, corsOrigins []string) (*ui.Server, *auth.Store, []byte) {
 	t.Helper()
 	db := openTestPebble(t)
-	store := auth.NewStore(db)
+	store := auth.NewV2Store(db, policy.NewSystemClock())
 	if err := store.CreateAdmin("admin", "password"); err != nil {
 		t.Fatalf("CreateAdmin: %v", err)
 	}
@@ -672,7 +669,7 @@ func TestUIServerBindsToAddr(t *testing.T) {
 
 func TestSessionCookie_SecureFlagWithTLS(t *testing.T) {
 	db := openTestPebble(t)
-	store := auth.NewStore(db)
+	store := auth.NewV2Store(db, policy.NewSystemClock())
 	if err := store.CreateAdmin("admin", "password"); err != nil {
 		t.Fatalf("CreateAdmin: %v", err)
 	}
@@ -708,7 +705,7 @@ func TestSessionCookie_SecureFlagWithTLS(t *testing.T) {
 
 func TestSessionCookie_NoSecureFlagWithoutTLS(t *testing.T) {
 	db := openTestPebble(t)
-	store := auth.NewStore(db)
+	store := auth.NewV2Store(db, policy.NewSystemClock())
 	if err := store.CreateAdmin("admin", "password"); err != nil {
 		t.Fatalf("CreateAdmin: %v", err)
 	}

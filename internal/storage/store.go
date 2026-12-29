@@ -262,6 +262,7 @@ type EngineStore interface {
 
 	// UpsertEntityRecord stores or updates a vault's entity record (0x1F|ws|nameHash).
 	UpsertEntityRecord(ctx context.Context, ws [8]byte, record EntityRecord, source string) error
+	WriteInlineEntity(context.Context, [8]byte, ULID, EntityRecord) error
 
 	// GetEntityRecord reads a vault's entity record by canonical name. Returns
 	// nil, nil if THIS vault has no such record — another vault holding one is

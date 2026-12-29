@@ -10,16 +10,16 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func newRESTEngine(t *testing.T) *engine.Engine {
 	t.Helper()
-	db, err := storage.OpenPebble(t.TempDir(), storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
-	idx := fts.New(db)
+	db := v2test.New(t)
+	store := v2bridge.New(v2test.Publisher{Store: db}, policy.NewSystemClock())
+	idx := fts.NewV2Index(store)
 	embedder := activation.NewNoopEmbedder()
 	eng := engine.NewEngine(engine.EngineConfig{
 		Store:            store,

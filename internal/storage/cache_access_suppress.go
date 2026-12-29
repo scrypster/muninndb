@@ -20,7 +20,7 @@ func ContextWithNoAccessCacheStamp(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ctxKeyNoAccessCacheStamp{}, true)
 }
 
-func noAccessCacheStampFromContext(ctx context.Context) bool {
+func NoAccessCacheStampFromContext(ctx context.Context) bool {
 	v, _ := ctx.Value(ctxKeyNoAccessCacheStamp{}).(bool)
 	return v
 }

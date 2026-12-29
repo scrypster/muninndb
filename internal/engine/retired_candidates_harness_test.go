@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/cognitive"
 	"github.com/scrypster/muninndb/internal/engine/activation"
@@ -21,7 +20,11 @@ import (
 	"github.com/scrypster/muninndb/internal/index/fts"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 const rcDim = 64
@@ -29,12 +32,12 @@ const rcDim = 64
 type rcEnv struct {
 	t     testing.TB
 	eng   *Engine
-	store *storage.PebbleStore
-	db    *pebble.DB
-	reg   *hnswpkg.Registry
-	ctx   context.Context
-	ws    [8]byte
-	stop  func()
+	store *v2bridge.Store
+
+	reg  *hnswpkg.Registry
+	ctx  context.Context
+	ws   [8]byte
+	stop func()
 }
 
 // openRCEnv opens (or re-opens) an engine over the Pebble database in fs.
@@ -59,14 +62,11 @@ func openRCEnvWith(t testing.TB, fs vfs.FS, wrapHNSW func(activation.HNSWIndex) 
 // makes evictions deterministic).
 func openRCEnvCache(t testing.TB, fs vfs.FS, wrapHNSW func(activation.HNSWIndex) activation.HNSWIndex, cacheSize int) *rcEnv {
 	t.Helper()
-	db, err := pebble.Open("rc-db", &pebble.Options{FS: fs, MemTableSize: 64 << 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: cacheSize, NoSyncEngrams: true})
-	ftsIdx := fts.New(db)
+	db := v2test.Open(t, v2.Options{FS: fs, BodyCacheCapacity: cacheSize})
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 	embedder := &noopEmbedder{}
-	reg := hnswpkg.NewRegistry(db)
+	reg := hnswpkg.NewV2Registry(store, nil)
 	var hnswIdx activation.HNSWIndex = activation.NewHNSWAdapter(reg)
 	if wrapHNSW != nil {
 		hnswIdx = wrapHNSW(hnswIdx)
@@ -78,7 +78,7 @@ func openRCEnvCache(t testing.TB, fs vfs.FS, wrapHNSW func(activation.HNSWIndex)
 		Embedder: embedder, HNSWRegistry: reg,
 		ContradictWorker: (*cognitive.Worker[cognitive.ContradictItem])(nil),
 	})
-	env := &rcEnv{t: t, eng: eng, store: store, db: db, reg: reg, ctx: context.Background(), ws: store.ResolveVaultPrefix("default")}
+	env := &rcEnv{t: t, eng: eng, store: store, reg: reg, ctx: context.Background(), ws: store.ResolveVaultPrefix("default")}
 	stopped := false
 	env.stop = func() {
 		if stopped {

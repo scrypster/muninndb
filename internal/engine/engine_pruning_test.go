@@ -15,7 +15,10 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ptr is a generic helper to take the address of any value.
@@ -24,18 +27,18 @@ func ptr[T any](v T) *T { return &v }
 // testEnvWithAuth wires up a fully functional Engine with a real auth.Store,
 // real storage and FTS, on an in-memory filesystem (openMemPebble).
 // Returns the engine, the auth.Store, the pebble store, and a cleanup func.
-func testEnvWithAuth(t *testing.T) (*Engine, *auth.Store, *storage.PebbleStore, func()) {
+func testEnvWithAuth(t *testing.T) (*Engine, *auth.Store, *v2bridge.Store, func()) {
 	t.Helper()
-	db := openMemPebble(t)
+	db := v2test.New(t)
 
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 
 	embedder := &noopEmbedder{}
 	actEngine := activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder)
 	trigSystem := trigger.New(store, &ftsTrigAdapter{ftsIdx}, nil, embedder)
 
-	as := auth.NewStore(db)
+	as := auth.NewV2Store(db, policy.NewSystemClock())
 	eng := NewEngine(EngineConfig{Store: store, AuthStore: as, FTSIndex: ftsIdx, ActivationEngine: actEngine, TriggerSystem: trigSystem, Embedder: embedder})
 
 	return eng, as, store, func() {

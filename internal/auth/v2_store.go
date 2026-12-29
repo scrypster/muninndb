@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/v2/codec"
@@ -73,20 +74,20 @@ func (s *v2Store) ensureVault(name string) (policy.Grant, error) {
 	if !errors.Is(err, storage.ErrVaultNotFound) {
 		return g, err
 	}
-	err = s.submitGlobal(storage.PrepareCreateVault(name, s.clock))
+	err = s.submitGlobal(storage.PrepareAuthVault(name, s.clock))
 	if err != nil && !errors.Is(err, storage.ErrVaultExists) {
 		return policy.Grant{}, err
 	}
 	return s.grant(name)
 }
 
-func (s *v2Store) putConfig(cfg VaultConfig) error {
+func (s *v2Store) putConfig(cfg VaultConfig, register bool) error {
 	g, err := s.ensureVault(cfg.Name)
 	if err != nil {
 		return err
 	}
 	var expiry *time.Time
-	if !cfg.Public && IsWorkflowVaultName(cfg.Name) {
+	if !register && !cfg.Public && IsWorkflowVaultName(cfg.Name) {
 		record, _, err := s.config(cfg.Name)
 		if err != nil {
 			return err
@@ -98,6 +99,13 @@ func (s *v2Store) putConfig(cfg VaultConfig) error {
 	})
 	if err != nil {
 		return err
+	}
+	if register {
+		batch, err := storage.PrepareBatch(storage.PrepareRegisterVault(cfg.Name), cmd)
+		if err != nil {
+			return err
+		}
+		return s.submit(g, batch)
 	}
 	return s.submit(g, cmd)
 }
@@ -189,7 +197,10 @@ func (s *v2Store) renameConfig(from, to string) error {
 	if err != nil {
 		return err
 	}
-	return s.submit(g, cmd)
+	if err := s.submit(g, cmd); err != nil {
+		return fmt.Errorf("rename vault config: commit: %w", err)
+	}
+	return nil
 }
 
 func (s *v2Store) deleteConfig(name string) error {

@@ -910,12 +910,13 @@ func DecodeFTSStats(raw []byte) (FTSStats, error) {
 }
 
 type EntityRecord struct {
-	Name         string
-	EntityType   string
-	Confidence   float32
-	MentionCount uint64
-	FirstSeenNs  int64
-	LastSeenNs   int64
+	DisplayName, Source, State, MergedInto string
+	Name                                   string
+	EntityType                             string
+	Confidence                             float32
+	MentionCount                           uint64
+	FirstSeenNs                            int64
+	LastSeenNs                             int64
 }
 
 func EncodeEntityRecord(e EntityRecord) ([]byte, error) {
@@ -926,6 +927,12 @@ func EncodeEntityRecord(e EntityRecord) ([]byte, error) {
 	w.u64(e.MentionCount)
 	w.i64(e.FirstSeenNs)
 	w.i64(e.LastSeenNs)
+	if e.DisplayName != "" || e.Source != "" || e.State != "" || e.MergedInto != "" {
+		w.str(e.DisplayName)
+		w.str(e.Source)
+		w.str(e.State)
+		w.str(e.MergedInto)
+	}
 	return EncodeEnvelope(KindEntity, CurrentVersion, w.buf)
 }
 
@@ -954,6 +961,13 @@ func DecodeEntityRecord(raw []byte) (EntityRecord, error) {
 	if e.LastSeenNs, err = r.i64(); err != nil {
 		return EntityRecord{}, err
 	}
+	if r.pos < len(r.b) {
+		for _, field := range []*string{&e.DisplayName, &e.Source, &e.State, &e.MergedInto} {
+			if *field, err = r.str(); err != nil {
+				return EntityRecord{}, err
+			}
+		}
+	}
 	if err = r.finish(); err != nil {
 		return EntityRecord{}, err
 	}
@@ -961,6 +975,7 @@ func DecodeEntityRecord(raw []byte) (EntityRecord, error) {
 }
 
 type RelationshipRecord struct {
+	Source      string
 	From        string
 	Predicate   string
 	To          string
@@ -975,6 +990,9 @@ func EncodeRelationshipRecord(rel RelationshipRecord) ([]byte, error) {
 	w.str(rel.To)
 	w.f32(rel.Confidence)
 	w.i64(rel.CreatedAtNs)
+	if rel.Source != "" {
+		w.str(rel.Source)
+	}
 	return EncodeEnvelope(KindRelationship, CurrentVersion, w.buf)
 }
 
@@ -999,6 +1017,11 @@ func DecodeRelationshipRecord(raw []byte) (RelationshipRecord, error) {
 	}
 	if rel.CreatedAtNs, err = r.i64(); err != nil {
 		return RelationshipRecord{}, err
+	}
+	if r.pos < len(r.b) {
+		if rel.Source, err = r.str(); err != nil {
+			return RelationshipRecord{}, err
+		}
 	}
 	if err = r.finish(); err != nil {
 		return RelationshipRecord{}, err
@@ -1883,6 +1906,8 @@ func DecodeNodeRoot(raw []byte) (NodeRoot, error) {
 }
 
 type VaultRegistration struct {
+	AuthOnly      bool
+	ReservedBy    [16]byte
 	VaultID       [16]byte
 	IncarnationID [16]byte
 	Rev           uint64
@@ -1895,6 +1920,9 @@ func EncodeVaultRegistration(v VaultRegistration) ([]byte, error) {
 	w.fixed16(v.IncarnationID)
 	w.u64(v.Rev)
 	w.str(v.Name)
+	if v.AuthOnly || v.ReservedBy != [16]byte{} {
+		w.fixed16(v.ReservedBy)
+	}
 	return EncodeEnvelope(KindVaultRegistration, CurrentVersion, w.buf)
 }
 
@@ -1916,6 +1944,12 @@ func DecodeVaultRegistration(raw []byte) (VaultRegistration, error) {
 	}
 	if v.Name, err = r.str(); err != nil {
 		return VaultRegistration{}, err
+	}
+	if r.remaining() != 0 {
+		v.AuthOnly = true
+		if v.ReservedBy, err = r.fixed16(); err != nil {
+			return VaultRegistration{}, err
+		}
 	}
 	if err = r.finish(); err != nil {
 		return VaultRegistration{}, err

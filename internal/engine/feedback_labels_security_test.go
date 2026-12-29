@@ -6,10 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
-
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/prefix"
+	"github.com/stretchr/testify/require"
 )
 
 // Security review findings on the label pipeline (both RED before the fix).
@@ -34,10 +35,10 @@ func TestFeedback_ReadOnlyLabelsCappedPerCredentialDay(t *testing.T) {
 	require.LessOrEqual(t, le.accessCount(vault, mem), uint32(1), "1,000 fresh read-only ids must not be 1,000 uses")
 	// Each id is a distinct label row (it is data), but the credential has ONE
 	// durable day marker for the memory: 1,000 posts, one bump.
-	mk, err := le.store.GetRecallDayMarker(context.Background(), le.store.ResolveVaultPrefix(vault), unixDay(time.Now()),
-		mustParseULID(t, mem), le.eng.qidKey.CredHash("tok-a"), storage.RecallPurposeLabel)
+	mk, found, err := le.store.GetRecallDayMarker(context.Background(), le.store.ResolveVaultPrefix(vault), keys.RecallDayEventID(unixDay(time.Now())),
+		mustParseULID(t, mem), le.eng.qidKey.CredHash("tok-a"))
 	require.NoError(t, err)
-	require.NotNil(t, mk)
+	require.True(t, found)
 	require.Equal(t, uint32(1000), mk.Posts)
 	require.NotZero(t, mk.BumpedAt)
 
@@ -98,13 +99,21 @@ func TestFeedback_LegacyCapIgnoresUnknownIDs(t *testing.T) {
 }
 
 func countDayMarkers(le *labelEnv) int {
-	iter, err := le.db.NewIter(nil)
+	snap, err := le.db.ExportSnapshot(le.t.Context())
+	require.NoError(le.t, err)
+	defer snap.Close()
+	iter, err := snap.OpenIterator()
 	require.NoError(le.t, err)
 	defer iter.Close()
 	n := 0
-	for iter.First(); iter.Valid(); iter.Next() {
-		k := iter.Key()
-		if len(k) == 50 && k[0] == 0x29 && k[25] == 'B' {
+	for {
+		kv, ok, err := iter.Next()
+		require.NoError(le.t, err)
+		if !ok {
+			break
+		}
+		k := kv.Key
+		if len(k) == 90 && k[0] == prefix.VaultPrivateState && k[49] == prefix.KindPrivRecallDayMarker {
 			n++
 		}
 	}

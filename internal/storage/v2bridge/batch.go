@@ -114,6 +114,7 @@ func (b *StoreBatch) WriteEngramOpDetails(ctx context.Context, ws [8]byte, e *st
 		return b.add(ctx, ws, nil, err)
 	}
 	row := codec.ProvenanceRecord{Event: op, Actor: e.CreatedBy}
+	details = storage.StampWriterIdentity(ctx, details)
 	if details != nil {
 		raw, err := json.Marshal(details)
 		if err != nil {

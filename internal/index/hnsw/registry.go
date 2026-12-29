@@ -389,7 +389,11 @@ func (r *Registry) IsTombstoned(ws [8]byte, id [16]byte) bool {
 		}
 		defer v.Close()
 		retired, err := v.Memories().IsRetired(id)
-		return err == nil && retired
+		if err != nil || retired {
+			return retired
+		}
+		deleted, err := v.Memories().IsHardDeleted(id)
+		return err == nil && deleted
 	}
 	if idx := r.get(ws); idx != nil {
 		return idx.IsTombstoned(id)

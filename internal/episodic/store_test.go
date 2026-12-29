@@ -4,14 +4,13 @@ import (
 	"context"
 	"testing"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/types"
 )
 
 // TestEpisodic_CreateAndList tests creating an episode, appending frames, closing, and retrieving.
 func TestEpisodic_CreateAndList(t *testing.T) {
-	testEpisodicStores(t, checkCreateAndList)
+	testEpisodicStore(t, checkCreateAndList)
 }
 
 func checkCreateAndList(t *testing.T, store EpisodicStore) {
@@ -125,7 +124,7 @@ func checkCreateAndList(t *testing.T, store EpisodicStore) {
 
 // TestEpisodic_MultiEpisode tests multiple episodes with frame isolation.
 func TestEpisodic_MultiEpisode(t *testing.T) {
-	testEpisodicStores(t, checkMultiEpisode)
+	testEpisodicStore(t, checkMultiEpisode)
 }
 
 func checkMultiEpisode(t *testing.T, store EpisodicStore) {
@@ -229,7 +228,7 @@ func checkMultiEpisode(t *testing.T, store EpisodicStore) {
 
 // TestEpisodic_ListEpisodesLimit tests the limit parameter in ListEpisodes.
 func TestEpisodic_ListEpisodesLimit(t *testing.T) {
-	testEpisodicStores(t, checkListEpisodesLimit)
+	testEpisodicStore(t, checkListEpisodesLimit)
 }
 
 func checkListEpisodesLimit(t *testing.T, store EpisodicStore) {
@@ -266,7 +265,7 @@ func checkListEpisodesLimit(t *testing.T, store EpisodicStore) {
 
 // TestEpisodic_NotFound tests retrieving non-existent episodes.
 func TestEpisodic_NotFound(t *testing.T) {
-	testEpisodicStores(t, checkNotFound)
+	testEpisodicStore(t, checkNotFound)
 }
 
 func checkNotFound(t *testing.T, store EpisodicStore) {
@@ -301,17 +300,8 @@ func checkNotFound(t *testing.T, store EpisodicStore) {
 	}
 }
 
-func testEpisodicStores(t *testing.T, check func(*testing.T, EpisodicStore)) {
-	t.Run("pebble", func(t *testing.T) {
-		db, err := pebble.Open(t.TempDir(), &pebble.Options{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
-		check(t, NewPebbleEpisodicStore(db))
-	})
-	t.Run("v2", func(t *testing.T) {
-		store, _, _ := openV2Episodes(t, t.TempDir())
-		check(t, store)
-	})
+func testEpisodicStore(t *testing.T, check func(*testing.T, EpisodicStore)) {
+	t.Helper()
+	store, _, _ := openV2Episodes(t, t.TempDir())
+	check(t, store)
 }

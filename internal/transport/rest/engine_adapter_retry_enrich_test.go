@@ -10,6 +10,7 @@ import (
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 type restTestEnrichPlugin struct {
@@ -203,12 +204,7 @@ func TestRESTEngineWrapperRetryEnrich_VaultWriteAdmissionBlocksClearResurrection
 
 	paused := make(chan struct{})
 	resume := make(chan struct{})
-	restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, hookID storage.ULID) {
-		if op == "ApplyManualEnrichment:afterRead" && hookID == id {
-			close(paused)
-			<-resume
-		}
-	})
+	commitCtx := v2test.BeforeBatch(ctx, func() { close(paused); <-resume })
 
 	wrapper := &RESTEngineWrapper{
 		engine: eng,
@@ -220,30 +216,29 @@ func TestRESTEngineWrapperRetryEnrich_VaultWriteAdmissionBlocksClearResurrection
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, rErr := wrapper.RetryEnrich(ctx, vault, writeResp.ID)
+		_, rErr := wrapper.RetryEnrich(commitCtx, vault, writeResp.ID)
 		done <- rErr
 	}()
 
 	select {
 	case <-paused:
 	case <-time.After(2 * time.Second):
-		restore()
+
 		close(resume)
-		t.Fatal("REST RetryEnrich did not reach ApplyManualEnrichment:afterRead")
+		t.Fatal("REST RetryEnrich did not reach batch submission")
 	}
 
 	if err := eng.ClearVault(ctx, vault); !errors.Is(err, auth.ErrVaultBusy) {
 		close(resume)
-		restore()
+
 		t.Fatalf("ClearVault during REST RetryEnrich = %v, want auth.ErrVaultBusy", err)
 	}
 
 	close(resume)
 	if err := <-done; err != nil {
-		restore()
+
 		t.Fatalf("REST RetryEnrich after resume: %v", err)
 	}
-	restore()
 
 	if err := eng.ClearVault(ctx, vault); err != nil {
 		t.Fatalf("ClearVault after REST RetryEnrich: %v", err)

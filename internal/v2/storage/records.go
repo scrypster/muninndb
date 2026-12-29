@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"strings"
 
@@ -26,7 +27,7 @@ type PreparedPutOrdinal = mutation[encodedRow[codec.Ordinal]]
 
 func PreparePutOrdinal(v codec.Ordinal) (*PreparedPutOrdinal, error) {
 	if v.Ordinal < 0 {
-		return nil, ErrInvalidRequest
+		return nil, fmt.Errorf("ordinal must be non-negative: %w", ErrInvalidRequest)
 	}
 	return putRow(cmdDomain, prefix.OrdinalKey(prefix.Scope{}, v.ParentID, v.ChildID), v, codec.EncodeOrdinal)
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/scrypster/muninndb/internal/plugin/enrich"
 	"github.com/scrypster/muninndb/internal/provider"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
@@ -1603,7 +1604,7 @@ func TestReplayEnrichment_StageAndInputHashScopedFailureCounts(t *testing.T) {
 	}
 	cur.Concept = "updated concept"
 	cur.UpdatedAt = cur.UpdatedAt.Add(time.Second)
-	if _, err := eng.store.WriteEngram(ctx, ws, cur); err != nil {
+	if err := eng.store.(*v2bridge.Store).EditInput(ctx, ws, cur); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1835,7 +1836,7 @@ func TestReplayEnrichment_RelationshipsCompletesWhenEntitiesCompletedEmpty(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.store.(*storage.PebbleStore).ApplyEnrichmentAtomic(ctx, ws, id, storage.EnrichmentBundle{
+	if _, err := eng.store.ApplyEnrichmentAtomicWithOutcome(ctx, ws, id, storage.EnrichmentBundle{
 		ApplyEntities: true,
 		Entities:      []storage.EntityRecord{},
 		Source:        "plugin:enrich",
@@ -1963,7 +1964,7 @@ func TestReplayEnrichment_ManualCompletionAndConceptEditNotOverwritten(t *testin
 				}
 				cur.Concept = "v2 concept"
 				cur.UpdatedAt = cur.UpdatedAt.Add(time.Second)
-				if _, err := eng.store.WriteEngram(ctx, ws, cur); err != nil {
+				if err := eng.store.(*v2bridge.Store).EditInput(ctx, ws, cur); err != nil {
 					t.Errorf("WriteEngram: %v", err)
 				}
 				return &plugin.EnrichmentResult{

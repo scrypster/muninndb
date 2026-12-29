@@ -207,7 +207,7 @@ func (s *Store) EngramsByCreatedSince(ctx context.Context, ws [8]byte, since tim
 	if err != nil {
 		return nil, err
 	}
-	return readMany(ctx, v, take(keys[min(len(keys), max(0, offset)):], pageSize(limit)))
+	return readMany(ctx, v, take(keys[min(len(keys), max(0, offset)):], pageSize(limit)), 0)
 }
 
 func (s *Store) LiveEngramsCreatedSinceNewestFirst(ctx context.Context, ws [8]byte, since time.Time, before *id, offset, limit int) ([]*storage.Engram, int, error) {
@@ -228,7 +228,7 @@ func (s *Store) LiveEngramsCreatedSinceNewestFirst(ctx context.Context, ws [8]by
 	if err != nil {
 		return nil, 0, err
 	}
-	rows, err := readMany(ctx, v, take(keys[min(len(keys), max(0, offset)):], pageSize(limit)))
+	rows, err := readMany(ctx, v, take(keys[min(len(keys), max(0, offset)):], pageSize(limit)), 0)
 	return rows, len(keys), err
 }
 

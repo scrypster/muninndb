@@ -29,7 +29,7 @@ func TestActivate_SourceTypeIsTheOriginNotTheLastToucher(t *testing.T) {
 		t.Fatalf("Write: %v", err)
 	}
 	awaitFTS(t, eng)
-	store.DrainProvenance()
+	eng.WaitWriteTimeIdle()
 
 	sourceOf := func(stage string) string {
 		t.Helper()
@@ -68,7 +68,7 @@ func TestActivate_SourceTypeIsTheOriginNotTheLastToucher(t *testing.T) {
 	if err := store.TouchAccess(ctx, store.ResolveVaultPrefix(vault), id); err != nil {
 		t.Fatalf("TouchAccess: %v", err)
 	}
-	store.DrainProvenance()
+	eng.WaitWriteTimeIdle()
 
 	// Prove the precondition, or the test passes for the wrong reason: the log
 	// must now END with an update whose source differs from the origin's.
@@ -136,7 +136,7 @@ func TestEveryCreatingWritePathLeavesAKnownOrigin(t *testing.T) {
 	made["RememberTree (root)"] = tree.RootID
 	made["RememberTree (child)"] = tree.NodeMap["repaint the tender"]
 
-	store.DrainProvenance()
+	eng.WaitWriteTimeIdle()
 
 	for path, idStr := range made {
 		id, err := storage.ParseULID(idStr)

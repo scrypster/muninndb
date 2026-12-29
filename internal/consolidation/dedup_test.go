@@ -6,55 +6,25 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/erf"
-	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // testStoreWithDB returns both the PebbleStore and raw DB for direct writes.
-func testStoreWithDB(t *testing.T) (*storage.PebbleStore, *pebble.DB, func()) {
+func testStoreWithDB(t *testing.T) (*v2bridge.Store, *v2.Store, func()) {
 	t.Helper()
-	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
 	return store, db, func() { store.Close() }
 }
 
-// writeEngramWithEmbedding writes an engram via the store (creates all indexes),
-// then overwrites the 0x01 key with a v1-encoded record that includes the
-// embedding inline. This simulates pre-v2-migration engrams that dedup targets.
-func writeEngramWithEmbedding(t *testing.T, ctx context.Context, store *storage.PebbleStore, db *pebble.DB, wsPrefix [8]byte, eng *storage.Engram) storage.ULID {
+func writeEngramWithEmbedding(t *testing.T, ctx context.Context, store *v2bridge.Store, db *v2.Store, wsPrefix [8]byte, eng *storage.Engram) storage.ULID {
 	t.Helper()
 	id, err := store.WriteEngram(ctx, wsPrefix, eng)
 	if err != nil {
-		t.Fatal(err)
-	}
-
-	erfEng := &erf.Engram{
-		ID:          [16]byte(id),
-		CreatedAt:   eng.CreatedAt,
-		UpdatedAt:   eng.UpdatedAt,
-		LastAccess:  eng.LastAccess,
-		Confidence:  eng.Confidence,
-		Relevance:   eng.Relevance,
-		Stability:   eng.Stability,
-		AccessCount: eng.AccessCount,
-		State:       uint8(eng.State),
-		Concept:     eng.Concept,
-		Content:     eng.Content,
-		Tags:        eng.Tags,
-		Embedding:   eng.Embedding,
-	}
-	v1Bytes, err := erf.Encode(erfEng)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	key := keys.EngramKey(wsPrefix, [16]byte(id))
-	if err := db.Set(key, v1Bytes, pebble.Sync); err != nil {
 		t.Fatal(err)
 	}
 	return id
@@ -740,7 +710,7 @@ func TestDedup_ArchivesCorrectEngrams(t *testing.T) {
 
 // writeEngramV2WithEmbedding writes an engram via the store (v2 path — embedding
 // NOT inline), then stores the embedding separately via UpdateEmbedding.
-func writeEngramV2WithEmbedding(t *testing.T, ctx context.Context, store *storage.PebbleStore, wsPrefix [8]byte, eng *storage.Engram) storage.ULID {
+func writeEngramV2WithEmbedding(t *testing.T, ctx context.Context, store *v2bridge.Store, wsPrefix [8]byte, eng *storage.Engram) storage.ULID {
 	t.Helper()
 	embed := eng.Embedding
 	eng.Embedding = nil // ensure it is not stored inline

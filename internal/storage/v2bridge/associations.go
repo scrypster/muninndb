@@ -12,23 +12,19 @@ import (
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 )
 
-func association(src, dst id, a *storage.Association) v2.LinkInput {
-	return v2.LinkInput{SourceID: src, TargetID: dst, RelType: codec.RelType(a.RelType), Weight: a.Weight, Confidence: a.Confidence}
-}
-
 func (s *Store) WriteAssociation(ctx context.Context, ws [8]byte, src, dst id, a *storage.Association) error {
 	if a == nil {
 		return v2.ErrInvalidRequest
 	}
-	_, err := s.Link(ctx, ws, association(src, dst, a))
-	return err
+	p, err := v2.PrepareAssociation(src, dst, archiveEdge(*a), s.clock)
+	return s.write(ctx, ws, p, err)
 }
 
 func (b *StoreBatch) WriteAssociation(ctx context.Context, ws [8]byte, src, dst id, a *storage.Association) error {
 	if a == nil {
 		return b.add(ctx, ws, nil, v2.ErrInvalidRequest)
 	}
-	p, err := v2.PrepareLink(association(src, dst, a), b.s.clock)
+	p, err := v2.PrepareAssociation(src, dst, archiveEdge(*a), b.s.clock)
 	return b.add(ctx, ws, p, err)
 }
 
@@ -193,6 +189,8 @@ func descendants(ctx context.Context, v v2.View, root, keep id) ([]id, error) {
 }
 
 func (s *Store) ResolveFork(ctx context.Context, ws [8]byte, req storage.ForkResolution) error {
+	unlock := s.lockEngrams(req.Targets())
+	defer unlock()
 	v, err := s.Pin(ctx, ws)
 	if errors.Is(err, v2.ErrVaultNotFound) {
 		return storage.ErrForkChanged
@@ -201,6 +199,11 @@ func (s *Store) ResolveFork(ctx context.Context, ws [8]byte, req storage.ForkRes
 		return err
 	}
 	defer v.Close()
+	if _, exists, err := v.Memories().GetHeader(req.Root); err != nil {
+		return err
+	} else if !exists {
+		return storage.ErrNotFound
+	}
 	member, ok, err := v.Lineage().GetMember(req.Root)
 	if err != nil {
 		return err
@@ -221,6 +224,20 @@ func (s *Store) ResolveFork(ctx context.Context, ws [8]byte, req storage.ForkRes
 	}
 	if !slices.Equal(req.KeepDescendants, keep) {
 		return storage.ErrForkChanged
+	}
+	now := s.clock.NowUnixNano()
+	for i, key := range append([]id{req.Keep}, keep...) {
+		h, exists, err := v.Memories().GetHeader(key)
+		if err != nil {
+			return err
+		}
+		tip := i == len(keep)
+		if !exists || h.State == codec.StateArchived || tip && h.IsExpired(now) {
+			return storage.ErrForkChanged
+		}
+		if h.State == codec.StateSoftDeleted && (tip || !h.HasValidUntil()) {
+			return storage.ErrForkChanged
+		}
 	}
 	head, ok, err := v.Lineage().GetHead(member.LineageID)
 	if err != nil {
@@ -306,10 +323,14 @@ func (s *Store) GetAssocWeight(ctx context.Context, ws [8]byte, a, b id) (float3
 }
 
 func (s *Store) UpdateAssocWeight(ctx context.Context, ws [8]byte, a, b id, weight float32, delta uint32) error {
-	return s.UpdateAssocWeightBatch(ctx, []storage.AssocWeightUpdate{{WS: ws, Src: a, Dst: b, Weight: weight, CountDelta: delta}})
+	return s.updateWeights(ctx, []storage.AssocWeightUpdate{{WS: ws, Src: a, Dst: b, Weight: weight, CountDelta: delta}}, true)
 }
 
 func (s *Store) UpdateAssocWeightBatch(ctx context.Context, updates []storage.AssocWeightUpdate) error {
+	return s.updateWeights(ctx, updates, false)
+}
+
+func (s *Store) updateWeights(ctx context.Context, updates []storage.AssocWeightUpdate, matchPair bool) error {
 	groups := make(map[[8]byte][]int)
 	for i, u := range updates {
 		groups[u.WS] = append(groups[u.WS], i)
@@ -319,7 +340,7 @@ func (s *Store) UpdateAssocWeightBatch(ctx context.Context, updates []storage.As
 		rows := make([]v2.AssocWeightUpdate, len(indices))
 		for j, i := range indices {
 			u := updates[i]
-			rows[j] = v2.AssocWeightUpdate{AssociationKey: v2.AssociationKey{Src: u.Src, Dst: u.Dst, RelType: codec.RelCoActivated}, Weight: u.Weight, CountDelta: u.CountDelta, LastActivatedAtNs: int64(u.LastActivatedAt) * 1e9}
+			rows[j] = v2.AssocWeightUpdate{MatchPair: matchPair || u.CountDelta > 0, AssociationKey: v2.AssociationKey{Src: u.Src, Dst: u.Dst, RelType: codec.RelCoActivated}, Weight: u.Weight, CountDelta: u.CountDelta, LastActivatedAtNs: int64(u.LastActivatedAt) * 1e9}
 		}
 		p, err := v2.PrepareUpdateAssocWeights(rows)
 		r, err := submit[v2.AssocUpdateResult](s, ctx, ws, p, err)

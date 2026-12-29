@@ -227,35 +227,43 @@ func (s *Store) FindDuplicate(ctx context.Context, ws [8]byte, hash [32]byte, co
 	if storage.ContentHash(content) != hash {
 		return nil, nil
 	}
+	rows, err := s.FindDuplicates(ctx, ws, []string{content}, now)
+	return rows[content], err
+}
+func (s *Store) FindDuplicates(ctx context.Context, ws [8]byte, contents []string, now time.Time) (map[string]*storage.Engram, error) {
+	pending := make(map[string]bool, len(contents))
+	for _, content := range contents {
+		pending[content] = true
+	}
+	found := make(map[string]*storage.Engram)
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
 		return nil, emptyVaultError(err)
 	}
 	defer v.Close()
-	keys, err := v.ListByCreatedDesc(0, [16]byte{})
-	if err != nil {
-		return nil, err
-	}
-	for _, k := range keys {
+	err = v.Memories().ScanBodies(func(k [16]byte, body string) (bool, error) {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return false, err
+		}
+		if !pending[body] {
+			return false, nil
 		}
 		h, ok, err := v.Memories().GetHeader(k)
 		if err != nil {
-			return nil, err
+			return false, err
 		}
-		if !ok || h.Ownership != codec.OwnershipContent || meta(h).IsExpired(now) {
-			continue
+		if !ok || h.Ownership != codec.OwnershipContent || h.State == codec.StateSoftDeleted || meta(h).IsExpired(now) {
+			return false, nil
 		}
 		e, err := readEngram(v, k)
 		if err != nil {
-			return nil, err
+			return false, err
 		}
-		if e != nil && e.Content == content {
-			return e, nil
-		}
-	}
-	return nil, nil
+		found[body] = e
+		delete(pending, body)
+		return len(pending) == 0, nil
+	})
+	return found, err
 }
 
 func (s *Store) CheckIdempotency(ctx context.Context, op string) (*storage.IdempotencyReceipt, error) {

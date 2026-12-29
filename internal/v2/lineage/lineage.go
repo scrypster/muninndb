@@ -214,6 +214,7 @@ type Plan struct {
 	PutPaths       []PathRecord
 	DeletePaths    []PathKey
 	DeleteConflict *[16]byte
+	Cycles         [][16]byte
 	HeaderPatches  []HeaderPatch
 }
 
@@ -1204,7 +1205,11 @@ func rebuildCleanComponents(
 		}
 
 		ordered, sink, err := topoSortComponent(comp, fwd, rev)
-		if err != nil {
+		cycle := errors.Is(err, ErrCycleDetected)
+		if cycle {
+			ordered = comp
+			sink = comp[0]
+		} else if err != nil {
 			return Plan{}, err
 		}
 
@@ -1275,13 +1280,16 @@ func rebuildCleanComponents(
 			}
 		}
 
+		state := codec.LineageStateClean
+		if cycle {
+			state = codec.LineageStateConflicted
+			plan.Cycles = append(plan.Cycles, lid)
+		}
 		plan.PutHeads = append(plan.PutHeads, codec.LineageHead{
-			LineageID:     lid,
-			CanonicalHead: sink,
-			HeadRev:       origHeadRev + 1,
-			State:         codec.LineageStateClean,
-			MemberCount:   uint64(len(ordered)),
-			NextOrder:     uint64(len(ordered)),
+			LineageID: lid, CanonicalHead: sink,
+			HeadRev: origHeadRev + 1, State: state,
+			MemberCount: uint64(len(ordered)),
+			NextOrder:   uint64(len(ordered)),
 		})
 	}
 
@@ -1299,6 +1307,9 @@ func topoSortComponent(comp [][16]byte, fwd, rev map[[16]byte][][16]byte) ([][16
 		if len(fwd[id]) == 0 {
 			sinks = append(sinks, id)
 		}
+	}
+	if len(sinks) == 0 {
+		return nil, [16]byte{}, ErrCycleDetected
 	}
 	if len(sinks) != 1 {
 		return nil, [16]byte{}, ErrLineageConflicted

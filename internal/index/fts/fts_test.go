@@ -2,12 +2,16 @@ package fts
 
 import (
 	"context"
+	"math"
 	"os"
 	"testing"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func openTestDB(t *testing.T) (*pebble.DB, func()) {
@@ -55,26 +59,21 @@ func mustIDF(t testing.TB, idx *Index, ws [8]byte, term string, n float64) float
 // or call UpdateStats. This caused getIDF to return 0 for all terms, making
 // every BM25 score 0 and Search return no results.
 func TestIndexEngramUpdatesStats(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
 	ws := store.VaultPrefix("test")
 	ctx := context.Background()
 
 	id := [16]byte{1}
-	err := idx.IndexEngram(ws, id, "Go programming language", "", "Go is a compiled language", []string{"golang"})
+	writeDocument(t, store, ws, id, "Go programming language", "", "Go is a compiled language", []string{"golang"})
+	stats, err := idx.V2Stats(ctx, ws)
 	if err != nil {
-		t.Fatalf("IndexEngram: %v", err)
+		t.Fatal(err)
 	}
-
-	// Stats must be updated
-	stats := mustStats(t, idx, ws)
-	if stats.TotalEngrams == 0 {
+	if stats.TotalDocs == 0 {
 		t.Errorf("TotalEngrams = 0, want >= 1 after IndexEngram")
 	}
-	if stats.AvgDocLen == 0 {
+	if stats.TotalTokenLen == 0 {
 		t.Errorf("AvgDocLen = 0, want > 0 after IndexEngram")
 	}
 
@@ -93,11 +92,8 @@ func TestIndexEngramUpdatesStats(t *testing.T) {
 
 // TestFTSRankingOrder verifies that the most relevant document ranks first.
 func TestFTSRankingOrder(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
 	ws := store.VaultPrefix("test")
 	ctx := context.Background()
 
@@ -105,9 +101,9 @@ func TestFTSRankingOrder(t *testing.T) {
 	id2 := [16]byte{2}
 	id3 := [16]byte{3}
 
-	_ = idx.IndexEngram(ws, id1, "Go programming language", "", "Go is a statically typed compiled language", []string{"golang", "compiled"})
-	_ = idx.IndexEngram(ws, id2, "PostgreSQL database", "", "PostgreSQL is a relational database system", []string{"database", "sql"})
-	_ = idx.IndexEngram(ws, id3, "Machine learning", "", "Machine learning algorithms learn from data", []string{"ml", "ai"})
+	writeDocument(t, store, ws, id1, "Go programming language", "", "Go is a statically typed compiled language", []string{"golang", "compiled"})
+	writeDocument(t, store, ws, id2, "PostgreSQL database", "", "PostgreSQL is a relational database system", []string{"database", "sql"})
+	writeDocument(t, store, ws, id3, "Machine learning", "", "Machine learning algorithms learn from data", []string{"ml", "ai"})
 
 	// Query about compiled language should rank Go first
 	results, err := idx.Search(ctx, ws, "compiled programming language", 10)
@@ -136,23 +132,23 @@ func TestFTSRankingOrder(t *testing.T) {
 
 // TestFTSMultipleEngrams verifies df increments correctly across multiple engrams.
 func TestFTSMultipleEngrams(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
 	ws := store.VaultPrefix("test")
 	ctx := context.Background()
 
 	// Index 3 engrams all containing the word "system"
 	for i := 0; i < 3; i++ {
 		id := [16]byte{byte(i + 1)}
-		_ = idx.IndexEngram(ws, id, "system concept", "", "this is a system component", nil)
+		writeDocument(t, store, ws, id, "system concept", "", "this is a system component", nil)
 	}
 
-	stats := mustStats(t, idx, ws)
-	if stats.TotalEngrams != 3 {
-		t.Errorf("TotalEngrams = %d, want 3", stats.TotalEngrams)
+	stats, err := idx.V2Stats(ctx, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.TotalDocs != 3 {
+		t.Errorf("TotalEngrams = %d, want 3", stats.TotalDocs)
 	}
 
 	results, err := idx.Search(ctx, ws, "system component", 10)
@@ -176,8 +172,7 @@ func TestFTS_DualPathSearch(t *testing.T) {
 	defer cleanup()
 
 	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
-	ws := store.VaultPrefix("dualpath")
+	ws := keys.VaultPrefix("dualpath")
 	ctx := context.Background()
 
 	// id1: indexed via IndexEngram — uses stemmed tokens internally.
@@ -321,11 +316,8 @@ func TestFTS_DualPathSearch(t *testing.T) {
 // TestFTS_DeleteEngram verifies that after deleting an engram from the FTS index
 // it no longer appears in search results.
 func TestFTS_DeleteEngram(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
 	ws := store.VaultPrefix("del-test")
 	ctx := context.Background()
 
@@ -336,9 +328,7 @@ func TestFTS_DeleteEngram(t *testing.T) {
 	tags := []string{"delete", "test"}
 
 	// Step 1: Index the engram.
-	if err := idx.IndexEngram(ws, id, concept, createdBy, content, tags); err != nil {
-		t.Fatalf("IndexEngram: %v", err)
-	}
+	writeDocument(t, store, ws, id, concept, createdBy, content, tags)
 
 	// Step 2: Search — expect to find the engram (at least 1 result containing id).
 	results, err := idx.Search(ctx, ws, "deletable content", 10)
@@ -357,7 +347,7 @@ func TestFTS_DeleteEngram(t *testing.T) {
 	}
 
 	// Step 3: Delete the engram from the FTS index.
-	if err := idx.DeleteEngram(ws, id, concept, createdBy, content, tags); err != nil {
+	if _, err := store.DeleteEngram(ctx, ws, id); err != nil {
 		t.Fatalf("DeleteEngram: %v", err)
 	}
 
@@ -377,18 +367,10 @@ func TestFTS_DeleteEngram(t *testing.T) {
 // that was never indexed is idempotent and returns nil error.
 // Tests the empty-token early-return path in DeleteEngram.
 func TestFTS_DeleteEngram_NotIndexed(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
 	ws := store.VaultPrefix("del-noop-test")
-
-	// Pass EMPTY strings for concept, createdBy, content and nil tags.
-	// This exercises the early-return path: len(termSet) == 0 → return nil.
-	// Tests the empty-token early-return path in DeleteEngram.
 	neverIndexedID := [16]byte{0xFF, 0xEE, 0xDD, 0xCC}
-	err := idx.DeleteEngram(ws, neverIndexedID, "", "", "", nil)
+	_, err := store.DeleteEngram(t.Context(), ws, neverIndexedID)
 	if err != nil {
 		t.Errorf("DeleteEngram on never-indexed id with empty fields: expected nil error, got %v", err)
 	}
@@ -452,21 +434,18 @@ func TestFTS_ReindexedVaultSkipsDualPath(t *testing.T) {
 // the last one written. Before the fix, FTSPostingKey had no field byte and
 // the last field's batch.Set overwrote all earlier ones.
 func TestMultiFieldPostingNoOverwrite(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
 	ws := store.VaultPrefix("multifield")
 	ctx := context.Background()
 
 	// "rocket" appears in both concept and content — both fields should contribute.
 	id1 := [16]byte{1}
-	_ = idx.IndexEngram(ws, id1, "rocket science", "", "the rocket launches at dawn", nil)
+	writeDocument(t, store, ws, id1, "rocket science", "", "the rocket launches at dawn", nil)
 
 	// id2 has "rocket" only in content.
 	id2 := [16]byte{2}
-	_ = idx.IndexEngram(ws, id2, "space travel", "", "the rocket propels us forward", nil)
+	writeDocument(t, store, ws, id2, "space travel", "", "the rocket propels us forward", nil)
 
 	results, err := idx.Search(ctx, ws, "rocket", 10)
 	if err != nil {
@@ -491,11 +470,8 @@ func TestMultiFieldPostingNoOverwrite(t *testing.T) {
 // incorrect BM25 scores in multi-vault setups. The memo is gone (see getIDF);
 // the property still has to hold.
 func TestIDFCacheVaultIsolation(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
 	wsA := store.VaultPrefix("vault-a")
 	wsB := store.VaultPrefix("vault-b")
 	ctx := context.Background()
@@ -503,23 +479,38 @@ func TestIDFCacheVaultIsolation(t *testing.T) {
 	// vault-a: index 10 engrams, only 1 contains "robot" → high IDF (rare term)
 	for i := 0; i < 9; i++ {
 		id := [16]byte{byte(i + 1)}
-		_ = idx.IndexEngram(wsA, id, "unrelated topic", "", "cooking baking gardening", nil)
+		writeDocument(t, store, wsA, id, "unrelated topic", "", "cooking baking gardening", nil)
 	}
 	idRobotA := [16]byte{10}
-	_ = idx.IndexEngram(wsA, idRobotA, "robot", "", "robot automation", nil)
+	writeDocument(t, store, wsA, idRobotA, "robot", "", "robot automation", nil)
 
 	// vault-b: index 3 engrams, all contain "robot" → low IDF (common term)
 	for i := 0; i < 3; i++ {
 		id := [16]byte{byte(i + 20)}
-		_ = idx.IndexEngram(wsB, id, "robot", "", "robot", nil)
+		writeDocument(t, store, wsB, id, "robot", "", "robot", nil)
 	}
 
 	// Warm the IDF cache for vault-a by running a search.
 	_, _ = idx.Search(ctx, wsA, "robot", 10)
 
 	// vault-b IDF for "robot" must be lower than vault-a's (it's common in vault-b).
-	idfA := mustIDF(t, idx, wsA, "robot", float64(10))
-	idfB := mustIDF(t, idx, wsB, "robot", float64(3))
+	idf := func(ws [8]byte) float64 {
+		v, err := store.Pin(ctx, ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.Close()
+		stats, err := v.Keywords().Stats()
+		if err != nil {
+			t.Fatal(err)
+		}
+		df, ok, err := v.Keywords().TermDF("robot")
+		if err != nil || !ok {
+			t.Fatalf("robot df: found=%t err=%v", ok, err)
+		}
+		return math.Log((float64(stats.TotalDocs) + 1) / (float64(df) + .5))
+	}
+	idfA, idfB := idf(wsA), idf(wsB)
 
 	if idfA <= idfB {
 		t.Errorf("idfA (%v) should be > idfB (%v): robot is rare in vault-a but common in vault-b", idfA, idfB)
@@ -537,11 +528,8 @@ func TestIDFCacheVaultIsolation(t *testing.T) {
 // a pure function of index + query and the cut keeps the newest of a set of
 // equals.
 func TestSearch_TiedScoresAtTopKAreDeterministic(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
 	ws := store.VaultPrefix("tie-test")
 	ctx := context.Background()
 
@@ -549,9 +537,7 @@ func TestSearch_TiedScoresAtTopKAreDeterministic(t *testing.T) {
 	for i := 0; i < n; i++ {
 		// Identical text: every document scores exactly the same.
 		id := [16]byte{0x01, byte(i)}
-		if err := idx.IndexEngram(ws, id, "waterbar cleared", "", "the crew cleared the waterbar", nil); err != nil {
-			t.Fatalf("IndexEngram: %v", err)
-		}
+		writeDocument(t, store, ws, id, "waterbar cleared", "", "the crew cleared the waterbar", nil)
 	}
 
 	var want []ScoredID
@@ -578,5 +564,12 @@ func TestSearch_TiedScoresAtTopKAreDeterministic(t *testing.T) {
 					call, i, got[i].ID, got[i].Score, want[i].ID, want[i].Score)
 			}
 		}
+	}
+}
+
+func writeDocument(t testing.TB, store *v2bridge.Store, ws [8]byte, id [16]byte, concept, createdBy, content string, tags []string) {
+	t.Helper()
+	if _, err := store.WriteEngram(t.Context(), ws, &storage.Engram{ID: id, Concept: concept, CreatedBy: createdBy, Content: content, Tags: tags}); err != nil {
+		t.Fatal(err)
 	}
 }

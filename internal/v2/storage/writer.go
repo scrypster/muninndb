@@ -30,6 +30,7 @@ type snapshotRoot struct {
 	seq               uint64
 	policyRev         uint64
 	spaceRev          uint64
+	contradictsRev    contradictionRevisions
 	role              RoleKind
 	term              uint64
 	leaderID          string
@@ -230,6 +231,7 @@ func Open(opts Options) (*Store, error) {
 			physicalDataset:   physDataset,
 			seq:               rootRec.ActiveSeq,
 			spaceRev:          rootRec.ActiveSeq,
+			contradictsRev:    make(contradictionRevisions),
 			role:              rootRole,
 			term:              rootTerm,
 			leaderID:          rootLeader,
@@ -2009,6 +2011,13 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 			outcomes[i] = envelopeResult{err: err}
 			continue
 		}
+		if env.prepared.preparedKind() == cmdDomain && len(scratch.ops) == 0 {
+			outcomes[i].commit = Commit{Ticket: env.ticket, Seq: baseRoot.seq, Result: res}
+			if env.cluster != nil {
+				outcomes[i].err = replication.ErrNoOp
+			}
+			continue
+		}
 		if local && !scratch.localOnly() {
 			outcomes[i] = envelopeResult{err: ErrInvalidRequest}
 			continue
@@ -2071,6 +2080,14 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 
 	chunk := envelopes[:consumed]
 	if succeeded == 0 {
+		if !local && auth.Role == RoleLeader && !s.leaderAuthorityValid(auth) {
+			s.failBatch(chunk, ErrNotLeader)
+			return consumed
+		}
+		if err := chunk[0].cluster.check(); err != nil {
+			s.failBatch(chunk, err)
+			return consumed
+		}
 		for i, env := range chunk {
 			_ = s.tracker.Complete(env.ticket)
 			env.done <- outcomes[i]
@@ -2229,6 +2246,7 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 		seq:               nextSeq,
 		policyRev:         baseRoot.policyRev,
 		spaceRev:          nextSpaceRev(baseRoot.spaceRev, replOps),
+		contradictsRev:    baseRoot.contradictsRev.apply(replOps, workingIncarnations),
 		vaultIncarnations: workingIncarnations,
 		vaultNames:        workingNames,
 		retiredPages:      newRetiredPages,
@@ -2551,6 +2569,7 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 		seq:               nextSeq,
 		policyRev:         baseRoot.policyRev,
 		spaceRev:          nextSpaceRev(baseRoot.spaceRev, entry.Ops),
+		contradictsRev:    baseRoot.contradictsRev.apply(entry.Ops, workingIncarnations),
 		vaultIncarnations: workingIncarnations,
 		vaultNames:        workingNames,
 		retiredPages:      nextRetired,
@@ -2822,6 +2841,7 @@ func (s *Store) commitStagedSnapshot(
 		physicalDataset:   staged.stagedPhysDataset,
 		seq:               manifest.Position.Seq,
 		spaceRev:          baseRoot.spaceRev + 1,
+		contradictsRev:    baseRoot.contradictsRev.reset(incarnations),
 		vaultIncarnations: incarnations,
 		vaultNames:        names,
 		retiredPages:      retiredPages,
@@ -3110,6 +3130,7 @@ func (s *Store) publishAtSequence(seq uint64) {
 		seq:               max(seq, base.seq),
 		policyRev:         base.policyRev,
 		spaceRev:          base.spaceRev,
+		contradictsRev:    base.contradictsRev,
 		vaultIncarnations: base.vaultIncarnations,
 		vaultNames:        base.vaultNames,
 		retiredPages:      base.retiredPages,

@@ -444,3 +444,18 @@ func TestV2ConcurrentWorkflowCreation(t *testing.T) {
 	require.NoError(t, first)
 	require.ErrorIs(t, second, auth.ErrWorkflowVaultExists)
 }
+
+func TestV2UnboundKeyAfterRename(t *testing.T) {
+	clock := policy.NewManualClock(1700000000000000000)
+	s, db := openV2Auth(t, t.TempDir(), clock)
+	vaults := v2bridge.New(db, clock)
+	require.NoError(t, vaults.CreateVault(t.Context(), "original"))
+	token, key, err := s.GenerateAPIKey("original", "reader", auth.ModeFull, nil)
+	require.NoError(t, err)
+	require.NoError(t, s.APIKeyStillValid(&key))
+	_, err = vaults.RetireVault(t.Context(), "original", "renamed")
+	require.NoError(t, err)
+	_, err = s.ValidateAPIKey(token)
+	require.Error(t, err)
+	require.ErrorIs(t, s.APIKeyStillValid(&key), auth.ErrKeyNoLongerValid)
+}

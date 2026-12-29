@@ -4,14 +4,16 @@ import (
 	"testing"
 
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/stretchr/testify/require"
 )
 
 func TestTransitionWorker(t *testing.T) {
 	ctx := t.Context()
-	db, err := storage.OpenPebble(t.TempDir(), storage.DefaultOptions())
-	require.NoError(t, err)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{})
+	db := v2test.New(t)
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 	cache := store.TransitionCache()
 	tw := NewTransitionWorker(ctx)

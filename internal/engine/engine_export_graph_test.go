@@ -16,7 +16,7 @@ import (
 func writeEntityRelationship(t *testing.T, eng *Engine, vault, fromName, fromType, toName, toType, relType string) {
 	t.Helper()
 	ctx := context.Background()
-	_, err := eng.Write(ctx, &mbp.WriteRequest{
+	resp, err := eng.Write(ctx, &mbp.WriteRequest{
 		Vault:   vault,
 		Content: fromName + " " + relType + " " + toName,
 		Concept: fromName + " → " + toName,
@@ -30,8 +30,8 @@ func writeEntityRelationship(t *testing.T, eng *Engine, vault, fromName, fromTyp
 
 	// Also upsert the relationship record directly so the 0x21 index is populated.
 	ws := eng.store.ResolveVaultPrefix(vault)
-	// Create a placeholder ULID for the relationship entry.
-	id := storage.ULID{}
+	id, err := storage.ParseULID(resp.ID)
+	require.NoError(t, err)
 	err = eng.store.UpsertRelationshipRecord(ctx, ws, id, storage.RelationshipRecord{
 		FromEntity: fromName,
 		ToEntity:   toName,
@@ -136,16 +136,17 @@ func TestExportGraph_DeduplicatesEdgesByTriple(t *testing.T) {
 
 	ctx := context.Background()
 	ws := eng.store.ResolveVaultPrefix("dedup-vault")
-	var id1, id2 storage.ULID
-	id1[0] = 1
-	id2[0] = 2
+	id1, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{Concept: "first"})
+	require.NoError(t, err)
+	id2, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{Concept: "second"})
+	require.NoError(t, err)
 
-	_ = eng.store.UpsertRelationshipRecord(ctx, ws, id1, storage.RelationshipRecord{
+	require.NoError(t, eng.store.UpsertRelationshipRecord(ctx, ws, id1, storage.RelationshipRecord{
 		FromEntity: "A", ToEntity: "B", RelType: "co_occurs_with", Weight: 0.3, Source: "co-occurrence",
-	})
-	_ = eng.store.UpsertRelationshipRecord(ctx, ws, id2, storage.RelationshipRecord{
+	}))
+	require.NoError(t, eng.store.UpsertRelationshipRecord(ctx, ws, id2, storage.RelationshipRecord{
 		FromEntity: "A", ToEntity: "B", RelType: "co_occurs_with", Weight: 0.4, Source: "co-occurrence",
-	})
+	}))
 
 	g, err := eng.ExportGraph(ctx, "dedup-vault", false)
 	if err != nil {
@@ -240,15 +241,16 @@ func TestExportGraph_DeterministicOrder(t *testing.T) {
 
 	for _, e := range entities {
 		ws := eng.store.ResolveVaultPrefix(vault)
-		id := storage.ULID{}
+		id, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{Concept: e.from, Content: e.to})
+		require.NoError(t, err)
 		// Write some relationship records to populate the graph.
-		_ = eng.store.UpsertRelationshipRecord(ctx, ws, id, storage.RelationshipRecord{
+		require.NoError(t, eng.store.UpsertRelationshipRecord(ctx, ws, id, storage.RelationshipRecord{
 			FromEntity: e.from,
 			ToEntity:   e.to,
 			RelType:    "integrates_with",
 			Weight:     0.8,
 			Source:     "test",
-		})
+		}))
 		// Also upsert entity records.
 		_ = eng.store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{
 			Name: e.from, Type: e.fromType, Confidence: 1.0,

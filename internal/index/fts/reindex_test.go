@@ -6,9 +6,11 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble"
-
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // stemOf returns the single index term a word is stored under, so an assertion
@@ -61,38 +63,33 @@ func dfOf(t *testing.T, idx *Index, ws [8]byte, word string) (df uint32, missing
 //     which is why membership is computed per term over the whole document rather
 //     than per field.
 func TestReindexEngram_IsStatsNeutral(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
 	ws := store.VaultPrefix("reindex-neutral")
 
-	// A small corpus so df values are small and readable.
 	for i := range 5 {
 		id := [16]byte{byte(i + 1)}
-		if err := idx.IndexEngram(ws, id, "migration plan", "", "the plan covers the staged rollout", nil); err != nil {
-			t.Fatalf("IndexEngram(background %d): %v", i, err)
-		}
+		writeDocument(t, store, ws, id, "migration plan", "", "the plan covers the staged rollout", nil)
 	}
 
 	target := [16]byte{99}
 	const concept = "migration plan"
 	const content = "the plan covers the staged rollout and the rollback drill"
-	// "rollout" is deliberately BOTH a tag and a content word.
-	prev := Document{Concept: concept, Content: content, Tags: []string{"zebrafish", "rollout"}}
-	if err := idx.IndexEngram(ws, target, prev.Concept, prev.CreatedBy, prev.Content, prev.Tags); err != nil {
-		t.Fatalf("IndexEngram(target): %v", err)
-	}
 
-	statsBefore := mustStats(t, idx, ws)
+	prev := Document{Concept: concept, Content: content, Tags: []string{"zebrafish", "rollout"}}
+	writeDocument(t, store, ws, target, prev.Concept, prev.CreatedBy, prev.Content, prev.Tags)
+
+	statsBefore, err := idx.V2Stats(t.Context(), ws)
+	if err != nil {
+		t.Fatal(err)
+	}
 	type dfSnap struct {
-		df      uint32
+		df      uint64
 		missing bool
 	}
 	before := map[string]dfSnap{}
 	for _, w := range []string{"plan", "rollback", "rollout", "zebrafish", "antelope"} {
-		df, missing := dfOf(t, idx, ws, w)
+		df, missing := keywordFrequency(t, store, ws, w)
 		before[w] = dfSnap{df, missing}
 	}
 	if before["zebrafish"].missing || before["zebrafish"].df != 1 {
@@ -102,38 +99,36 @@ func TestReindexEngram_IsStatsNeutral(t *testing.T) {
 		t.Fatalf("precondition: df(antelope) exists (%d) before it was ever indexed", before["antelope"].df)
 	}
 
-	// The retag under test: zebrafish leaves, antelope enters, rollout stays a
-	// tag-word only in the sense that it is also still in the content.
 	next := Document{Concept: concept, Content: content, Tags: []string{"antelope", "rollout"}}
-	if err := idx.ReindexEngram(ws, target, prev, next); err != nil {
+	if err := store.UpdateTags(t.Context(), ws, target, next.Tags); err != nil {
 		t.Fatalf("ReindexEngram: %v", err)
 	}
 
-	statsAfter := mustStats(t, idx, ws)
-	if statsAfter.TotalEngrams != statsBefore.TotalEngrams {
-		t.Errorf("TotalEngrams %d → %d across a retag, want unchanged (a retag adds no document to the corpus)",
-			statsBefore.TotalEngrams, statsAfter.TotalEngrams)
+	statsAfter, err := idx.V2Stats(t.Context(), ws)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if statsAfter.AvgDocLen != statsBefore.AvgDocLen {
-		t.Errorf("AvgDocLen %v → %v across a retag, want unchanged", statsBefore.AvgDocLen, statsAfter.AvgDocLen)
+	if statsAfter.TotalDocs != statsBefore.TotalDocs {
+		t.Errorf("TotalEngrams %d → %d across a retag, want unchanged (a retag adds no document to the corpus)",
+			statsBefore.TotalDocs, statsAfter.TotalDocs)
+	}
+	if statsAfter.AvgDocLen() != statsBefore.AvgDocLen() {
+		t.Errorf("AvgDocLen %v → %v across a retag, want unchanged", statsBefore.AvgDocLen(), statsAfter.AvgDocLen())
 	}
 
-	// Terms present in both documents: df must not budge. These are the ones
-	// whose inflation made the engram's own score decay.
 	for _, w := range []string{"plan", "rollback", "rollout"} {
-		df, missing := dfOf(t, idx, ws, w)
+		df, missing := keywordFrequency(t, store, ws, w)
 		if missing || df != before[w].df {
 			t.Errorf("df(%s) %d → %d (missing=%v) across a retag, want unchanged — the term is in both the old and the new document",
 				w, before[w].df, df, missing)
 		}
 	}
 
-	// Genuine membership changes move by exactly one, in the right direction.
-	if df, missing := dfOf(t, idx, ws, "zebrafish"); missing || df != before["zebrafish"].df-1 {
+	if df, missing := keywordFrequency(t, store, ws, "zebrafish"); !missing || df != before["zebrafish"].df-1 {
 		t.Errorf("df(zebrafish) %d → %d (missing=%v), want %d — the tag left the document",
 			before["zebrafish"].df, df, missing, before["zebrafish"].df-1)
 	}
-	if df, missing := dfOf(t, idx, ws, "antelope"); missing || df != 1 {
+	if df, missing := keywordFrequency(t, store, ws, "antelope"); missing || df != 1 {
 		t.Errorf("df(antelope) = %d (missing=%v), want 1 — the tag entered the document", df, missing)
 	}
 }
@@ -152,28 +147,21 @@ func TestReindexEngram_IsStatsNeutral(t *testing.T) {
 //	retags= 10 score=0.2696      below a 0.3 default threshold
 //	retags= 40 score=0.1446
 func TestReindexEngram_ScoreSurvivesRepeatedRetags(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 200})
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
 	ws := store.VaultPrefix("reindex-score")
 	ctx := context.Background()
 
 	for i := range 59 {
 		id := [16]byte{byte(i/250 + 1), byte(i%250 + 1)}
-		if err := idx.IndexEngram(ws, id, "release notes", "", "the release notes describe the deployment steps", nil); err != nil {
-			t.Fatalf("IndexEngram(background %d): %v", i, err)
-		}
+		writeDocument(t, store, ws, id, "release notes", "", "the release notes describe the deployment steps", nil)
 	}
 
 	target := [16]byte{200, 200}
 	const concept = "capacitor recalibration"
 	const content = "the zorbfluke procedure needs a torque wrench and a steady hand"
 	doc := Document{Concept: concept, Content: content, Tags: []string{"due:2026-01-01"}}
-	if err := idx.IndexEngram(ws, target, doc.Concept, doc.CreatedBy, doc.Content, doc.Tags); err != nil {
-		t.Fatalf("IndexEngram(target): %v", err)
-	}
+	writeDocument(t, store, ws, target, doc.Concept, doc.CreatedBy, doc.Content, doc.Tags)
 
 	// One rare term the target really has plus one the corpus has never seen —
 	// the shape a real recall takes, and the shape COG-24 calibrates.
@@ -197,7 +185,7 @@ func TestReindexEngram_ScoreSurvivesRepeatedRetags(t *testing.T) {
 	prev := doc
 	next := doc
 	next.Tags = []string{"due:2026-02-02"}
-	if err := idx.ReindexEngram(ws, target, prev, next); err != nil {
+	if err := store.UpdateTags(ctx, ws, target, next.Tags); err != nil {
 		t.Fatalf("ReindexEngram(baseline): %v", err)
 	}
 	prev = next
@@ -207,7 +195,7 @@ func TestReindexEngram_ScoreSurvivesRepeatedRetags(t *testing.T) {
 	for i := range 40 {
 		next = prev
 		next.Tags = []string{"due:2026-03-" + twoDigit(i+1)}
-		if err := idx.ReindexEngram(ws, target, prev, next); err != nil {
+		if err := store.UpdateTags(ctx, ws, target, next.Tags); err != nil {
 			t.Fatalf("ReindexEngram(retag %d): %v", i, err)
 		}
 		prev = next
@@ -255,8 +243,7 @@ func TestAdjustDF_DecrementClampsAtZero(t *testing.T) {
 	defer cleanup()
 
 	idx := New(db)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100})
-	ws := store.VaultPrefix("adjustdf-clamp")
+	ws := keys.VaultPrefix("adjustdf-clamp")
 
 	// A really holds the term, so the term-stats key exists at df=1 and the
 	// `existed` guard cannot short-circuit the decrements below.
@@ -416,4 +403,18 @@ func TestIndexBatch_MatchesSequentialWithCountOnly(t *testing.T) {
 			t.Fatalf("hit[%d]: seq=%+v bat=%+v", i, hitsSeq[i], hitsBat[i])
 		}
 	}
+}
+
+func keywordFrequency(t *testing.T, store *v2bridge.Store, ws [8]byte, term string) (uint64, bool) {
+	t.Helper()
+	v, err := store.Pin(t.Context(), ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	df, ok, err := v.Keywords().TermDF(term)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return df, !ok
 }

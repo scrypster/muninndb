@@ -15,7 +15,10 @@ import (
 	"github.com/scrypster/muninndb/internal/plugin"
 	enrichpkg "github.com/scrypster/muninndb/internal/plugin/enrich"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/rest"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 type stageRecordingOllama struct {
@@ -188,7 +191,7 @@ func TestReplayEnrichmentRunsOnlyMissingStages(t *testing.T) {
 		t.Fatal(failure.err)
 	}
 	defer p.Close()
-	store, _ := wiringOpen(t, t.TempDir())
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
 	defer store.Close()
 	eng := engine.NewEngine(engine.EngineConfig{Store: store})
 	defer eng.Stop()

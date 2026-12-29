@@ -9,13 +9,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
-
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // When the keyword index cannot be READ, recall degrades loudly and gracefully:
@@ -37,33 +38,23 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	return buf
 }
 
-func faultyFTS(t *testing.T) (*fts.Index, *pebble.DB, *atomic.Bool) {
-	t.Helper()
-	armed := new(atomic.Bool)
-	inj := errorfs.InjectorFunc(func(op errorfs.Op, path string) error {
-		if armed.Load() && op.OpKind() == errorfs.OpKindRead && strings.HasSuffix(path, ".sst") {
-			return errorfs.ErrInjected
-		}
-		return nil
-	})
-	cache := pebble.NewCache(1)
-	db, err := pebble.Open("faulty-fts", &pebble.Options{FS: errorfs.Wrap(vfs.NewMem(), inj), Cache: cache})
-	if err != nil {
-		cache.Unref()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		armed.Store(false)
-		db.Close()
-		cache.Unref()
-	})
-	return fts.New(db), db, armed
+type faultyFTS struct {
+	*v2bridge.Store
+	armed atomic.Bool
 }
 
+func (f *faultyFTS) Pin(ctx context.Context, ws [8]byte) (v2.View, error) {
+	if f.armed.Load() {
+		return nil, errorfs.ErrInjected
+	}
+	return f.Store.Pin(ctx, ws)
+}
 func TestRecall_KeywordReadErrorDegradesLoudlyAndKeepsVectorResults(t *testing.T) {
 	store := newStubStore()
-	idx, db, armed := faultyFTS(t)
-	ws := [8]byte{0xFA, 0x17} // passed as the request's VaultPrefix; the stub store ignores it
+	backend := &faultyFTS{Store: v2bridge.New(v2test.New(t), policy.NewSystemClock())}
+	idx := fts.NewV2Index(backend)
+	armed := &backend.armed
+	ws := backend.VaultPrefix("port") // passed as the request's VaultPrefix; the stub store ignores it
 
 	var ids []storage.ULID
 	for _, n := range []struct{ concept, content string }{
@@ -73,14 +64,12 @@ func TestRecall_KeywordReadErrorDegradesLoudlyAndKeepsVectorResults(t *testing.T
 	} {
 		eng := &storage.Engram{Concept: n.concept, Content: n.content, Confidence: 1.0, Stability: 30.0, CreatedAt: time.Now()}
 		store.writeEngram(eng)
-		if err := idx.IndexEngram(ws, [16]byte(eng.ID), eng.Concept, "", eng.Content, nil); err != nil {
+		if _, err := backend.WriteEngram(t.Context(), ws, eng); err != nil {
 			t.Fatal(err)
 		}
 		ids = append(ids, eng.ID)
 	}
-	if err := db.Flush(); err != nil {
-		t.Fatal(err)
-	}
+
 	req := func() *activation.ActivateRequest {
 		return &activation.ActivateRequest{VaultID: 4242, VaultPrefix: ws, Context: []string{"Velmora pilot boats"}, Threshold: 0.0, MaxResults: 10}
 	}

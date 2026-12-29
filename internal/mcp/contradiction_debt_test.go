@@ -16,7 +16,11 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // COG-29 amendment — the vault-wide `unresolved_contradictions` block on the
@@ -32,19 +36,15 @@ import (
 // engine used elsewhere cannot see the two places a response-level field
 // silently vanishes on this surface (the adapter, and handleRecall's hand-built
 // map), which is exactly what these tests are for.
-func newDebtServer(t *testing.T) (*engine.Engine, *MCPServer, *storage.PebbleStore, func()) {
+func newDebtServer(t *testing.T) (*engine.Engine, *MCPServer, *v2bridge.Store, func()) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "muninndb-mcp-debt-*")
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		os.RemoveAll(dir)
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
-	ftsIdx := fts.New(db)
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 	embedder := activation.NewNoopEmbedder()
 	actEngine := activation.New(store, activation.NewFTSAdapter(ftsIdx), nil, embedder)
 	trigSystem := trigger.New(store, trigger.NewFTSAdapter(ftsIdx), nil, embedder)
@@ -65,7 +65,7 @@ func newDebtServer(t *testing.T) (*engine.Engine, *MCPServer, *storage.PebbleSto
 // through the store rather than muninn_link precisely so the timestamp is
 // controlled — this is the same on-disk shape a declaration made by an earlier
 // process has, which is the state the motivating incident was in.
-func declareBackdatedContradiction(t *testing.T, eng *engine.Engine, store *storage.PebbleStore, vault, subject, factA, factB string, declaredAt time.Time) (string, string) {
+func declareBackdatedContradiction(t *testing.T, eng *engine.Engine, store *v2bridge.Store, vault, subject, factA, factB string, declaredAt time.Time) (string, string) {
 	t.Helper()
 	ctx := context.Background()
 	wa, err := eng.Write(ctx, &mbp.WriteRequest{Vault: vault, Concept: subject, Content: factA})

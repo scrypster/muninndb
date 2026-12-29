@@ -18,7 +18,11 @@ import (
 	"github.com/scrypster/muninndb/internal/plugin"
 	embedpkg "github.com/scrypster/muninndb/internal/plugin/embed"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ---------------------------------------------------------------------------
@@ -45,21 +49,18 @@ type hcRealEnv struct {
 	t     *testing.T
 	dir   string
 	svc   *embedpkg.EmbedService
-	store *storage.PebbleStore
+	store *v2bridge.Store
 	fts   *fts.Index
 	eng   *Engine
 }
 
 func (h *hcRealEnv) open() {
 	h.t.Helper()
-	db, err := storage.OpenPebble(h.dir, storage.DefaultOptions())
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	h.store = storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	h.fts = fts.New(db)
+	db := v2test.Open(h.t, v2.Options{Path: h.dir})
+	h.store = v2bridge.New(db, policy.NewSystemClock())
+	h.fts = fts.NewV2Index(h.store)
 	embedder := embedpkg.NewEmbedServiceAdapter(h.svc)
-	reg := hnswpkg.NewRegistry(db)
+	reg := hnswpkg.NewV2Registry(h.store, nil)
 	act := activation.New(h.store, activation.NewFTSAdapter(h.fts), activation.NewHNSWAdapter(reg), embedder)
 	trig := trigger.New(h.store, trigger.NewFTSAdapter(h.fts), trigger.NewHNSWAdapter(reg), embedder)
 	h.eng = NewEngine(EngineConfig{
@@ -95,6 +96,7 @@ func newHCRealEnv(t *testing.T) *hcRealEnv {
 	}
 	h := &hcRealEnv{t: t, dir: dir, svc: svc}
 	h.open()
+	setTestModel(t, h.store, "default", "bge-small-en-v1.5", 384)
 	t.Cleanup(func() { h.close(); _ = svc.Close(); os.RemoveAll(dir) })
 	return h
 }

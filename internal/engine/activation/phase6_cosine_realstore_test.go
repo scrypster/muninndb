@@ -8,6 +8,10 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // TestPhase6Score_FTSOnlyCandidate_RealStoreLoaderGap is the RED-first repro
@@ -42,12 +46,8 @@ func TestPhase6Score_FTSOnlyCandidate_RealStoreLoaderGap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		os.RemoveAll(dir)
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
 	t.Cleanup(func() {
 		// Close the store (which closes the underlying db) rather than the raw
 		// db directly, so the counter-flush and other background workers stop
@@ -56,7 +56,7 @@ func TestPhase6Score_FTSOnlyCandidate_RealStoreLoaderGap(t *testing.T) {
 		store.Close()
 		os.RemoveAll(dir)
 	})
-	idx := fts.New(db)
+	idx := fts.NewV2Index(store)
 
 	ws := store.VaultPrefix("fts-cosine-loader-gap")
 

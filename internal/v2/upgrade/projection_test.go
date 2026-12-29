@@ -158,14 +158,14 @@ func TestProjectionSharedEntity(t *testing.T) {
 func TestProjectionJSONEntity(t *testing.T) {
 	hash := keys.EntityNameHash("jsonent")
 	key := append([]byte{v1.Entity}, hash[:]...)
-	raw := []byte(`{"name":"jsonent","source":"inline","state":"active","type":"place","confidence":0.75,"first_seen":101,"updated_at":202,"mention_count":1}`)
+	raw := []byte(`{"name":"JsonEnt","source":"inline","state":"active","type":"place","confidence":0.75,"first_seen":101,"updated_at":202,"mention_count":1}`)
 	dir := convertFixture(t, Version{1, 5}, func(b *pebble.Batch) {
 		must(t, b.Set(key, raw, nil))
 		must(t, b.Set(keys.EntityReverseIndexKey(hash, ws, id), nil, nil))
 	}, func(db *pebble.DB) { checkSealed(t, db, key, raw, false) })
 	rec, ok, err := pinConverted(t, dir, "alpha").Entities().GetEntity("jsonent")
 	must(t, err)
-	if !ok || rec != (codec.EntityRecord{Name: "jsonent", EntityType: "place", Confidence: 0.75, FirstSeenNs: 101, LastSeenNs: 202, MentionCount: 1}) {
+	if !ok || rec != (codec.EntityRecord{Name: "jsonent", DisplayName: "JsonEnt", EntityType: "place", Confidence: 0.75, FirstSeenNs: 101, LastSeenNs: 202, MentionCount: 1}) {
 		t.Fatal(rec, ok)
 	}
 }
@@ -361,4 +361,18 @@ func TestProjectionEquivalentKeys(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProjectionSealsBlankEntityAndMention(t *testing.T) {
+	hash := keys.EntityNameHash("   ")
+	key := keys.EntityKey(ws, hash)
+	link := keys.EntityEngramLinkKey(ws, id, hash)
+	raw := packed(t, map[string]string{"name": "   "})
+	convertFixture(t, Version{2, 7}, func(b *pebble.Batch) {
+		must(t, b.Set(key, raw, nil))
+		must(t, b.Set(link, nil, nil))
+	}, func(db *pebble.DB) {
+		checkSealed(t, db, key, raw, true)
+		checkSealed(t, db, link, nil, true)
+	})
 }

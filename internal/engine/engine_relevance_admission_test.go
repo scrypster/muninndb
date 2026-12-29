@@ -11,7 +11,11 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // calibratedNoEmbedEnv is testEnv with a REGISTERED embed model name wired, so
@@ -20,19 +24,15 @@ import (
 // are needed: the baseline comes from the registry constant, and with hnsw=nil
 // activation never embeds the query, so semanticDegraded stays false too. That
 // makes this the lightest engine wiring on which filter_match is reachable.
-func calibratedNoEmbedEnv(t *testing.T) (*Engine, *storage.PebbleStore, func()) {
+func calibratedNoEmbedEnv(t *testing.T) (*Engine, *v2bridge.Store, func()) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "muninndb-band-admission-*")
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		os.RemoveAll(dir)
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 	embedder := &noopEmbedder{}
 	actEngine := activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder)
 	trigSystem := trigger.New(store, &ftsTrigAdapter{ftsIdx}, nil, embedder)

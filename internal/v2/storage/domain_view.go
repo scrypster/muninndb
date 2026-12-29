@@ -56,6 +56,16 @@ func (v *pinnedView) admin() bool {
 	return v.grant.Mode() == policy.ModeAdmin && v.grant.OpClass() == policy.OpAdmin
 }
 
+func (v *pinnedView) GetVaultRegistration(name string) (codec.VaultRegistration, bool, error) {
+	if !v.admin() {
+		return codec.VaultRegistration{}, false, policy.ErrPermissionDenied
+	}
+	if _, ok := v.root.vaultNames[name]; !ok {
+		return codec.VaultRegistration{}, false, nil
+	}
+	return readRow(v, prefix.GlobalVaultByNameKey(v.scope.DatasetID, name), codec.DecodeVaultRegistration)
+}
+
 func (v *pinnedView) ListVaults() ([]codec.VaultRegistration, error) {
 	if !v.admin() {
 		return nil, policy.ErrPermissionDenied

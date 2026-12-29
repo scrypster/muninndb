@@ -1,17 +1,19 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 func TestOrdinalWriteAndRead(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("ordinal-write-read")
-	parent := NewULID()
-	child := NewULID()
+	parent := storage.NewULID()
+	child := storage.NewULID()
 
 	if err := store.WriteOrdinal(ctx, ws, parent, child, 3); err != nil {
 		t.Fatal(err)
@@ -29,11 +31,11 @@ func TestOrdinalWriteAndRead(t *testing.T) {
 }
 
 func TestOrdinalRead_NotFound(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("ordinal-not-found")
-	parent := NewULID()
-	child := NewULID()
+	parent := storage.NewULID()
+	child := storage.NewULID()
 
 	_, found, err := store.ReadOrdinal(ctx, ws, parent, child)
 	if err != nil {
@@ -45,11 +47,11 @@ func TestOrdinalRead_NotFound(t *testing.T) {
 }
 
 func TestOrdinalDelete(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("ordinal-delete")
-	parent := NewULID()
-	child := NewULID()
+	parent := storage.NewULID()
+	child := storage.NewULID()
 
 	if err := store.WriteOrdinal(ctx, ws, parent, child, 1); err != nil {
 		t.Fatal(err)
@@ -67,11 +69,11 @@ func TestOrdinalDelete(t *testing.T) {
 }
 
 func TestListChildOrdinals_OrderedByOrdinal(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("ordinal-list-sorted")
-	parent := NewULID()
-	c1, c2, c3 := NewULID(), NewULID(), NewULID()
+	parent := storage.NewULID()
+	c1, c2, c3 := storage.NewULID(), storage.NewULID(), storage.NewULID()
 
 	// Write out of ordinal order intentionally.
 	_ = store.WriteOrdinal(ctx, ws, parent, c3, 30)
@@ -94,10 +96,10 @@ func TestListChildOrdinals_OrderedByOrdinal(t *testing.T) {
 }
 
 func TestListChildOrdinals_Empty(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("ordinal-list-empty")
-	parent := NewULID()
+	parent := storage.NewULID()
 
 	entries, err := store.ListChildOrdinals(ctx, ws, parent)
 	if err != nil {
@@ -109,12 +111,12 @@ func TestListChildOrdinals_Empty(t *testing.T) {
 }
 
 func TestDeleteEngramOrdinal(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("delete-ordinal-test")
 
-	parent := NewULID()
-	child := NewULID()
+	parent := storage.NewULID()
+	child := storage.NewULID()
 
 	// Write ordinal.
 	if err := store.WriteOrdinal(ctx, ws, parent, child, 1); err != nil {
@@ -147,12 +149,12 @@ func TestDeleteEngramOrdinal(t *testing.T) {
 // TestWriteOrdinal_RejectsNegative verifies that WriteOrdinal rejects
 // negative ordinal values with a clear error message.
 func TestWriteOrdinal_RejectsNegative(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("ordinal-reject-negative")
 
-	parent := NewULID()
-	child := NewULID()
+	parent := storage.NewULID()
+	child := storage.NewULID()
 
 	// Attempt to write a negative ordinal.
 	err := store.WriteOrdinal(ctx, ws, parent, child, -1)

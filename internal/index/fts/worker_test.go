@@ -10,7 +10,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 type panicIndex struct {
@@ -213,13 +215,12 @@ func TestWorkerWaitsOnlyForMatchingWrites(t *testing.T) {
 }
 
 func TestWorkerCountsTermsOncePerDocumentAndVault(t *testing.T) {
-	db, closeDB := openTestDB(t)
-	defer closeDB()
-	idx := New(db)
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := NewV2Index(store)
 	w := NewWorker(idx)
 	defer w.Stop()
 	const perVault = 100
-	orchard, ledger := keys.VaultPrefix("orchard"), keys.VaultPrefix("ledger")
+	orchard, ledger := store.VaultPrefix("orchard"), store.VaultPrefix("ledger")
 	for i := range perVault * 2 {
 		ws := orchard
 		if i/10%2 == 1 {
@@ -230,7 +231,9 @@ func TestWorkerCountsTermsOncePerDocumentAndVault(t *testing.T) {
 		if ws == ledger {
 			doc = Document{Concept: "ledger", Content: "ledger ledger", Tags: []string{"ledger"}}
 		}
-		if !w.Prepare(ws, id, doc).Finish(true) {
+		job := w.Prepare(ws, id, doc)
+		writeDocument(t, store, ws, id, doc.Concept, doc.CreatedBy, doc.Content, doc.Tags)
+		if !job.Finish(true) {
 			t.Fatal("index job rejected")
 		}
 	}
@@ -241,14 +244,17 @@ func TestWorkerCountsTermsOncePerDocumentAndVault(t *testing.T) {
 		ws     [8]byte
 		word   string
 		other  string
-		length float32
+		length float64
 	}{
 		{orchard, "orchard", "ledger", 2},
 		{ledger, "ledger", "orchard", 4},
 	} {
-		stats := mustStats(t, idx, tt.ws)
-		df, missing := dfOf(t, idx, tt.ws, tt.word)
-		if missing || df != perVault || stats.TotalEngrams != perVault || stats.AvgDocLen != tt.length {
+		stats, err := idx.V2Stats(t.Context(), tt.ws)
+		if err != nil {
+			t.Fatal(err)
+		}
+		df, missing := keywordFrequency(t, store, tt.ws, tt.word)
+		if missing || df != perVault || stats.TotalDocs != perVault || stats.AvgDocLen() != tt.length {
 			t.Fatalf("%s: df=%d, stats=%+v, want %d documents of length %v", tt.word, df, stats, perVault, tt.length)
 		}
 		requireAllFound(t, idx, tt.ws, tt.word, perVault, "after worker flush")

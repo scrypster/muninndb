@@ -418,7 +418,11 @@ func (idx *Index) needsBuild() bool {
 	if idx.exact() {
 		return len(g.levels) > 0 || idx.delta.size >= 64 || idx.count == 0 && idx.delta.size > 0
 	}
-	return len(g.levels) == 0 || idx.delta.size >= min(512, max(64, (len(g.ids)+19)/20))
+	return len(g.levels) == 0 || idx.delta.size >= rebuildThreshold(len(g.ids))
+}
+
+func rebuildThreshold(n int) int {
+	return min(512, max(64, (n+19)/20))
 }
 
 func (idx *Index) Close() {

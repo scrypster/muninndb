@@ -67,8 +67,10 @@ func TestRetiredSet_RestoreAfterStaleSnapshotFill(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	snap := env.db.NewSnapshot()
-	sctx := storage.ContextWithSnapshot(env.ctx, snap)
+	sctx, snap, err := env.store.ReadSnapshot(env.ctx, env.ws)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := env.eng.Forget(env.ctx, &mbp.ForgetRequest{Vault: "default", ID: id}); err != nil {
 		t.Fatal(err)
 	}

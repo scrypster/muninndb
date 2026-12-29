@@ -4,19 +4,18 @@ import (
 	"context"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func testEnvWithInlineMode(t *testing.T, mode string) (*Engine, func()) {
 	t.Helper()
-	e, authStore, _, cleanup := newEngineOverDB(t, openMemPebble(t))
+	e, authStore, _, cleanup := testEnvWithAuth(t)
 	if err := authStore.SetVaultConfig(auth.VaultConfig{
 		Name:       "test-vault",
 		Public:     true,

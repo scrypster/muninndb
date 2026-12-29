@@ -478,3 +478,17 @@ func sameIDs(a, b [][16]byte) bool {
 }
 
 func newRand(seed int64) *rand.Rand { return rand.New(rand.NewSource(seed)) }
+
+func (r *Registry) ForceGraphForTest(t testing.TB, ws [8]byte, ef int) {
+	t.Helper()
+	r.forceGraph = true
+	if ef != 0 {
+		r.efConstruction = ef
+	}
+	if err := r.RebuildVault(ws); err != nil {
+		t.Fatal(err)
+	}
+	if status := r.RebuildStatus(ws); status == nil || status.State != "complete" {
+		t.Fatalf("forced graph build: %+v", status)
+	}
+}

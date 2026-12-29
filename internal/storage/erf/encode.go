@@ -18,7 +18,7 @@ func (e *FieldSizeError) Error() string {
 	return fmt.Sprintf("%s exceeds the limit of %d bytes (got %d bytes)", e.field, e.limit, e.actual)
 }
 
-func validateFieldSizes(eng *Engram) error {
+func ValidateFieldSizes(eng *Engram) error {
 	if len(eng.Concept) > MaxConceptBytes {
 		return &FieldSizeError{"concept", MaxConceptBytes, len(eng.Concept)}
 	}
@@ -69,7 +69,7 @@ func EncodePreservingInline(eng *Engram, originalRaw []byte) ([]byte, error) {
 }
 
 func encodeRecord(eng *Engram, version uint8, rawEmbed []byte, rawEmbedQuantized bool) ([]byte, error) {
-	if err := validateFieldSizes(eng); err != nil {
+	if err := ValidateFieldSizes(eng); err != nil {
 		return nil, err
 	}
 	compressed := compressContent(eng.Content)

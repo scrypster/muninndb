@@ -12,8 +12,8 @@ import (
 // searches for a query nearest to the middle vector and verifies the
 // tombstoned ID does not appear in the results.
 func TestHNSWTombstone(t *testing.T) {
-	db := newTestDB(t)
-	idx := hnsw.New(db, testWS())
+	db := newVectorStore(t)
+	idx := hnsw.NewV2Registry(db, nil)
 	t.Cleanup(idx.Close)
 
 	rng := rand.New(rand.NewSource(55))
@@ -35,10 +35,13 @@ func TestHNSWTombstone(t *testing.T) {
 	}
 
 	// Tombstone the middle vector (ids[1]).
-	idx.Tombstone(ids[1])
+	if err := db.SoftDelete(ctx, testWS(), ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	idx.TombstoneNode(testWS(), ids[1])
 
 	// Search with the middle vector as the query (k=3 to scan all nodes).
-	results, err := idx.Search(ctx, vecs[1], 3)
+	results, err := idx.Search(ctx, testWS(), vecs[1], 3)
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}

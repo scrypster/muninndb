@@ -3,15 +3,18 @@ package releasegate
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,25 +36,26 @@ func vectors(n, dim int) hnsw.VectorSnapshot {
 	return data
 }
 
-func newIndex(t testing.TB, data hnsw.VectorSnapshot) *hnsw.Registry {
-	db, err := pebble.Open("index", &pebble.Options{FS: vfs.NewMem()})
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	reg := hnsw.NewRegistry(db)
+func newIndex(t testing.TB, data hnsw.VectorSnapshot) (*hnsw.Registry, *v2bridge.Store, [8]byte) {
+	t.Helper()
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	reg := hnsw.NewV2Registry(store, nil)
 	t.Cleanup(reg.Close)
+	ws := store.VaultPrefix("graph")
 	for i := range len(data.Vectors) {
 		id := vectorID(i)
-		require.NoError(t, reg.Insert(t.Context(), [8]byte{}, id, data.Vectors[id]))
+		_, err := store.WriteEngram(t.Context(), ws, &storage.Engram{ID: id, Concept: fmt.Sprint(i), Content: "graph", Embedding: data.Vectors[id]})
+		require.NoError(t, err)
 	}
-	reg.WaitRepairs()
-	return reg
+	return reg, store, ws
 }
 
 func graphGeneration(t *testing.T) {
 	ctx := t.Context()
-	ws := [8]byte{}
+
 	data := vectors(1024, 16)
-	reg := newIndex(t, data)
+	reg, store, ws := newIndex(t, data)
 	query := slices.Clone(data.Vectors[vectorID(0)])
 	nearest, _, stats, err := reg.SearchLive(ctx, ws, query, 10, nil, 0)
 	require.NoError(t, err)
@@ -64,11 +68,14 @@ func graphGeneration(t *testing.T) {
 		negative[i] = -negative[i]
 	}
 	extra := vectorID(1024)
-	require.NoError(t, reg.Insert(ctx, ws, extra, negative))
+	_, err = store.WriteEngram(ctx, ws, &storage.Engram{ID: extra, Concept: "extra", Content: "graph", Embedding: negative})
+	require.NoError(t, err)
+	require.NoError(t, reg.RebuildVault(ws))
 	reg.WaitRepairs()
 	status := reg.RebuildStatus(ws)
 	require.NotNil(t, status)
-	require.Equal(t, "done", status.State)
+	require.Equal(t, "complete", status.State)
+	require.Equal(t, 1025, status.Done)
 	pinned := make(chan struct{})
 	resume := make(chan struct{})
 	var once sync.Once

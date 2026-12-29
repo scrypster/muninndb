@@ -142,6 +142,16 @@ func (b *writeBatch) commitContent(ctx context.Context, e *Engine, pending []int
 	defer unlock()
 	firstByContent := make(map[contentKey]int, len(keys))
 	duplicates := make(map[int]int)
+	byVault := make(map[[8]byte][]string)
+	for j, i := range pending {
+		ws := keys[j].ws
+		byVault[ws] = append(byVault[ws], b.requests[i].Content)
+	}
+	matches := make(map[[8]byte]map[string]*storage.Engram)
+	failures := make(map[[8]byte]error)
+	for ws, contents := range byVault {
+		matches[ws], failures[ws] = e.store.FindDuplicates(ctx, ws, contents, time.Now())
+	}
 	existing := make([]*storage.Engram, len(keys))
 	items := make([]storage.EngramBatchItem, 0, len(keys))
 	prepared := make([]indexedWrite, 0, len(keys))
@@ -154,12 +164,11 @@ func (b *writeBatch) commitContent(ctx context.Context, e *Engine, pending []int
 			}
 			firstByContent[k] = i
 		}
-		eng, err := e.store.FindDuplicate(ctx, k.ws, k.hash, req.Content, time.Now())
-		if err != nil {
+		if err := failures[k.ws]; err != nil {
 			b.errs[i] = err
 			continue
 		}
-		if eng != nil {
+		if eng := matches[k.ws][req.Content]; eng != nil {
 			existing[j] = eng
 			continue
 		}

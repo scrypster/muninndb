@@ -293,7 +293,9 @@ func TestMergeEntity_RelinkRelationships(t *testing.T) {
 
 	// Write a relationship: auth-service uses "Postgre SQL".
 	ws := eng.store.ResolveVaultPrefix("default")
-	require.NoError(t, eng.store.UpsertRelationshipRecord(ctx, ws, storage.NewULID(), storage.RelationshipRecord{
+	id, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{Concept: "service dependency"})
+	require.NoError(t, err)
+	require.NoError(t, eng.store.UpsertRelationshipRecord(ctx, ws, id, storage.RelationshipRecord{
 		FromEntity: "auth-service",
 		ToEntity:   "Postgre SQL",
 		RelType:    "uses",

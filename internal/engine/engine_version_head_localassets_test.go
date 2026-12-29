@@ -15,8 +15,11 @@ import (
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/plugin"
 	embedpkg "github.com/scrypster/muninndb/internal/plugin/embed"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ---------------------------------------------------------------------------
@@ -42,13 +45,10 @@ func realEmbedEnv(t *testing.T) (*Engine, func()) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		os.RemoveAll(dir)
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
+	setTestModel(t, store, "default", "bge-small-en-v1.5", 384)
+	ftsIdx := fts.NewV2Index(store)
 
 	svc, err := embedpkg.NewEmbedService("local://")
 	if err != nil {
@@ -63,7 +63,7 @@ func realEmbedEnv(t *testing.T) (*Engine, func()) {
 	}
 	embedder := embedpkg.NewEmbedServiceAdapter(svc)
 
-	hnswReg := hnswpkg.NewRegistry(db)
+	hnswReg := hnswpkg.NewV2Registry(store, nil)
 	actEngine := activation.New(store, activation.NewFTSAdapter(ftsIdx), activation.NewHNSWAdapter(hnswReg), embedder)
 	trigSystem := trigger.New(store, trigger.NewFTSAdapter(ftsIdx), trigger.NewHNSWAdapter(hnswReg), embedder)
 	eng := NewEngine(EngineConfig{

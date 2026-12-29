@@ -2,13 +2,15 @@ package activation_test
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ---------------------------------------------------------------------------
@@ -33,24 +35,6 @@ import (
 //       threshold (the fix must not gut recall).
 // ---------------------------------------------------------------------------
 
-func openTestActivationFTS(t *testing.T) *fts.Index {
-	t.Helper()
-	dir, err := os.MkdirTemp("", "muninndb-fts-abstention-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		os.RemoveAll(dir)
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		db.Close()
-		os.RemoveAll(dir)
-	})
-	return fts.New(db)
-}
-
 // devNoteCorpus is ~30 realistic dev-note memories sharing common software
 // vocabulary. Exactly one ("how we validate schema migrations") contains the
 // common word "how" prominently in its concept field (field weight 3.0) --
@@ -59,9 +43,9 @@ func openTestActivationFTS(t *testing.T) *fts.Index {
 //
 // One engram ("dbPerfID") is the sole genuine match for "database performance
 // tuning", covering all three query terms.
-func devNoteCorpus(t *testing.T, idx *fts.Index, store *stubStore) (ws [8]byte, dbPerfID storage.ULID) {
+func devNoteCorpus(t *testing.T, store *v2bridge.Store) (ws [8]byte, dbPerfID storage.ULID) {
 	t.Helper()
-	ws = store.VaultPrefix("")
+	ws = store.VaultPrefix("notes")
 
 	type note struct {
 		concept string
@@ -110,8 +94,7 @@ func devNoteCorpus(t *testing.T, idx *fts.Index, store *stubStore) (ws [8]byte, 
 			Stability:  30.0,
 			CreatedAt:  time.Now(),
 		}
-		store.writeEngram(eng)
-		if err := idx.IndexEngram(ws, [16]byte(eng.ID), eng.Concept, "", eng.Content, eng.Tags); err != nil {
+		if _, err := store.WriteEngram(t.Context(), ws, eng); err != nil {
 			t.Fatalf("IndexEngram(%q): %v", n.concept, err)
 		}
 		if n.concept == "Database performance tuning guide" {
@@ -129,16 +112,16 @@ func devNoteCorpus(t *testing.T, idx *fts.Index, store *stubStore) (ws [8]byte, 
 // tanh(raw BM25) mapping is in place, and MUST pass after the calibrated
 // IDF-weighted coverage fix lands.
 func TestFTSAbstention_NonsenseQueryReturnsNoConfidentMatch(t *testing.T) {
-	store := newStubStore()
-	idx := openTestActivationFTS(t)
-	_, _ = devNoteCorpus(t, idx, store)
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := fts.NewV2Index(store)
+	ws, _ := devNoteCorpus(t, store)
 
 	// No HNSW, no embedder: pure FTS-only path so the effect under test is
 	// isolated from the (separately deferred, per the design) semantic-floor hole.
 	eng := activation.New(store, activation.NewFTSAdapter(idx), nil, activation.NewNoopEmbedder())
 	defer eng.Close()
 
-	result, err := eng.Run(context.Background(), &activation.ActivateRequest{
+	result, err := eng.Run(context.Background(), &activation.ActivateRequest{VaultPrefix: ws,
 		Context:    []string{"how to bake sourdough bread"},
 		Threshold:  0.1,
 		MaxResults: 10,
@@ -164,14 +147,14 @@ func TestFTSAbstention_NonsenseQueryReturnsNoConfidentMatch(t *testing.T) {
 // still surface its genuine match above threshold. This proves the fix does
 // not gut recall along with the nonsense-abstention behavior.
 func TestFTSAbstention_PositiveControl_GenuineQueryStillMatches(t *testing.T) {
-	store := newStubStore()
-	idx := openTestActivationFTS(t)
-	_, dbPerfID := devNoteCorpus(t, idx, store)
+	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
+	idx := fts.NewV2Index(store)
+	ws, dbPerfID := devNoteCorpus(t, store)
 
 	eng := activation.New(store, activation.NewFTSAdapter(idx), nil, activation.NewNoopEmbedder())
 	defer eng.Close()
 
-	result, err := eng.Run(context.Background(), &activation.ActivateRequest{
+	result, err := eng.Run(context.Background(), &activation.ActivateRequest{VaultPrefix: ws,
 		Context:    []string{"database performance tuning"},
 		Threshold:  0.1,
 		MaxResults: 10,

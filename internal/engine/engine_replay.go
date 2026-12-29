@@ -140,13 +140,16 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 
 	ws := e.store.ResolveVaultPrefix(vault)
 
-	// Collect active engram IDs.
-	ids, err := e.store.ListByState(ctx, ws, storage.StateActive, limit)
+	ids, err := e.store.ListByState(context.WithoutCancel(ctx), ws, storage.StateActive, limit)
 	if err != nil {
 		return nil, fmt.Errorf("replay enrichment: list active engrams: %w", err)
 	}
 
 	out := &ReplayEnrichmentResult{StagesRun: validStages, DryRun: dryRun}
+	if ctx.Err() != nil {
+		out.Remaining = len(ids)
+		return out, nil
+	}
 	if len(ids) == 0 {
 		return out, nil
 	}

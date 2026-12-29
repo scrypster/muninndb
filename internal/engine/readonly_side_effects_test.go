@@ -16,7 +16,11 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // ---------------------------------------------------------------------------
@@ -43,20 +47,17 @@ import (
 // same Pebble store, via cognitive.NewHebbianStoreAdapter) so co-activation
 // submission actually lands a weight change, drainable deterministically with
 // hw.Stop() (mirrors TestHebbian_WeightStrengthenAfterCoActivation).
-func hebbianReadOnlyEnv(t *testing.T) (eng *Engine, as *auth.Store, store *storage.PebbleStore, hw *cognitive.HebbianWorker, cleanup func()) {
+func hebbianReadOnlyEnv(t *testing.T) (eng *Engine, as *auth.Store, store *v2bridge.Store, hw *cognitive.HebbianWorker, cleanup func()) {
 	t.Helper()
 	dir := t.TempDir()
 
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store = storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store = v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 	embedder := &noopEmbedder{}
 	actEngine := activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder)
 	trigSystem := trigger.New(store, &ftsTrigAdapter{ftsIdx}, nil, embedder)
-	as = auth.NewStore(db)
+	as = auth.NewV2Store(db, policy.NewSystemClock())
 	eng = NewEngine(EngineConfig{Store: store, AuthStore: as, FTSIndex: ftsIdx, ActivationEngine: actEngine, TriggerSystem: trigSystem, Embedder: embedder})
 
 	hebAdapter := cognitive.NewHebbianStoreAdapter(store)
@@ -74,7 +75,7 @@ func hebbianReadOnlyEnv(t *testing.T) (eng *Engine, as *auth.Store, store *stora
 // public vault config (default plasticity — Hebbian enabled), links the pair
 // with a low starting association weight, and returns their IDs plus that
 // weight.
-func seedReadOnlyPair(t *testing.T, eng *Engine, as *auth.Store, store *storage.PebbleStore, vault string) (probeID, partnerID storage.ULID, initialWeight float32) {
+func seedReadOnlyPair(t *testing.T, eng *Engine, as *auth.Store, store *v2bridge.Store, vault string) (probeID, partnerID storage.ULID, initialWeight float32) {
 	t.Helper()
 	ctx := context.Background()
 

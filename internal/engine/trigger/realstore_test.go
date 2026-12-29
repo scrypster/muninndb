@@ -16,20 +16,25 @@ import (
 	"context"
 	"encoding/binary"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // findVaultWithNonZeroTail returns a vault name whose real 8-byte SipHash
 // prefix (storage.PebbleStore.VaultPrefix) has at least one non-zero byte in
 // [4:8]. vaultWS() always zeroed that range, so such a name is required to
 // distinguish "reconstructed from uint32" from "the real prefix".
-func findVaultWithNonZeroTail(t *testing.T, store *storage.PebbleStore) (name string, ws [8]byte) {
+func findVaultWithNonZeroTail(t *testing.T, store *v2bridge.Store) (name string, ws [8]byte) {
 	t.Helper()
 	for i := 0; i < 10000; i++ {
-		name = "trig-vault-" + storage.NewULID().String()
+		name = "trig-vault-" + strings.ToLower(storage.NewULID().String())
 		ws = store.VaultPrefix(name)
 		for _, b := range ws[4:] {
 			if b != 0 {
@@ -53,11 +58,8 @@ func TestNotifyCognitive_RealStore_UsesFullVaultPrefix(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 
 	_, ws := findVaultWithNonZeroTail(t, store)
@@ -158,11 +160,8 @@ func TestSweepVault_RealStore_UsesFullVaultPrefix(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
 	defer store.Close()
 
 	_, ws := findVaultWithNonZeroTail(t, store)

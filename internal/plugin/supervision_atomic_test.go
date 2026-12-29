@@ -13,12 +13,13 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/provider"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 type logCapture struct {
@@ -159,11 +160,11 @@ func TestRetroactiveProcessor_Systemic400PausesWithZeroPoisonedRecords(t *testin
 func TestRetroactiveProcessor_ConcurrentDeleteTrashEvolveDuringEnrich_ZeroErrorsAndZeroOrphans(t *testing.T) {
 	cases := []struct {
 		name   string
-		mutate func(t *testing.T, store *storage.PebbleStore, ws [8]byte, id ULID)
+		mutate func(t *testing.T, store *v2bridge.Store, ws [8]byte, id ULID)
 	}{
 		{
 			name: "hard delete while enrich in flight",
-			mutate: func(t *testing.T, store *storage.PebbleStore, ws [8]byte, id ULID) {
+			mutate: func(t *testing.T, store *v2bridge.Store, ws [8]byte, id ULID) {
 				if _, err := store.DeleteEngram(context.Background(), ws, id); err != nil {
 					t.Fatalf("DeleteEngram: %v", err)
 				}
@@ -171,7 +172,7 @@ func TestRetroactiveProcessor_ConcurrentDeleteTrashEvolveDuringEnrich_ZeroErrors
 		},
 		{
 			name: "soft delete trash while enrich in flight",
-			mutate: func(t *testing.T, store *storage.PebbleStore, ws [8]byte, id ULID) {
+			mutate: func(t *testing.T, store *v2bridge.Store, ws [8]byte, id ULID) {
 				if err := store.SoftDelete(context.Background(), ws, id); err != nil {
 					t.Fatalf("SoftDelete: %v", err)
 				}
@@ -179,7 +180,7 @@ func TestRetroactiveProcessor_ConcurrentDeleteTrashEvolveDuringEnrich_ZeroErrors
 		},
 		{
 			name: "evolve supersede while enrich in flight",
-			mutate: func(t *testing.T, store *storage.PebbleStore, ws [8]byte, id ULID) {
+			mutate: func(t *testing.T, store *v2bridge.Store, ws [8]byte, id ULID) {
 				if _, err := store.StampValidUntil(context.Background(), ws, id, time.Now().Add(-time.Second), false); err != nil {
 					t.Fatalf("StampValidUntil: %v", err)
 				}
@@ -561,7 +562,7 @@ func TestRetroactiveProcessor_StageScoped413PreservesOtherStagesAndClearsOnEdit(
 
 	got.Content = "edited shorter content"
 	got.UpdatedAt = got.UpdatedAt.Add(time.Second)
-	if _, err := store.WriteEngram(context.Background(), ws, got); err != nil {
+	if err := store.EditInput(context.Background(), ws, got); err != nil {
 		t.Fatal(err)
 	}
 
@@ -683,7 +684,7 @@ func TestRetryEnrichment_ConcurrentTrashAndCommittedEntities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ApplyEnrichmentAtomic(context.Background(), ws, id, storage.EnrichmentBundle{
+	if _, err := store.ApplyEnrichmentAtomicWithOutcome(context.Background(), ws, id, storage.EnrichmentBundle{
 		Source:        "test",
 		ApplyEntities: true,
 		Entities: []storage.EntityRecord{
@@ -731,27 +732,18 @@ func TestRetryEnrichment_ConcurrentTrashAndCommittedEntities(t *testing.T) {
 	}
 }
 
-func openFencedTestStore(t *testing.T, commitErr *atomic.Pointer[error]) (*storage.PebbleStore, *hnswpkg.Registry, *pebble.DB) {
+func openFencedTestStore(t *testing.T, commitErr *atomic.Pointer[error]) (*v2bridge.Store, *hnswpkg.Registry) {
 	t.Helper()
-	db, err := pebble.Open("fenced-test", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatalf("open pebble: %v", err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{
-		CacheSize: 100,
-		RepLogCommit: func(_ *pebble.Batch, commit func() error) error {
-			if ep := commitErr.Load(); ep != nil && *ep != nil {
-				return *ep
-			}
-			return commit()
-		},
-	})
-	reg := hnswpkg.NewRegistry(db)
-	t.Cleanup(func() {
-		reg.Close()
-		store.Close()
-	})
-	return store, reg, db
+	db := v2test.Publisher{Store: v2test.New(t), BeforeSubmit: func() error {
+		if ep := commitErr.Load(); ep != nil {
+			return *ep
+		}
+		return nil
+	}}
+	store := v2bridge.New(db, policy.NewSystemClock())
+	reg := hnswpkg.NewV2Registry(store, nil)
+	t.Cleanup(func() { reg.Close(); store.Close() })
+	return store, reg
 }
 
 func TestRetroactiveProcessor_LightModeNothingToEnrichUsesFencedWriter(t *testing.T) {
@@ -764,7 +756,7 @@ func TestRetroactiveProcessor_LightModeNothingToEnrichUsesFencedWriter(t *testin
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var commitErr atomic.Pointer[error]
-			store, reg, _ := openFencedTestStore(t, &commitErr)
+			store, reg := openFencedTestStore(t, &commitErr)
 			ws := store.ResolveVaultPrefix("light-fenced-vault")
 			id, err := store.WriteEngram(context.Background(), ws, &storage.Engram{
 				State:   storage.StateActive,
@@ -806,7 +798,7 @@ func TestRetroactiveProcessor_EmbedFencedUnderDemotionAndAppendFailure(t *testin
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var commitErr atomic.Pointer[error]
-			store, reg, _ := openFencedTestStore(t, &commitErr)
+			store, reg := openFencedTestStore(t, &commitErr)
 			ws := store.ResolveVaultPrefix("embed-fenced-vault")
 
 			neighborVec := []float32{1, 0, 0, 0}
@@ -1104,7 +1096,7 @@ func TestRetroactiveProcessor_ManualCompletionAndConceptEditNotOverwritten(t *te
 		enrich := &supervisedMockEnrich{
 			mockPlugin: mockPlugin{name: "enrich-race", tier: TierEnrich},
 			enrichFn: func(ctx context.Context, _ *Engram, _ EnrichmentStages) (*EnrichmentResult, error) {
-				if err := store.ApplyEnrichmentAtomic(ctx, ws, id, storage.EnrichmentBundle{
+				if _, err := store.ApplyEnrichmentAtomicWithOutcome(ctx, ws, id, storage.EnrichmentBundle{
 					ApplyClassify:    true,
 					MemoryType:       "fact",
 					TypeLabel:        "manual_label",
@@ -1173,7 +1165,7 @@ func TestRetroactiveProcessor_ManualCompletionAndConceptEditNotOverwritten(t *te
 				}
 				cur.Concept = "edited concept"
 				cur.UpdatedAt = cur.UpdatedAt.Add(time.Second)
-				if _, err := store.WriteEngram(ctx, ws, cur); err != nil {
+				if err := store.EditInput(ctx, ws, cur); err != nil {
 					t.Errorf("WriteEngram: %v", err)
 				}
 				return &EnrichmentResult{
@@ -1226,7 +1218,7 @@ func TestRetryEnrichment_ManualCompletionAndConceptEditNotOverwritten(t *testing
 		enrich := &supervisedMockEnrich{
 			mockPlugin: mockPlugin{name: "enrich-retry-race", tier: TierEnrich},
 			enrichFn: func(ctx context.Context, _ *Engram, _ EnrichmentStages) (*EnrichmentResult, error) {
-				if err := store.ApplyEnrichmentAtomic(ctx, ws, id, storage.EnrichmentBundle{
+				if _, err := store.ApplyEnrichmentAtomicWithOutcome(ctx, ws, id, storage.EnrichmentBundle{
 					ApplyClassify:    true,
 					MemoryType:       "fact",
 					TypeLabel:        "manual_label",
@@ -1286,7 +1278,7 @@ func TestRetryEnrichment_ManualCompletionAndConceptEditNotOverwritten(t *testing
 				}
 				cur.Concept = "v2 concept"
 				cur.UpdatedAt = cur.UpdatedAt.Add(time.Second)
-				if _, err := store.WriteEngram(ctx, ws, cur); err != nil {
+				if err := store.EditInput(ctx, ws, cur); err != nil {
 					t.Errorf("WriteEngram: %v", err)
 				}
 				return &EnrichmentResult{Summary: "stale summary", MemoryType: "decision"}, nil
@@ -1345,7 +1337,7 @@ func TestEnrichContextWithCommittedEntities_PropagatesScanError(t *testing.T) {
 }
 
 func TestApplyEmbeddingAtomic_PersistsDurableHNSWVectorAndRecoversOnReload(t *testing.T) {
-	store, reg1, db := openTestStoreWithHNSW(t)
+	store, reg1, _ := openTestStoreWithHNSW(t)
 	ctx := context.Background()
 	ws := store.ResolveVaultPrefix("durable-hnsw-vault")
 
@@ -1369,7 +1361,7 @@ func TestApplyEmbeddingAtomic_PersistsDurableHNSWVectorAndRecoversOnReload(t *te
 	}
 	reg1.Close()
 
-	reg2 := hnswpkg.NewRegistry(db)
+	reg2 := hnswpkg.NewV2Registry(store, nil)
 	defer reg2.Close()
 	if got := reg2.VaultVectors(ws); got != 1 {
 		t.Fatalf("reloaded HNSW VaultVectors = %d, want 1", got)
@@ -1401,7 +1393,7 @@ func TestApplyEmbeddingAtomic_PersistsDurableHNSWVectorAndRecoversOnReload(t *te
 		t.Fatalf("second ApplyEmbeddingAtomic = (applied=%v, err=%v), want (true, nil)", applied, err)
 	}
 
-	reg3 := hnswpkg.NewRegistry(db)
+	reg3 := hnswpkg.NewV2Registry(store, nil)
 	defer reg3.Close()
 	if got := reg3.VaultVectors(ws); got != 2 {
 		t.Fatalf("reloaded multi-vector HNSW VaultVectors = %d, want 2", got)

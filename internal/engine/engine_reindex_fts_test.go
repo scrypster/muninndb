@@ -13,18 +13,22 @@ import (
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // TestReindexFTSVault_SetsVersionMarker verifies that ReindexFTSVault writes
 // the FTS version marker (0x01) to the FTSVersionKey for the vault.
 func TestReindexFTSVault_SetsVersionMarker(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, store, cleanup := testEnvWithStore(t)
 	defer cleanup()
 	ctx := context.Background()
 
 	const vaultName = "reindextest"
-	store := eng.Store().(*storage.PebbleStore)
+
 	ws := store.VaultPrefix(vaultName)
 
 	// Register the vault name so ReindexFTSVault can find it in ListVaultNames.
@@ -63,7 +67,7 @@ func TestReindexFTSVault_SetsVersionMarker(t *testing.T) {
 	}
 
 	// Verify the version marker was set to 0x01.
-	ver, ok, err := store.FTSVersionMarker(ws)
+	ver, ok, err := ftsVersion(t, store, ws)
 	if err != nil {
 		t.Fatalf("FTSVersionMarker: %v", err)
 	}
@@ -125,7 +129,7 @@ func TestReindexFTSVault_SearchWorksAfter(t *testing.T) {
 }
 
 func TestReindexFTSVault_AllFFWorkspace(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 	defer cleanup()
 	ctx := context.Background()
 
@@ -239,12 +243,9 @@ func TestReindexFTSVault_RefreshesVersionCacheAcrossReindexAndClear(t *testing.T
 
 func TestReindexFTSVault_MixedStatesDurableAcrossReopen(t *testing.T) {
 	dir := t.TempDir()
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 512})
-	ftsIdx := fts.New(db)
+	db := v2test.Open(t, v2.Options{Path: dir})
+	store := v2bridge.New(db, policy.NewSystemClock())
+	ftsIdx := fts.NewV2Index(store)
 	embedder := activation.NewNoopEmbedder()
 	eng := NewEngine(EngineConfig{
 		Store:            store,
@@ -308,12 +309,9 @@ func TestReindexFTSVault_MixedStatesDurableAcrossReopen(t *testing.T) {
 	eng.Stop()
 	store.Close()
 
-	db2, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store2 := storage.NewPebbleStore(db2, storage.PebbleStoreConfig{CacheSize: 512})
-	fts2 := fts.New(db2)
+	db2 := v2test.Open(t, v2.Options{Path: dir})
+	store2 := v2bridge.New(db2, policy.NewSystemClock())
+	fts2 := fts.NewV2Index(store2)
 	eng2 := NewEngine(EngineConfig{
 		Store:            store2,
 		FTSIndex:         fts2,
@@ -326,7 +324,7 @@ func TestReindexFTSVault_MixedStatesDurableAcrossReopen(t *testing.T) {
 		store2.Close()
 	}()
 
-	ver, ok, err := store2.FTSVersionMarker(ws)
+	ver, ok, err := ftsVersion(t, store2, ws)
 	if err != nil || !ok || ver != 0x01 {
 		t.Fatalf("FTSVersionMarker after reopen = (%d, %v, %v), want (1, true, nil)", ver, ok, err)
 	}
@@ -358,7 +356,7 @@ func TestReindexFTSVault_MixedStatesDurableAcrossReopen(t *testing.T) {
 }
 
 func TestReindexFTSVault_CancelledScanDoesNotStampVersionMarker(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
 	defer cleanup()
 	ctx := context.Background()
 
@@ -379,4 +377,15 @@ func TestReindexFTSVault_CancelledScanDoesNotStampVersionMarker(t *testing.T) {
 	if ver, ok, err := eng.store.(*storage.PebbleStore).FTSVersionMarker(ws); err != nil || ok {
 		t.Fatalf("cancelled ReindexFTSVault stamped version marker (%d, %v, %v)", ver, ok, err)
 	}
+}
+
+func ftsVersion(t *testing.T, store *v2bridge.Store, ws [8]byte) (byte, bool, error) {
+	t.Helper()
+	v, err := store.Pin(t.Context(), ws)
+	if err != nil {
+		return 0, false, err
+	}
+	defer v.Close()
+	stats, err := v.Stats()
+	return stats.FTSVersion, stats.FTSVersion != 0, err
 }

@@ -8,18 +8,29 @@ import (
 
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
-// TestForgetDuringRecall_ForgetSticksAndRestoreWorks is reproduction 3 end to
-// end: a forget commits while a recall is between loading a memory from its
-// pinned Pebble snapshot and filling the shared cache with it. Before the
-// fix the recall re-cached the PRE-forget copy, so the forgotten memory read
-// as active afterwards and Restore refused it ("not soft-deleted").
-//
-// The interleaving is driven by the storage fill seam: the forget runs at the
-// exact point between the recall's load and its fill, not on a timer.
+type recallPin struct {
+	*v2.Store
+}
+type afterPinKey struct{}
+
+func (p recallPin) Pin(ctx context.Context, g policy.Grant) (v2.View, error) {
+	v, err := p.Store.Pin(ctx, g)
+	if err == nil && g.OpClass() == policy.OpRead {
+		if fn, ok := ctx.Value(afterPinKey{}).(func(v2.View)); ok {
+			fn(v)
+		}
+	}
+	return v, err
+}
+
 func TestForgetDuringRecall_ForgetSticksAndRestoreWorks(t *testing.T) {
-	eng, cleanup := testEnv(t)
+	eng, _, cleanup := testEnvWithBackend(t, recallPin{v2test.New(t)})
 	defer cleanup()
 	ctx := context.Background()
 	const vault = "apiary-log"
@@ -50,26 +61,28 @@ func TestForgetDuringRecall_ForgetSticksAndRestoreWorks(t *testing.T) {
 	}
 
 	var fired atomic.Bool
-	restoreHook := storage.SetCacheFillHookForTesting(func(hws [8]byte, hid storage.ULID) {
-		if hws != ws || hid != tid || !fired.CompareAndSwap(false, true) {
+	recallCtx := context.WithValue(ctx, afterPinKey{}, func(view v2.View) {
+		if !fired.CompareAndSwap(false, true) {
 			return
+		}
+		if h, found, err := view.Memories().GetHeader(tid); err != nil || !found || h.State == codec.StateSoftDeleted {
+			t.Fatalf("pinned target: %v, %v", h, err)
 		}
 		if _, err := eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: target.ID}); err != nil {
 			t.Errorf("Forget: %v", err)
 		}
 	})
-	defer restoreHook()
 
-	if _, err := eng.Activate(ctx, &mbp.ActivateRequest{
+	if _, err := eng.Activate(recallCtx, &mbp.ActivateRequest{
 		Vault:      vault,
 		Context:    []string{"swarm trap spring inspection"},
 		MaxResults: 10,
 	}); err != nil {
 		t.Fatalf("Activate: %v", err)
 	}
-	restoreHook()
+
 	if !fired.Load() {
-		t.Fatal("fixture: the recall never filled the cache for the target, so the forget was never interleaved")
+		t.Fatal("fixture: the recall never pinned the snapshot for the target, so the forget was never interleaved")
 	}
 
 	got, err := eng.store.GetEngram(ctx, ws, tid)

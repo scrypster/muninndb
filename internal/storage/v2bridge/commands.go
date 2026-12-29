@@ -71,7 +71,7 @@ func (s *Store) DeleteOrdinal(ctx context.Context, ws [8]byte, parent, child id)
 }
 
 func (s *Store) WriteEntityEngramLink(ctx context.Context, ws [8]byte, key id, name string) error {
-	p, err := v2.PrepareLinkEntity(key, v2.InlineEntityInput{Name: name})
+	p, err := v2.PrepareEntityReference(key, name)
 	return s.write(ctx, ws, p, err)
 }
 

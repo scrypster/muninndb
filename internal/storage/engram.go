@@ -34,7 +34,7 @@ func (ps *PebbleStore) readEngramBytes(ws [8]byte, id ULID) ([]byte, error) {
 
 // GetEngram reads a full engram record by ID.
 func (ps *PebbleStore) GetEngram(ctx context.Context, wsPrefix [8]byte, id ULID) (*Engram, error) {
-	noStamp := noAccessCacheStampFromContext(ctx)
+	noStamp := NoAccessCacheStampFromContext(ctx)
 
 	// Check L1 cache first (vault-scoped to prevent cross-vault cache hits).
 	if noStamp {
@@ -79,7 +79,7 @@ func (ps *PebbleStore) EngramLastAccessNs(wsPrefix [8]byte, id ULID) int64 {
 // Callers must check for nil before dereferencing.
 func (ps *PebbleStore) GetEngrams(ctx context.Context, wsPrefix [8]byte, ids []ULID) ([]*Engram, error) {
 	result := make([]*Engram, len(ids))
-	noStamp := noAccessCacheStampFromContext(ctx)
+	noStamp := NoAccessCacheStampFromContext(ctx)
 
 	// Phase 1: serve L1-cached engrams without touching Pebble.
 	type uncachedEntry struct {

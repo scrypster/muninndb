@@ -1,9 +1,11 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // The purpose gate is a CLOSED allowlist: widening it must be a reviewable
@@ -13,21 +15,21 @@ import (
 // PRIVACY: synthetic IDs and query text only.
 
 func TestScanRecallEvents_TrialPurposeIsAllowed(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("trial-purpose-vault")
 
-	if err := store.WriteRecallEvent(ctx, ws, NewULID(), &RecallEvent{
+	if err := store.WriteRecallEvent(ctx, ws, storage.NewULID(), &storage.RecallEvent{
 		Context:    []string{"kiln firing schedule"},
 		Threshold:  0.1,
 		SurfacedAt: time.Now().UnixNano(),
-		Entries:    []RecallSurfacedEntry{{ID: NewULID().String(), Score: 0.7}},
+		Entries:    []storage.RecallSurfacedEntry{{ID: storage.NewULID().String(), Score: 0.7}},
 	}); err != nil {
 		t.Fatalf("WriteRecallEvent: %v", err)
 	}
 
 	seen := 0
-	if err := store.ScanRecallEvents(ctx, ws, RecallPurposeTrial, func(ULID, *RecallEvent) error {
+	if err := store.ScanRecallEvents(ctx, ws, storage.RecallPurposeTrial, func(storage.ULID, *storage.RecallEvent) error {
 		seen++
 		return nil
 	}); err != nil {
@@ -39,9 +41,9 @@ func TestScanRecallEvents_TrialPurposeIsAllowed(t *testing.T) {
 }
 
 func TestScanRecallEvents_UnknownPurposeStillRefused(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ws := store.VaultPrefix("trial-purpose-vault")
-	err := store.ScanRecallEvents(context.Background(), ws, RecallEventPurpose("cognition_trial"), func(ULID, *RecallEvent) error {
+	err := store.ScanRecallEvents(context.Background(), ws, storage.RecallEventPurpose("cognition_trial"), func(storage.ULID, *storage.RecallEvent) error {
 		t.Fatal("callback must not run for a refused purpose")
 		return nil
 	})
