@@ -1,17 +1,11 @@
 package auth
 
 import (
-	"bytes"
-	"encoding/json"
-	"errors"
-	"fmt"
 	"log/slog"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/cockroachdb/pebble"
 )
 
 // Which unconfigured vaults have been noted in the log, so each is noted once
@@ -102,21 +96,6 @@ func unconfiguredVaultWarningsHeld() (names, bytes int) {
 	return names, bytes
 }
 
-// GetVaultConfig returns the config for a vault.
-//
-// SECURITY NOTE — FAIL-CLOSED BEHAVIOR:
-// When no config exists for a vault (pebble.ErrNotFound), this function returns
-// {Public: false}. This is a FAIL-CLOSED default: any vault that has never been
-// explicitly configured requires an API key for access.
-//
-// Bootstrap pre-configures the "default" vault as Public: true so that
-// first-time users can connect any MCP client without needing an API key.
-// Any additional vault created by an operator starts locked and must be
-// explicitly opened via SetVaultConfig.
-//
-// To allow unauthenticated access to a vault, explicitly set Public: true:
-//
-//	store.SetVaultConfig(auth.VaultConfig{Name: "myvault", Public: true})
 func (s *Store) GetVaultConfig(vault string) (VaultConfig, error) {
 	record, err := s.GetVaultRecord(vault)
 	if err != nil {
@@ -158,26 +137,7 @@ func (s *Store) GetVaultRecord(vault string) (VaultRecord, error) {
 }
 
 func (s *Store) lookupVaultRecord(vault string) (VaultRecord, bool, error) {
-	if s.v2 != nil {
-		return s.v2.config(vault)
-	}
-	data, closer, err := s.db.Get(vaultConfigKey(vault))
-	if errors.Is(err, pebble.ErrNotFound) {
-		return VaultRecord{}, false, nil
-	}
-	if err != nil {
-		return VaultRecord{}, false, err
-	}
-	defer closer.Close()
-
-	var cfg VaultRecord
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return VaultRecord{}, false, fmt.Errorf("corrupt vault config: %w", err)
-	}
-	if cfg.Name != vault {
-		return VaultRecord{}, false, fmt.Errorf("vault config name mismatch for %q", vault)
-	}
-	return cfg, true, nil
+	return s.v2.config(vault)
 }
 
 // UnconfiguredVaults returns, sorted, the names in vaults that have no stored
@@ -202,7 +162,6 @@ func (s *Store) UnconfiguredVaults(vaults []string) ([]string, error) {
 	return out, nil
 }
 
-// SetVaultConfig persists the vault configuration.
 func (s *Store) SetVaultConfig(cfg VaultConfig) error {
 	if err := s.refuseNonLeaderWrite(); err != nil {
 		return err
@@ -212,29 +171,14 @@ func (s *Store) SetVaultConfig(cfg VaultConfig) error {
 		return err
 	}
 	defer release()
-	if s.v2 != nil {
-		return s.v2.putConfig(cfg, false)
-	}
-	record := VaultRecord{VaultConfig: cfg}
-	if !cfg.Public && IsWorkflowVaultName(cfg.Name) {
-		existing, err := s.GetVaultRecord(cfg.Name)
-		if err != nil {
-			return err
-		}
-		record.WorkflowExpiresAt = existing.WorkflowExpiresAt
-	}
-	data, err := json.Marshal(record)
-	if err != nil {
-		return fmt.Errorf("marshal vault config: %w", err)
-	}
-	return s.set(vaultConfigKey(cfg.Name), data)
+	return s.v2.putConfig(cfg, false)
 }
 
 func (s *Store) ConfigureVault(name string, edit func(*VaultConfig)) error {
 	if err := s.refuseNonLeaderWrite(); err != nil {
 		return err
 	}
-	ws, release, err := s.vaults.Begin(name)
+	_, release, err := s.vaults.Begin(name)
 	if err != nil {
 		return err
 	}
@@ -244,34 +188,8 @@ func (s *Store) ConfigureVault(name string, edit func(*VaultConfig)) error {
 		return err
 	}
 	edit(&cfg)
-	if s.v2 != nil {
-		cfg.Name = name
-		return s.v2.putConfig(cfg, true)
-	}
-	batch := s.db.NewBatch()
-	defer batch.Close()
-	if err := queueVaultConfig(batch, name, cfg); err != nil {
-		return err
-	}
-	if s.vaults.registry == nil {
-		return s.commit(batch)
-	}
-	registry, ok := s.vaults.registry.(interface {
-		CommitVaultRegistration([8]byte, string, *pebble.Batch) error
-	})
-	if !ok {
-		return fmt.Errorf("incompatible vault registry")
-	}
-	return registry.CommitVaultRegistration(ws, name, batch)
-}
-
-func queueVaultConfig(batch *pebble.Batch, name string, cfg VaultConfig) error {
 	cfg.Name = name
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		return err
-	}
-	return batch.Set(vaultConfigKey(name), data, nil)
+	return s.v2.putConfig(cfg, true)
 }
 
 func (s *Store) DeleteUnregisteredVault(name string) (bool, error) {
@@ -292,29 +210,14 @@ func (s *Store) DeleteUnregisteredVault(name string) (bool, error) {
 	if _, found, err := s.lookupVaultRecord(name); err != nil || !found {
 		return false, err
 	}
-	if s.v2 != nil {
-		principals, err := s.v2.retire(name, "", nil)
-		if err != nil {
-			return false, err
-		}
-		s.NotifyPrincipalsRevoked(principals, "vault_retired")
-		return true, nil
-	}
-	batch := s.db.NewBatch()
-	defer batch.Close()
-	principals, err := s.QueueVaultRetirementCollect(batch, name, "")
+	principals, err := s.v2.retire(name, "", nil)
 	if err != nil {
-		return false, err
-	}
-	if err := s.commit(batch); err != nil {
 		return false, err
 	}
 	s.NotifyPrincipalsRevoked(principals, "vault_retired")
 	return true, nil
 }
 
-// RenameVaultConfig moves a vault's config from oldName to newName.
-// If no config exists for oldName, this is a no-op (returns nil).
 func (s *Store) RenameVaultConfig(oldName, newName string) error {
 	if gerr := s.refuseNonLeaderWrite(); gerr != nil {
 		return gerr
@@ -324,29 +227,9 @@ func (s *Store) RenameVaultConfig(oldName, newName string) error {
 		return ErrVaultBusy
 	}
 	defer release()
-	if s.v2 != nil {
-		return s.v2.renameConfig(oldName, newName)
-	}
-	record, found, err := s.lookupVaultRecord(oldName)
-	if err != nil || !found {
-		return nil
-	}
-	batch := s.db.NewBatch()
-	defer batch.Close()
-	if err := queueVaultConfig(batch, newName, record.VaultConfig); err != nil {
-		return err
-	}
-	if err := batch.Delete(vaultConfigKey(oldName), nil); err != nil {
-		return err
-	}
-	if err := s.commit(batch); err != nil {
-		return fmt.Errorf("rename vault config: commit: %w", err)
-	}
-	return nil
+	return s.v2.renameConfig(oldName, newName)
 }
 
-// DeleteVaultConfig removes the vault configuration for the named vault.
-// If no config exists for the vault, this is a no-op and returns nil (idempotent).
 func (s *Store) DeleteVaultConfig(name string) error {
 	if err := s.refuseNonLeaderWrite(); err != nil {
 		return err
@@ -356,69 +239,16 @@ func (s *Store) DeleteVaultConfig(name string) error {
 		return ErrVaultBusy
 	}
 	defer release()
-	if s.v2 != nil {
-		return s.v2.deleteConfig(name)
-	}
-	return s.del(vaultConfigKey(name))
+	return s.v2.deleteConfig(name)
 }
 
 func (s *Store) KnownVaultNames() ([]string, error) {
 	if s == nil {
 		return nil, nil
 	}
-	if s.v2 != nil {
-		return s.v2.knownVaultNames()
-	}
-	names := make([]string, 0)
-	for _, kind := range []byte{prefixVaultCfg, prefixAPIKeyVIdx, prefixCapabilityVIdx} {
-		iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: []byte{kind}, UpperBound: []byte{kind + 1}})
-		if err != nil {
-			return nil, err
-		}
-		for valid := iter.First(); valid; valid = iter.Next() {
-			raw := iter.Key()[1:]
-			if kind != prefixVaultCfg {
-				vault, id, ok := bytes.Cut(raw, []byte{0})
-				if !ok || len(id) != 8 {
-					continue
-				}
-				raw = vault
-			}
-			name := string(raw)
-			if IsValidVaultName(name) && (len(names) == 0 || names[len(names)-1] != name) {
-				names = append(names, name)
-			}
-		}
-		if err := iter.Close(); err != nil {
-			return nil, err
-		}
-	}
-	return names, nil
+	return s.v2.knownVaultNames()
 }
 
-// ListVaultConfigs returns all explicitly configured vaults.
 func (s *Store) ListVaultConfigs() ([]VaultConfig, error) {
-	if s.v2 != nil {
-		return s.v2.configs()
-	}
-	lower := []byte{prefixVaultCfg}
-	upper := vaultConfigUpperBound()
-
-	iter, err := s.db.NewIter(&pebble.IterOptions{
-		LowerBound: lower,
-		UpperBound: upper,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("new iter: %w", err)
-	}
-	defer iter.Close()
-
-	var cfgs []VaultConfig
-	for iter.First(); iter.Valid(); iter.Next() {
-		var cfg VaultConfig
-		if err := json.Unmarshal(iter.Value(), &cfg); err == nil {
-			cfgs = append(cfgs, cfg)
-		}
-	}
-	return cfgs, iter.Error()
+	return s.v2.configs()
 }

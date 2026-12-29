@@ -914,8 +914,6 @@ func TestApplySupersession_InjectionCountsInTotalFound(t *testing.T) {
 		t.Fatalf("write head: %v", err)
 	}
 
-	awaitFTS(t, eng)
-
 	query := &mbp.ActivateRequest{
 		Vault:      vault,
 		Context:    []string{"zanzibar quill futon eight months"},

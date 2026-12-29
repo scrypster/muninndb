@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/activation"
@@ -174,8 +173,7 @@ func (e *helloHookEngine) Hello(ctx context.Context, req *mbp.HelloRequest) (*mb
 }
 
 func TestMBP_RevocationDuringHelloRejectsConnection(t *testing.T) {
-	opts := storage.DefaultOptions()
-	opts.FS = vfs.NewMem()
+
 	db := v2test.New(t)
 	pstore := v2bridge.New(db, policy.NewSystemClock())
 	ftsIdx := fts.NewV2Index(pstore)

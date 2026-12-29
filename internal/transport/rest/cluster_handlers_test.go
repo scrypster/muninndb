@@ -90,7 +90,6 @@ func TestClusterHealth_Healthy(t *testing.T) {
 	srv.SetCoordinator(coord)
 
 	// Trigger election so the node becomes primary (lag=0).
-	_ = coord.Election().StartElection(nil)
 
 	req := httptest.NewRequest("GET", "/v1/cluster/health", nil)
 	req.Header.Set("Authorization", "Bearer "+testSecret)

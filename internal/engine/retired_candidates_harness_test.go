@@ -40,12 +40,6 @@ type rcEnv struct {
 	stop func()
 }
 
-// openRCEnv opens (or re-opens) an engine over the Pebble database in fs.
-// Re-opening the same fs in a later call is a process restart as far as every
-// in-memory structure is concerned: a new store, new caches, a new retired
-// set, an HNSW graph loaded from Pebble. An in-memory filesystem keeps the
-// 2,000-memory fixtures affordable under CI's -race job (the FTS indexer
-// fsyncs once per engram, which on a real disk dominated fixture build time).
 func openRCEnv(t testing.TB, fs vfs.FS) *rcEnv {
 	t.Helper()
 	return openRCEnvWith(t, fs, nil)
@@ -86,7 +80,7 @@ func openRCEnvCache(t testing.TB, fs vfs.FS, wrapHNSW func(activation.HNSWIndex)
 		}
 		stopped = true
 		eng.Stop()
-		reg.WaitPersisted()
+
 		store.Close()
 	}
 	return env

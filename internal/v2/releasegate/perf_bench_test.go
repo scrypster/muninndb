@@ -175,33 +175,46 @@ func benchmarkLiveRebuild(b *testing.B) {
 	}
 	checkPacked()
 	var rebuilds, searches, writes latencies
+	const updatedIDs = 32
+	updated := make([][]float32, updatedIDs)
+	for i := range updated {
+		updated[i] = slices.Clone(data.Vectors[vectorID(i+1)])
+	}
+	type outcome struct {
+		elapsed time.Duration
+		err     error
+	}
 	for b.Loop() {
-		start := time.Now()
-		require.NoError(b, reg.RebuildVault(ws))
-		done := make(chan time.Duration, 1)
+		done := make(chan outcome, 1)
 		go func() {
-			reg.WaitRepairs()
-			done <- time.Since(start)
+			start := time.Now()
+			err := reg.RebuildVault(ws)
+			done <- outcome{time.Since(start), err}
 		}()
+		before := len(writes)
 	traffic:
 		for i := 0; ; i++ {
 			select {
-			case duration := <-done:
-				rebuilds = append(rebuilds, duration)
+			case result := <-done:
+				require.NoError(b, result.err)
+				rebuilds = append(rebuilds, result.elapsed)
 				break traffic
 			default:
 			}
-			id := vectorID(i % len(data.Vectors))
+			id := vectorID(updatedIDs + 1 + i%(len(data.Vectors)-updatedIDs-1))
 			queryStart := time.Now()
 			hits, _, stats, err := reg.SearchLive(b.Context(), ws, data.Vectors[id], 10, nil, 0)
 			searches = append(searches, time.Since(queryStart))
 			if err != nil || stats.ExactScan || len(hits) != 10 || hits[0].ID != id {
 				b.Fatalf("concurrent query %d: %+v %v", i, stats, err)
 			}
-			const updatedIDs = 32
-			update := vectorID(i % updatedIDs)
+			slot := i % updatedIDs
+			update := vectorID(slot + 1)
+			for j := range updated[slot] {
+				updated[slot][j] = -updated[slot][j]
+			}
 			writeStart := time.Now()
-			err = reg.Insert(b.Context(), ws, update, data.Vectors[update])
+			err = reg.Insert(b.Context(), ws, update, updated[slot])
 			writes = append(writes, time.Since(writeStart))
 			if err != nil {
 				b.Fatal(err)
@@ -209,11 +222,18 @@ func benchmarkLiveRebuild(b *testing.B) {
 		}
 		status := reg.RebuildStatus(ws)
 		require.NotNil(b, status)
-		require.Equal(b, "done", status.State, status.Error)
+		require.Equal(b, "complete", status.State, status.Error)
 		require.Equal(b, len(data.Vectors), status.Done)
-		require.Positive(b, status.ReplayedInserts)
+		require.Greater(b, len(writes), before)
+		for i, query := range updated {
+			hits, err := reg.Search(b.Context(), ws, query, 1)
+			require.NoError(b, err)
+			require.Len(b, hits, 1)
+			require.Equal(b, vectorID(i+1), hits[0].ID)
+		}
 		checkPacked()
 	}
+	require.NoError(b, reg.RebuildVault(ws))
 	reg.ResetVault(ws)
 	checkPacked()
 	require.Nil(b, reg.RebuildStatus(ws))

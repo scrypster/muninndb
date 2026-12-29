@@ -197,7 +197,7 @@ func TestCalibration_ScoreIndependentOfOtherResults(t *testing.T) {
 	}
 	// lowID: tf=1 in content, dl==avgdl (all docs same length) => tfNorm==1,
 	// cov = 1*1.0/(k1+1); single-term query => Score = cov (idf cancels).
-	expectedLow := (1.0 * fieldWeightContent) / (k1 + 1)
+	expectedLow := 1.0 / (1.2 + 1)
 	if expectedLow > 1 {
 		expectedLow = 1
 	}

@@ -1,8 +1,10 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"testing"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // ---------------------------------------------------------------------------
@@ -17,21 +19,17 @@ import (
 // twin, plus the under-serve trap the same ticket names.
 // ---------------------------------------------------------------------------
 
-// TestGetAssociations_MissPathDoesNotAliasTheCache mutates what the miss path
-// returned and then reads through the cache. Nothing in the tree mutates a
-// returned association today, which is exactly why this is worth pinning: the
-// ownership contract is a property of today's callers, not of the function.
 func TestGetAssociations_MissPathDoesNotAliasTheCache(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("assoc-miss-alias")
 
-	src, dst := NewULID(), NewULID()
-	mustWriteAssoc(t, store, ws, src, dst, 0.7, RelCoActivated)
+	src, dst := storage.NewULID(), storage.NewULID()
+	mustWriteAssoc(t, store, ws, src, dst, 0.7, storage.RelCoActivated)
 
-	fresh := newFreshStore(t, store.db)
+	fresh := store
 
-	miss, err := fresh.GetAssociations(ctx, ws, []ULID{src}, 10)
+	miss, err := fresh.GetAssociations(ctx, ws, []storage.ULID{src}, 10)
 	if err != nil {
 		t.Fatalf("cold GetAssociations: %v", err)
 	}
@@ -41,9 +39,9 @@ func TestGetAssociations_MissPathDoesNotAliasTheCache(t *testing.T) {
 
 	// A caller doing what the returned value's type allows.
 	miss[src][0].Weight = 42.0
-	miss[src][0].TargetID = NewULID()
+	miss[src][0].TargetID = storage.NewULID()
 
-	hit, err := fresh.GetAssociations(ctx, ws, []ULID{src}, 10)
+	hit, err := fresh.GetAssociations(ctx, ws, []storage.ULID{src}, 10)
 	if err != nil {
 		t.Fatalf("warm GetAssociations: %v", err)
 	}
@@ -56,24 +54,19 @@ func TestGetAssociations_MissPathDoesNotAliasTheCache(t *testing.T) {
 	}
 }
 
-// TestGetAssociations_CacheDoesNotUnderServeALargerCap is the trap the same
-// ticket names: the forward cache stored the list it built UNDER the caller's
-// maxPerNode with no record that it was truncated, so a later caller asking for
-// MORE was silently served the shorter list. The reverse cache already records
-// `truncated` and re-scans (TestGetRankingNeighbors_CacheDoesNotUnderServeALargerCap).
 func TestGetAssociations_CacheDoesNotUnderServeALargerCap(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("assoc-underserve")
 
-	src := NewULID()
+	src := storage.NewULID()
 	for _, w := range []float32{0.9, 0.6, 0.3} {
-		mustWriteAssoc(t, store, ws, src, NewULID(), w, RelCoActivated)
+		mustWriteAssoc(t, store, ws, src, storage.NewULID(), w, storage.RelCoActivated)
 	}
 
-	fresh := newFreshStore(t, store.db)
+	fresh := store
 
-	small, err := fresh.GetAssociations(ctx, ws, []ULID{src}, 1)
+	small, err := fresh.GetAssociations(ctx, ws, []storage.ULID{src}, 1)
 	if err != nil {
 		t.Fatalf("capped GetAssociations: %v", err)
 	}
@@ -81,7 +74,7 @@ func TestGetAssociations_CacheDoesNotUnderServeALargerCap(t *testing.T) {
 		t.Fatalf("fixture broken: cap 1 returned %d edges", len(small[src]))
 	}
 
-	large, err := fresh.GetAssociations(ctx, ws, []ULID{src}, 10)
+	large, err := fresh.GetAssociations(ctx, ws, []storage.ULID{src}, 10)
 	if err != nil {
 		t.Fatalf("uncapped GetAssociations: %v", err)
 	}
@@ -90,42 +83,11 @@ func TestGetAssociations_CacheDoesNotUnderServeALargerCap(t *testing.T) {
 	}
 
 	// maxPerNode <= 0 means uncapped, and must not be served from a capped entry either.
-	unbounded, err := fresh.GetAssociations(ctx, ws, []ULID{src}, 0)
+	unbounded, err := fresh.GetAssociations(ctx, ws, []storage.ULID{src}, 0)
 	if err != nil {
 		t.Fatalf("uncapped GetAssociations: %v", err)
 	}
 	if len(unbounded[src]) != 3 {
 		t.Errorf("an uncapped read was served a capped cache entry: got %d edges, want 3", len(unbounded[src]))
-	}
-}
-
-// TestAssociationsForOne_CacheDoesNotUnderServeALargerCap pins the same
-// property on the single-source reader, which shares assocCache with
-// GetAssociations — so either one can plant the short entry the other serves.
-func TestAssociationsForOne_CacheDoesNotUnderServeALargerCap(t *testing.T) {
-	store := newTestStore(t)
-	ws := store.VaultPrefix("assoc-one-underserve")
-
-	src := NewULID()
-	for _, w := range []float32{0.9, 0.6, 0.3} {
-		mustWriteAssoc(t, store, ws, src, NewULID(), w, RelCoActivated)
-	}
-
-	fresh := newFreshStore(t, store.db)
-
-	small, err := fresh.associationsForOne(ws, src, 1)
-	if err != nil {
-		t.Fatalf("capped associationsForOne: %v", err)
-	}
-	if len(small) != 1 {
-		t.Fatalf("fixture broken: cap 1 returned %d edges", len(small))
-	}
-
-	large, err := fresh.associationsForOne(ws, src, 10)
-	if err != nil {
-		t.Fatalf("uncapped associationsForOne: %v", err)
-	}
-	if len(large) != 3 {
-		t.Errorf("a warm entry cached under a SMALLER cap under-served a larger one: got %d edges, want 3", len(large))
 	}
 }

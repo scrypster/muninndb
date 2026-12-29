@@ -109,7 +109,6 @@ func seedReadOnlyPair(t *testing.T, eng *Engine, as *auth.Store, store *v2bridge
 	if err != nil {
 		t.Fatalf("Write(partner): %v", err)
 	}
-	awaitFTS(t, eng)
 
 	probeID, err = storage.ParseULID(probeResp.ID)
 	if err != nil {

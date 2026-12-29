@@ -1,23 +1,25 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"testing"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/stretchr/testify/require"
 )
 
 func TestTransitionCache_IncrAndRead(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	cache := store.TransitionCache()
 	ctx := context.Background()
 	ws := store.VaultPrefix("cache-test")
 
-	src := NewULID()
-	dstA := NewULID()
-	dstB := NewULID()
-	dstC := NewULID()
+	src := storage.NewULID()
+	dstA := storage.NewULID()
+	dstB := storage.NewULID()
+	dstC := storage.NewULID()
 
 	// dstA: 1 hit, dstB: 3 hits, dstC: 2 hits
 	cache.Incr(ws, [16]byte(src), [16]byte(dstA))
@@ -46,26 +48,20 @@ func TestTransitionCache_IncrAndRead(t *testing.T) {
 }
 
 func TestTransitionCache_ReadThrough(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("readthrough")
 
-	src := NewULID()
-	dstA := NewULID()
-	dstB := NewULID()
+	src := storage.NewULID()
+	dstA := storage.NewULID()
+	dstB := storage.NewULID()
 
-	// Pre-populate Pebble directly (bypass cache).
-	if err := store.IncrTransitionBatch(ctx, []TransitionUpdate{
-		{WS: ws, Src: [16]byte(src), Dst: [16]byte(dstA)},
-		{WS: ws, Src: [16]byte(src), Dst: [16]byte(dstA)},
-		{WS: ws, Src: [16]byte(src), Dst: [16]byte(dstA)},
-		{WS: ws, Src: [16]byte(src), Dst: [16]byte(dstB)},
-	}); err != nil {
-		t.Fatalf("IncrTransitionBatch: %v", err)
+	if err := store.SetTransitionBatch(ctx, []storage.TransitionSet{{WS: ws, Src: src, Dst: dstA, Count: 3}, {WS: ws, Src: src, Dst: dstB, Count: 1}}); err != nil {
+		t.Fatal(err)
 	}
 
 	// Create a fresh cache over the same Pebble — simulates process restart.
-	cache := NewTransitionCache(store, time.Now)
+	cache := storage.NewTransitionCache(store, time.Now)
 	defer cache.Close()
 
 	targets, err := cache.GetTopTransitions(ctx, ws, [16]byte(src), 10)
@@ -84,22 +80,22 @@ func TestTransitionCache_ReadThrough(t *testing.T) {
 }
 
 func TestTransitionCache_MergeOnLoad(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("merge")
 
-	src := NewULID()
-	dst := NewULID()
+	src := storage.NewULID()
+	dst := storage.NewULID()
 
 	// Pre-populate Pebble: dst has count 5.
-	if err := store.SetTransitionBatch(ctx, []TransitionSet{
+	if err := store.SetTransitionBatch(ctx, []storage.TransitionSet{
 		{WS: ws, Src: [16]byte(src), Dst: [16]byte(dst), Count: 5},
 	}); err != nil {
 		t.Fatalf("SetTransitionBatch: %v", err)
 	}
 
 	// Create a fresh cache and Incr before any read (source not loaded yet).
-	cache := NewTransitionCache(store, time.Now)
+	cache := storage.NewTransitionCache(store, time.Now)
 	defer cache.Close()
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
@@ -118,14 +114,14 @@ func TestTransitionCache_MergeOnLoad(t *testing.T) {
 }
 
 func TestTransitionCache_FlushPersists(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("flush")
 
-	src := NewULID()
-	dst := NewULID()
+	src := storage.NewULID()
+	dst := storage.NewULID()
 
-	cache := NewTransitionCache(store, time.Now)
+	cache := storage.NewTransitionCache(store, time.Now)
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
@@ -137,7 +133,7 @@ func TestTransitionCache_FlushPersists(t *testing.T) {
 	cache.Close()
 
 	// Create a brand new cache — should read flushed data from Pebble.
-	cache2 := NewTransitionCache(store, time.Now)
+	cache2 := storage.NewTransitionCache(store, time.Now)
 	defer cache2.Close()
 
 	targets, err := cache2.GetTopTransitions(ctx, ws, [16]byte(src), 10)
@@ -153,16 +149,16 @@ func TestTransitionCache_FlushPersists(t *testing.T) {
 }
 
 func TestTransitionCache_VaultIsolation(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	cache := store.TransitionCache()
 
 	wsA := store.VaultPrefix("vault-a")
 	wsB := store.VaultPrefix("vault-b")
 
-	src := NewULID()
-	dstA := NewULID()
-	dstB := NewULID()
+	src := storage.NewULID()
+	dstA := storage.NewULID()
+	dstB := storage.NewULID()
 
 	cache.Incr(wsA, [16]byte(src), [16]byte(dstA))
 	cache.Incr(wsB, [16]byte(src), [16]byte(dstB))
@@ -185,14 +181,14 @@ func TestTransitionCache_VaultIsolation(t *testing.T) {
 }
 
 func TestTransitionCache_CloseFlushes(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	ws := store.VaultPrefix("close-flush")
 
-	src := NewULID()
-	dst := NewULID()
+	src := storage.NewULID()
+	dst := storage.NewULID()
 
-	cache := NewTransitionCache(store, time.Now)
+	cache := storage.NewTransitionCache(store, time.Now)
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
 
@@ -210,14 +206,14 @@ func TestTransitionCache_CloseFlushes(t *testing.T) {
 }
 
 func TestTransitionCache_TopKLimit(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	cache := store.TransitionCache()
 	ws := store.VaultPrefix("topk")
 
-	src := NewULID()
+	src := storage.NewULID()
 	for i := 0; i < 10; i++ {
-		dst := NewULID()
+		dst := storage.NewULID()
 		cache.Incr(ws, [16]byte(src), [16]byte(dst))
 	}
 
@@ -231,13 +227,13 @@ func TestTransitionCache_TopKLimit(t *testing.T) {
 }
 
 func TestTransitionCache_IncrAfterReadUpdates(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 	cache := store.TransitionCache()
 	ws := store.VaultPrefix("incr-after-read")
 
-	src := NewULID()
-	dst := NewULID()
+	src := storage.NewULID()
+	dst := storage.NewULID()
 
 	cache.Incr(ws, [16]byte(src), [16]byte(dst))
 
@@ -262,33 +258,16 @@ func TestTransitionCache_IncrAfterReadUpdates(t *testing.T) {
 	}
 }
 
-func TestTransitionCache_EvictCold(t *testing.T) {
-	store := newTestStore(t)
-	ctx := t.Context()
-	ws := store.VaultPrefix("evict")
-	src, dst := NewULID(), NewULID()
-	fixed := time.Unix(1700000000, 0)
-	cache := NewTransitionCache(store, func() time.Time { return fixed })
-	defer cache.Close()
-	cache.Incr(ws, src, dst)
-	require.NoError(t, cache.Flush(ctx))
-	require.NoError(t, store.SetTransitionBatch(ctx, []TransitionSet{{WS: ws, Src: src, Dst: dst, Count: 7}}))
-	cache.evictCold(fixed.Add(time.Minute))
-	targets, err := cache.GetTopTransitions(ctx, ws, src, 10)
-	require.NoError(t, err)
-	require.Equal(t, []TransitionTarget{{ID: dst, Count: 7}}, targets)
-}
-
 func TestTransitionFlushBeforeFirstRead(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := t.Context()
 	ws := store.VaultPrefix("wood")
-	src, dst := NewULID(), NewULID()
-	require.NoError(t, store.SetTransitionBatch(ctx, []TransitionSet{{WS: ws, Src: src, Dst: dst, Count: 500}}))
+	src, dst := storage.NewULID(), storage.NewULID()
+	require.NoError(t, store.SetTransitionBatch(ctx, []storage.TransitionSet{{WS: ws, Src: src, Dst: dst, Count: 500}}))
 	cache := store.TransitionCache()
 	cache.IncrBy(ws, src, dst, 200)
 	require.NoError(t, cache.Flush(ctx))
-	want := []TransitionTarget{{ID: dst, Count: 700}}
+	want := []storage.TransitionTarget{{ID: dst, Count: 700}}
 	saved, err := store.GetTopTransitions(ctx, ws, src, 1)
 	require.NoError(t, err)
 	require.Equal(t, want, saved)
@@ -298,24 +277,24 @@ func TestTransitionFlushBeforeFirstRead(t *testing.T) {
 }
 
 type incrementDuringFlush struct {
-	*PebbleStore
+	*v2bridge.Store
 	onWrite func()
 }
 
-func (s *incrementDuringFlush) SetTransitionBatch(ctx context.Context, sets []TransitionSet) error {
+func (s *incrementDuringFlush) SetTransitionBatch(ctx context.Context, sets []storage.TransitionSet) error {
 	if s.onWrite != nil {
 		s.onWrite()
 		s.onWrite = nil
 	}
-	return s.PebbleStore.SetTransitionBatch(ctx, sets)
+	return s.Store.SetTransitionBatch(ctx, sets)
 }
 
 func TestTransitionIncrementsDuringFlushAreSavedNextTime(t *testing.T) {
-	store := &incrementDuringFlush{PebbleStore: newTestStore(t)}
+	store := &incrementDuringFlush{Store: newV2Store(t)}
 	ctx := t.Context()
 	ws := store.VaultPrefix("field")
-	src, dst := NewULID(), NewULID()
-	cache := NewTransitionCache(store, time.Now)
+	src, dst := storage.NewULID(), storage.NewULID()
+	cache := storage.NewTransitionCache(store, time.Now)
 	defer cache.Close()
 	cache.IncrBy(ws, src, dst, 8)
 	store.onWrite = func() { cache.IncrBy(ws, src, dst, 200) }
@@ -323,5 +302,39 @@ func TestTransitionIncrementsDuringFlushAreSavedNextTime(t *testing.T) {
 	require.NoError(t, cache.Flush(ctx))
 	saved, err := store.GetTopTransitions(ctx, ws, src, 1)
 	require.NoError(t, err)
-	require.Equal(t, []TransitionTarget{{ID: dst, Count: 208}}, saved)
+	require.Equal(t, []storage.TransitionTarget{{ID: dst, Count: 208}}, saved)
+}
+
+func TestTransitionCache_EvictCold(t *testing.T) {
+	store := newV2Store(t)
+	ctx := t.Context()
+	ws := store.VaultPrefix("evict")
+	src, dst := storage.NewULID(), storage.NewULID()
+	fixed := time.Unix(1700000000, 0)
+	cache := storage.NewTransitionCache(store, func() time.Time { return fixed })
+	defer cache.Close()
+	cache.Incr(ws, src, dst)
+	require.NoError(t, cache.Flush(ctx))
+	require.NoError(t, store.SetTransitionBatch(ctx, []storage.TransitionSet{{WS: ws, Src: src, Dst: dst, Count: 7}}))
+	cache.EvictColdForTest(fixed.Add(time.Minute))
+	targets, err := cache.GetTopTransitions(ctx, ws, src, 10)
+	require.NoError(t, err)
+	require.Equal(t, []storage.TransitionTarget{{ID: dst, Count: 7}}, targets)
+}
+
+func TestGetTopTransitions_SortedDescending(t *testing.T) {
+	store := newV2Store(t)
+	ctx := t.Context()
+	ws, other := store.VaultPrefix("ranked"), store.VaultPrefix("other")
+	src, a, b, c := storage.NewULID(), storage.NewULID(), storage.NewULID(), storage.NewULID()
+	got, err := store.GetTopTransitions(ctx, ws, src, 2)
+	require.NoError(t, err)
+	require.Nil(t, got)
+	require.NoError(t, store.SetTransitionBatch(ctx, []storage.TransitionSet{
+		{WS: ws, Src: src, Dst: a, Count: 1}, {WS: ws, Src: src, Dst: b, Count: 3},
+		{WS: ws, Src: src, Dst: c, Count: 2}, {WS: other, Src: src, Dst: a, Count: 1000},
+	}))
+	got, err = store.GetTopTransitions(ctx, ws, src, 2)
+	require.NoError(t, err)
+	require.Equal(t, []storage.TransitionTarget{{ID: b, Count: 3}, {ID: c, Count: 2}}, got)
 }

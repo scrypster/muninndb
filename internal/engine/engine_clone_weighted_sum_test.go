@@ -90,7 +90,6 @@ func TestClone_WeightedSumVault_FirstRecallNotSilentlyEmpty(t *testing.T) {
 		}
 		ids = append(ids, id)
 	}
-	awaitFTS(t, eng)
 
 	// The source vault is LIVE: reinforcement-on-read keeps LastAccess fresh on
 	// memories whose CreatedAt is over a year old.
@@ -109,7 +108,6 @@ func TestClone_WeightedSumVault_FirstRecallNotSilentlyEmpty(t *testing.T) {
 	if finalJob.GetStatus() != vaultjob.StatusDone {
 		t.Fatalf("clone job status = %q (err: %s)", finalJob.GetStatus(), finalJob.GetErr())
 	}
-	awaitFTS(t, eng)
 
 	// ---- THE recall: first, only, cold cache, production default threshold ----
 	resp, err := eng.Activate(ctx, &mbp.ActivateRequest{
@@ -266,7 +264,6 @@ func agedCloneRecallCounts(t *testing.T, fusion string, ageDays int, touchSource
 		}
 		ids = append(ids, id)
 	}
-	awaitFTS(t, eng)
 
 	if touchSource {
 		ws := store.VaultPrefix(src)
@@ -284,7 +281,6 @@ func agedCloneRecallCounts(t *testing.T, fusion string, ageDays int, touchSource
 	if fj := waitForJob(t, eng, job.ID, 30*time.Second); fj.GetStatus() != vaultjob.StatusDone {
 		t.Fatalf("clone status=%q err=%s", fj.GetStatus(), fj.GetErr())
 	}
-	awaitFTS(t, eng)
 
 	// The clone recall goes FIRST and exactly once: the target workspace cache
 	// must still be cold (see the note on the e2e above).

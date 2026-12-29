@@ -8,8 +8,6 @@ import (
 	"math"
 	"sync"
 	"time"
-
-	"github.com/cockroachdb/pebble"
 )
 
 const (
@@ -93,7 +91,6 @@ func canonicalPair(x, y [16]byte) pairKey {
 type HebbianWorker struct {
 	*Worker[CoActivationEvent]
 	store HebbianStore
-	db    *pebble.DB // optional, reserved for future persistence
 
 	// OnWeightUpdate is called after each association weight update.
 	// Used by the Engine to forward cognitive events to the trigger system.
@@ -115,39 +112,18 @@ type HebbianWorker struct {
 	doneCh chan struct{}
 }
 
-// NewHebbianWorker creates a new Hebbian worker with no persistence and no callback.
-// Use NewHebbianWorkerWithDB to supply a callback before the background goroutine starts,
-// eliminating the initialization order race described in the field notes below.
 func NewHebbianWorker(store HebbianStore) *HebbianWorker {
-	return NewHebbianWorkerWithDB(store, nil, nil)
+	return NewHebbianWorkerWithCallback(store, nil)
 }
 
-// NewHebbianWorkerWithDB creates a new Hebbian worker with optional Pebble persistence
-// and an optional OnWeightUpdate callback.
-//
-// Initialization order requirement: the callback is assigned to hw.OnWeightUpdate
-// BEFORE the background goroutine is started. This eliminates the race where the
-// goroutine could process a co-activation event and attempt to call OnWeightUpdate
-// while the caller was still setting it after construction.
-//
-// Callers that previously did:
-//
-//	hw := NewHebbianWorkerWithDB(store, db)
-//	hw.OnWeightUpdate = myCallback   // RACE: goroutine already running
-//
-// should now pass the callback directly:
-//
-//	hw := NewHebbianWorkerWithDB(store, db, myCallback)  // safe: set before goroutine starts
-func NewHebbianWorkerWithDB(store HebbianStore, db *pebble.DB, onWeightUpdate func(ws [8]byte, id [16]byte, field string, oldVal, newVal float64)) *HebbianWorker {
-	return NewHebbianWorkerWithLTP(store, db, onWeightUpdate, nil)
+func NewHebbianWorkerWithCallback(store HebbianStore, onWeightUpdate func(ws [8]byte, id [16]byte, field string, oldVal, newVal float64)) *HebbianWorker {
+	return NewHebbianWorkerWithLTP(store, onWeightUpdate, nil)
 }
 
-// NewHebbianWorkerWithLTP creates a new Hebbian worker with optional LTP configuration.
-// When ltpCfg is nil, LTP is disabled and behavior is identical to NewHebbianWorkerWithDB.
-func NewHebbianWorkerWithLTP(store HebbianStore, db *pebble.DB, onWeightUpdate func(ws [8]byte, id [16]byte, field string, oldVal, newVal float64), ltpCfg *LTPConfig) *HebbianWorker {
+func NewHebbianWorkerWithLTP(store HebbianStore, onWeightUpdate func(ws [8]byte, id [16]byte, field string, oldVal, newVal float64), ltpCfg *LTPConfig) *HebbianWorker {
 	hw := &HebbianWorker{
-		store:          store,
-		db:             db,
+		store: store,
+
 		OnWeightUpdate: onWeightUpdate, // set BEFORE the background goroutine starts
 		ltpCfg:         ltpCfg,
 		ltpState:       newLTPState(),

@@ -95,9 +95,6 @@ func (h *hcEnv) write(vault, concept, content string, age time.Duration, accessC
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	if err := h.fts.IndexEngram(ws, [16]byte(id), concept, "", content, nil); err != nil {
-		h.t.Fatal(err)
-	}
 	if err := h.store.WriteVaultName(ws, vault); err != nil {
 		h.t.Fatal(err)
 	}

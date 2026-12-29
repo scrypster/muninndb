@@ -27,7 +27,6 @@ func TestRecall_PersistsRecallEvent(t *testing.T) {
 		Content: "PostgreSQL is the primary relational database for transactional workloads",
 	})
 	require.NoError(t, err)
-	awaitFTS(t, eng)
 
 	resp, err := eng.Activate(ctx, &mbp.ActivateRequest{
 		Vault:      vault,
@@ -71,7 +70,6 @@ func TestRecall_ObserveModeDoesNotPersist(t *testing.T) {
 		Content: "PostgreSQL is the primary relational database for transactional workloads",
 	})
 	require.NoError(t, err)
-	awaitFTS(t, eng)
 
 	observeCtx := context.WithValue(ctx, auth.ContextMode, auth.ModeObserve)
 	resp, err := eng.Activate(observeCtx, &mbp.ActivateRequest{

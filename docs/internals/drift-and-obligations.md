@@ -87,26 +87,11 @@ and remain the reviewer's job.
    `proto/gen`, regenerate, diff) and fails on drift. The reviewer no longer has to
    eyeball it. 🪝
 
-8. **A new Pebble prefix** → see `keyspace-registry.md`: disjoint, and added to
-   `internal/prefix/prefix.All()` (the single source of truth). The disjointness tests in
-   `internal/prefix/prefix_test.go` auto-tighten — there is no `storageMaxPrefix` to bump.
-   Two things that do NOT auto-tighten: the hard-coded `owners` slice in
-   `TestAll_OwnerGroupsPairwiseDisjoint` (a new owner string silently opts out of the
-   pairwise check until it is listed) and the `named` slice in
-   `TestAll_ConstSliceComplete`. Also check whether the prefix is vault-scoped: if it is,
-   it belongs in one or more of the four lists pinned by
-   `internal/storage/prefix_lists_test.go`; if it is global (as `prefix.Replication` is),
-   say so in the registry row so the next reader does not have to re-derive it. And obey
-   STO-14's general rule: **never mix fixed-width hash-keyed with fixed-width
-   sequence-keyed records under one prefix** — that was #726.
-
-   **Changing the SCOPE of an existing prefix is the same obligation plus a migration.**
-   #683 moved 0x1F from global to vault-scoped: that meant a new key length, the
-   `prefix.All()` category, membership in `clearVaultDataPrefixes` (and its scope test),
-   the registry row, an invariant (STO-17), and migration v6 — plus a `MaxRegisteredVersion`
-   bump that a previous migration's registration test pinned to an exact value and therefore
-   broke. Check for that pin: `TestRegisterMigrations_IncludesV5` asserted `== 5`. Pin the
-   exact value in the NEWEST migration's test and assert only a floor in the older ones.
+8. **A new Pebble key** → register its class, kind, owner and lifecycle policies in
+   [the v2 registry](../../internal/v2/prefix/registry.go). Check key parsing, range
+   bounds, export, snapshot selection and replication validation together. A scope
+   change also needs an upgrade path for existing data. See the
+   [keyspace registry](keyspace-registry.md).
 
 9. **Any `go build` of the muninn binary** → must keep `-tags localassets`. Enforced by
    `scripts/check-build-tags.sh` (CI `shellcheck` job), but that script only scans the
@@ -117,23 +102,12 @@ and remain the reviewer's job.
     `tls.md`, `capabilities.md`) → verify example commands still match current CLI flags in
     `cmd/muninn/`.
 
-11. **Anything under `internal/replication/` or a new write path in a cluster deployment** →
-    confirm it goes through `RepLogAppend` and is leader-gated or Cortex-originated (bug
-    #596 is exactly the absence of this). Background workers that mutate replicated state
-    (the pruner) inherit the obligation. Since #826 the callback is built by
-    `replication.LocalAppendFunc`, which suppresses the append on a node whose role is
-    _definitively_ follower — **know which way a role gate fails.** `IsFollower()` is
-    false for `RoleUnknown` on purpose: suppressing leader work on a node that turns out
-    to be the leader loses data, while doing it on a follower only wastes resources. A gate
-    written the other way (`if !IsLeader() { skip }`) would drop every write accepted during
-    the startup window out of the stream its followers read, silently and permanently.
-    Equally: anything that filters keys out of a snapshot (`skipFromSnapshot`) must keep
-    replication METADATA flowing — dropping the seq counter restarts a promoted node's log
-    at 1. And **anything that makes a node leader goes through `handlePromotion`**: its
-    `takeLeaderRole` raises the sequence counter to the node's applied position before the
-    role flips (STO-26). A second place that gave a node the leader role would promote with
-    a stale counter, and every follower would discard that leader's writes as already
-    applied while reporting no lag. `TestOnlyTakeLeaderRoleAssignsThePrimaryRole` fails on it.
+11. **A durable write or cluster operation** → submit the command to the
+    [v2 writer](../../internal/v2/storage/writer.go). Check admission on followers,
+    replay on a replica and snapshot installation. Verify that a promoted node
+    continues from its applied position. The [mutation census](../../internal/v2/releasegate/commit_census_test.go)
+    checks every production Go package for direct Pebble mutations. The only owners
+    are storage writer and snapshot operations and offline upgrade staging.
 
 12. **A new async worker or fire-and-forget path on the write or scoring path**
     (`internal/engine`, `internal/engine/activation`, `internal/storage`) → give it a
@@ -155,8 +129,7 @@ and remain the reviewer's job.
     shape — but only because a standing corpus happened to cover it.
 
 14. **A trial/measurement seam behind `//go:build cognitiontrial`**
-    (`internal/storage/trial_clock_cognitiontrial.go`,
-    `internal/cognitive/replay_cognitiontrial.go`,
+    (`internal/cognitive/replay_cognitiontrial.go`,
     `internal/engine/activation/legacy_clock_cognitiontrial.go`,
     `internal/rankorder/legacy_cognitiontrial.go` — the honest-clock A/B control,
     `MUNINN_TRIAL_LEGACY_ACTR_CLOCK=1`;
@@ -169,7 +142,10 @@ and remain the reviewer's job.
     `localassets || cognitiontrial` so its own unit tests DO run in CI — a rule that
     decides whether a subsystem lives must itself be tested.
 
-15. **A path that rewrites an ALREADY-indexed engram's FTS entries** (`internal/index/fts/`) → call `fts.ReindexEngram`, never `DeleteEngram` followed by `IndexEngram`. The pair is not statistics-neutral — `IndexEngram` bumps `TotalEngrams`/`AvgDocLen` and increments `df_t` for every term of the document, `DeleteEngram` decrements neither — so it silently decays the engram's own BM25 score on every call (COG-24; measured −82.6% over 100 retags, #720). **One carve-out, named by mechanism:** a FULL-VAULT rebuild that first range-tombstones the 0x08 global-stats and 0x09 per-term-stats prefixes via `store.ClearFTSKeys` may call `IndexEngram` on already-indexed engrams — `Engine.ReindexFTSVault` does (`internal/engine/engine_reindex_fts.go:67` clears, `:80` re-indexes), and it is correct precisely because the stats it would otherwise inflate no longer exist. Do **not** read this as "unless the stats are handled": if a path has not range-tombstoned 0x08/0x09, it is in violation. There is no automated check: nothing stops a new call site from pairing them, and nothing distinguishes a legitimate post-`ClearFTSKeys` rebuild from an illegitimate in-place one. 🪝
+15. **A change to searchable text, tags or visibility** → update the document
+    ledger and posting lists through [transactional FTS](../../internal/v2/storage/fts.go).
+    Verify the first search after commit, term frequencies, document length and
+    the behavior of an already pinned reader.
 
 16. **A write path that accepts inline edges to existing memories** (`associations` or `relationships` on `mbp.WriteRequest`, or any new field or writer that stores an edge at write time — a tree node that gains relationships, a proto field that carries them) → a `supersedes` among them is a declaration, not an edge (COG-38). A writer that creates a memory routes it through `commitNewEngramSuperseding` (or through `Engine.Write`, as `WriteBatch` does per item); never `Set` it with the engram. Gate it with `refuseInlineSupersedesForAppend` at the writer's own entry point if the writer can be reached without passing through `Engine.Write` (the upsert path is, from `WriteBatch`). Then add the writer to the per-writer tests in `internal/engine/engine_inline_supersedes_test.go` and its credential rows to the mode table, and say so in the surface's own description of the field (`inlineRelationshipsDescription` in `internal/mcp/tools.go`, `WriteRequest.relationships`/`associations` in `openapi.yaml`). Today's surfaces: MCP sends `relationships`; REST accepts both fields (`rest.WriteRequest` is `mbp.WriteRequest`), and the REST SDKs send `relationships`; gRPC carries `associations` only (the proto has no `relationships`); MBP carries both; `RememberTree`/`AddChild` carry neither. Nothing mechanical detects a new writer that skips this — a storage-level inline `Set` of a supersedes edge still works and is exactly the pre-COG-38 defect.
 
@@ -276,13 +252,8 @@ identical-vector suites took that package to 295s even on its own. Scaling devel
 CI figure says ~360s, so the 300s claim held, for two packages. Three changes, cheapest
 first:
 
-1. `testEnv`, `testEnvWithStore` and `testEnvWithAuth` (behind ~530 call sites) open Pebble
-   with `storage.DefaultOptions()` on `vfs.NewMem()`, through the new optional
-   `storage.Options.FS`. On disk each environment cost ~130ms under `-race` (the open alone
-   was 50–70ms of fsyncs on macOS, where Go's fsync is `F_FULLFSYNC`); in memory, ~3.5ms.
-   The code paths are unchanged; only the fsyncs are free. Linux fsync is cheaper, so expect
-   CI to gain less than the workstation did. One latent dependency on write latency
-   surfaced and was fixed (see `writeRRFThresholdFixture`). Engine 412s → 215s.
+1. Engine fixtures use the v2 store on an in-memory filesystem for ordinary
+   operations. Keep on-disk fixtures for reopen, durability and upgrade cases.
 2. `t.Parallel()` on the heaviest tests that are verifiably hermetic: six in
    `internal/engine` (the two retired-set fixtures, the four `TestCognitionTrialRule_*`
    bootstraps above) and twelve in `hnsw`. Engine 215s → **144s**; hnsw 295s → 125s.
@@ -339,14 +310,14 @@ rather than in the default `go test ./...` path.
   test from a mechanism; a guard states what it does not catch; _cannot/never_ means
   structurally unrepresentable and says why inline, otherwise _is refused unless_ plus the
   residual; every number carries its denominator, N and machine.
-- **The standing corpora are `make corpora`** — the four `TestMeasure*` harnesses in
+- **The standing corpora are `make corpora`** — the five `TestMeasure*` harnesses in
   `internal/engine/activation`, normalised into a diffable `.artifacts/corpora.txt`. They
   also run inside `go test ./...`; the target exists to produce the diff.
 - **Preset-pinning `reflect.DeepEqual` tests** for derived config (#599).
 - **Registry-parity smoke** for the MCP tool surface (`smoke_exhaustive_test.go`).
-- **Cross-package disjointness test** for Pebble prefixes, derived from `prefix.All()`
-  (`TestAll_NoDuplicateBytes`/`TestAll_OwnerGroupsPairwiseDisjoint` in `internal/prefix/prefix_test.go`).
-- **Coverage test that enumerates all handlers** so a new tool can't escape mode
+- **Keyspace policy checks** in [prefix tests](../../internal/v2/prefix/prefix_test.go)
+  cover disjointness, key encodings and range boundaries.
+- **Handler coverage** checks mode
   classification (`TestToolClassification_CoversAllRegisteredHandlers`).
 - **`-race` on anything touching** storage, the Hebbian/PAS workers, the pruner,
   replication, or MCP session state.

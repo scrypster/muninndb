@@ -185,17 +185,7 @@ func (s *Server) handleAdminClusterDisable(w http.ResponseWriter, r *http.Reques
 		s.sendJSON(w, http.StatusOK, map[string]any{"enabled": false})
 		return
 	}
-	if _, ok := s.coordinator.(dynamicMembership); !ok {
-		s.sendError(r, w, http.StatusConflict, ErrInvalidClusterRequest, fixedMembershipMessage)
-		return
-	}
-	s.DisableCluster()
-	if err := s.persistClusterDisabled(); err != nil {
-		s.sendError(r, w, http.StatusInternalServerError, ErrInternal, fmt.Sprintf("persist config: %v", err))
-		return
-	}
-	s.EmitAudit(r, "cluster.disable", "system", "cluster", "ok", nil)
-	s.sendJSON(w, http.StatusOK, map[string]any{"enabled": false})
+	s.sendError(r, w, http.StatusConflict, ErrInvalidClusterRequest, fixedMembershipMessage)
 }
 
 func (s *Server) handleAdminClusterAddNode(w http.ResponseWriter, r *http.Request) {
@@ -215,24 +205,7 @@ func (s *Server) handleAdminClusterAddNode(w http.ResponseWriter, r *http.Reques
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidClusterRequest, "addr is required")
 		return
 	}
-	members, ok := s.coordinator.(dynamicMembership)
-	if !ok {
-		s.sendError(r, w, http.StatusConflict, ErrInvalidClusterRequest, fixedMembershipMessage)
-		return
-	}
-	tm := s.joinTokenManager()
-	if tm != nil {
-		if err := tm.Validate(req.Token); err != nil {
-			s.sendError(r, w, http.StatusUnauthorized, ErrAuthFailed, fmt.Sprintf("token: %v", err))
-			return
-		}
-	}
-	members.ConnManager().AddPeer("pending-"+req.Addr, req.Addr)
-	s.EmitAudit(r, "cluster.node_add", "system", req.Addr, "ok", nil)
-	s.sendJSON(w, http.StatusAccepted, map[string]any{
-		"addr":    req.Addr,
-		"message": "peer registered; node should now connect and complete join handshake",
-	})
+	s.sendError(r, w, http.StatusConflict, ErrInvalidClusterRequest, fixedMembershipMessage)
 }
 
 func (s *Server) handleAdminClusterRemoveNode(w http.ResponseWriter, r *http.Request) {
@@ -245,30 +218,7 @@ func (s *Server) handleAdminClusterRemoveNode(w http.ResponseWriter, r *http.Req
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidClusterRequest, "node id is required in path")
 		return
 	}
-	members, ok := s.coordinator.(dynamicMembership)
-	if !ok {
-		s.sendError(r, w, http.StatusConflict, ErrInvalidClusterRequest, fixedMembershipMessage)
-		return
-	}
-	if r.URL.Query().Get("drain") == "true" {
-		deadline := time.Now().Add(30 * time.Second)
-		for time.Now().Before(deadline) {
-			if members.ReplicaLag(nodeID) == 0 {
-				break
-			}
-			time.Sleep(500 * time.Millisecond)
-		}
-	}
-	if err := members.RemoveNode(nodeID); err != nil {
-		if errors.Is(err, replication.ErrSelfRemoval) {
-			s.sendError(r, w, http.StatusBadRequest, ErrInvalidClusterRequest, "cannot remove self from cluster")
-			return
-		}
-		s.sendError(r, w, http.StatusInternalServerError, ErrInternal, fmt.Sprintf("remove node: %v", err))
-		return
-	}
-	s.EmitAudit(r, "cluster.node_remove", "system", nodeID, "ok", nil)
-	s.sendJSON(w, http.StatusOK, map[string]any{"removed": nodeID})
+	s.sendError(r, w, http.StatusConflict, ErrInvalidClusterRequest, fixedMembershipMessage)
 }
 
 func (s *Server) handleAdminClusterFailover(w http.ResponseWriter, r *http.Request) {
@@ -358,20 +308,7 @@ func (s *Server) handleAdminClusterSettings(w http.ResponseWriter, r *http.Reque
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidClusterRequest, "ccs_interval_seconds must be >= 5")
 		return
 	}
-	if members, ok := s.coordinator.(dynamicMembership); ok {
-		if req.HeartbeatMS != nil {
-			members.MSP().SetHeartbeatInterval(time.Duration(*req.HeartbeatMS) * time.Millisecond)
-		}
-		if req.SDOWNBeats != nil {
-			members.MSP().SetMissedThreshold(*req.SDOWNBeats)
-		}
-		if req.CCSIntervalS != nil && members.CCSProbe() != nil {
-			members.CCSProbe().SetInterval(time.Duration(*req.CCSIntervalS) * time.Second)
-		}
-		if req.ReconcileHeal != nil {
-			members.SetReconcileOnHeal(*req.ReconcileHeal)
-		}
-	} else if s.coordinator != nil {
+	if s.coordinator != nil {
 		s.sendError(r, w, http.StatusConflict, ErrInvalidClusterRequest, "protocol 3 does not support live settings changes")
 		return
 	}

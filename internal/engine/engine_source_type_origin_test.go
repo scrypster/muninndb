@@ -28,7 +28,6 @@ func TestActivate_SourceTypeIsTheOriginNotTheLastToucher(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	awaitFTS(t, eng)
 	eng.WaitWriteTimeIdle()
 
 	sourceOf := func(stage string) string {

@@ -145,6 +145,10 @@ func (s *Store) GetMetadata(ctx context.Context, ws [8]byte, ids []id) ([]*stora
 		return nil, err
 	}
 	defer v.Close()
+	ptr, active, err := v.ActiveSpacePtr()
+	if err != nil {
+		return nil, err
+	}
 	out := make([]*storage.EngramMeta, len(ids))
 	for i, key := range ids {
 		if err := ctx.Err(); err != nil {
@@ -156,6 +160,15 @@ func (s *Store) GetMetadata(ctx context.Context, ws [8]byte, ids []id) ([]*stora
 		}
 		if ok {
 			out[i] = meta(h)
+			if active && ptr.HasServing {
+				vec, found, err := v.Vectors().GetVector(ptr.ServingSpaceID, key)
+				if err != nil {
+					return nil, err
+				}
+				if found && vec.InputRev == h.InputRev {
+					out[i].EmbedDim = storage.EmbedDimension(storage.DimFromLen(int(vec.Dim)))
+				}
+			}
 		}
 	}
 	return out, nil

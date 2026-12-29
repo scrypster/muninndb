@@ -10,12 +10,9 @@ import (
 	"github.com/scrypster/muninndb/internal/scoring"
 )
 
-func (ps *PebbleStore) VaultOwner(ws [8]byte) (string, error) {
-	guard, err := ps.VaultRepairGuard(ws)
-	return guard.Owner, err
-}
-
 type EngineOperations interface {
+	RebuildFTS(context.Context, [8]byte) (int64, error)
+	RetireVault(context.Context, string, string) ([][]byte, error)
 	VaultOwner([8]byte) (string, error)
 	ResetEmbeddings(context.Context, [8]byte) (int64, error)
 	ApplyEmbeddingAtomic(ctx context.Context, ws [8]byte, id ULID, vec []float32, flag uint16, expectedInputHash [32]byte, autoLinks []EmbeddingAutoLink) (bool, error)
@@ -168,51 +165,4 @@ type PendingIterator interface {
 	CurrentWS() [8]byte
 	SplitRemainder() []PendingRange
 	Close() error
-}
-
-type LegacyRepairs interface {
-	ArchivedSupersedes(ctx context.Context, ws [8]byte) ([]ArchivedSupersedesEdge, error)
-	DeleteAssocWeightRepairMark(ctx context.Context, ws [8]byte) error
-	DeleteEvolveRepairMark(ctx context.Context, ws [8]byte) error
-	GetAssocWeightRepairMark(ctx context.Context, ws [8]byte) (uint8, error)
-	GetEvolveRepairMark(ctx context.Context, ws [8]byte) (uint8, error)
-	GetSupersedesRestoreMark(ctx context.Context, ws [8]byte) (uint8, error)
-	RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, succID ULID, entityNames []string, rels []RelationshipRecord, digestFlag uint16) (bool, error)
-	RepairLegacyFullWeightAssocKeys(ctx context.Context, wsPrefix [8]byte) (int, error)
-	RestoreArchivedSupersedes(ctx context.Context, ws [8]byte, src, dst ULID) (outcome SupersedesRestoreOutcome, holders []ULID, err error)
-	SetAssocWeightRepairMark(ctx context.Context, ws [8]byte, version uint8) error
-	SetEvolveRepairMarkIfUnchanged(ctx context.Context, ws [8]byte, version uint8, expected VaultRepairGuard) (bool, error)
-	SetSupersedesRestoreMark(ctx context.Context, ws [8]byte, version uint8) error
-	VaultRepairGuard(ws [8]byte) (VaultRepairGuard, error)
-}
-
-func (ps *PebbleStore) OpenScan(ctx context.Context, ws [8]byte) (MemoryScan, error) {
-	return ps.NewEngramScan(ctx, ws)
-}
-
-func (ps *PebbleStore) OpenPending(ctx context.Context, r PendingRange) PendingIterator {
-	return ps.ScanPending(ctx, r)
-}
-
-func (ps *PebbleStore) ReadSnapshot(ctx context.Context, ws [8]byte) (context.Context, io.Closer, error) {
-	ctx, snap := ps.NewSnapshotContext(ctx)
-	return ctx, snap, nil
-}
-
-func (ps *PebbleStore) FeedbackStore() FeedbackStore { return ps.ScoringStore() }
-func (ps *PebbleStore) HistoryStore() HistoryStore   { return ps.ProvenanceStore() }
-func (ps *PebbleStore) Metrics() *Metrics            { return ps.PebbleMetrics() }
-func (ps *PebbleStore) CreateEmptyVault(name string) (bool, error) {
-	return ps.CreateVaultIfAbsent(name, nil)
-}
-
-func (ps *PebbleStore) ResetEmbeddings(ctx context.Context, ws [8]byte) (int64, error) {
-	if err := ps.ClearHNSWForVault(ws); err != nil {
-		return 0, err
-	}
-	n, err := ps.ClearEmbedFlagsForVault(ctx, ws)
-	if err != nil {
-		return n, err
-	}
-	return n, ps.SetEmbedModel(ws, "")
 }

@@ -238,7 +238,7 @@ func TestWorkflowReclamationDoesNotBlockUnrelatedVaults(t *testing.T) {
 	defer calls.Wait()
 	defer close(resume)
 	calls.Go(func() {
-		reclaimed, err := as.ReclaimWorkflowVault(nil, name, expiry.Add(time.Second), func() (func(), error) {
+		reclaimed, err := as.ReclaimWorkflowVault(name, expiry.Add(time.Second), func() (func(), error) {
 			close(waiting)
 			<-resume
 			return func() {}, nil

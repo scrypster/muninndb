@@ -76,7 +76,7 @@ func TestProcessBatch_ARelationGuardSkipIsNotAFault(t *testing.T) {
 			}
 			var mu sync.Mutex
 			fired := map[[16]byte]int{}
-			hw := NewHebbianWorkerWithDB(store, nil, func(_ [8]byte, id [16]byte, _ string, _, _ float64) {
+			hw := NewHebbianWorkerWithCallback(store, func(_ [8]byte, id [16]byte, _ string, _, _ float64) {
 				mu.Lock()
 				defer mu.Unlock()
 				fired[id]++

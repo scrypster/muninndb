@@ -25,20 +25,11 @@ func captureWarn(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
-// decayConfigEngine builds the minimum Engine decayAllVaults needs — store,
-// auth store, stop context, and an already-open #759 repair gate — WITHOUT
-// NewEngine's background repair goroutine.
-//
-// Two reasons, both load-bearing: that goroutine closes assocWeightRepairDone
-// itself on a clean pass, so a test that also closes it is a double-close
-// panic; and waiting for it instead costs the 5s startup delay per test, which
-// the CI budget does not buy for a config assertion.
 func decayConfigEngine(t *testing.T, store *v2bridge.Store, as *auth.Store) *Engine {
 	t.Helper()
-	e := &Engine{store: store, authStore: as, assocWeightRepairDone: make(chan struct{})}
+	e := &Engine{store: store, authStore: as}
 	e.stopCtx, e.stopCancel = context.WithCancel(context.Background())
 	t.Cleanup(e.stopCancel)
-	close(e.assocWeightRepairDone) // what a clean repair pass does
 	return e
 }
 

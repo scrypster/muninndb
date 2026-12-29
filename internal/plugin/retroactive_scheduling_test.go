@@ -110,7 +110,7 @@ func TestRetroactivePendingRowsDoNotStarveLaterVaults(t *testing.T) {
 		t.Fatalf("first pass: %+v", got)
 	}
 	rp.processBatch(ctx)
-	registry.WaitPersisted()
+
 	flags, err := store.GetDigestFlags(ctx, later, last)
 	if err != nil || flags != DigestEmbed || registry.VaultVectors(later) != 1 {
 		t.Fatalf("later vault: flags=%x err=%v stats=%+v", flags, err, rp.Stats())

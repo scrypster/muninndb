@@ -84,12 +84,10 @@ func TestActivateReadOnly_RepeatedCallsAreIdentical_EntityBoostInjection(t *test
 	}
 	targetID, err := eng.store.WriteEngram(ctx, ws, target)
 	require.NoError(t, err)
-	require.NoError(t, eng.fts.IndexEngram(ws, [16]byte(targetID), target.Concept, "", target.Content, nil))
 	for _, name := range []string{place, person} {
 		require.NoError(t, eng.store.WriteEntityEngramLink(ctx, ws, targetID, name))
 		upsertEntityTimes(t, eng, ws, name, 1)
 	}
-	awaitFTS(t, eng)
 	require.Zero(t, eng.store.EngramLastAccessNs(ws, targetID),
 		"fixture: the cold target must not be in the L1 cache before the first recall")
 

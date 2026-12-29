@@ -2,15 +2,6 @@ package replication
 
 import "time"
 
-// ConsistencyMode defines the replication consistency level.
-type ConsistencyMode uint8
-
-const (
-	ModeEventual         ConsistencyMode = 1
-	ModeStrong           ConsistencyMode = 2
-	ModeBoundedStaleness ConsistencyMode = 3
-)
-
 // WALOp defines the type of operation written to the replication log.
 type WALOp uint8
 
@@ -86,4 +77,11 @@ func (op WALOp) String() string {
 	default:
 		return "unknown"
 	}
+}
+
+type CCSResult struct {
+	Score      float64            `json:"score"`       // 0.0–1.0
+	Assessment string             `json:"assessment"`  // "excellent","good","degraded","critical"
+	NodeScores map[string]float64 `json:"node_scores"` // per-lobe hash match result (1.0 or 0.0)
+	SampledAt  time.Time          `json:"sampled_at"`
 }

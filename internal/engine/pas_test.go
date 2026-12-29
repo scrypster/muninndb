@@ -94,8 +94,6 @@ func TestPAS_TransitionRecording(t *testing.T) {
 		}
 	}
 
-	awaitFTS(t, eng) // FTS indexing
-
 	// Activation 1: query about coffee brewing
 	resp1, err := eng.Activate(ctx, &mbp.ActivateRequest{
 		Vault:      "test",
@@ -183,8 +181,6 @@ func TestPAS_TransitionBoostInScoreComponents(t *testing.T) {
 		}
 	}
 
-	awaitFTS(t, eng)
-
 	// Build a transition pattern: login → dashboard (repeated to strengthen)
 	for i := 0; i < 3; i++ {
 		_, _ = eng.Activate(ctx, &mbp.ActivateRequest{
@@ -253,8 +249,6 @@ func TestPAS_DisabledByDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	awaitFTS(t, eng)
-
 	resp, err := eng.Activate(ctx, &mbp.ActivateRequest{
 		Vault:      "test",
 		Context:    []string{"test content"},
@@ -296,8 +290,6 @@ func TestPAS_VaultIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	awaitFTS(t, eng)
 
 	// Activate in "test" vault
 	resp1, err := eng.Activate(ctx, &mbp.ActivateRequest{

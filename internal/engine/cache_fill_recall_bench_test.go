@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
@@ -35,11 +34,6 @@ func BenchmarkRecall_2000Memories(b *testing.B) {
 				}
 			}
 			reqs = reqs[:0]
-		}
-	}
-	if eng.ftsWorker != nil {
-		if err := eng.ftsWorker.Flush(30 * time.Second); err != nil {
-			b.Fatal(err)
 		}
 	}
 	req := &mbp.ActivateRequest{Vault: vault, Context: []string{"signal box maintenance on the branch line"}, MaxResults: 10}

@@ -28,15 +28,6 @@ type Coordinator interface {
 	ReadSince(uint64, int) ([]replication.ReplicationEntry, error)
 }
 
-type dynamicMembership interface {
-	ConnManager() *replication.ConnManager
-	RemoveNode(string) error
-	ReplicaLag(string) uint64
-	MSP() *replication.MSP
-	CCSProbe() *replication.CCSProbe
-	SetReconcileOnHeal(bool)
-}
-
 const fixedMembershipMessage = "protocol 3 fixes membership at the first election and does not support live reconfiguration"
 
 // clusterInfoResponse is the response for GET /v1/cluster/info.

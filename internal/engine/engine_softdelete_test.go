@@ -25,9 +25,6 @@ func TestSoftDelete_FTSCleanup(t *testing.T) {
 		t.Fatalf("Write: %v", err)
 	}
 
-	// Allow async FTS worker to index the written engram.
-	awaitFTS(t, eng)
-
 	// 2. Search FTS for "purple elephant" — should find it before deletion.
 	respBefore, err := eng.Activate(ctx, &mbp.ActivateRequest{
 		Vault:      "test",

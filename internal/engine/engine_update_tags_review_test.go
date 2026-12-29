@@ -53,7 +53,6 @@ func TestUpdateTags_EvolvePredecessorKeepsPostings(t *testing.T) {
 		t.Fatalf("ParseULID(%q): %v", resp.ID, err)
 	}
 	ws := eng.store.ResolveVaultPrefix(vault)
-	awaitFTS(t, eng)
 
 	if n := ftsHitCount(t, eng, ws, "brachiosaur", predID); n != 1 {
 		t.Fatalf("precondition: predecessor FTS hits before evolve = %d, want 1", n)
@@ -64,7 +63,6 @@ func TestUpdateTags_EvolvePredecessorKeepsPostings(t *testing.T) {
 		"renamed the cluster", nil, ""); err != nil {
 		t.Fatalf("Evolve: %v", err)
 	}
-	awaitFTS(t, eng)
 
 	// Precondition on the mechanism this test depends on: evolve must produce
 	// the supersession signature (soft-deleted + CLOSED stamp) and must NOT have
@@ -126,7 +124,6 @@ func TestUpdateTags_TrashIsStillDeIndexed(t *testing.T) {
 		t.Fatalf("ParseULID: %v", err)
 	}
 	ws := eng.store.ResolveVaultPrefix(vault)
-	awaitFTS(t, eng)
 
 	if _, err := eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: resp.ID}); err != nil {
 		t.Fatalf("Forget: %v", err)
@@ -264,7 +261,6 @@ func TestUpdateTags_ConcurrentRetagsDoNotStrandPostings(t *testing.T) {
 		t.Fatalf("ParseULID: %v", err)
 	}
 	ws := eng.store.ResolveVaultPrefix(vault)
-	awaitFTS(t, eng)
 
 	const writers = 8
 	candidates := make([]string, writers)

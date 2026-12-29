@@ -93,32 +93,3 @@ func TestEffectiveImportance_EngramAndMetaAgree(t *testing.T) {
 		t.Errorf("explicit parity broken: engram=%v meta=%v", e.EffectiveImportance(), m.EffectiveImportance())
 	}
 }
-
-// TestMetaDecodeCarriesTrust verifies the slim 0x02 metadata decode carries
-// Trust (needed by the meta-path EffectiveImportance): write a verified
-// engram, drop caches, and read back via GetMetadata.
-func TestMetaDecodeCarriesTrust(t *testing.T) {
-	store, cleanup := newTestStoreHelper(t)
-	defer cleanup()
-	ws := store.VaultPrefix("imp-meta-trust")
-
-	id, err := store.WriteEngram(t.Context(), ws, &Engram{
-		Concept: "verified decision",
-		Content: "we chose pebble",
-		Trust:   TrustVerified,
-	})
-	if err != nil {
-		t.Fatalf("WriteEngram: %v", err)
-	}
-	// Force the slow path (Pebble read + erf.DecodeMeta), not the caches.
-	store.cache.Delete(ws, id)
-	store.metaCache.Remove(metadataKey{ws, id})
-
-	metas, err := store.GetMetadata(t.Context(), ws, []ULID{id})
-	if err != nil || len(metas) != 1 || metas[0] == nil {
-		t.Fatalf("GetMetadata: %v (%v)", err, metas)
-	}
-	if metas[0].Trust != TrustVerified {
-		t.Errorf("meta Trust = %v, want TrustVerified", metas[0].Trust)
-	}
-}

@@ -17,8 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
@@ -26,10 +24,7 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
-	"github.com/scrypster/muninndb/internal/prefix"
-	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
@@ -278,10 +273,7 @@ func TestRESTAdminClusterEvents_RevokedOnLogoutAndExpiry(t *testing.T) {
 				}
 
 				if tc.triggerCh {
-					if _, err := coord.RepLog().Append(replication.OpSet, []byte("post-logout-entry"), []byte("v")); err != nil {
-						close(releaseReplicator)
-						t.Fatalf("RepLog.Append: %v", err)
-					}
+					coord.publish("post-logout-entry")
 				}
 
 				select {
@@ -396,9 +388,7 @@ func TestRESTAdminClusterEvents_RevokedOnLogoutAndExpiry(t *testing.T) {
 				defer ts.Close()
 
 				if tc.mode == "mid_batch" {
-					if _, err := coord.RepLog().Append(replication.OpSet, []byte("mid-batch-entry-1"), []byte("v1")); err != nil {
-						t.Fatalf("RepLog.Append 1: %v", err)
-					}
+					coord.publish("mid-batch-entry-1")
 				}
 
 				req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/admin/cluster/events", nil)
@@ -431,9 +421,7 @@ func TestRESTAdminClusterEvents_RevokedOnLogoutAndExpiry(t *testing.T) {
 					case <-time.After(5 * time.Second):
 						t.Fatal("CancelByPrincipal did not pause before context cancellation")
 					}
-					if _, err := coord.RepLog().Append(replication.OpSet, []byte("unlock-window-entry"), []byte("v")); err != nil {
-						t.Fatalf("RepLog.Append: %v", err)
-					}
+					coord.publish("unlock-window-entry")
 				case "keepalive":
 					select {
 					case <-paused:
@@ -441,9 +429,7 @@ func TestRESTAdminClusterEvents_RevokedOnLogoutAndExpiry(t *testing.T) {
 						t.Fatal("CancelByPrincipal did not pause before context cancellation")
 					}
 				case "mid_batch":
-					if _, err := coord.RepLog().Append(replication.OpSet, []byte("mid-batch-entry-2"), []byte("v2")); err != nil {
-						t.Fatalf("RepLog.Append 2: %v", err)
-					}
+					coord.publish("mid-batch-entry-2")
 				}
 
 				select {
@@ -548,44 +534,13 @@ func TestRESTAdminClusterEvents_RevokedOnLogoutAndExpiry(t *testing.T) {
 
 	t.Run("storage read failure emits auth_revoked distinct from logout and expiry", func(t *testing.T) {
 		var failReads atomic.Bool
-		fs := errorfs.Wrap(vfs.NewMem(), errorfs.InjectorFunc(func(op errorfs.Op, path string) error {
-			if failReads.Load() && op.OpKind() == errorfs.OpKindRead && strings.HasSuffix(path, ".sst") {
+		db := v2test.Publisher{Store: v2test.New(t), BeforePin: func() error {
+			if failReads.Load() {
 				return errorfs.ErrInjected
 			}
 			return nil
-		}))
-		cache := pebble.NewCache(0)
-		defer cache.Unref()
-		db, err := pebble.Open("", &pebble.Options{
-			FS:     fs,
-			Cache:  cache,
-			Levels: []pebble.LevelOptions{{FilterPolicy: nil}},
-		})
-		if err != nil {
-			t.Fatalf("open pebble: %v", err)
-		}
-		defer db.Close()
-
-		loKey := make([]byte, 18)
-		loKey[0] = prefix.AdminUser
-		loKey[1] = 0x00
-		hiKey := make([]byte, 18)
-		hiKey[0] = prefix.AdminUser
-		hiKey[1] = 0x00
-		for i := 2; i < 18; i++ {
-			hiKey[i] = 0xFF
-		}
-		if err := db.Set(loKey, make([]byte, 8), pebble.Sync); err != nil {
-			t.Fatalf("seed loKey: %v", err)
-		}
-		if err := db.Set(hiKey, make([]byte, 8), pebble.Sync); err != nil {
-			t.Fatalf("seed hiKey: %v", err)
-		}
-		if err := db.Flush(); err != nil {
-			t.Fatalf("db.Flush: %v", err)
-		}
-
-		authStore := auth.NewStore(db)
+		}}
+		authStore := auth.NewV2Store(db, policy.NewSystemClock())
 		if err := authStore.CreateAdmin("admin", "admin-password-123"); err != nil {
 			t.Fatalf("CreateAdmin: %v", err)
 		}
@@ -1316,9 +1271,7 @@ func TestRESTAdminClusterEvents_MidBatchRevocationStopsBeforeFrame2(t *testing.T
 	}
 
 	for i := 1; i <= 5; i++ {
-		if _, err := coord.RepLog().Append(replication.OpSet, []byte(fmt.Sprintf("rep-key-%d", i)), []byte("v")); err != nil {
-			t.Fatalf("RepLog.Append(%d): %v", i, err)
-		}
+		coord.publish(fmt.Sprintf("rep-key-%d", i))
 	}
 
 	select {
@@ -1593,112 +1546,5 @@ func TestREST_MixedCaseRelationAliasesCanonicalized(t *testing.T) {
 			}
 			assertStamped(t, base.ID, "link "+tc.name)
 		})
-	}
-}
-
-func legacyRelationshipEnv(t *testing.T, publicDefault bool) (*engine.Engine, *storage.PebbleStore, *pebble.DB, *Server) {
-	t.Helper()
-	dir := t.TempDir()
-	db, err := storage.OpenPebble(dir+"/pebble", storage.DefaultOptions())
-	if err != nil {
-		t.Fatalf("open pebble: %v", err)
-	}
-	pstore := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 256})
-	t.Cleanup(func() { _ = pstore.Close() })
-	authStore := auth.NewStore(db)
-	if err := authStore.CreateAdmin("admin", "admin-password-123"); err != nil {
-		t.Fatalf("CreateAdmin: %v", err)
-	}
-	if err := authStore.SetVaultConfig(auth.VaultConfig{Name: "default", Public: publicDefault}); err != nil {
-		t.Fatalf("SetVaultConfig: %v", err)
-	}
-	ftsIdx := fts.New(db)
-	hnswReg := hnswpkg.NewRegistry(db)
-	embedder := activation.NewNoopEmbedder()
-	triggers := trigger.New(pstore, trigger.NewFTSAdapter(ftsIdx), nil, embedder)
-	trigCtx, trigCancel := context.WithCancel(context.Background())
-	go triggers.Start(trigCtx)
-	t.Cleanup(trigCancel)
-	eng := engine.NewEngine(engine.EngineConfig{
-		Store:            pstore,
-		AuthStore:        authStore,
-		FTSIndex:         ftsIdx,
-		ActivationEngine: activation.New(pstore, activation.NewFTSAdapter(ftsIdx), activation.NewHNSWAdapter(hnswReg), embedder),
-		TriggerSystem:    triggers,
-		Embedder:         embedder,
-		HNSWRegistry:     hnswReg,
-	})
-	t.Cleanup(eng.Stop)
-
-	secret := []byte("rest-remediation-secret-32-byte!")
-	reg := stream.NewRegistry(stream.DefaultConfig())
-	srv := NewServer("127.0.0.1:0", NewEngineWrapper(eng, hnswReg), authStore, secret, nil, EmbedInfo{}, EnrichInfo{}, nil, dir, nil)
-	t.Cleanup(func() { _ = srv.Close() })
-	srv.SetStreamRegistry(reg)
-	return eng, pstore, db, srv
-}
-
-func TestRESTRead_MalformedRelationshipRowReturnsRemainingValidRows(t *testing.T) {
-	eng, pstore, db, srv := legacyRelationshipEnv(t, true)
-	ctx := context.Background()
-
-	wResp, err := eng.Write(ctx, &mbp.WriteRequest{
-		Vault:   "default",
-		Concept: "rest-malformed-rel",
-		Content: "Ada built Engine, wrote Notes, and designed Loom",
-		Entities: []mbp.InlineEntity{
-			{Name: "Ada", Type: "person"},
-			{Name: "Engine", Type: "concept"},
-			{Name: "Notes", Type: "concept"},
-			{Name: "Loom", Type: "concept"},
-		},
-		EntityRelationships: []mbp.InlineEntityRelationship{
-			{FromEntity: "Ada", ToEntity: "Engine", RelType: "built", Weight: 0.9},
-			{FromEntity: "Ada", ToEntity: "Notes", RelType: "wrote", Weight: 0.8},
-			{FromEntity: "Ada", ToEntity: "Loom", RelType: "designed", Weight: 0.7},
-		},
-	})
-	if err != nil {
-		t.Fatalf("Write: %v", err)
-	}
-	id, err := storage.ParseULID(wResp.ID)
-	if err != nil {
-		t.Fatalf("ParseULID: %v", err)
-	}
-	ws := pstore.ResolveVaultPrefix("default")
-
-	iter, err := storage.PrefixIterator(db, keys.RelationshipEngramPrefix(ws, [16]byte(id)))
-	if err != nil {
-		t.Fatalf("PrefixIterator: %v", err)
-	}
-	var substantiveKeys [][]byte
-	for valid := iter.First(); valid; valid = iter.Next() {
-		if !bytes.Contains(iter.Value(), []byte("co_occurs_with")) {
-			substantiveKeys = append(substantiveKeys, bytes.Clone(iter.Key()))
-		}
-	}
-	if err := iter.Close(); err != nil {
-		t.Fatalf("iter.Close: %v", err)
-	}
-	if len(substantiveKeys) != 3 {
-		t.Fatalf("got %d substantive relationship keys, want 3", len(substantiveKeys))
-	}
-	if err := db.Set(substantiveKeys[0], []byte{0xff, 0x00, 0xfe}, pebble.NoSync); err != nil {
-		t.Fatalf("corrupt first relationship key: %v", err)
-	}
-
-	req := httptest.NewRequest(http.MethodGet, "/api/engrams/"+wResp.ID+"?read_only=true", nil)
-	w := httptest.NewRecorder()
-	srv.mux.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("GET /api/engrams/%s = %d (%q), want 200", wResp.ID, w.Code, w.Body.String())
-	}
-	var got ReadResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
-		t.Fatalf("unmarshal ReadResponse: %v", err)
-	}
-	if len(got.EntityRelationships) != 2 {
-		t.Fatalf("GET /api/engrams/%s returned %d entity_relationships (%+v), want 2 valid rows",
-			wResp.ID, len(got.EntityRelationships), got.EntityRelationships)
 	}
 }

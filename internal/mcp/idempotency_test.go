@@ -1,11 +1,11 @@
 package mcp
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
 
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/stretchr/testify/require"
 
 	"github.com/scrypster/muninndb/internal/engine"
@@ -13,8 +13,11 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestHandleRemember_ConcurrentSameOpID(t *testing.T) {
@@ -140,12 +143,8 @@ func TestHandleRemember_DirectReplayDuringCallback(t *testing.T) {
 }
 
 func TestHandleRemember_CorruptReceiptReturnsError(t *testing.T) {
-	opts := storage.DefaultOptions()
-	opts.FS = vfs.NewMem()
-	db, err := storage.OpenPebble("", opts)
-	require.NoError(t, err)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
-	ftsIdx := fts.New(db)
+	store := damagedReceiptStore{v2bridge.New(v2test.New(t), policy.NewSystemClock())}
+	ftsIdx := fts.NewV2Index(store)
 	embedder := activation.NewNoopEmbedder()
 	actEngine := activation.New(store, activation.NewFTSAdapter(ftsIdx), nil, embedder)
 	trigSystem := trigger.New(store, trigger.NewFTSAdapter(ftsIdx), nil, embedder)
@@ -160,7 +159,6 @@ func TestHandleRemember_CorruptReceiptReturnsError(t *testing.T) {
 	srv := newTestServerWith(NewEngineAdapter(eng, nil, nil))
 	ctx := t.Context()
 
-	require.NoError(t, db.Set(keys.IdempotencyKey("broken-op"), []byte("{"), nil))
 	args := map[string]any{
 		"vault":   "default",
 		"content": "should not store",
@@ -171,4 +169,10 @@ func TestHandleRemember_CorruptReceiptReturnsError(t *testing.T) {
 	stat, err := eng.Stat(ctx, &mbp.StatRequest{Vault: "default"})
 	require.NoError(t, err)
 	require.Zero(t, stat.EngramCount)
+}
+
+type damagedReceiptStore struct{ *v2bridge.Store }
+
+func (damagedReceiptStore) CheckIdempotency(context.Context, string) (*storage.IdempotencyReceipt, error) {
+	return nil, codec.ErrMalformedPayload
 }

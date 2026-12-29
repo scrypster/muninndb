@@ -114,7 +114,7 @@ func TestProcessBatch_CallbacksOnlyForPersistedUpdates(t *testing.T) {
 	// The callback is passed to the constructor, not assigned afterwards: the
 	// worker starts its goroutine in the constructor, so a later assignment
 	// would be a data race (see NewHebbianWorkerWithDB).
-	hw := NewHebbianWorkerWithDB(store, nil, func(_ [8]byte, id [16]byte, _ string, _, _ float64) {
+	hw := NewHebbianWorkerWithCallback(store, func(_ [8]byte, id [16]byte, _ string, _, _ float64) {
 		mu.Lock()
 		defer mu.Unlock()
 		fired[id]++
@@ -157,7 +157,7 @@ func TestProcessBatch_NoCallbacksWhenTheWholeBatchIsDiscarded(t *testing.T) {
 
 	var mu sync.Mutex
 	var fields []string
-	hw := NewHebbianWorkerWithDB(store, nil, func(_ [8]byte, _ [16]byte, field string, _, _ float64) {
+	hw := NewHebbianWorkerWithCallback(store, func(_ [8]byte, _ [16]byte, field string, _, _ float64) {
 		mu.Lock()
 		defer mu.Unlock()
 		fields = append(fields, field)

@@ -9,9 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 func TestWrite_UpsertMode_CreateThenEvolve(t *testing.T) {
@@ -535,42 +536,43 @@ func TestWriteUpsert_ExpiredHeadTakesCreateBranch(t *testing.T) {
 }
 
 func TestUpsertKeyFollowsReplicatedHead(t *testing.T) {
-	source := ffOpen(t, "source", vfs.NewMem())
-	defer source.close(t)
-	target := ffOpen(t, "replica", vfs.NewMem())
-	defer target.close(t)
+	pair := v2test.NewReplicas(t)
+	source, _, stop := testEnvWithBackend(t, pair.Leader)
+	defer stop()
+	target := v2bridge.New(pair.Follower, pair.Clock)
+	defer target.Close()
 	ctx := t.Context()
 	const vault = "pages"
-	ws := target.store.ResolveVaultPrefix(vault)
+	ws := target.ResolveVaultPrefix(vault)
 	req := &mbp.WriteRequest{Vault: vault, Concept: "issue", UpsertMode: true, IdempotentID: "edition"}
-	plain, err := source.eng.Write(ctx, writeReq(vault, "separate", "first edition"))
+	plain, err := source.Write(ctx, writeReq(vault, "separate", "first edition"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, text := range []string{"first edition", "second edition"} {
 		req.Content = text
-		head, err := source.eng.Write(ctx, req)
+		head, err := source.Write(ctx, req)
 		if err != nil {
 			t.Fatal(err)
 		}
-		source.ship(t, target)
-		id, err := target.store.GetUpsertKey(ctx, ws, sha256.Sum256([]byte(req.IdempotentID)))
+		pair.Sync(t, nil)
+		id, err := target.GetUpsertKey(ctx, ws, sha256.Sum256([]byte(req.IdempotentID)))
 		if err != nil {
 			t.Fatal(err)
 		}
 		if id.String() != head.ID {
 			t.Fatalf("replica has %s for %q, want %s", id, text, head.ID)
 		}
-		entry, err := target.store.GetEngram(ctx, ws, id)
+		entry, err := target.GetEngram(ctx, ws, id)
 		if err != nil || entry == nil || entry.Content != text {
 			t.Fatalf("replica read %v, %v", entry, err)
 		}
 	}
-	retry, err := source.eng.Write(ctx, writeReq(vault, "separate", "first edition"))
+	retry, err := source.Write(ctx, writeReq(vault, "separate", "first edition"))
 	if err != nil || retry == nil || retry.ID != plain.ID {
 		t.Fatalf("keyed update displaced original %s: %v, %v", plain.ID, retry, err)
 	}
-	other, err := source.eng.Write(ctx, writeReq(vault, "separate", "second edition"))
+	other, err := source.Write(ctx, writeReq(vault, "separate", "second edition"))
 	if err != nil || other == nil || other.Hint == "duplicate_content" {
 		t.Fatalf("plain write reused the keyed successor: %v, %v", other, err)
 	}

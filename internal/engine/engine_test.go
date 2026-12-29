@@ -35,13 +35,18 @@ func testEnvWithStore(t testing.TB) (*Engine, *v2bridge.Store, func()) {
 
 func testEnvWithBackend(t testing.TB, db v2bridge.Backend) (*Engine, *v2bridge.Store, func()) {
 	t.Helper()
+	return testEnvWithEngineStore(t, db, func(s *v2bridge.Store) storage.EngineStore { return s })
+}
+
+func testEnvWithEngineStore(t testing.TB, db v2bridge.Backend, wrap func(*v2bridge.Store) storage.EngineStore) (*Engine, *v2bridge.Store, func()) {
+	t.Helper()
 	store := v2bridge.New(db, policy.NewSystemClock())
 	ftsIdx := fts.NewV2Index(store)
 
 	embedder := &noopEmbedder{}
 	actEngine := activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder)
 	trigSystem := trigger.New(store, &ftsTrigAdapter{ftsIdx}, nil, embedder)
-	eng := NewEngine(EngineConfig{Store: store, FTSIndex: ftsIdx, ActivationEngine: actEngine, TriggerSystem: trigSystem, Embedder: embedder})
+	eng := NewEngine(EngineConfig{Store: wrap(store), FTSIndex: ftsIdx, ActivationEngine: actEngine, TriggerSystem: trigSystem, Embedder: embedder})
 
 	return eng, store, func() {
 		eng.Stop()
@@ -125,29 +130,6 @@ func (a *ftsTrigAdapter) Search(ctx context.Context, ws [8]byte, query string, t
 		out[i] = trigger.ScoredID{ID: storage.ULID(r.ID), Score: r.Score}
 	}
 	return out, nil
-}
-
-// awaitFTS blocks until every index job submitted so far has been applied, so a
-// following Activate sees the writes. Use it instead of time.Sleep when a test
-// depends on FTS visibility.
-//
-// It previously stopped the worker and installed a replacement, relying on
-// Stop()'s drain as a flush. That worked but was indirect, and it was silently
-// wrong until #675: a Stop() that raced worker startup skipped the drain, the
-// queued jobs stayed in the discarded worker's buffer, and the replacement began
-// with an empty channel — so the engram was never indexed and recall came back
-// empty. It failed roughly 1 run in 5 under CI load.
-//
-// Flush waits on the worker's pending count instead, which asks the question the
-// tests actually care about, leaves the worker running, and cannot lose a job.
-func awaitFTS(t *testing.T, eng *Engine) {
-	t.Helper()
-	if eng.ftsWorker == nil {
-		return
-	}
-	if err := eng.ftsWorker.Flush(10 * time.Second); err != nil {
-		t.Fatalf("awaitFTS: %v", err)
-	}
 }
 
 // TestHelloVersionCheck ensures the engine accepts the protocol version string
@@ -260,8 +242,6 @@ func TestActivateReturnsResults(t *testing.T) {
 		}
 	}
 
-	awaitFTS(t, eng)
-
 	// Activate with a query that should match the Go engram
 	resp, err := eng.Activate(ctx, &mbp.ActivateRequest{
 		Vault:      "test",
@@ -308,9 +288,6 @@ func TestActivateFTSRankingCorrect(t *testing.T) {
 			t.Fatalf("Write: %v", err)
 		}
 	}
-
-	// Allow async FTS worker to index the written engrams.
-	awaitFTS(t, eng)
 
 	tests := []struct {
 		query   string
@@ -456,9 +433,6 @@ func TestActivateConfidenceAffectsScore(t *testing.T) {
 		t.Fatalf("Write low confidence: %v", err)
 	}
 
-	// Allow async FTS worker to index (same as TestActivateReturnsResults).
-	awaitFTS(t, eng)
-
 	// Threshold 0.001: post-#711, full_text_relevance is an honest,
 	// query-calibrated IDF-weighted coverage score. In this 2-document
 	// corpus BOTH docs share the exact same content, so every query term has
@@ -516,8 +490,8 @@ func TestEngineWorkersSubmit(t *testing.T) {
 
 	eng := NewEngine(EngineConfig{Store: store, FTSIndex: ftsIdx, ActivationEngine: actEngine, TriggerSystem: trigSystem, Embedder: embedder})
 	defer func() {
-		eng.Stop()    // stop FTS worker and other background goroutines before closing db
-		store.Close() // stop PebbleStore background workers and close db
+		eng.Stop()
+		store.Close()
 	}()
 
 	ctx := context.Background()
@@ -531,9 +505,6 @@ func TestEngineWorkersSubmit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-
-	// Allow async FTS worker to index (same as TestActivateReturnsResults).
-	awaitFTS(t, eng)
 
 	// Activate (which should trigger worker submissions if workers were wired)
 	resp, err := eng.Activate(ctx, &mbp.ActivateRequest{
@@ -977,9 +948,6 @@ func TestActivateObserveModeDoesNotError(t *testing.T) {
 		t.Fatalf("Write: %v", err)
 	}
 
-	// Allow async FTS worker to index (same as TestActivateReturnsResults).
-	awaitFTS(t, eng)
-
 	// Normal activate (not observe mode) — baseline.
 	resp, err := eng.Activate(ctx, &mbp.ActivateRequest{
 		Vault:      "test",
@@ -1224,9 +1192,6 @@ func TestEngine_LobeMode_CollectsEffects(t *testing.T) {
 		t.Fatalf("Write: %v", err)
 	}
 
-	// Allow FTS worker to index
-	awaitFTS(t, eng)
-
 	resp, err := eng.Activate(ctx, &mbp.ActivateRequest{
 		Vault:      "test",
 		Context:    []string{"lobe side effect collection"},
@@ -1325,8 +1290,6 @@ func TestEngine_CortexMode_NoForwarding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-
-	awaitFTS(t, eng)
 
 	_, err = eng.Activate(ctx, &mbp.ActivateRequest{
 		Vault:      "test",
@@ -1547,9 +1510,6 @@ func TestActivate_CancelledContext_PreventsProvenanceGoroutines(t *testing.T) {
 			t.Fatalf("Write(%q): %v", w.concept, err)
 		}
 	}
-
-	// Allow the async FTS worker to index the written engrams.
-	awaitFTS(t, eng)
 
 	// Sanity check: normal activate returns results, establishing a baseline.
 	normalResp, err := eng.Activate(ctx, &mbp.ActivateRequest{
@@ -2182,8 +2142,6 @@ func TestActivate_TrustPropagation(t *testing.T) {
 		t.Fatalf("Write: %v", err)
 	}
 
-	awaitFTS(t, eng)
-
 	resp, err := eng.Activate(ctx, &mbp.ActivateRequest{
 		Vault:      "test",
 		Context:    []string{"trust propagation activation results"},
@@ -2441,7 +2399,6 @@ func TestActivateCarriesMemoryType(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	awaitFTS(t, eng)
 
 	resp, err := eng.Activate(ctx, &mbp.ActivateRequest{
 		Vault:      "test",
@@ -2481,7 +2438,6 @@ func TestRecall_ReturnsTags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	awaitFTS(t, eng)
 
 	resp, err := eng.Activate(ctx, &mbp.ActivateRequest{
 		Vault:      "test",

@@ -61,16 +61,14 @@ type CognitiveForwarder interface {
 
 // Engine is the cognitive database engine implementing mbp.EngineAPI.
 type Engine struct {
-	semantic      *semanticEngine
-	store         storage.EngineStore
-	legacyRepairs storage.LegacyRepairs
-	authStore     *auth.Store // nil = use Plasticity defaults (e.g. in tests)
-	fts           *fts.Index
+	semantic  *semanticEngine
+	store     storage.EngineStore
+	authStore *auth.Store // nil = use Plasticity defaults (e.g. in tests)
+	fts       *fts.Index
 
 	// kwCoverage caches keywordUnindexedLive per vault (observability.go).
 	kwCoverageMu sync.Mutex
 	kwCoverage   map[[8]byte]kwCoverageEntry
-	ftsWorker    *fts.Worker // async FTS indexing — decoupled from write hot path
 	activation   *activation.ActivationEngine
 	triggers     *trigger.TriggerSystem
 	// ──────────────────────────────────────────────────────────────────
@@ -167,22 +165,7 @@ type Engine struct {
 	pruneDone            chan struct{} // signals prune worker shutdown
 	idempotencySweepDone chan struct{} // signals idempotency sweep worker shutdown
 	archiveGCDone        chan struct{} // signals archive GC worker shutdown
-	evolveRepairDone     chan struct{} // signals evolve entity-link repair completion
-	evolveRepairDelay    time.Duration // startup delay before the repair pass
-	// assocWeightRepairDone is closed ONLY when the one-shot pre-fix
-	// full-weight association-key repair (#756) completes cleanly.
-	// runPruneWorker gates assoc decay on it — decay destroys the repair's
-	// disambiguator, so a failed pass parks decay instead of opening the gate.
-	assocWeightRepairDone chan struct{}
-	// assocWeightRepairExited is closed unconditionally when that goroutine
-	// returns — cleanly, in error, on panic, or on shutdown. Stop() waits on
-	// THIS one, so a parked gate can never hang shutdown or leak the goroutine.
-	assocWeightRepairExited chan struct{}
-	assocWeightRepairDelay  time.Duration // startup delay before that pass
-	// decayAssocWeightsFn, when non-nil, replaces the store call decayAllVaults
-	// makes. Test-only seam: it is what lets a unit test prove the repair gate
-	// actually suppresses decay calls rather than merely existing in the source.
-	decayAssocWeightsFn func(ctx context.Context, ws [8]byte, halfLife time.Duration, minWeight float32, archiveThreshold float64) (int, error)
+	decayAssocWeightsFn  func(ctx context.Context, ws [8]byte, halfLife time.Duration, minWeight float32, archiveThreshold float64) (int, error)
 	// assocDecayWarned dedupes the per-vault association-decay config WARNs so
 	// a ~60s sweep cannot turn a one-line diagnostic into a log flood.
 	// vault name (string) -> struct{}.
@@ -195,13 +178,8 @@ type Engine struct {
 	// inertDecayWarned dedupes warnInertACTRDecay (honest clock): once per
 	// process per (vault, source, value).
 	inertDecayWarned sync.Map
-	// repairAssocWeightsFn, when non-nil, replaces the per-vault store call the
-	// repair pass makes. Test-only seam, and the only way to exercise the
-	// failure policy: a real forced storage error is not reachable from a test
-	// without closing the store out from under the engine.
-	repairAssocWeightsFn func(ctx context.Context, ws [8]byte) (int, error)
-	coherence            *coherence.Registry   // per-vault incremental coherence counters
-	scoring              storage.FeedbackStore // per-vault learnable scoring weights
+	coherence        *coherence.Registry   // per-vault incremental coherence counters
+	scoring          storage.FeedbackStore // per-vault learnable scoring weights
 
 	// semanticOKAt / semanticDegradedAt are the Unix-nano times of the most
 	// recent recall whose query embedding succeeded / fell back to BM25-only
@@ -581,23 +559,10 @@ func NewEngine(cfg EngineConfig) *Engine {
 	// Start async novelty worker to decouple O(N) Jaccard scan from write hot path.
 	// engine:spawn-ok — tracked by noveltyDone channel, drained in Stop()
 	go e.runNoveltyWorker()
-	if cfg.FTSIndex != nil {
-		e.ftsWorker = fts.NewWorker(cfg.FTSIndex)
-	}
-	e.legacyRepairs, _ = store.(storage.LegacyRepairs)
 	if err := store.InitializeVaults(cfg.AuthStore.KnownVaultNames); err != nil {
 		slog.Error("engine: initialize vaults", "err", err)
 	}
 
-	// T1: Wire cognitive callbacks to trigger system.
-	// Initialization order note: HebbianWorker's background goroutine is already running
-	// at this point (it auto-starts inside NewHebbianWorkerWithDB). Setting OnWeightUpdate
-	// here is safe because NewEngine has not returned yet — no caller can enqueue a
-	// CoActivationEvent through the engine API before this assignment completes.
-	// The dynamic Cortex-promotion path (SetCognitiveWorkers) sets the callback before
-	// publishing the worker reference, giving the same guarantee for hot-swap scenarios.
-	// For an even stronger guarantee, pass the callback directly to NewHebbianWorkerWithDB
-	// so it is set before the goroutine starts.
 	if e.hebbianWorker != nil && e.triggers != nil {
 		e.hebbianWorker.OnWeightUpdate = func(ws [8]byte, id [16]byte, field string, old, new float64) {
 			vaultID := wsVaultID(ws)
@@ -642,28 +607,6 @@ func NewEngine(cfg EngineConfig) *Engine {
 	// engine:spawn-ok — tracked by archiveGCDone channel, drained in Stop()
 	go e.runArchiveGCWorker()
 
-	// One-shot startup repair (after a delay) for supersede-successors
-	// stripped of their entity links by the pre-fix Evolve path (#622).
-	e.evolveRepairDelay = defaultEvolveRepairDelay()
-	if cfg.EvolveRepairDelay != nil {
-		e.evolveRepairDelay = *cfg.EvolveRepairDelay
-	}
-	e.evolveRepairDone = make(chan struct{})
-	// engine:spawn-ok — tracked by evolveRepairDone channel, drained in Stop()
-	go e.runEvolveEntityLinkRepair()
-
-	// One-shot startup repair for pre-fix full-weight association keys, which
-	// the overflowed WeightComplement wrote at the weight-0.0 position (#756).
-	// Must precede the first assoc-decay pass; runPruneWorker gates on
-	// assocWeightRepairDone to guarantee that, not merely hope for it.
-	e.assocWeightRepairDelay = defaultAssocWeightRepairDelay()
-	if cfg.AssocWeightRepairDelay != nil {
-		e.assocWeightRepairDelay = *cfg.AssocWeightRepairDelay
-	}
-	e.assocWeightRepairDone = make(chan struct{})
-	e.assocWeightRepairExited = make(chan struct{})
-	// engine:spawn-ok — tracked by assocWeightRepairExited channel, drained in Stop()
-	go e.runLegacyFullWeightAssocRepair()
 	if e.semantic != nil {
 		e.spawnJob(e.semantic.run)
 	}
@@ -758,12 +701,6 @@ func (e *Engine) Stop() {
 				slog.Warn("engine: novelty worker did not exit within 5s")
 			}
 		}
-		// Drain the FTS worker — flushes any queued indexing jobs before exit.
-		if e.ftsWorker != nil {
-			e.ftsWorker.Stop()
-		}
-		// Close the activation engine's drainLog goroutine. Must happen after FTS
-		// worker stops (writes may reference activation) but before other cleanup.
 		if e.activation != nil {
 			e.activation.Close()
 		}
@@ -817,26 +754,6 @@ func (e *Engine) Stop() {
 			case <-e.archiveGCDone:
 			case <-time.After(5 * time.Second):
 				slog.Warn("engine: archive GC worker did not exit within 5s")
-			}
-		}
-
-		// Wait for the evolve entity-link repair pass to exit.
-		if e.evolveRepairDone != nil {
-			select {
-			case <-e.evolveRepairDone:
-			case <-time.After(5 * time.Second):
-				slog.Warn("engine: evolve entity-link repair did not exit within 5s")
-			}
-		}
-
-		// Wait for the full-weight association repair pass to exit. This waits
-		// on the EXITED channel, not the gate channel: the gate stays shut on a
-		// non-clean pass, and shutdown must never depend on repair success.
-		if e.assocWeightRepairExited != nil {
-			select {
-			case <-e.assocWeightRepairExited:
-			case <-time.After(5 * time.Second):
-				slog.Warn("engine: legacy full-weight association repair did not exit within 5s")
 			}
 		}
 
@@ -916,27 +833,6 @@ func (e *Engine) spawnJob(fn func()) bool {
 	return true
 }
 
-// waitWriteTimeIdle blocks until every write-time async worker has finished
-// the work enqueued so far: the three association workers (autoAssoc,
-// neighborWorker, goalLinkWorker) AND the FTS indexer (ftsWorker), all of
-// which run off the Write() hot path (see the Intend/Write enqueue sites) so
-// normal callers never await them — recall tolerates their eventual
-// consistency by design. It also drains the activation engine's async log
-// drainer (see below) — not a write-time worker, but folded in here so the
-// harness has a single drain call to make between scripted steps.
-//
-// Test-only synchronization helper: the prospective acceptance harness arms
-// intentions via Intend() (which calls Write()) and then immediately runs
-// scripted Activate() calls that depend both on associations these workers
-// create (RelSupports for the BFS pool) AND on the intention being FTS-indexed
-// (the only recall path with the harness's noop zero-vector embeddings). Async
-// FTS indexing is decoupled from the write hot path (ftsWorker), so without
-// flushing it a scripted call can run before its intention is searchable and
-// the intention silently "does not fire" — the residual harness flake under
-// -race/CPU contention. Draining all of it makes the harness observe steady
-// state before asserting recall. Production scheduling/dispatch is unchanged;
-// this only adds the ability to await it.
-//
 // activation.WaitLogIdle (drainLog/logCh): Run() submits each activation's
 // result set to a buffered channel that a single goroutine drains into
 // assocLog, which phase4HebbianBoost reads on the NEXT call to boost
@@ -984,11 +880,6 @@ func (e *Engine) WaitWriteTimeIdle() {
 	}
 	if e.goalLinkWorker != nil {
 		e.goalLinkWorker.WaitIdle()
-	}
-	if e.ftsWorker != nil {
-		// Best-effort in a test helper; the timeout is generous enough that it
-		// never trips for the handful of intentions the harness arms.
-		_ = e.ftsWorker.Flush(10 * time.Second)
 	}
 	if e.activation != nil {
 		e.activation.WaitLogIdle()
@@ -1118,10 +1009,6 @@ func (e *Engine) generateEmbeddingBrief(ctx context.Context, items []mbp.Activat
 	return nil
 }
 
-// Store returns the underlying PebbleStore.
-// Prefer the typed engine methods (GetEngram, UpdateTags)
-// over direct Store() access. Store() is retained for HNSW plugin wiring that
-// requires the raw store adapter.
 func (e *Engine) Store() storage.EngineStore {
 	return e.store
 }
@@ -1180,28 +1067,7 @@ func (e *Engine) UpdateTags(ctx context.Context, vault string, id storage.ULID, 
 
 	unlock := e.store.LockEngram(id)
 	defer unlock()
-	change, err := e.store.UpdateTagsLocked(ctx, wsPrefix, id, tags)
-	if err != nil {
-		return err
-	}
-	if err := e.reindexTags(wsPrefix, change); err != nil {
-		slog.Warn("engine: update_tags: fts reindex failed", "id", id.String(), "err", err)
-	}
-	return nil
-}
-
-func (e *Engine) reindexTags(ws [8]byte, change *storage.TagChange) error {
-	if e.fts == nil || change == nil {
-		return nil
-	}
-	eng := change.Engram
-	next := fts.Document{Concept: eng.Concept, CreatedBy: eng.CreatedBy, Content: eng.Content, Tags: eng.Tags}
-	prev := next
-	prev.Tags = change.PreviousTags
-	err := e.fts.ReindexEngram(ws, eng.ID, prev, next)
-	if eng.State == storage.StateSoftDeleted && !activation.CarriesSupersessionSignature(eng) {
-		return errors.Join(err, e.fts.DeleteEngram(ws, eng.ID, next.Concept, next.CreatedBy, next.Content, next.Tags))
-	}
+	_, err = e.store.UpdateTagsLocked(ctx, wsPrefix, id, tags)
 	return err
 }
 
@@ -1223,9 +1089,6 @@ func (e *Engine) MergeDuplicates(ctx context.Context, vault string, ws [8]byte, 
 	result, err := e.store.MergeDuplicatesLocked(ctx, ws, cluster)
 	if err != nil {
 		return 0, err
-	}
-	if err := e.reindexTags(ws, result.Tags); err != nil {
-		return result.Archived, fmt.Errorf("reindex merged tags: %w", err)
 	}
 	return result.Archived, nil
 }
@@ -1469,10 +1332,7 @@ func (e *Engine) writeWithPreflight(ctx context.Context, req *mbp.WriteRequest, 
 		err = e.commitNewEngramSuperseding(ctx, vaultName, wsPrefix, eng, declared)
 		eng.Associations = edges
 	} else {
-		err = e.commitAndIndex(wsPrefix, func() error {
-			_, err := e.store.WriteEngram(ctx, wsPrefix, eng)
-			return err
-		}, eng)
+		_, err = e.store.WriteEngram(ctx, wsPrefix, eng)
 	}
 	if err != nil {
 		return nil, engramWriteError(err)
@@ -1561,7 +1421,7 @@ func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.Wri
 			return nil, engramWriteError(err)
 		}
 		batch.RepointUpsertKey(wsPrefix, keyHash, p.eng.ID)
-		if err := e.commitAndIndex(wsPrefix, batch.Commit, p.eng); err != nil {
+		if err := batch.Commit(); err != nil {
 			return nil, engramWriteError(err)
 		}
 		e.noteTwinWrite(ctx, wsPrefix, p.vault, p.eng.ID, 0)
@@ -2954,27 +2814,15 @@ func (e *Engine) Forget(ctx context.Context, req *mbp.ForgetRequest) (*mbp.Forge
 	return &mbp.ForgetResponse{OK: true}, nil
 }
 
-// softForget is Forget's soft branch: the state change and the keyword
-// postings' removal, as one unit under the engram's stripe lock, so a
-// concurrent Restore or retag of the same memory cannot land between them
-// (Restore re-adds the postings under the same lock). The postings are
-// derived from the record read under the lock, i.e. the text and tags that
-// produced them.
 func (e *Engine) softForget(ctx context.Context, wsPrefix [8]byte, id storage.ULID) error {
 	unlock := e.store.LockEngram(id)
 	defer unlock()
-	eng, err := e.store.SoftDeleteLocked(context.WithoutCancel(ctx), wsPrefix, id)
+	_, err := e.store.SoftDeleteLocked(context.WithoutCancel(ctx), wsPrefix, id)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return ErrEngramNotFound
 		}
 		return fmt.Errorf("soft delete: %w", err)
-	}
-	// Remove FTS posting-list entries so soft-deleted engrams do not appear in search.
-	if e.fts != nil {
-		if ftErr := e.fts.DeleteEngram(wsPrefix, [16]byte(id), eng.Concept, eng.CreatedBy, eng.Content, eng.Tags); ftErr != nil {
-			slog.Warn("engine: fts cleanup failed after soft delete", "id", id.String(), "error", ftErr)
-		}
 	}
 	return nil
 }
@@ -2983,11 +2831,6 @@ func (e *Engine) hardDelete(ctx context.Context, ws [8]byte, id storage.ULID) (*
 	eng, err := e.store.DeleteEngram(ctx, ws, id)
 	if err != nil {
 		return nil, err
-	}
-	if e.fts != nil && eng != nil {
-		if err := e.fts.DeleteEngram(ws, id, eng.Concept, eng.CreatedBy, eng.Content, eng.Tags); err != nil {
-			slog.Warn("engine: fts cleanup failed after hard delete", "id", id.String(), "error", err)
-		}
 	}
 	if e.hnswRegistry != nil {
 		e.hnswRegistry.TombstoneNode(ws, id)
@@ -3238,12 +3081,6 @@ func (e *Engine) EmbedHealth() EmbedHealth {
 // this used to read through the cache, unlocked, and write that copy's
 // Confidence/Relevance/Stability/AccessCount/LastAccess back, losing a write
 // that landed in between (TestRestore_ReadsCommittedStateUnderLock).
-//
-// Restore is the inverse of Forget's soft delete. Forget changes the state
-// (0x01/0x02 record, 0x0B index; the retired set re-derives from the record)
-// and drops the keyword (FTS) postings; Restore sets the state back and
-// re-adds the postings from the memory's CURRENT text and tags, without
-// moving the corpus statistics (fts.DeleteEngram never decremented them).
 func (e *Engine) Restore(ctx context.Context, vault, id string) (*storage.Engram, error) {
 	if err := e.refuseWrite(ctx); err != nil {
 		return nil, err
@@ -3267,21 +3104,6 @@ func (e *Engine) Restore(ctx context.Context, vault, id string) (*storage.Engram
 			return nil, ErrEngramNotFound
 		}
 		return nil, fmt.Errorf("restore: %w", err)
-	}
-
-	// Re-add the keyword postings Forget dropped. ReindexEngram with the same
-	// document on both sides writes every posting and trigram for it and
-	// moves no document frequency and no corpus count — the exact inverse of
-	// fts.DeleteEngram, which removes postings and leaves the statistics. It
-	// is idempotent, so a memory whose postings were never dropped (an
-	// archived one, a superseded version) comes out unchanged. Under the
-	// lock, so it cannot interleave with a concurrent Forget's delete or a
-	// retag's reindex of the same memory.
-	if e.fts != nil {
-		doc := fts.Document{Concept: eng.Concept, CreatedBy: eng.CreatedBy, Content: eng.Content, Tags: eng.Tags}
-		if err := e.fts.ReindexEngram(ws, [16]byte(ulid), doc, doc); err != nil {
-			slog.Warn("engine: restore: keyword postings not rebuilt; run `muninn vault reindex-fts <name>`", "id", id, "err", err)
-		}
 	}
 
 	return eng, nil
@@ -3726,32 +3548,10 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 	if upsertKeyHash != nil {
 		batch.RepointUpsertKey(wsPrefix, *upsertKeyHash, newULID)
 	}
-	if err := e.commitAndIndex(wsPrefix, batch.Commit, newEng); err != nil {
+	if err := batch.Commit(); err != nil {
 		return nil, fmt.Errorf("evolve: batch commit: %w", clientEmbeddingError(err))
 	}
 
-	if e.legacyRepairs != nil {
-		for _, name := range carriedEntities {
-			if err := e.store.IncrementEntityMentionCount(ctx, wsPrefix, name); err != nil {
-				slog.Warn("engine: evolve: failed to increment mention count for carried entity", "entity", name, "engram", newULID.String(), "err", err)
-			}
-		}
-		const maxCoOccurrenceEntities = 50
-		coNames := carriedEntities
-		if len(coNames) > maxCoOccurrenceEntities {
-			slog.Warn("engine: evolve: engram has unusually many carried entities, co-occurrence funding capped",
-				"engram", newULID.String(), "entity_count", len(carriedEntities), "cap", maxCoOccurrenceEntities)
-			coNames = coNames[:maxCoOccurrenceEntities]
-		}
-		for i := 0; i < len(coNames); i++ {
-			for j := i + 1; j < len(coNames); j++ {
-				if err := e.store.IncrementEntityCoOccurrence(ctx, wsPrefix, coNames[i], coNames[j]); err != nil {
-					slog.Warn("engine: evolve: failed to increment co-occurrence for carried pair", "a", coNames[i], "b", coNames[j], "engram", newULID.String(), "err", err)
-				}
-			}
-		}
-
-	}
 	// Caller-supplied inline entities replace the carry: the update changed what
 	// the memory is about. These are genuinely new mentions, so they take the
 	// same path remember's inline entities do — record upsert (which funds the
@@ -3776,11 +3576,6 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		}
 		for i := 0; i < len(linkedEntityNames); i++ {
 			for j := i + 1; j < len(linkedEntityNames); j++ {
-				if e.legacyRepairs != nil {
-					if err := e.store.IncrementEntityCoOccurrence(ctx, wsPrefix, linkedEntityNames[i], linkedEntityNames[j]); err != nil {
-						slog.Warn("engine: evolve: failed to increment co-occurrence", "vault", vault, "engram", newULID.String(), "entity_a", linkedEntityNames[i], "entity_b", linkedEntityNames[j], "err", err)
-					}
-				}
 				if err := e.store.UpsertRelationshipRecord(ctx, wsPrefix, newULID, storage.RelationshipRecord{
 					FromEntity: linkedEntityNames[i],
 					ToEntity:   linkedEntityNames[j],
@@ -4510,50 +4305,12 @@ func (e *Engine) pruneVaults(ctx context.Context, vaults []string, now time.Time
 
 // decayAllVaults runs one association-decay sweep across the given vaults,
 // honouring each vault's plasticity.
-//
-// It is a method, not a block inside runPruneWorker, so the gate below can be
-// unit-tested directly. That matters: the pre-review version of this code had
-// the gate inlined in the worker loop, and DELETING it left the whole engine
-// suite green — the gate was wiring nobody tested (review finding B2).
-//
-// The gate: association decay must never run before the one-shot full-weight
-// repair has swept cleanly (#756). Post-#762 decay no longer deletes or clamps
-// a weight-0 pre-fix key on its own — the drop guard skips an edge whose
-// ceiling sits at or above its stored weight, and a zero weight is never below
-// it. What still destroys the repair's evidence is the ADOPTION path: a pre-fix
-// key whose value carries neither lastActivated nor createdAt gets stamped,
-// which rewrites the fwd/rev keys and sets the 0x14 index to 0.0 — overwriting
-// the weight-1.0 index entry that is the repair's only disambiguator. A pass
-// that errored keeps this shut for the process lifetime (see
-// runLegacyFullWeightAssocRepair's failure policy), so decay is parked rather
-// than allowed to destroy repairable state.
 func (e *Engine) decayAllVaults(ctx context.Context, vaults []string) {
-	// #760: association decay writes are keyed by weight (AssocFwdKey/AssocRevKey
-	// encode the float32 weight itself), and the decay formula (COG-28) is an
-	// independent recompute from stored peakWeight/lastActivated rather than an
-	// incremental step. Two nodes evaluating it a tick apart land on two
-	// different float32 weights for the same edge — two different LIVE keys,
-	// not one edge updated twice. Running this on every cluster node
-	// (leader AND followers) therefore does not converge; it leaves stale
-	// duplicate keys behind every pass. Followers already receive the leader's
-	// decayed weights through the ordinary replication stream, so they must
-	// not ALSO decay independently. This reuses the single-writer gate
-	// (e.writeGate, #596) rather than adding a second leadership signal — the
-	// same pattern the periodic replication-log prune already uses
-	// (ClusterCoordinator.startPeriodicPrune: "if !c.IsLeader() { continue }").
-	// A nil gate (standalone, non-cluster) decays exactly as before.
 	if err := e.refuseNonLeaderWrite(); err != nil {
 		slog.Debug("assoc decay skipped: not the cluster leader", "err", err)
 		return
 	}
-	if !e.assocWeightRepairComplete() {
-		slog.Debug("assoc decay deferred: full-weight repair pass has not completed cleanly")
-		return
-	}
 	for _, vaultName := range vaults {
-		// Before the vault's own decay gate: rows an older binary archived
-		// are restored even in a vault whose decay is now switched off.
-		e.restoreArchivedSupersedesOnce(ctx, vaultName, e.store.ResolveVaultPrefix(vaultName))
 		resolved := e.ResolveVaultPlasticity(vaultName)
 		// COG-16 unchanged: AssocDecayFactor is still the gate. It is now only
 		// a switch — the rate lives in AssocHalfLifeDays (#762).
@@ -5156,4 +4913,13 @@ func countRecallError(vault string, err error) {
 		reason = "canceled"
 	}
 	metrics.RecallErrorsTotal.WithLabelValues(vault, reason).Inc()
+}
+
+func hasSubstantiveRelationships(rels []storage.RelationshipRecord) bool {
+	for _, rec := range rels {
+		if rec.RelType != "co_occurs_with" {
+			return true
+		}
+	}
+	return false
 }

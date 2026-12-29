@@ -10,7 +10,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/engine/circuit"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/provider"
@@ -187,7 +186,7 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 		}
 
 		preFlags, preRevs, flagsErr := e.store.GetDigestState(ctx, ws, eng.ID)
-		if flagsErr != nil && !errors.Is(flagsErr, pebble.ErrNotFound) {
+		if flagsErr != nil && !errors.Is(flagsErr, storage.ErrNotFound) {
 			return nil, fmt.Errorf("replay enrichment: read enrichment flags: %w", flagsErr)
 		}
 		pending := (plugin.AllEnrichmentStages.MissingFrom(eng) &^ plugin.EnrichmentStages(preFlags)) & stageMask
@@ -396,7 +395,7 @@ func (e *Engine) commitReplayEnrichment(ctx context.Context, vault string, id st
 	persistCtx := context.WithoutCancel(ctx)
 	liveEng, err := e.store.GetEngramUncached(persistCtx, ws, id)
 	if err != nil {
-		if errors.Is(err, pebble.ErrNotFound) || errors.Is(err, storage.ErrNotFound) {
+		if errors.Is(err, storage.ErrNotFound) {
 			return false, nil
 		}
 		return false, fmt.Errorf("replay enrichment: get engram: %w", err)
@@ -406,7 +405,7 @@ func (e *Engine) commitReplayEnrichment(ctx context.Context, vault string, id st
 	}
 
 	liveFlags, liveRevs, flagsErr := e.store.GetDigestState(persistCtx, ws, id)
-	if flagsErr != nil && !errors.Is(flagsErr, pebble.ErrNotFound) {
+	if flagsErr != nil && !errors.Is(flagsErr, storage.ErrNotFound) {
 		return false, fmt.Errorf("replay enrichment: get digest state: %w", flagsErr)
 	}
 
@@ -702,7 +701,7 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 		return nil, plugin.ErrEnrichmentSupersededDeleted
 	}
 	_, currentRevs, flagsErr := e.store.GetDigestState(ctx, ws, id)
-	if flagsErr != nil && !errors.Is(flagsErr, pebble.ErrNotFound) {
+	if flagsErr != nil && !errors.Is(flagsErr, storage.ErrNotFound) {
 		return nil, fmt.Errorf("apply enrichment: get digest flags: %w", flagsErr)
 	}
 

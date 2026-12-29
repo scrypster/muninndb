@@ -160,9 +160,6 @@ func TestActivate_ConcurrentSafety(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// Wait for the async FTS worker to index the written engrams.
-	awaitFTS(t, eng)
-
 	// Launch 10 concurrent Activate calls.
 	var wg sync.WaitGroup
 	errs := make([]error, 10)

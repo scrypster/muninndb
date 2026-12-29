@@ -84,9 +84,6 @@ func TestDedupOnlyAbsorbsLiveMembersOnce(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := idx.IndexEngram(ws, id, row.Concept, row.CreatedBy, row.Content, row.Tags); err != nil {
-			t.Fatal(err)
-		}
 		ids = append(ids, id)
 	}
 	_, candidates, err := scanDedupVault(ctx, store, ws, vault)

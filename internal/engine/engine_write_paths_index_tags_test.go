@@ -13,7 +13,6 @@ import (
 // keywordHolders returns the ids the keyword index matches for one word.
 func keywordHolders(t *testing.T, eng *Engine, ws [8]byte, word string) map[string]bool {
 	t.Helper()
-	awaitFTS(t, eng)
 	hits, err := eng.fts.Search(context.Background(), ws, word, 50)
 	if err != nil {
 		t.Fatalf("Search(%q): %v", word, err)
@@ -173,7 +172,6 @@ func TestRememberTree_RegistersItsVault(t *testing.T) {
 	if !listed {
 		t.Errorf("a vault written only by RememberTree is not in the vault list (%q)", names)
 	}
-	awaitFTS(t, eng)
 	if _, err := eng.ReindexFTSVault(ctx, vault); err != nil {
 		t.Errorf("the keyword index rebuild cannot reach a tree-only vault: %v", err)
 	}

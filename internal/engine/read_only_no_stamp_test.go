@@ -31,9 +31,6 @@ func coldEngram(t *testing.T, eng *Engine, vault, concept, content string) stora
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.fts.IndexEngram(ws, [16]byte(id), concept, "", content, nil); err != nil {
-		t.Fatal(err)
-	}
 	if got := eng.store.EngramLastAccessNs(ws, id); got != 0 {
 		t.Fatalf("fixture: cold engram already stamped (%d)", got)
 	}
@@ -66,7 +63,6 @@ func TestReadOnlyReadPaths_DoNotStampCacheRecency(t *testing.T) {
 			defer cleanup()
 			const vault = "trail-readonly"
 			id := coldEngram(t, eng, vault, "waterbar drainage", "the waterbar on switchback four drains to the left")
-			awaitFTS(t, eng)
 			if err := read(eng, vault, id); err != nil {
 				t.Fatal(err)
 			}
@@ -94,7 +90,6 @@ func TestReadOnlyRead_DoesNotChangeTheNextReadOnlyRecall(t *testing.T) {
 		}
 	}
 	target := coldEngram(t, eng, vault, "crosscut saw sharpening", "the crosscut saw was sharpened before the blowdown season")
-	awaitFTS(t, eng)
 	eng.WaitWriteTimeIdle()
 
 	recall := func() string {

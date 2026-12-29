@@ -1,26 +1,23 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 )
 
-// newTestStoreHelper creates a PebbleStore backed by a temporary directory.
-// Returns the store and a cleanup function.
-func newTestStoreHelper(t *testing.T) (*PebbleStore, func()) {
+func newTestStoreHelper(t *testing.T) (*v2bridge.Store, func()) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "muninndb-assoc-weight-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
-	db, err := OpenPebble(dir, DefaultOptions())
-	if err != nil {
-		os.RemoveAll(dir)
-		t.Fatalf("OpenPebble: %v", err)
-	}
-	store := NewPebbleStore(db, PebbleStoreConfig{CacheSize: 100})
+
+	store := newV2Store(t)
 	cleanup := func() {
 		store.Close()
 		os.RemoveAll(dir)
@@ -28,8 +25,6 @@ func newTestStoreHelper(t *testing.T) (*PebbleStore, func()) {
 	return store, cleanup
 }
 
-// TestAssocWeightIndex_O1Lookup verifies GetAssocWeight uses the 0x14 index
-// for direct O(1) lookups instead of scanning all forward associations.
 func TestAssocWeightIndex_O1Lookup(t *testing.T) {
 	store, cleanup := newTestStoreHelper(t)
 	defer cleanup()
@@ -37,14 +32,14 @@ func TestAssocWeightIndex_O1Lookup(t *testing.T) {
 	ctx := context.Background()
 	ws := store.VaultPrefix("test-vault")
 
-	a := NewULID()
-	b := NewULID()
-	c := NewULID()
+	a := storage.NewULID()
+	b := storage.NewULID()
+	c := storage.NewULID()
 	seedEndpoints(t, store, ws, a, b, c)
 
 	// Write three associations from a
-	assocAB := &Association{TargetID: b, Weight: 0.8}
-	assocAC := &Association{TargetID: c, Weight: 0.3}
+	assocAB := &storage.Association{TargetID: b, Weight: 0.8}
+	assocAC := &storage.Association{TargetID: c, Weight: 0.3}
 	if err := store.WriteAssociation(ctx, ws, a, b, assocAB); err != nil {
 		t.Fatalf("WriteAssociation a->b: %v", err)
 	}
@@ -70,7 +65,7 @@ func TestAssocWeightIndex_O1Lookup(t *testing.T) {
 	}
 
 	// Non-existent pair should return 0
-	d := NewULID()
+	d := storage.NewULID()
 	w3, err := store.GetAssocWeight(ctx, ws, a, d)
 	if err != nil {
 		t.Fatalf("GetAssocWeight a->d: %v", err)
@@ -80,7 +75,6 @@ func TestAssocWeightIndex_O1Lookup(t *testing.T) {
 	}
 }
 
-// TestAssocWeightIndex_UpdateWeight verifies UpdateAssocWeight keeps the index current.
 func TestAssocWeightIndex_UpdateWeight(t *testing.T) {
 	store, cleanup := newTestStoreHelper(t)
 	defer cleanup()
@@ -88,11 +82,11 @@ func TestAssocWeightIndex_UpdateWeight(t *testing.T) {
 	ctx := context.Background()
 	ws := store.VaultPrefix("update-test")
 
-	a := NewULID()
-	b := NewULID()
+	a := storage.NewULID()
+	b := storage.NewULID()
 	seedEndpoints(t, store, ws, a, b)
 
-	assoc := &Association{TargetID: b, Weight: 0.5}
+	assoc := &storage.Association{TargetID: b, Weight: 0.5}
 	if err := store.WriteAssociation(ctx, ws, a, b, assoc); err != nil {
 		t.Fatal(err)
 	}
@@ -112,9 +106,6 @@ func TestAssocWeightIndex_UpdateWeight(t *testing.T) {
 	}
 }
 
-// TestAssocWeightIndex_DecayFloorsClampsEntry verifies DecayAssocWeights clamps
-// the association to PeakWeight*0.05 floor (rather than deleting) when weight drops
-// below minWeight. The 0x14 index entry is updated to the floor value.
 func TestAssocWeightIndex_DecayFloorsClampsEntry(t *testing.T) {
 	store, cleanup := newTestStoreHelper(t)
 	defer cleanup()
@@ -122,13 +113,13 @@ func TestAssocWeightIndex_DecayFloorsClampsEntry(t *testing.T) {
 	ctx := context.Background()
 	ws := store.VaultPrefix("decay-test")
 
-	a := NewULID()
-	b := NewULID()
+	a := storage.NewULID()
+	b := storage.NewULID()
 	seedEndpoints(t, store, ws, a, b)
 
 	// PeakWeight seeds to 0.05 at WriteAssociation time. lastActivated is 30
 	// days back so the elapsed-time ceiling (COG-27) is far below minWeight.
-	assoc := &Association{TargetID: b, Weight: 0.05, LastActivated: int32(time.Now().Add(-30 * 24 * time.Hour).Unix())}
+	assoc := &storage.Association{TargetID: b, Weight: 0.05, LastActivated: int32(time.Now().Add(-30 * 24 * time.Hour).Unix())}
 	if err := store.WriteAssociation(ctx, ws, a, b, assoc); err != nil {
 		t.Fatal(err)
 	}

@@ -3,11 +3,8 @@ package engine
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
-	"os"
 	"testing"
 	"time"
 
@@ -18,7 +15,6 @@ import (
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	mbp "github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/v2/policy"
@@ -41,118 +37,6 @@ import (
 // over a handful of rows, milliseconds per case. The O(vault) equivalent
 // belongs in a maintenance/repair pass, not in the gate.
 
-// danglingCensus walks 0x03 / 0x04 / 0x14 / 0x25 for a vault and returns every
-// row with an endpoint that has no 0x01 engram record.
-func danglingCensus(t *testing.T, db *pebble.DB, ws [8]byte) []string {
-	t.Helper()
-
-	live := func(id [16]byte) bool {
-		_, closer, err := db.Get(keys.EngramKey(ws, id))
-		if err != nil {
-			return false
-		}
-		_ = closer.Close()
-		return true
-	}
-
-	var out []string
-	scan := func(label string, p byte, wantLen int, srcAt, dstAt int) {
-		lo := append([]byte{p}, ws[:]...)
-		it, err := db.NewIter(&pebble.IterOptions{LowerBound: lo, UpperBound: keys.PrefixUpperBound(lo)})
-		if err != nil {
-			t.Fatalf("iter %s: %v", label, err)
-		}
-		defer it.Close()
-		for it.First(); it.Valid(); it.Next() {
-			k := it.Key()
-			if len(k) < wantLen {
-				continue
-			}
-			var src, dst [16]byte
-			copy(src[:], k[srcAt:srcAt+16])
-			copy(dst[:], k[dstAt:dstAt+16])
-			if !live(src) {
-				out = append(out, fmt.Sprintf("%s: source %s has no engram", label, storage.ULID(src)))
-			}
-			if !live(dst) {
-				out = append(out, fmt.Sprintf("%s: target %s has no engram", label, storage.ULID(dst)))
-			}
-		}
-	}
-	// 0x03: ws | src(16) | weightComplement(4) | dst(16)
-	scan("0x03 assoc-fwd", 0x03, 45, 9, 29)
-	// 0x04: ws | dst(16) | weightComplement(4) | src(16)
-	scan("0x04 assoc-rev", 0x04, 45, 29, 9)
-	// 0x14: ws | src(16) | dst(16)
-	scan("0x14 weight-index", 0x14, 41, 9, 25)
-	// 0x25: ws | src(16) | dst(16) — an archived edge to a dead engram is a
-	// dangle in waiting: recall's lazy restore writes it back live.
-	scan("0x25 assoc-archive", 0x25, 41, 9, 25)
-	return out
-}
-
-func danglingEnv(t *testing.T) (*Engine, *storage.PebbleStore, *pebble.DB) {
-	t.Helper()
-	dir, err := os.MkdirTemp("", "muninndb-sto31-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		os.RemoveAll(dir)
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
-	ftsIdx := fts.New(db)
-	embedder := &noopEmbedder{}
-	// A real HNSW registry, not nil: the hard-delete cascade's vector-index half
-	// (TombstoneNode) is unobservable without one.
-	hnswReg := hnsw.NewRegistry(db)
-	eng := NewEngine(EngineConfig{
-		Store:            store,
-		AuthStore:        auth.NewStore(db),
-		FTSIndex:         ftsIdx,
-		HNSWRegistry:     hnswReg,
-		ActivationEngine: activation.New(store, &ftsAdapter{ftsIdx}, nil, embedder),
-		TriggerSystem:    trigger.New(store, &ftsTrigAdapter{ftsIdx}, nil, embedder),
-		Embedder:         embedder,
-	})
-	t.Cleanup(func() {
-		eng.Stop()
-		store.Close()
-		os.RemoveAll(dir)
-	})
-	return eng, store, db
-}
-
-func TestSTO12_LegacyFullWeightRepair(t *testing.T) {
-	eng, store, db := danglingEnv(t)
-	const vault = "legacy-repair"
-	const sharedTag = "quarterly-planning"
-	ws := store.VaultPrefix(vault)
-	if err := store.WriteVaultName(ws, vault); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	w := danglingWriter(t, eng, vault, sharedTag)
-	source := w("seed neighbour", "planning notes that keep the tag alive")
-	target := w("archive rotation policy", "rotate the planning archive every quarter")
-
-	seedLegacyFullWeightRows(t, db, ws, source, target)
-	if _, err := eng.Forget(ctx, &mbp.ForgetRequest{
-		Vault: vault, ID: target.String(), Hard: true,
-	}); err != nil {
-		t.Fatalf("hard forget: %v", err)
-	}
-	if _, err := store.RepairLegacyFullWeightAssocKeys(ctx, ws); err != nil {
-		t.Fatalf("RepairLegacyFullWeightAssocKeys: %v", err)
-	}
-	eng.WaitWriteTimeIdle()
-	if bad := danglingCensus(t, db, ws); len(bad) > 0 {
-		t.Errorf("STO-12 violated: %d dangling association row(s)\n  %s", len(bad), joinLines(bad))
-	}
-}
-
 func TestSTO12_NoDanglingAssociationEdges(t *testing.T) {
 	const sharedTag = "quarterly-planning"
 
@@ -162,10 +46,6 @@ func TestSTO12_NoDanglingAssociationEdges(t *testing.T) {
 		run func(t *testing.T, eng *Engine, store *v2bridge.Store, vault string, ws [8]byte)
 	}{
 		{
-			// Leak 1: Engine.Forget's HARD branch never cleaned the FTS index
-			// (fts.DeleteEngram was called on the soft branch only), so
-			// autoassoc's tag search kept returning the dead ID and minting a
-			// RelRelatesTo edge to it on every later write sharing a tag.
 			name: "hard forget then ordinary writes on the same tag",
 			run: func(t *testing.T, eng *Engine, store *v2bridge.Store, vault string, ws [8]byte) {
 				w := danglingWriter(t, eng, vault, sharedTag)
@@ -502,36 +382,6 @@ func danglingWriter(t *testing.T, eng *Engine, vault, tag string) func(concept, 
 			t.Fatal(err)
 		}
 		return id
-	}
-}
-
-// seedLegacyFullWeightRows writes the three keys a PRE-FIX weight-1.0 edge left
-// on disk: 0x03 and 0x04 at complement 0xFFFFFFFF (the position the old encoder
-// produced for weight exactly 1.0), and a 0x14 index holding a true 1.0. That
-// disagreement is what RepairLegacyFullWeightAssocKeys scans for, and the keys
-// are written raw because no current encoder can produce that combination.
-func seedLegacyFullWeightRows(t *testing.T, db *pebble.DB, ws [8]byte, src, dst storage.ULID) {
-	t.Helper()
-	legacy := []byte{0xFF, 0xFF, 0xFF, 0xFF}
-	key := func(p byte, a, b storage.ULID) []byte {
-		k := make([]byte, 0, 45)
-		k = append(k, p)
-		k = append(k, ws[:]...)
-		k = append(k, a[:]...)
-		k = append(k, legacy...)
-		k = append(k, b[:]...)
-		return k
-	}
-	val := make([]byte, 26)
-	var idxVal [4]byte
-	binary.BigEndian.PutUint32(idxVal[:], math.Float32bits(1.0))
-	b := db.NewBatch()
-	defer b.Close()
-	_ = b.Set(key(0x03, src, dst), val, nil)
-	_ = b.Set(key(0x04, dst, src), val, nil)
-	_ = b.Set(keys.AssocWeightIndexKey(ws, [16]byte(src), [16]byte(dst)), idxVal[:], nil)
-	if err := b.Commit(pebble.NoSync); err != nil {
-		t.Fatalf("seed legacy full-weight rows: %v", err)
 	}
 }
 

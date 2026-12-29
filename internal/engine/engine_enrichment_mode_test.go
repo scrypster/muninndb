@@ -4,11 +4,14 @@ import (
 	"context"
 	"testing"
 
+	"github.com/scrypster/muninndb/internal/v2/v2test"
+
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -187,12 +190,9 @@ func TestCallerOnlySkipsEnrichmentForEachCallerStage(t *testing.T) {
 }
 
 func TestWritePartialEntityFailureKeepsStagePending(t *testing.T) {
-	db := openMemPebble(t)
-	e, _, store, cleanup := newEngineOverDB(t, db)
+	e, store, cleanup := testEnvWithEngineStore(t, v2test.New(t), func(s *v2bridge.Store) storage.EngineStore { return partialEntityStore{s} })
 	defer cleanup()
 	ws := store.ResolveVaultPrefix("default")
-	key := keys.EntityKey(ws, keys.EntityNameHash("broken"))
-	require.NoError(t, db.Set(key, []byte{0xc1}, nil))
 	req := &mbp.WriteRequest{
 		Vault: "default", Concept: "kiln", Content: "The kiln is broken.", Summary: "Needs repair.",
 		Entities: []mbp.InlineEntity{{Name: "broken"}, {Name: "kiln"}},
@@ -206,4 +206,13 @@ func TestWritePartialEntityFailureKeepsStagePending(t *testing.T) {
 	flags := digestFlags(t, e, ws, id)
 	require.NotZero(t, flags&plugin.DigestSummarized)
 	require.Zero(t, flags&(plugin.DigestEntities|plugin.DigestEnrich))
+}
+
+type partialEntityStore struct{ *v2bridge.Store }
+
+func (s partialEntityStore) WriteInlineEntity(ctx context.Context, ws [8]byte, id storage.ULID, r storage.EntityRecord) error {
+	if r.Name == "broken" {
+		return codec.ErrMalformedPayload
+	}
+	return s.Store.WriteInlineEntity(ctx, ws, id, r)
 }

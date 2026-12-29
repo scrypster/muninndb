@@ -5,18 +5,6 @@ import (
 	"time"
 )
 
-func TestConsistencyMode_Values(t *testing.T) {
-	if ModeEventual != 1 {
-		t.Errorf("ModeEventual = %d, want 1", ModeEventual)
-	}
-	if ModeStrong != 2 {
-		t.Errorf("ModeStrong = %d, want 2", ModeStrong)
-	}
-	if ModeBoundedStaleness != 3 {
-		t.Errorf("ModeBoundedStaleness = %d, want 3", ModeBoundedStaleness)
-	}
-}
-
 func TestNodeInfo_Fields(t *testing.T) {
 	exp := time.Now().Add(10 * time.Second)
 	n := NodeInfo{

@@ -516,7 +516,7 @@ func TestRetroactiveProcessor_SameIDInAnotherVault(t *testing.T) {
 			t.Fatalf("processing failed: %+v", rp.Stats())
 		}
 	}
-	registry.WaitPersisted()
+
 	if pushed.WS != active || pushed.ID != id {
 		t.Errorf("push received %+v, want vault %x and ID %s", pushed, active, id)
 	}

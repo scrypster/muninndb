@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/v2test"
@@ -137,43 +136,6 @@ func TestRenameVaultConfig_PreservesFields(t *testing.T) {
 	}
 	if old.Public {
 		t.Error("expected src-vault to return fail-closed default after rename")
-	}
-}
-
-func TestRenameVaultConfig_CorruptJSON(t *testing.T) {
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	// Write corrupt (non-JSON) bytes directly to the vault config key.
-	// Key format: 0x14 prefix + vault name bytes (matches vaultConfigKey).
-	vaultName := "corrupt-vault"
-	key := make([]byte, 1+len(vaultName))
-	key[0] = 0x14 // prefixVaultCfg
-	copy(key[1:], vaultName)
-
-	if err := db.Set(key, []byte("NOT-JSON!!!!}}}}"), pebble.Sync); err != nil {
-		t.Fatalf("writing corrupt data: %v", err)
-	}
-
-	s := auth.NewStore(db)
-
-	// RenameVaultConfig should hit the GetVaultConfig error branch
-	// and return nil (no-op).
-	if err := s.RenameVaultConfig("corrupt-vault", "new-name"); err != nil {
-		t.Fatalf("expected nil error for corrupt config, got: %v", err)
-	}
-
-	// Verify nothing was created for "new-name" — should get the
-	// fail-closed default (Public=false).
-	cfg, err := s.GetVaultConfig("new-name")
-	if err != nil {
-		t.Fatalf("GetVaultConfig(new-name): %v", err)
-	}
-	if cfg.Public {
-		t.Error("expected new-name to return fail-closed default (Public=false)")
 	}
 }
 

@@ -32,8 +32,13 @@ func (s CommitSite) owner() string { return s.File + ":" + s.Function }
 
 func AuditModuleRawPebbleCommits(repoRoot string) ([]CommitSite, error) {
 	methods := map[string]string{
-		"Commit": "(*github.com/cockroachdb/pebble.Batch).Commit",
-		"Apply":  "(*github.com/cockroachdb/pebble.DB).Apply",
+		"Commit":      "(*github.com/cockroachdb/pebble.Batch).Commit",
+		"Apply":       "(*github.com/cockroachdb/pebble.DB).Apply",
+		"Set":         "(*github.com/cockroachdb/pebble.DB).Set",
+		"Delete":      "(*github.com/cockroachdb/pebble.DB).Delete",
+		"DeleteRange": "(*github.com/cockroachdb/pebble.DB).DeleteRange",
+		"Merge":       "(*github.com/cockroachdb/pebble.DB).Merge",
+		"LogData":     "(*github.com/cockroachdb/pebble.DB).LogData",
 	}
 	files := token.NewFileSet()
 	tree := os.DirFS(repoRoot)
@@ -51,7 +56,7 @@ func AuditModuleRawPebbleCommits(repoRoot string) ([]CommitSite, error) {
 			if name == "." {
 				return nil
 			}
-			if strings.HasPrefix(d.Name(), ".") || d.Name() == "vendor" || d.Name() == "node_modules" || d.Name() == "testdata" {
+			if d.Name() == ".git" || d.Name() == "vendor" || d.Name() == "node_modules" {
 				return fs.SkipDir
 			}
 			if _, err := fs.Stat(tree, path.Join(name, "go.mod")); err == nil {
@@ -152,37 +157,42 @@ func commitTypeConfig(repoRoot string, dirs []string, files *token.FileSet) (*ty
 	}), Error: func(error) {}}, nil
 }
 
-func TestNoRawPebbleCommitsInV2(t *testing.T) {
+func TestNoRawPebbleCommitsAcrossModule(t *testing.T) {
 	t.Parallel()
 	allowed := map[string]int{
-		"internal/v2/storage/writer.go:(*Store).syncClusterState":                      1,
-		"internal/v2/storage/writer.go:(*Store).anchorStandaloneBaseline":              1,
-		"internal/v2/storage/writer.go:(*Store).handleClientBatchChunk":                1,
-		"internal/v2/storage/writer.go:(*Store).applyReplicaEntry":                     1,
-		"internal/v2/storage/writer.go:(*Store).commitStagedSnapshot":                  1,
-		"internal/v2/storage/writer.go:(*Store).verifyAndPreserveLocalProofsOffWriter": 1,
+		"internal/v2/storage/snapshot.go:(*Store).stageSnapshotIntoPebble":             1,
 		"internal/v2/storage/snapshot.go:deleteDatasetRanges":                          1,
+		"internal/v2/storage/snapshot.go:deleteProofGenRange":                          1,
 		"internal/v2/storage/snapshot.go:sweepOrphanDatasets":                          1,
 		"internal/v2/storage/snapshot.go:sweepOrphanProofGens":                         1,
-		"internal/v2/storage/snapshot.go:(*Store).stageSnapshotIntoPebble":             1,
+		"internal/v2/storage/writer.go:(*Store).anchorStandaloneBaseline":              1,
+		"internal/v2/storage/writer.go:(*Store).applyReplicaEntry":                     2,
+		"internal/v2/storage/writer.go:(*Store).commitStagedSnapshot":                  1,
+		"internal/v2/storage/writer.go:(*Store).handleClientBatchChunk":                1,
+		"internal/v2/storage/writer.go:(*Store).persistReplicationHalt":                1,
+		"internal/v2/storage/writer.go:(*Store).syncClusterState":                      1,
+		"internal/v2/storage/writer.go:(*Store).verifyAndPreserveLocalProofsOffWriter": 1,
+		"internal/v2/storage/writer.go:applyRoleTransition":                            2,
+		"internal/v2/storage/writer.go:loadOrInitNodeRoot":                             1,
 		"internal/v2/upgrade/ensure.go:writeImport":                                    3,
+		"internal/v2/upgrade/entity.go:(decoder).referenceEntity":                      1,
 		"internal/v2/upgrade/indexes.go:(*productionTarget).BuildIndexes":              1,
 		"internal/v2/upgrade/indexes.go:indexRows":                                     1,
 		"internal/v2/upgrade/manifest.go:migrateForward":                               1,
+		"internal/v2/upgrade/project.go:(*productionTarget).claim":                     1,
+		"internal/v2/upgrade/target.go:(*productionTarget).prepare":                    3,
+		"internal/v2/upgrade/v1reader.go:(decoder).own":                                2,
+		"internal/v2/upgrade/verify.go:summarize":                                      1,
 	}
 	sites, err := AuditModuleRawPebbleCommits("../../..")
 	require.NoError(t, err)
-	var legacy int
+	unauthorized := 0
 	for _, site := range sites {
-		if !strings.HasPrefix(site.File, "internal/v2/") && !strings.HasPrefix(site.File, "internal/runtime/") && !strings.HasPrefix(site.File, "cmd/muninn/") {
-			t.Logf("legacy %s line %d", site.owner(), site.Line)
-			legacy++
-			continue
-		}
-		t.Logf("v2 %s line %d", site.owner(), site.Line)
+		t.Logf("%s line %d", site.owner(), site.Line)
 		allowed[site.owner()]--
 		if allowed[site.owner()] < 0 {
-			t.Errorf("%s:%d route this commit through the storage writer", site.File, site.Line)
+			unauthorized++
+			t.Errorf("%s:%d route this mutation through the storage writer", site.File, site.Line)
 		}
 	}
 	for owner, n := range allowed {
@@ -190,7 +200,7 @@ func TestNoRawPebbleCommitsInV2(t *testing.T) {
 			t.Errorf("remove stale commit allowance for %s (%d unused)", owner, n)
 		}
 	}
-	t.Logf("%d v2 and %d legacy Pebble commits", len(sites)-legacy, legacy)
+	t.Logf("%d Pebble mutations, %d unauthorized", len(sites), unauthorized)
 }
 
 func TestAuditModuleRawPebbleCommits(t *testing.T) {
@@ -203,6 +213,11 @@ func (*Batch) Commit(opt any) {}
 type DB struct{}
 var Sync any
 func (*DB) Apply(b *Batch, opt any) {}
+func (*DB) Set() {}
+func (*DB) Delete() {}
+func (*DB) DeleteRange() {}
+func (*DB) Merge() {}
+func (*DB) LogData() {}
 func (*Batch) Apply(b *Batch, opt any) {}
 `,
 		"sdk/go.mod": "module example.org/sdk\n",
@@ -214,6 +229,11 @@ import "github.com/cockroachdb/pebble"
 func apply(db *pebble.DB, b *pebble.Batch) {
  b.Apply(b, pebble.Sync)
  db.Apply(b, pebble.Sync)
+ db.Set()
+ db.Delete()
+ db.DeleteRange()
+ db.Merge()
+ db.LogData()
 }
 `,
 		"old/legacy.go": `package old
@@ -224,6 +244,10 @@ func save(b *p.Batch, unrelated *Other) {
  unrelated.Commit(nil)
  b.Commit(nil)
 }
+`,
+		"testdata/seed.go": `package testdata
+import p "github.com/cockroachdb/pebble"
+var write = (*p.DB).Set
 `,
 		"old/legacy_test.go": `package old
 import p "github.com/cockroachdb/pebble"
@@ -246,7 +270,13 @@ func (*Store) extra(b *p.Batch) {
 	require.NoError(t, err)
 	require.Equal(t, []CommitSite{
 		{"internal/v2/storage/apply.go", "apply", 5},
+		{"internal/v2/storage/apply.go", "apply", 6},
+		{"internal/v2/storage/apply.go", "apply", 7},
+		{"internal/v2/storage/apply.go", "apply", 8},
+		{"internal/v2/storage/apply.go", "apply", 9},
+		{"internal/v2/storage/apply.go", "apply", 10},
 		{"internal/v2/storage/extra.go", "(*Store).extra", 5},
 		{"old/legacy.go", "save", 7},
+		{"testdata/seed.go", "<initializer>", 3},
 	}, sites)
 }

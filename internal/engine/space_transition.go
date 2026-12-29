@@ -9,17 +9,14 @@ import (
 	"slices"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/types"
 	"github.com/scrypster/muninndb/internal/v2/calibration"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
-	"github.com/vmihailenco/msgpack/v5"
 )
 
 func (s *semanticEngine) run() {
@@ -128,13 +125,7 @@ func (s *semanticEngine) initializeSpace(ctx context.Context, name string, ws [8
 	if err != nil || initial == nil {
 		return err
 	}
-	if s.native != nil {
-		return s.native.SaveManifest(ctx, ws, *initial.Native)
-	}
-	batch := s.persistence.newBatch()
-	defer batch.Close()
-	initial.Queue(batch, ws)
-	return s.engine.store.(legacySpaces).CommitVaultRegistration(ws, name, batch)
+	return s.native.SaveManifest(ctx, ws, *initial.Native)
 }
 
 func (s *semanticEngine) initialSpace(ctx context.Context, ws [8]byte, size int) (*storage.InitialSpace, error) {
@@ -175,14 +166,7 @@ func (s *semanticEngine) initialSpace(ctx context.Context, ws [8]byte, size int)
 	}
 	m := storage.ActiveManifest(spaces.Space{ID: id, Dim: spec.Dim}, spec, id)
 	m.SampleRev = s.vault(ws).sampleRev.Load()
-	if s.native != nil {
-		return &storage.InitialSpace{Native: &m}, nil
-	}
-	data, err := msgpack.Marshal(m)
-	if err != nil {
-		return nil, err
-	}
-	return &storage.InitialSpace{Model: spec.Model, Manifest: data}, nil
+	return &storage.InitialSpace{Native: &m}, nil
 }
 
 func (s *semanticEngine) reconcile(ctx context.Context, name string, ws [8]byte, job *vaultjob.Job) error {
@@ -386,17 +370,6 @@ func (s *semanticEngine) activate(ctx context.Context, b *spaceBatch, rollback b
 	}
 	defer image.Close()
 	b.ready = target.ID
-	var batch *pebble.Batch
-	if s.native == nil {
-		batch = s.persistence.newBatch()
-		defer batch.Close()
-		if err := storage.QueueSpacePublication(batch, b.ws, target, len(vectors)); err != nil {
-			return err
-		}
-		if err := batch.Set(keys.EmbedModelKey(b.ws), []byte(b.Specs[target.ID].Model), nil); err != nil {
-			return err
-		}
-	}
 	v := s.vault(b.ws)
 	v.gate.Lock()
 	defer v.gate.Unlock()
@@ -434,7 +407,7 @@ func (s *semanticEngine) activate(ctx context.Context, b *spaceBatch, rollback b
 	if state.Active.ID == (spaces.SpaceID{}) && b.Legacy {
 		b.Freeze(spaces.SpaceID{}, s.cfg.Clock.Now().Add(cmp.Or(s.cfg.Grace, 24*time.Hour)))
 	}
-	if err := s.save(ctx, b, batch); err != nil {
+	if err := s.save(ctx, b); err != nil {
 		return err
 	}
 	e.resetTwinVault(b.ws)

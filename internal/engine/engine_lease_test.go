@@ -221,7 +221,6 @@ func TestRecallHonoursOwnershipLease(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 	id := writeWorkItem(t, eng, "test", "leased recall target unicorn")
-	awaitFTS(t, eng)
 
 	recall := func(caller string, includeLeased bool) bool {
 		t.Helper()

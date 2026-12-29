@@ -1,4 +1,4 @@
-package storage
+package storage_test
 
 import (
 	"archive/tar"
@@ -8,10 +8,10 @@ import (
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
-// rewriteArchive re-emits an export archive, repeating every entry whose name
-// is in dup immediately after the original.
 func rewriteArchive(t *testing.T, src []byte, dup map[string]bool) []byte {
 	t.Helper()
 	gr, err := gzip.NewReader(bytes.NewReader(src))
@@ -57,34 +57,27 @@ func rewriteArchive(t *testing.T, src []byte, dup map[string]bool) []byte {
 	return out.Bytes()
 }
 
-// TestImportVaultData_RejectsDuplicateEntries pins that an archive repeating
-// data.kvs or checksum.txt is refused. A second checksum.txt used to commit
-// and close the held batch a second time, after the first close had returned
-// it to Pebble's pool: a nil-pointer panic when nothing else held it, and a
-// commit of another writer's batch when something did. A second data.kvs
-// after checksum.txt was held and then committed as a legacy archive, with
-// no checksum check.
 func TestImportVaultData_RejectsDuplicateEntries(t *testing.T) {
-	src := openTestStore(t)
+	src := newV2Store(t)
 	ctx := context.Background()
 	ws := src.VaultPrefix("trail-logs")
 	if err := src.WriteVaultName(ws, "trail-logs"); err != nil {
 		t.Fatalf("WriteVaultName: %v", err)
 	}
 	for i := 0; i < 3; i++ {
-		if _, err := src.WriteEngram(ctx, ws, &Engram{Concept: "water bar", Content: "set every thirty meters"}); err != nil {
+		if _, err := src.WriteEngram(ctx, ws, &storage.Engram{Concept: "water bar", Content: "set every thirty meters"}); err != nil {
 			t.Fatalf("WriteEngram: %v", err)
 		}
 	}
 	var buf bytes.Buffer
-	if _, err := src.ExportVaultData(ctx, ws, "trail-logs", ExportOpts{EmbedderModel: "m", Dimension: 384}, &buf); err != nil {
+	if _, err := src.ExportVaultData(ctx, ws, "trail-logs", storage.ExportOpts{EmbedderModel: "m", Dimension: 384}, &buf); err != nil {
 		t.Fatalf("ExportVaultData: %v", err)
 	}
 
 	for _, name := range []string{"manifest.json", "checksum.txt", "data.kvs"} {
 		t.Run(name, func(t *testing.T) {
 			archive := rewriteArchive(t, buf.Bytes(), map[string]bool{name: true})
-			dst := openTestStore(t)
+			dst := newV2Store(t)
 			wsB := dst.VaultPrefix("imported")
 			if err := dst.WriteVaultName(wsB, "imported"); err != nil {
 				t.Fatalf("WriteVaultName: %v", err)
@@ -96,7 +89,7 @@ func TestImportVaultData_RejectsDuplicateEntries(t *testing.T) {
 						t.Fatalf("import panicked on a repeated %s: %v", name, r)
 					}
 				}()
-				_, err = dst.ImportVaultData(ctx, wsB, "imported", ImportOpts{}, bytes.NewReader(archive))
+				_, err = dst.ImportVaultData(ctx, wsB, "imported", storage.ImportOpts{}, bytes.NewReader(archive))
 			}()
 			if err == nil || !strings.Contains(err.Error(), "duplicate "+name) {
 				t.Fatalf("import of an archive repeating %s: err = %v, want a duplicate-entry error", name, err)

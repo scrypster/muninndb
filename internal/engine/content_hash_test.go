@@ -2,17 +2,17 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/stretchr/testify/require"
 
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
 // TestWriteDuplicateContentReturnsExistingID verifies that writing the same
@@ -492,56 +492,52 @@ func TestWriteBatchDedup(t *testing.T) {
 }
 
 func TestContentOwnerFollowsReplicatedChanges(t *testing.T) {
-	source := ffOpen(t, "source", vfs.NewMem())
-	defer source.close(t)
-	replica := ffOpen(t, "replica", vfs.NewMem())
-	defer replica.close(t)
+	pair := v2test.NewReplicas(t)
+	source, _, stop := testEnvWithBackend(t, pair.Leader)
+	defer stop()
+	target := v2bridge.New(pair.Follower, pair.Clock)
+	defer target.Close()
 	ctx := t.Context()
 	const vault = "editions"
 	write := func(text string) string {
 		t.Helper()
-		r, err := source.eng.Write(ctx, writeReq(vault, "book", text))
+		r, err := source.Write(ctx, writeReq(vault, "book", text))
 		require.NoError(t, err)
 		return r.ID
 	}
 	check := func(text, id string) {
 		t.Helper()
-		source.ship(t, replica)
-		result, err := replica.eng.Write(ctx, writeReq(vault, "book", text))
+		pair.Sync(t, nil)
+		owner, err := target.FindDuplicate(ctx, target.VaultPrefix(vault), storage.ContentHash(text), text, time.Time{})
 		require.NoError(t, err)
-		require.Equal(t, id, result.ID)
-		require.Equal(t, "duplicate_content", result.Hint)
+		require.NotNil(t, owner)
+		require.Equal(t, id, owner.ID.String())
 	}
-
 	first := write("first")
 	check("first", first)
-	next, err := source.eng.Evolve(ctx, vault, first, "second", "amended", nil, "")
+	next, err := source.Evolve(ctx, vault, first, "second", "amended", nil, "")
 	require.NoError(t, err)
 	check("second", next.String())
-	rows, errs := source.eng.WriteBatch(ctx, []*mbp.WriteRequest{writeReq(vault, "book", "first")})
+	rows, errs := source.WriteBatch(ctx, []*mbp.WriteRequest{writeReq(vault, "book", "first")})
 	require.NoError(t, errs[0])
 	replacement := rows[0].ID
 	require.NotEqual(t, first, replacement)
 	check("first", replacement)
-	_, err = source.eng.Restore(ctx, vault, first)
+	_, err = source.Restore(ctx, vault, first)
 	require.NoError(t, err)
 	check("first", replacement)
-	_, err = source.eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: first, Hard: true})
+	_, err = source.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: first, Hard: true})
 	require.NoError(t, err)
 	check("first", replacement)
 
-	ws := source.store.ResolveVaultPrefix(vault)
-	_, err = source.eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: replacement, Hard: true})
+	ws := target.VaultPrefix(vault)
+	_, err = source.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: replacement, Hard: true})
 	require.NoError(t, err)
-	source.ship(t, replica)
-	key := keys.ContentHashKey(ws, storage.ContentHash("first"))
-	for _, node := range []*ffNode{source, replica} {
-		owner, err := storage.Get(node.db, key)
-		require.NoError(t, err)
-		require.Nil(t, owner)
-	}
+	pair.Sync(t, nil)
+	owner, err := target.FindDuplicate(ctx, ws, storage.ContentHash("first"), "first", time.Time{})
+	require.NoError(t, err)
+	require.Nil(t, owner)
 }
-
 func TestRestoreRecoversContentWhenNewerOwnerRetires(t *testing.T) {
 	for _, hard := range []bool{false, true} {
 		t.Run(fmt.Sprintf("hard=%t", hard), func(t *testing.T) {
@@ -573,20 +569,10 @@ func TestRestoreRecoversContentWhenNewerOwnerRetires(t *testing.T) {
 func TestRestoreKeepsIndependentRecordsOutOfContentLookup(t *testing.T) {
 	const vault = "journal"
 	ctx := t.Context()
-	for _, kind := range []string{"upsert", "upsert-predecessor", "legacy", "legacy-alias", "tree"} {
+	for _, kind := range []string{"upsert", "upsert-predecessor", "tree"} {
 		t.Run(kind, func(t *testing.T) {
-			var eng *Engine
-			var legacy *ffNode
-			if kind == "legacy" || kind == "legacy-alias" {
-				legacy = ffOpen(t, "journal", vfs.NewMem())
-				defer legacy.close(t)
-				eng = legacy.eng
-			} else {
-				var cleanup func()
-				eng, cleanup = testEnv(t)
-				defer cleanup()
-			}
-			ws := eng.store.ResolveVaultPrefix(vault)
+			eng, cleanup := testEnv(t)
+			defer cleanup()
 			text := "quarry survey"
 			var id string
 			switch kind {
@@ -600,14 +586,6 @@ func TestRestoreKeepsIndependentRecordsOutOfContentLookup(t *testing.T) {
 					req.Content = "survey revised"
 					_, err = eng.Write(ctx, req)
 					require.NoError(t, err)
-				}
-			case "legacy", "legacy-alias":
-				old, err := legacy.store.WriteEngram(ctx, ws, &storage.Engram{Content: text})
-				require.NoError(t, err)
-				id = old.String()
-				require.NoError(t, legacy.db.Set(keys.UpsertKeyKey(ws, sha256.Sum256([]byte("survey"))), old[:], nil))
-				if kind == "legacy-alias" {
-					require.NoError(t, legacy.db.Set(keys.ContentHashKey(ws, storage.ContentHash(text)), old[:], nil))
 				}
 			case "tree":
 				tree, err := eng.RememberTree(ctx, &RememberTreeRequest{Vault: vault, Root: TreeNodeInput{Concept: "site", Content: text}})
@@ -635,26 +613,38 @@ func TestRestoreKeepsIndependentRecordsOutOfContentLookup(t *testing.T) {
 func TestWriteRefusesToReplaceUnreadableRecord(t *testing.T) {
 	for _, keyed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("keyed=%t", keyed), func(t *testing.T) {
-			node := ffOpen(t, "pages", vfs.NewMem())
-			defer node.close(t)
 			ctx := t.Context()
 			req := &mbp.WriteRequest{Vault: "pages", Content: "a page", Concept: "issue", UpsertMode: keyed}
 			if keyed {
 				req.IdempotentID = "edition"
 			}
-			first, err := node.eng.Write(ctx, req)
+			db := v2test.New(t)
+			eng, store, stop := testEnvWithBackend(t, struct{ v2bridge.Backend }{db})
+
+			_, err := eng.Write(ctx, req)
 			require.NoError(t, err)
-			node.eng.WaitWriteTimeIdle()
-			ws := node.store.ResolveVaultPrefix(req.Vault)
-			id, err := storage.ParseULID(first.ID)
-			require.NoError(t, err)
-			require.NoError(t, node.db.Set(keys.EngramKey(ws, id), []byte("short"), nil))
-			node.store.InvalidateAllCaches()
-			_, err = node.eng.Write(ctx, req)
+			eng.WaitWriteTimeIdle()
+			ws := store.ResolveVaultPrefix(req.Vault)
+			stop()
+			eng, store, stop = testEnvWithEngineStore(t, db, func(s *v2bridge.Store) storage.EngineStore { return unreadableStore{s} })
+			defer stop()
+			_, err = eng.Write(ctx, req)
 			require.Error(t, err)
-			_, errs := node.eng.WriteBatch(ctx, []*mbp.WriteRequest{req})
+			_, errs := eng.WriteBatch(ctx, []*mbp.WriteRequest{req})
 			require.Error(t, errs[0])
-			require.EqualValues(t, 1, node.store.GetVaultCount(ctx, ws))
+			require.EqualValues(t, 1, store.GetVaultCount(ctx, ws))
 		})
 	}
+}
+
+type unreadableStore struct{ *v2bridge.Store }
+
+func (s unreadableStore) GetUpsertKey(context.Context, [8]byte, [32]byte) (storage.ULID, error) {
+	return storage.ULID{}, codec.ErrMalformedPayload
+}
+func (s unreadableStore) FindDuplicate(context.Context, [8]byte, [32]byte, string, time.Time) (*storage.Engram, error) {
+	return nil, codec.ErrMalformedPayload
+}
+func (s unreadableStore) FindDuplicates(context.Context, [8]byte, []string, time.Time) (map[string]*storage.Engram, error) {
+	return nil, codec.ErrMalformedPayload
 }

@@ -94,8 +94,8 @@ func TestSpaceUpgrade(t *testing.T) {
 	rev := binary.BigEndian.Uint64(hash[:])
 	view := upgradeSpaceFixture(t, func(b *pebble.Batch) {
 		must(t, b.Set(keys.EmbeddingKey(ws, id), erf.EncodeQuantizedEmbedding([]float32{0, 1}), nil))
-		init := storage.InitialSpace{Model: spec.Model, Manifest: packed(t, m)}
-		init.Queue(b, ws)
+		must(t, b.Set(keys.SpaceManifestKey(ws), packed(t, m), nil))
+		must(t, b.Set(keys.EmbedModelKey(ws), []byte(spec.Model), nil))
 		must(t, b.Set(keys.CallerEmbeddingKey(ws, caller), []byte{1}, nil))
 		must(t, b.Set(keys.CallerEmbeddingKey(ws, memoryID{99}), []byte{1}, nil))
 		must(t, b.Set(append(append(keys.EmbedModelKey(ws), 'c'), active.ID[:]...), encoded(t, snapshot), nil))

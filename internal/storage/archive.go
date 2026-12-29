@@ -382,3 +382,5 @@ func DecodeArchiveAssociation(raw []byte) Association {
 	a.RelType, a.Confidence, a.CreatedAt, a.LastActivated, a.PeakWeight, a.CoActivationCount, a.RestoredAt = decodeAssocValue(raw)
 	return a
 }
+
+const bulkBatchBytes = 8 << 20

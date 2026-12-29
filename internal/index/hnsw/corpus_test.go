@@ -13,9 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 )
 
 func cGauss(r *rand.Rand, dim int, scale float64) []float64 {
@@ -356,78 +353,22 @@ func (c *corpus) vecMap() map[[16]byte][]float32 {
 	return m
 }
 
-func memPebble(t testing.TB) *pebble.DB {
+func buildCorpus(t testing.TB, c *corpus, ws [8]byte) *GraphImage {
 	t.Helper()
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
+	return buildVectors(t, c.vecMap(), ws)
+}
+func buildVectors(t testing.TB, vectors map[[16]byte][]float32, ws [8]byte) *GraphImage {
+	t.Helper()
+	g, err := Build(t.Context(), VectorSnapshot{Vectors: vectors}, Params{Space: ws, ForceGraphForTest: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return db
+	t.Cleanup(g.Close)
+	return g
 }
 
-func graphIndex(db *pebble.DB, ws [8]byte) *Index {
-	idx := New(db, ws)
-	idx.forceGraph = true
-	return idx
-}
-
-func graphRegistry(db *pebble.DB) *Registry {
-	reg := NewRegistry(db)
-	reg.forceGraph = true
-	return reg
-}
-
-func (idx *Index) ForceGraphForTest(t testing.TB) {
-	t.Helper()
-	idx.waitRepair()
-	idx.mu.Lock()
-	idx.forceGraph = true
-	if len(idx.base.Load().levels) > 0 && idx.delta.size == 0 {
-		idx.mu.Unlock()
-		return
-	}
-	err := idx.startRepair()
-	idx.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	idx.waitRepair()
-	if s := idx.RebuildStatus(); s == nil || s.State != "done" {
-		t.Fatalf("forced graph build: %+v", s)
-	}
-}
-
-func buildCorpus(t testing.TB, c *corpus, db *pebble.DB, ws [8]byte, configure func(*Index)) *Index {
-	t.Helper()
-	idx := New(db, ws)
-	if configure != nil {
-		configure(idx)
-	}
-	if db != nil {
-		for i, v := range c.vecs {
-			if err := idx.StoreVector(c.ids[i], v); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if _, err := idx.load(); err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		g, err := build(t.Context(), VectorSnapshot{Vectors: c.vecMap()}, Params{Space: ws, ForceGraphForTest: true}, false, idx.legacy, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		idx.base.Store(g)
-		idx.count, idx.dim = len(g.ids), g.dim
-		idx.forceGraph = true
-		return idx
-	}
-	idx.ForceGraphForTest(t)
-	return idx
-}
-
-func closedAgainstEntry(idx *Index) int {
-	_, closed := idx.base.Load().disconnected()
+func closedAgainstEntry(idx *GraphImage) int {
+	_, closed := idx.disconnected()
 	return closed
 }
 
@@ -447,14 +388,9 @@ func reachable(g *GraphImage, start uint32) map[[16]byte]bool {
 	return seen
 }
 
-func reachableCount(idx *Index) int {
-	g := idx.base.Load()
-	return len(reachable(g, g.entry))
-}
-
-func topIDs(t testing.TB, idx *Index, q []float32, k int) [][16]byte {
+func topIDs(t testing.TB, idx *GraphImage, q []float32, k int) [][16]byte {
 	t.Helper()
-	r, err := idx.Search(context.Background(), q, k)
+	r, _, _, err := idx.SearchLive(context.Background(), q, k, EfSearch, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,18 +399,6 @@ func topIDs(t testing.TB, idx *Index, q []float32, k int) [][16]byte {
 		out[i] = x.ID
 	}
 	return out
-}
-
-func sameIDs(a, b [][16]byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func newRand(seed int64) *rand.Rand { return rand.New(rand.NewSource(seed)) }

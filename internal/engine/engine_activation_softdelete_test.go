@@ -40,9 +40,6 @@ func TestActivation_Phase6_SkipsSoftDeletedEngrams(t *testing.T) {
 		ids[i] = resp.ID
 	}
 
-	// Allow the async FTS worker to index the written engrams.
-	awaitFTS(t, eng)
-
 	// Soft-delete engrams at index 1 and 3.
 	deletedIDs := []string{ids[1], ids[3]}
 	for _, id := range deletedIDs {
@@ -140,9 +137,6 @@ func TestActivation_ExcludeUntrusted(t *testing.T) {
 		t.Fatalf("SetTrust (untrusted): %v", err)
 	}
 
-	// Allow the async FTS worker to index the written engrams.
-	awaitFTS(t, eng)
-
 	// Activate: query broadly so both engrams would match without the filter.
 	resp, err := eng.Activate(ctx, &mbp.ActivateRequest{
 		Vault:      vault,
@@ -160,10 +154,8 @@ func TestActivation_ExcludeUntrusted(t *testing.T) {
 		returnedIDs[a.ID] = true
 	}
 
-	// Precondition: awaitFTS guarantees indexing; we must see at least one result.
-	// Zero results would mean the filter is broken in both directions (or awaitFTS failed).
 	if len(resp.Activations) == 0 {
-		t.Fatalf("Activate returned 0 results after awaitFTS — expected at least the trusted engram")
+		t.Fatalf("Activate returned 0 results after commit — expected at least the trusted engram")
 	}
 
 	// Assert: untrusted engram must NOT appear.

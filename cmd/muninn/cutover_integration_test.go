@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,10 +21,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/config"
 	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/migrate"
+	"github.com/scrypster/muninndb/internal/storage/erf"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	v2replication "github.com/scrypster/muninndb/internal/v2/replication"
@@ -305,22 +308,22 @@ func TestDaemonClusterCutover(t *testing.T) {
 
 func TestStartMigratesLegacy(t *testing.T) {
 	dir := t.TempDir()
-	raw, err := storage.OpenPebble(filepath.Join(dir, "pebble"), storage.DefaultOptions())
+	raw, err := pebble.Open(filepath.Join(dir, "pebble"), &pebble.Options{})
 	require.NoError(t, err)
-	require.NoError(t, replication.CheckAndSetSchemaVersion(raw))
-	runner := migrate.NewRunner(raw)
-	migrate.RegisterMigrations(runner)
-	_, err = runner.Run()
-	require.NoError(t, err)
-	legacy := storage.NewPebbleStore(raw, storage.PebbleStoreConfig{})
-	ws := legacy.VaultPrefix("default")
-	require.NoError(t, legacy.WriteVaultName(ws, "default"))
+	require.NoError(t, raw.Set([]byte("\xffmig_ver"), binary.BigEndian.AppendUint64(nil, 7), nil))
+	require.NoError(t, raw.Set([]byte("\x2f\x02schema_version"), binary.BigEndian.AppendUint64(nil, 2), nil))
+	stamp := time.Unix(1700000000, 0).UTC()
+	ws := keys.VaultPrefix("default")
+	require.NoError(t, raw.Set(keys.VaultMetaKey(ws), []byte("default"), nil))
 	var key storage.ULID
 	for i := range 1000 {
-		key, err = legacy.WriteEngram(t.Context(), ws, &storage.Engram{Concept: "tree", Content: fmt.Sprintf("orchard notes %d", i), Confidence: 1, State: storage.StateActive})
+		key = storage.NewULID()
+		value, err := erf.EncodeV2(&erf.Engram{ID: key, CreatedAt: stamp, UpdatedAt: stamp, LastAccess: stamp, Concept: "tree", Content: fmt.Sprintf("orchard notes %d", i), Confidence: 1, State: uint8(storage.StateActive)})
+		require.NoError(t, err)
+		err = raw.Set(keys.EngramKey(ws, key), value, nil)
 		require.NoError(t, err)
 	}
-	require.NoError(t, legacy.Close())
+	require.NoError(t, raw.Close())
 	addr, err := allocateAddresses("cluster")
 	require.NoError(t, err)
 	cfg := config.ClusterDefaults()

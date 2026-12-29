@@ -31,8 +31,8 @@ func TestCapabilityPrefixesNoCollision(t *testing.T) {
 		name string
 		val  byte
 	}{
-		{"prefixCapability", prefixCapability},         // 0x40
-		{"prefixCapabilityVIdx", prefixCapabilityVIdx}, // 0x41
+		{"prefix.Capability", prefix.Capability},                 // 0x40
+		{"prefix.CapabilityVaultIdx", prefix.CapabilityVaultIdx}, // 0x41
 	}
 
 	for _, p := range capPrefixes {
@@ -49,7 +49,7 @@ func TestCapabilityPrefixesNoCollision(t *testing.T) {
 	}
 
 	// The capability prefixes must also be distinct from each other.
-	if prefixCapability == prefixCapabilityVIdx {
-		t.Errorf("prefixCapability == prefixCapabilityVIdx (both 0x%02X) — storage and vault index keys would collide", prefixCapability)
+	if prefix.Capability == prefix.CapabilityVaultIdx {
+		t.Errorf("prefix.Capability == prefix.CapabilityVaultIdx (both 0x%02X) — storage and vault index keys would collide", prefix.Capability)
 	}
 }

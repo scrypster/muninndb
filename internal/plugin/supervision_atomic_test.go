@@ -1366,7 +1366,7 @@ func TestApplyEmbeddingAtomic_PersistsDurableHNSWVectorAndRecoversOnReload(t *te
 	if got := reg2.VaultVectors(ws); got != 1 {
 		t.Fatalf("reloaded HNSW VaultVectors = %d, want 1", got)
 	}
-	reg2.WaitRepairs()
+
 	hits, err := reg2.Search(ctx, ws, vec1, 5)
 	if err != nil {
 		t.Fatalf("reloaded HNSW Search: %v", err)
@@ -1398,7 +1398,7 @@ func TestApplyEmbeddingAtomic_PersistsDurableHNSWVectorAndRecoversOnReload(t *te
 	if got := reg3.VaultVectors(ws); got != 2 {
 		t.Fatalf("reloaded multi-vector HNSW VaultVectors = %d, want 2", got)
 	}
-	reg3.WaitRepairs()
+
 	hits2, err := reg3.Search(ctx, ws, vec2, 5)
 	if err != nil {
 		t.Fatalf("reloaded multi-vector HNSW Search: %v", err)

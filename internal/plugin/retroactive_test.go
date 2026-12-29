@@ -11,7 +11,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/engine/circuit"
 	"github.com/scrypster/muninndb/internal/storage"
 )
@@ -727,7 +726,7 @@ func TestRetroactiveProcessor_MissingDigestFlagsDoNotSkipEngram(t *testing.T) {
 	store := &mockPluginStore{
 		countResult:    1,
 		scanResult:     iter,
-		getFlagsErr:    pebble.ErrNotFound,
+		getFlagsErr:    storage.ErrNotFound,
 		getFlagsResult: 0,
 	}
 	enrichPlugin := &enrichMockForRetro{

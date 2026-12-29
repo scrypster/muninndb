@@ -23,7 +23,6 @@ func seedExplainVault(t *testing.T, eng *Engine, vault string) string {
 	if err != nil {
 		t.Fatalf("seed write: %v", err)
 	}
-	awaitFTS(t, eng)
 	return resp.ID
 }
 

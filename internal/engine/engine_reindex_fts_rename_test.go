@@ -25,7 +25,6 @@ func TestReindexFTSVault_RenamedVault(t *testing.T) {
 	if _, err := eng.Write(ctx, writeReq("reindex-src", "cellular respiration", "cells release energy from glucose")); err != nil {
 		t.Fatal(err)
 	}
-	awaitFTS(t, eng)
 
 	if err := eng.RenameVault(ctx, "reindex-src", "reindex-dst"); err != nil {
 		t.Fatalf("RenameVault: %v", err)

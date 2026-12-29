@@ -60,7 +60,6 @@ func TestFeedback_ROLabelOutsideMintedSetRejected(t *testing.T) {
 	le.seed(ctx, vault)
 	outsider, err := le.eng.Write(ctx, &mbp.WriteRequest{Vault: vault, Concept: "kiln", Content: "pottery kiln firing schedule unrelated"})
 	require.NoError(t, err)
-	awaitFTS(t, le.eng)
 	ro := le.recall(ctx, vault, true)
 	for _, a := range ro.Activations {
 		require.NotEqual(t, outsider.ID, a.ID)

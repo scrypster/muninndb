@@ -79,7 +79,7 @@ func TestLTP_CoActivationCounterIncrements(t *testing.T) {
 		Threshold:   5,
 		WeightFloor: 0.3,
 	}
-	hw := NewHebbianWorkerWithLTP(store, nil, nil, ltpCfg)
+	hw := NewHebbianWorkerWithLTP(store, nil, ltpCfg)
 
 	idA := [16]byte{0xA0}
 	idB := [16]byte{0xB0}
@@ -120,7 +120,7 @@ func TestLTP_PotentiationAfterThreshold(t *testing.T) {
 		Threshold:   3,   // low threshold for testing
 		WeightFloor: 0.3, // should be enforced once potentiated
 	}
-	hw := NewHebbianWorkerWithLTP(store, nil, nil, ltpCfg)
+	hw := NewHebbianWorkerWithLTP(store, nil, ltpCfg)
 
 	idA := [16]byte{0xA1}
 	idB := [16]byte{0xB1}
@@ -159,7 +159,7 @@ func TestLTP_PotentiatedWeightFloor(t *testing.T) {
 		Threshold:   2,   // low threshold
 		WeightFloor: 0.3, // weight floor for potentiated associations
 	}
-	hw := NewHebbianWorkerWithLTP(store, nil, nil, ltpCfg)
+	hw := NewHebbianWorkerWithLTP(store, nil, ltpCfg)
 
 	idA := [16]byte{0xA2}
 	idB := [16]byte{0xB2}
@@ -209,7 +209,7 @@ func TestLTP_CounterPersistsAcrossPasses(t *testing.T) {
 		Threshold:   10, // high threshold so we can observe accumulation
 		WeightFloor: 0.3,
 	}
-	hw := NewHebbianWorkerWithLTP(store, nil, nil, ltpCfg)
+	hw := NewHebbianWorkerWithLTP(store, nil, ltpCfg)
 
 	idA := [16]byte{0xA3}
 	idB := [16]byte{0xB3}
@@ -233,7 +233,7 @@ func TestLTP_CounterPersistsAcrossPasses(t *testing.T) {
 	countAfterFirst := store.getCoActCount(idA, idB) + store.getCoActCount(idB, idA)
 
 	// Create new worker (simulating persistence across restarts)
-	hw2 := NewHebbianWorkerWithLTP(store, nil, nil, ltpCfg)
+	hw2 := NewHebbianWorkerWithLTP(store, nil, ltpCfg)
 
 	for i := 0; i < 2; i++ {
 		hw2.Submit(CoActivationEvent{
@@ -268,7 +268,7 @@ func TestLTP_DefaultConfigPreservesExistingBehavior(t *testing.T) {
 	store := newLTPMockStore()
 
 	// nil LTP config = no LTP behavior
-	hw := NewHebbianWorkerWithLTP(store, nil, nil, nil)
+	hw := NewHebbianWorkerWithLTP(store, nil, nil)
 
 	idA := [16]byte{0xA4}
 	idB := [16]byte{0xB4}

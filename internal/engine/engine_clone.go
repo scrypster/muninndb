@@ -5,11 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"time"
 
-	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
-	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/types"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
@@ -185,54 +182,13 @@ func (e *Engine) reindexVault(ctx context.Context, ws [8]byte, job *vaultjob.Job
 	job.SetTotals(copied, e.store.GetVaultCount(ctx, ws))
 	job.SetPhase(vaultjob.PhaseIndexing)
 	defer e.invalidateKeywordCoverage(ws)
-	if e.fts != nil {
-		defer e.fts.InvalidateVault(ws)
-	}
 	ctx, snapshot, err := e.store.ReadSnapshot(ctx, ws)
 	if err != nil {
 		return err
 	}
 	defer snapshot.Close()
-	if e.ftsWorker != nil {
-		wait, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		if err := e.ftsWorker.FlushVault(wait, ws); err != nil {
-			return err
-		}
-	}
 	var indexed int64
-	var ftsBatch []fts.BatchEntry
-	ftsBatchBytes := 0
-	flushFTS := func() error {
-		if len(ftsBatch) == 0 {
-			return nil
-		}
-		if err := e.fts.IndexBatch(ws, ftsBatch, true); err != nil {
-			return fmt.Errorf("index text batch: %w", err)
-		}
-		clear(ftsBatch)
-		ftsBatch = ftsBatch[:0]
-		ftsBatchBytes = 0
-		return nil
-	}
 	err = e.store.ScanEngrams(ctx, ws, func(eng *storage.Engram) error {
-		if e.fts != nil && (eng.State != storage.StateSoftDeleted || activation.CarriesSupersessionSignature(eng)) {
-			doc := fts.Document{Concept: eng.Concept, CreatedBy: eng.CreatedBy, Content: eng.Content, Tags: eng.Tags}
-			found, err := e.fts.HasPostings(ws, eng.ID, doc)
-			if err != nil {
-				return fmt.Errorf("check postings for %s: %w", eng.ID, err)
-			}
-			if !found {
-				docBytes := doc.TextBytes()
-				if len(ftsBatch) > 0 && (len(ftsBatch) >= fts.MaxBatchDocs || ftsBatchBytes+docBytes > fts.MaxBatchBytes) {
-					if err := flushFTS(); err != nil {
-						return err
-					}
-				}
-				ftsBatch = append(ftsBatch, fts.BatchEntry{ID: eng.ID, Doc: doc})
-				ftsBatchBytes += docBytes
-			}
-		}
 		if e.hnswRegistry != nil && len(eng.Embedding) > 0 {
 			if err := e.hnswRegistry.InsertMissing(ctx, ws, eng.ID, eng.Embedding); err != nil {
 				return fmt.Errorf("index vector for %s: %w", eng.ID, err)
@@ -243,9 +199,6 @@ func (e *Engine) reindexVault(ctx context.Context, ws [8]byte, job *vaultjob.Job
 		job.IndexCurrent.Store(indexed)
 		return nil
 	})
-	if err == nil {
-		err = flushFTS()
-	}
 	if err == nil {
 		job.SetTotals(copied, indexed)
 	}

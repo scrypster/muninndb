@@ -61,7 +61,6 @@ func TestExcludeTags_DefaultIdentity(t *testing.T) {
 
 	noiseID := writeTagged(t, eng, ctx, vault, "alpha topic", "noise-tag")
 	keepID := writeTagged(t, eng, ctx, vault, "beta topic", "keep-tag")
-	awaitFTS(t, eng)
 
 	got := recallIDs(t, eng, ctx, &mbp.ActivateRequest{
 		Vault:      vault,
@@ -97,7 +96,6 @@ func TestExcludeTags_DropsFromRanking(t *testing.T) {
 
 	noiseID := writeTagged(t, eng, ctx, vault, "alpha topic", "noise-tag")
 	keepID := writeTagged(t, eng, ctx, vault, "beta topic", "keep-tag")
-	awaitFTS(t, eng)
 
 	got := recallIDs(t, eng, ctx, &mbp.ActivateRequest{
 		Vault:      vault,
@@ -140,7 +138,6 @@ func TestExcludeTags_ExplicitIncludeOverrides(t *testing.T) {
 	}
 
 	noiseID := writeTagged(t, eng, ctx, vault, "alpha topic", "noise-tag")
-	awaitFTS(t, eng)
 
 	got := recallIDs(t, eng, ctx, &mbp.ActivateRequest{
 		Vault:      vault,

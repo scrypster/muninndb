@@ -53,7 +53,6 @@ func TestFirstIndexPrecedesEditsAndMaintenance(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			awaitFTS(t, e)
 			for term, want := range map[string]int{"orchard": oldTag, "meadow": newTag, "falcon": body} {
 				if got := ftsHitCount(t, e, ws, term, id); got != want {
 					t.Errorf("%q hits = %d, want %d", term, got, want)

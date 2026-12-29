@@ -19,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/activation"
@@ -231,8 +230,7 @@ func newMatrixEnvTLS(t testing.TB, tlsConfig *tls.Config, configure func(*mbp.Se
 // it to set socket options on the connections the server accepts.
 func newMatrixEnvListening(t testing.TB, tlsConfig *tls.Config, wrap func(net.Listener) net.Listener, configure func(*mbp.Server)) *matrixEnv {
 	t.Helper()
-	opts := storage.DefaultOptions()
-	opts.FS = vfs.NewMem()
+
 	db := v2test.New(t)
 	store := v2bridge.New(db, policy.NewSystemClock())
 	ftsIdx := fts.NewV2Index(store)

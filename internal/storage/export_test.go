@@ -1,4 +1,4 @@
-package storage
+package storage_test
 
 import (
 	"archive/tar"
@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/scrypster/muninndb/internal/prefix"
+	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/stretchr/testify/require"
 )
 
 func TestExportImportRoundtrip(t *testing.T) {
-	src := openTestStore(t)
-	dst := openTestStore(t)
+	src := newV2Store(t)
+	dst := newV2Store(t)
 
 	ctx := context.Background()
 
@@ -29,7 +29,7 @@ func TestExportImportRoundtrip(t *testing.T) {
 
 	// Write a few engrams.
 	for i := 0; i < 3; i++ {
-		eng := &Engram{
+		eng := &storage.Engram{
 			Concept: "concept",
 			Content: "content body",
 			Tags:    []string{"tag1"},
@@ -39,7 +39,7 @@ func TestExportImportRoundtrip(t *testing.T) {
 		}
 	}
 
-	opts := ExportOpts{EmbedderModel: "all-MiniLM-L6-v2", Dimension: 384}
+	opts := storage.ExportOpts{EmbedderModel: "all-MiniLM-L6-v2", Dimension: 384}
 
 	var buf bytes.Buffer
 	result, err := src.ExportVaultData(ctx, ws, "vault-a", opts, &buf)
@@ -58,7 +58,7 @@ func TestExportImportRoundtrip(t *testing.T) {
 	if err := dst.WriteVaultName(wsB, "vault-b"); err != nil {
 		t.Fatalf("dst WriteVaultName: %v", err)
 	}
-	iOpts := ImportOpts{}
+	iOpts := storage.ImportOpts{}
 	iResult, err := dst.ImportVaultData(ctx, wsB, "vault-b", iOpts, bytes.NewReader(buf.Bytes()))
 	if err != nil {
 		t.Fatalf("ImportVaultData: %v", err)
@@ -69,7 +69,7 @@ func TestExportImportRoundtrip(t *testing.T) {
 }
 
 func TestImportDeduplication(t *testing.T) {
-	store := openTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
 
 	ws := store.VaultPrefix("dedup-vault")
@@ -79,7 +79,7 @@ func TestImportDeduplication(t *testing.T) {
 
 	// Write 2 engrams.
 	for i := 0; i < 2; i++ {
-		eng := &Engram{
+		eng := &storage.Engram{
 			Concept: "concept",
 			Content: "content body",
 			Tags:    []string{"tag1"},
@@ -89,7 +89,7 @@ func TestImportDeduplication(t *testing.T) {
 		}
 	}
 
-	opts := ExportOpts{EmbedderModel: "all-MiniLM-L6-v2", Dimension: 384}
+	opts := storage.ExportOpts{EmbedderModel: "all-MiniLM-L6-v2", Dimension: 384}
 
 	var buf bytes.Buffer
 	exportResult, err := store.ExportVaultData(ctx, ws, "dedup-vault", opts, &buf)
@@ -103,7 +103,7 @@ func TestImportDeduplication(t *testing.T) {
 	exportedBytes := buf.Bytes()
 
 	// First import: both engrams are new, count should be 2.
-	iOpts := ImportOpts{SkipCompatCheck: true}
+	iOpts := storage.ImportOpts{SkipCompatCheck: true}
 	firstResult, err := store.ImportVaultData(ctx, ws, "dedup-vault", iOpts, bytes.NewReader(exportedBytes))
 	if err != nil {
 		t.Fatalf("first ImportVaultData: %v", err)
@@ -123,7 +123,7 @@ func TestImportDeduplication(t *testing.T) {
 }
 
 func TestExportEmptyVault(t *testing.T) {
-	src := openTestStore(t)
+	src := newV2Store(t)
 	ctx := context.Background()
 
 	ws := src.VaultPrefix("empty-vault")
@@ -131,7 +131,7 @@ func TestExportEmptyVault(t *testing.T) {
 		t.Fatalf("WriteVaultName: %v", err)
 	}
 
-	opts := ExportOpts{}
+	opts := storage.ExportOpts{}
 	var buf bytes.Buffer
 	result, err := src.ExportVaultData(ctx, ws, "empty-vault", opts, &buf)
 	if err != nil {
@@ -142,12 +142,12 @@ func TestExportEmptyVault(t *testing.T) {
 	}
 
 	// Should still be importable.
-	dst := openTestStore(t)
+	dst := newV2Store(t)
 	wsD := dst.VaultPrefix("dest-empty")
 	if err := dst.WriteVaultName(wsD, "dest-empty"); err != nil {
 		t.Fatalf("dst WriteVaultName: %v", err)
 	}
-	iResult, err := dst.ImportVaultData(ctx, wsD, "dest-empty", ImportOpts{}, bytes.NewReader(buf.Bytes()))
+	iResult, err := dst.ImportVaultData(ctx, wsD, "dest-empty", storage.ImportOpts{}, bytes.NewReader(buf.Bytes()))
 	if err != nil {
 		t.Fatalf("ImportVaultData empty: %v", err)
 	}
@@ -159,12 +159,13 @@ func TestExportEmptyVault(t *testing.T) {
 func TestImport_CorruptChecksum(t *testing.T) {
 	ctx := context.Background()
 
-	src := openTestStore(t)
+	src := newV2Store(t)
 	wsSrc := src.VaultPrefix("chk-src")
-	vmBulkFill(t, src, wsSrc, 2*bulkBatchSize)
-	src.DrainProvenance()
+	for i := range 1024 {
+		writeTestEngram(t, src, wsSrc, "orchard", fmt.Sprint(i))
+	}
 	var exported bytes.Buffer
-	_, err := src.ExportVaultData(ctx, wsSrc, "chk-src", ExportOpts{}, &exported)
+	_, err := src.ExportVaultData(ctx, wsSrc, "chk-src", storage.ExportOpts{}, &exported)
 	if err != nil {
 		t.Fatalf("ExportVaultData: %v", err)
 	}
@@ -174,12 +175,12 @@ func TestImport_CorruptChecksum(t *testing.T) {
 		t.Fatalf("tamperChecksum: %v", err)
 	}
 
-	dst := openTestStore(t)
+	dst := newV2Store(t)
 	wsDst := dst.VaultPrefix("chk-dst")
 	if err := dst.WriteVaultName(wsDst, "chk-dst"); err != nil {
 		t.Fatalf("WriteVaultName dst: %v", err)
 	}
-	_, importErr := dst.ImportVaultData(ctx, wsDst, "chk-dst", ImportOpts{SkipCompatCheck: true}, bytes.NewReader(tampered))
+	_, importErr := dst.ImportVaultData(ctx, wsDst, "chk-dst", storage.ImportOpts{SkipCompatCheck: true}, bytes.NewReader(tampered))
 	if importErr == nil {
 		t.Fatal("expected ImportVaultData to return an error for corrupt checksum, got nil")
 	}
@@ -187,11 +188,11 @@ func TestImport_CorruptChecksum(t *testing.T) {
 		t.Errorf("expected error message to contain 'checksum', got: %v", importErr)
 	}
 
-	require.Zero(t, vmStored(t, dst, wsDst))
+	require.Zero(t, dst.GetVaultCount(ctx, wsDst))
 	short := exported.Bytes()[:exported.Len()-8]
-	_, err = dst.ImportVaultData(ctx, wsDst, "chk-dst", ImportOpts{}, bytes.NewReader(short))
+	_, err = dst.ImportVaultData(ctx, wsDst, "chk-dst", storage.ImportOpts{}, bytes.NewReader(short))
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	require.Zero(t, vmStored(t, dst, wsDst))
+	require.Zero(t, dst.GetVaultCount(ctx, wsDst))
 	engrams, err := dst.EngramsByCreatedSince(ctx, wsDst, time.Time{}, 0, 100)
 	if err != nil {
 		t.Fatalf("EngramsByCreatedSince: %v", err)
@@ -201,8 +202,6 @@ func TestImport_CorruptChecksum(t *testing.T) {
 	}
 }
 
-// tamperChecksum decompresses the gzip+tar archive, replaces checksum.txt with
-// a zeroed hash, and returns the re-compressed archive.
 func tamperChecksum(archiveData []byte) ([]byte, error) {
 	gz, err := gzip.NewReader(bytes.NewReader(archiveData))
 	if err != nil {
@@ -260,15 +259,13 @@ func tamperChecksum(archiveData []byte) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// TestImport_LegacyNoChecksum verifies that importing a legacy archive
-// (no checksum.txt entry) succeeds and returns nil error.
 func TestImport_LegacyNoChecksum(t *testing.T) {
 	ctx := context.Background()
 
 	// Build a tar archive manually without a checksum.txt entry.
-	manifest := MuninnManifest{
+	manifest := storage.MuninnManifest{
 		MuninnVersion: "1",
-		SchemaVersion: MuninnSchemaVersion,
+		SchemaVersion: storage.MuninnSchemaVersion,
 		Vault:         "legacy-src",
 		EngramCount:   0,
 	}
@@ -304,100 +301,17 @@ func TestImport_LegacyNoChecksum(t *testing.T) {
 	}
 
 	// Import into "legacy-dst" — must succeed (nil error).
-	dst := openTestStore(t)
+	dst := newV2Store(t)
 	wsDst := dst.VaultPrefix("legacy-dst")
 	if err := dst.WriteVaultName(wsDst, "legacy-dst"); err != nil {
 		t.Fatalf("WriteVaultName: %v", err)
 	}
 
-	iResult, importErr := dst.ImportVaultData(ctx, wsDst, "legacy-dst", ImportOpts{SkipCompatCheck: true}, bytes.NewReader(buf.Bytes()))
+	iResult, importErr := dst.ImportVaultData(ctx, wsDst, "legacy-dst", storage.ImportOpts{SkipCompatCheck: true}, bytes.NewReader(buf.Bytes()))
 	if importErr != nil {
 		t.Fatalf("expected nil error for legacy archive without checksum.txt, got: %v", importErr)
 	}
 	if iResult.EngramCount != 0 {
 		t.Errorf("expected 0 engrams from empty legacy archive, got %d", iResult.EngramCount)
-	}
-}
-
-func TestArchiveReplayAfterCommittedBatch(t *testing.T) {
-	src := openTestStore(t)
-	ctx := t.Context()
-	ws := src.VaultPrefix("lagoon")
-	const count = bulkBatchSize + 1
-	items := make([]EngramBatchItem, count)
-	for i := range items {
-		items[i] = EngramBatchItem{WSPrefix: ws, Engram: &Engram{Concept: fmt.Sprintf("port %d", i), Content: "coast", Tags: []string{"sea"}, Embedding: []float32{1, 0, 0}}}
-	}
-	ids, errs := src.WriteEngramBatch(ctx, items)
-	for _, err := range errs {
-		require.NoError(t, err)
-	}
-	src.DrainProvenance()
-	var archive bytes.Buffer
-	_, err := src.ExportVaultData(ctx, ws, "lagoon", ExportOpts{}, &archive)
-	require.NoError(t, err)
-	for _, reset := range []bool{false, true} {
-		t.Run(fmt.Sprintf("reset=%t", reset), func(t *testing.T) {
-			dst := openTestStore(t)
-			target := dst.VaultPrefix("shore")
-			opts := ImportOpts{ResetMetadata: reset}
-			interrupt, cancel := context.WithCancel(ctx)
-			defer cancel()
-			commitResultForTest.Store(dst, func(err error) error {
-				cancel()
-				return err
-			})
-			defer commitResultForTest.Delete(dst)
-			_, err := dst.ImportVaultData(interrupt, target, "shore", opts, bytes.NewReader(archive.Bytes()))
-			commitResultForTest.Delete(dst)
-			require.ErrorIs(t, err, context.Canceled)
-			n := dst.GetVaultCount(ctx, target)
-			require.Positive(t, n)
-			require.Less(t, n, int64(count))
-			vectors, err := dst.GetEmbeddings(ctx, target, ids)
-			require.NoError(t, err)
-			present := 0
-			for _, v := range vectors {
-				if len(v) > 0 {
-					present++
-				}
-			}
-			require.EqualValues(t, n, present)
-
-			result, err := dst.ImportVaultData(ctx, target, "shore", opts, bytes.NewReader(archive.Bytes()))
-			require.NoError(t, err)
-			require.EqualValues(t, count-n, result.EngramCount)
-			tagged, err := dst.ListByTagInRange(ctx, target, "sea", time.Time{}, time.Time{}, count)
-			require.NoError(t, err)
-			require.ElementsMatch(t, ids, tagged)
-			vectors, err = dst.GetEmbeddings(ctx, target, ids)
-			require.NoError(t, err)
-			for _, v := range vectors {
-				require.Equal(t, []float32{1, 0, 0}, v)
-			}
-		})
-	}
-}
-
-func TestExportStopsOnEitherScanFailure(t *testing.T) {
-	store := openTestStore(t)
-	ws := store.VaultPrefix("path")
-	vmBulkFill(t, store, ws, 2)
-	store.DrainProvenance()
-	store.FlushCounters()
-	for _, failAt := range []int{1, 2} {
-		seen := 0
-		store.iterFault = func(p []byte, it scanIterator) scanIterator {
-			if len(p) >= 9 && p[0] == prefix.Engram && [8]byte(p[1:]) == ws {
-				seen++
-				if seen == failAt {
-					return &truncatingIter{scanIterator: it, remaining: 1}
-				}
-			}
-			return nil
-		}
-		_, err := store.ExportVaultData(t.Context(), ws, "path", ExportOpts{}, io.Discard)
-		store.iterFault = nil
-		require.ErrorIs(t, err, errInjectedScan)
 	}
 }

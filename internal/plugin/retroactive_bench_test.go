@@ -103,7 +103,7 @@ func benchmarkRetroactivePass(b *testing.B, history int, stage string) {
 
 	b.StartTimer()
 	state := processor.processBatch(ctx)
-	registry.WaitPersisted()
+
 	b.StopTimer()
 
 	stats := processor.Stats()

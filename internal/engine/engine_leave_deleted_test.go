@@ -87,7 +87,6 @@ func TestLifecycle_RandomizedEveryLiveMemoryIsKeywordFindable(t *testing.T) {
 		}
 		ids[i], _ = storage.ParseULID(resp.ID)
 	}
-	awaitFTS(t, eng)
 	ws := eng.store.ResolveVaultPrefix(vault)
 
 	ops := []func(r *rand.Rand, i int) error{

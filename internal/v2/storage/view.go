@@ -115,6 +115,9 @@ func (v *pinnedView) isRetiredByOrdinal(ordinal uint64) bool {
 }
 
 func (v *pinnedView) isRetiredByID(id [16]byte) (bool, error) {
+	if len(v.root.retiredPages) == 0 {
+		return false, nil
+	}
 	raw, closer, err := v.root.snap.Get(prefix.DenseOrdinalKey(v.scope, id))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return false, nil

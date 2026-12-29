@@ -2,12 +2,9 @@ package provider
 
 import (
 	"crypto/sha256"
-	"encoding/json"
-	"errors"
 	"sync"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/prefix"
 )
 
@@ -48,57 +45,6 @@ func BackendStorageKey(backend BackendID) []byte {
 	key[0] = prefix.ProviderHealth
 	copy(key[1:], digest[:])
 	return key
-}
-
-type PebbleStateStore struct {
-	db *pebble.DB
-}
-
-func NewPebbleStateStore(db *pebble.DB) *PebbleStateStore {
-	if db == nil {
-		return nil
-	}
-	return &PebbleStateStore{db: db}
-}
-
-func (s *PebbleStateStore) Load(backend BackendID) (PersistedState, bool, error) {
-	if s == nil || s.db == nil {
-		return PersistedState{}, false, nil
-	}
-	raw, closer, err := s.db.Get(BackendStorageKey(backend))
-	if errors.Is(err, pebble.ErrNotFound) {
-		return PersistedState{}, false, nil
-	}
-	if err != nil {
-		return PersistedState{}, false, err
-	}
-	cp := append([]byte(nil), raw...)
-	if err := closer.Close(); err != nil {
-		return PersistedState{}, false, err
-	}
-	var st PersistedState
-	if err := json.Unmarshal(cp, &st); err != nil {
-		return PersistedState{}, false, err
-	}
-	return st, true, nil
-}
-
-func (s *PebbleStateStore) Save(backend BackendID, state PersistedState) error {
-	if s == nil || s.db == nil {
-		return nil
-	}
-	data, err := json.Marshal(state)
-	if err != nil {
-		return err
-	}
-	return s.db.Set(BackendStorageKey(backend), data, pebble.Sync)
-}
-
-func (s *PebbleStateStore) Delete(backend BackendID) error {
-	if s == nil || s.db == nil {
-		return nil
-	}
-	return s.db.Delete(BackendStorageKey(backend), pebble.Sync)
 }
 
 type MemoryStateStore struct {

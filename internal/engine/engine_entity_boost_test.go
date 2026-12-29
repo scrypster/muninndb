@@ -70,9 +70,6 @@ func TestEntityBoost_SurfacesEntityLinkedEngram(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Wait for async FTS worker to index the written engrams.
-	awaitFTS(t, eng)
-
 	// Query for "primary relational database" — should strongly match engram A.
 	// Threshold is low to allow entity-boosted engrams through.
 	resp, err := eng.Activate(ctx, &mbp.ActivateRequest{
@@ -613,8 +610,6 @@ func TestEntityBoost_TotalFoundCoversFilteredResults(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	awaitFTS(t, eng)
-
 	resp, err := eng.Activate(ctx, &mbp.ActivateRequest{
 		Vault:      vault,
 		Context:    []string{"PostgreSQL flow record"},
@@ -720,8 +715,6 @@ func TestEntityBoost_RarityIsVaultLocal(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
-
-	awaitFTS(t, eng)
 
 	resp, err := eng.Activate(ctx, &mbp.ActivateRequest{
 		Vault:      vaultA,
@@ -860,8 +853,6 @@ func TestEntityBoost_ActivateWiresExcludeUntrustedIntoBoost(t *testing.T) {
 			})
 			require.NoError(t, err)
 		}
-
-		awaitFTS(t, eng)
 
 		act, err := eng.Activate(ctx, &mbp.ActivateRequest{
 			Vault:      vault,

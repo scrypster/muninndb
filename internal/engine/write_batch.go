@@ -180,7 +180,7 @@ func (b *writeBatch) commitContent(ctx context.Context, e *Engine, pending []int
 		items = append(items, storage.EngramBatchItem{WSPrefix: p.ws, Engram: p.eng})
 		prepared = append(prepared, indexedWrite{index: i, preparedWrite: p})
 	}
-	ids, errs := e.commitWriteBatch(ctx, items)
+	ids, errs := e.store.WriteEngramBatch(ctx, items)
 	unlock()
 	twinBatch := e.nextTwinBatchID()
 	for j, p := range prepared {

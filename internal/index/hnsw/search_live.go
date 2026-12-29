@@ -237,11 +237,6 @@ func (w *walk) search(g *GraphImage, ep uint32, l, ef int, score func(uint32) fl
 	}
 }
 
-func (idx *Index) Search(ctx context.Context, query []float32, k int) ([]ScoredID, error) {
-	hits, _, _, err := idx.SearchLive(ctx, query, k, nil, 0)
-	return hits, err
-}
-
 func (g *GraphImage) SearchLive(ctx context.Context, query []float32, k, ef int, retired func([16]byte) bool, shadowBudget int) ([]ScoredID, []ScoredID, LiveSearchStats, error) {
 	if g.closed.Load() || g.owned != nil && !g.owned.pin() {
 		return nil, nil, LiveSearchStats{}, errors.New("hnsw: closed graph image")
@@ -256,18 +251,11 @@ func (g *GraphImage) SearchLive(ctx context.Context, query []float32, k, ef int,
 	return v.search(ctx, query, k, ef, retired, shadowBudget, false, false)
 }
 
-func (idx *Index) SearchLive(ctx context.Context, query []float32, k int, retired func([16]byte) bool, shadowBudget int) (live, shadows []ScoredID, stats LiveSearchStats, err error) {
-	view := idx.pin()
-	defer view.release()
-	exact := small(view.count, view.dim) && !idx.forceGraph && !idx.legacy
-	return view.search(ctx, query, k, idx.efS(), retired, shadowBudget, exact, idx.noRetiredBeamTrigger)
-}
-
 func (view view) search(ctx context.Context, query []float32, k, ef int, retired func([16]byte) bool, shadowBudget int, exact, noBeamTrigger bool) (live, shadows []ScoredID, stats LiveSearchStats, err error) {
 	if err := validateFinite(query); err != nil {
 		return nil, nil, stats, err
 	}
-	if (view.count == 0 && view.disk == nil) || k <= 0 {
+	if view.count == 0 || k <= 0 {
 		return nil, nil, stats, nil
 	}
 	if err := types.CheckDim(view.dim, len(query)); err != nil {
@@ -290,13 +278,6 @@ func (view view) search(ctx context.Context, query []float32, k, ef int, retired
 		if !f.skip(w, h) {
 			w.best.offer(h, k)
 		}
-	}
-	if view.disk != nil {
-		f.stats.ExactScan = true
-		if err := view.disk.scanDisk(ctx, view.disk.db, view.dim, offer); err != nil {
-			return nil, nil, f.stats, err
-		}
-		return w.best.results(k), w.shadows.results(shadowBudget), f.stats, nil
 	}
 	if len(g.levels) == 0 || exact {
 		f.stats.ExactScan = true

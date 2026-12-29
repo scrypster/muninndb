@@ -49,7 +49,6 @@ func TestMeasureEngineRecall(t *testing.T) {
 			e := &storage.Engram{ID: rqDeterministicULID(now, i), Concept: row.concept, Content: row.content, State: storage.StateActive, Confidence: 1, Stability: 30, CreatedAt: now, Embedding: vectors[i], CallerVector: true}
 			k, err := store.WriteEngram(ctx, ws, e)
 			require.NoError(t, err)
-			require.NoError(t, idx.IndexEngram(ws, k, e.Concept, "", e.Content, nil))
 			require.NoError(t, reg.Insert(ctx, ws, k, e.Embedding))
 		}
 		act := activation.New(store, activation.NewFTSAdapter(idx), activation.NewHNSWAdapter(reg), embedder)

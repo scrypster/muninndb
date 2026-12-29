@@ -10,13 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
-	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/v2/policy"
@@ -38,8 +36,7 @@ type scopeEnv struct {
 
 func newScopeEnv(t *testing.T) *scopeEnv {
 	t.Helper()
-	opts := storage.DefaultOptions()
-	opts.FS = vfs.NewMem()
+
 	db := v2test.New(t)
 	store := v2bridge.New(db, policy.NewSystemClock())
 	ftsIdx := fts.NewV2Index(store)

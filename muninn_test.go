@@ -2,15 +2,17 @@ package muninn_test
 
 import (
 	"context"
+	"encoding/binary"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	muninn "github.com/scrypster/muninndb"
-	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/migrate"
+	"github.com/scrypster/muninndb/internal/storage/erf"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/v2/upgrade"
 	"github.com/stretchr/testify/require"
 )
@@ -42,24 +44,8 @@ func TestOpen_Remember_Recall(t *testing.T) {
 		t.Fatalf("Remember: %v", err)
 	}
 
-	// FTS indexing is async; retry until the written engrams are visible.
-	var results []muninn.Engram
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var err error
-		results, err = db.Recall(ctx, "default", "goroutines concurrency", 5)
-		if err != nil {
-			t.Fatalf("Recall: %v", err)
-		}
-		if len(results) > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("expected at least one result, got none after 5s")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
+	results, err := db.Recall(ctx, "default", "goroutines concurrency", 5)
+	require.NoError(t, err)
 	found := false
 	for _, e := range results {
 		if e.Concept == "golang" {
@@ -163,24 +149,24 @@ func TestOpen_AlreadyLocked(t *testing.T) {
 
 func TestOpenUpgradesLegacyVault(t *testing.T) {
 	dir := t.TempDir()
-	raw, err := storage.OpenPebble(filepath.Join(dir, "pebble"), storage.DefaultOptions())
+	raw, err := pebble.Open(filepath.Join(dir, "pebble"), &pebble.Options{})
 	require.NoError(t, err)
-	require.NoError(t, replication.CheckAndSetSchemaVersion(raw))
-	runner := migrate.NewRunner(raw)
-	migrate.RegisterMigrations(runner)
-	_, err = runner.Run()
-	require.NoError(t, err)
-	first := storage.NewPebbleStore(raw, storage.PebbleStoreConfig{})
+	require.NoError(t, raw.Set([]byte("\xffmig_ver"), binary.BigEndian.AppendUint64(nil, 7), nil))
+	require.NoError(t, raw.Set([]byte("\x2f\x02schema_version"), binary.BigEndian.AppendUint64(nil, 2), nil))
+	stamp := time.Unix(1700000000, 0).UTC()
 	const name = "library"
-	ws := first.VaultPrefix(name)
-	require.NoError(t, first.WriteVaultName(ws, name))
+	ws := keys.VaultPrefix(name)
+	require.NoError(t, raw.Set(keys.VaultMetaKey(ws), []byte(name), nil))
 	ids := map[string]string{}
 	for _, word := range []string{"turbine", "orchard", "citadel"} {
-		key, err := first.WriteEngram(t.Context(), ws, &storage.Engram{Concept: word, Content: "Notes about " + word, Confidence: 1, State: storage.StateActive})
+		key := storage.NewULID()
+		value, err := erf.EncodeV2(&erf.Engram{ID: key, CreatedAt: stamp, UpdatedAt: stamp, LastAccess: time.Time{}, Concept: word, Content: "Notes about " + word, Confidence: 1, State: uint8(storage.StateActive)})
+		require.NoError(t, err)
+		err = raw.Set(keys.EngramKey(ws, key), value, nil)
 		require.NoError(t, err)
 		ids[key.String()] = word
 	}
-	require.NoError(t, first.Close())
+	require.NoError(t, raw.Close())
 	verify := func(db *muninn.DB) {
 		t.Helper()
 		for key, word := range ids {
@@ -195,6 +181,9 @@ func TestOpenUpgradesLegacyVault(t *testing.T) {
 	}
 	db, err := muninn.Open(dir)
 	require.NoError(t, err)
+	matches, err := db.Recall(t.Context(), name, "turbine orchard citadel", 10)
+	require.NoError(t, err)
+	require.Len(t, matches, len(ids))
 	verify(db)
 	key, err := db.Remember(t.Context(), name, "lighthouse", "Notes about lighthouse")
 	require.NoError(t, err)

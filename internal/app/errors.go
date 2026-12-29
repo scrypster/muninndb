@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/stream"
@@ -196,8 +195,7 @@ func Classify(err error) *Error {
 	switch {
 	case errors.Is(err, auth.ErrAdminNotFound),
 		errors.Is(err, auth.ErrCapabilityNotFound),
-		errors.Is(err, storage.ErrNotFound),
-		errors.Is(err, pebble.ErrNotFound):
+		errors.Is(err, storage.ErrNotFound):
 		return &Error{Code: CodeNotFound, Message: err.Error(), Cause: err}
 	case errors.Is(err, storage.ErrAssocRelTypeCollision):
 		return &Error{Code: CodeConflict, Message: err.Error(), Cause: err}

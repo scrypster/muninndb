@@ -9,30 +9,6 @@ import (
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
-// TestUpdateTags_ReindexesFTS proves that an in-place retag leaves the BM25
-// posting lists agreeing with the engram's real tag set.
-//
-// Why this is a correctness test and not a housekeeping nit: tags are tokenized
-// into the posting lists under FieldTags (internal/index/fts/fts.go
-// IndexEngram), and storage.UpdateTags only rewrites 0x02/0x03/0x0C/0x2C. The
-// stale 0x0C/0x2C tag-index entries are harmless because
-// activation.PassesMetaFilter re-checks tags_all/tags_any/tag_prefix against
-// eng.Tags — a stale seeding entry cannot produce a false positive there. FTS
-// has no such rescue: ftsScore feeds the RRF/ACT-R blend directly with nothing
-// downstream to re-verify it. So without the delete-then-reindex pair in
-// Engine.UpdateTags, recall scores the engram on a tag it does NOT have and
-// fails to score it on the tag it DOES have (#720).
-//
-// RED (before the fix), measured:
-//
-//	engram tags on disk after retag: [antelope]
-//	FTS hits for the REMOVED tag "zebrafish": 1 (want 0)
-//	FTS hits for the ADDED   tag "antelope":  0 (want 1)
-//
-// The delete side must be keyed on the OLD tag set, captured BEFORE
-// store.UpdateTags overwrites it — fts.DeleteEngram derives the terms to remove
-// from the tags it is handed (same shape as the soft-delete cleanup path), so
-// deleting with the new set would orphan the old postings anyway.
 func TestUpdateTags_ReindexesFTS(t *testing.T) {
 	eng, cleanup := testEnv(t)
 	defer cleanup()
@@ -54,22 +30,12 @@ func TestUpdateTags_ReindexesFTS(t *testing.T) {
 	}
 	ws := eng.store.ResolveVaultPrefix(vault)
 
-	// The async FTS worker owns indexing; drain it rather than sleeping
-	// (docs/internals/testing-hermeticity.md).
-	awaitFTS(t, eng)
-
 	// Sanity: the original tag really is searchable, so a later miss means the
 	// retag broke it rather than tag indexing never having worked.
 	if n := ftsHitCount(t, eng, ws, "zebrafish", id); n != 1 {
 		t.Fatalf("precondition: FTS hits for the original tag %q = %d, want 1", "zebrafish", n)
 	}
 
-	// No awaitFTS after a retag: Engine.UpdateTags reindexes SYNCHRONOUSLY
-	// through fts.ReindexEngram. It is the one FTS path that deletes before it
-	// adds, so a job dropped by the worker's non-blocking Submit would leave the
-	// engram with no postings at all rather than merely delayed ones — see
-	// Engine.UpdateTags's doc comment. The absence of a drain here is part of what
-	// this test asserts.
 	if err := eng.UpdateTags(ctx, vault, id, []string{"antelope"}); err != nil {
 		t.Fatalf("UpdateTags: %v", err)
 	}
@@ -111,14 +77,6 @@ func TestUpdateTags_ReindexesFTS(t *testing.T) {
 	}
 }
 
-// TestUpdateTags_ThenForget_LeavesNoOrphanPostings covers the sibling defect the
-// reindex closes for free. Forget's soft-delete cleanup calls
-// fts.DeleteEngram(..., eng.Tags) with the tags as read AT DELETE TIME, so
-// before the reindex a retag left the index holding postings for the OLD tags
-// that the delete's term set never mentioned — a soft-deleted engram stayed
-// keyword-searchable under a tag it used to have. With Engine.UpdateTags keeping
-// the postings equal to the record's tags, the delete's term set is exact again
-// and nothing survives (#720).
 func TestUpdateTags_ThenForget_LeavesNoOrphanPostings(t *testing.T) {
 	eng, cleanup := testEnv(t)
 	defer cleanup()
@@ -139,7 +97,6 @@ func TestUpdateTags_ThenForget_LeavesNoOrphanPostings(t *testing.T) {
 		t.Fatalf("ParseULID(%q): %v", resp.ID, err)
 	}
 	ws := eng.store.ResolveVaultPrefix(vault)
-	awaitFTS(t, eng)
 
 	if err := eng.UpdateTags(ctx, vault, id, []string{"antelope"}); err != nil {
 		t.Fatalf("UpdateTags: %v", err)
@@ -148,7 +105,6 @@ func TestUpdateTags_ThenForget_LeavesNoOrphanPostings(t *testing.T) {
 	if _, err := eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: resp.ID}); err != nil {
 		t.Fatalf("Forget: %v", err)
 	}
-	awaitFTS(t, eng)
 
 	for _, term := range []string{"zebrafish", "antelope", "auditors"} {
 		if n := ftsHitCount(t, eng, ws, term, id); n != 0 {
@@ -157,28 +113,6 @@ func TestUpdateTags_ThenForget_LeavesNoOrphanPostings(t *testing.T) {
 	}
 }
 
-// TestUpdateTags_AfterForget_DoesNotReindexSoftDeleted covers the OTHER ordering:
-// forget first, then retag. It is not symmetric with retag→forget, because the
-// retag is the thing that writes postings — reindexing unconditionally would undo
-// the soft delete's own FTS cleanup, whose whole stated purpose (fts.DeleteEngram's
-// header) is "to prevent soft-deleted engrams from appearing in search results".
-//
-// It is contained rather than catastrophic: activation's phase-6 filter drops
-// StateSoftDeleted/StateArchived before returning candidates, so a resurrected
-// posting cannot become a visible false positive. But it burns candidate slots
-// and skews the corpus statistics for a document that is not even active — and
-// this branch documents soft-deleted engrams as retaggable, so it is a reachable
-// state, not a hypothetical one (#720).
-//
-// SCOPE: this is the TRASH case specifically. The drop is gated on trash versus
-// history, not on State alone — a plain Forget leaves ValidUntil OPEN, which is
-// what makes this record discarded rather than superseded, and Forget has
-// already de-indexed it. An evolve predecessor carries a CLOSED ValidUntil and
-// is still indexed on purpose, so it takes the reindex arm instead; see
-// TestUpdateTags_EvolvePredecessorKeepsPostings and
-// activation.CarriesSupersessionSignature (#720 review, finding 1). Archived
-// engrams likewise reindex: nothing de-indexes on archival, so dropping them
-// here destroyed live postings.
 func TestUpdateTags_AfterForget_DoesNotReindexSoftDeleted(t *testing.T) {
 	eng, cleanup := testEnv(t)
 	defer cleanup()
@@ -199,7 +133,6 @@ func TestUpdateTags_AfterForget_DoesNotReindexSoftDeleted(t *testing.T) {
 		t.Fatalf("ParseULID(%q): %v", resp.ID, err)
 	}
 	ws := eng.store.ResolveVaultPrefix(vault)
-	awaitFTS(t, eng)
 
 	if n := ftsHitCount(t, eng, ws, "zebrafish", id); n != 1 {
 		t.Fatalf("precondition: FTS hits for %q = %d, want 1", "zebrafish", n)
@@ -208,7 +141,6 @@ func TestUpdateTags_AfterForget_DoesNotReindexSoftDeleted(t *testing.T) {
 	if _, err := eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: resp.ID}); err != nil {
 		t.Fatalf("Forget: %v", err)
 	}
-	awaitFTS(t, eng)
 	if n := ftsHitCount(t, eng, ws, "runbook", id); n != 0 {
 		t.Fatalf("precondition: soft delete left %d postings for %q, want 0", n, "runbook")
 	}
@@ -277,7 +209,6 @@ func TestUpdateTags_RepeatedRetagsDoNotDecayFTSScore(t *testing.T) {
 		t.Fatalf("ParseULID(%q): %v", resp.ID, err)
 	}
 	ws := eng.store.ResolveVaultPrefix(vault)
-	awaitFTS(t, eng)
 
 	// One rare term the target really has, one the corpus has never seen — the
 	// shape COG-24 calibrates against.

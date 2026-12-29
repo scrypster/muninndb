@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,12 +14,13 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
-	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/stretchr/testify/require"
-	"github.com/vmihailenco/msgpack/v5"
 )
 
 type clusterSpaceClient struct{ dim atomic.Int32 }
@@ -43,35 +43,28 @@ func TestReplicatedSpaceSwitch(t *testing.T) {
 			ctx := t.Context()
 			client := new(clusterSpaceClient)
 			client.dim.Store(int32(tc.dim))
-			var log *replication.ReplicationLog
-			var applier *replication.Applier
-			var replica, primary *storage.PebbleStore
+			pair := v2test.NewReplicas(t)
+			var replica, primary *v2bridge.Store
 			var index *hnsw.Registry
 			open := func(follower bool) *engine.Engine {
-				db, err := storage.OpenPebble(t.TempDir(), nil)
-				require.NoError(t, err)
-				cfg := storage.PebbleStoreConfig{CacheSize: 128}
-				if !follower {
-					log = replication.NewReplicationLog(db)
-					cfg.RepLogAppend = replication.LocalAppendFunc(nil, log)
-					cfg.RepLogCommit = replication.LocalCommitFunc(nil, log)
+				db := pair.Leader
+				if follower {
+					db = pair.Follower
 				}
-				store := storage.NewPebbleStore(db, cfg)
-				reg := hnsw.NewRegistry(db)
-				ft := fts.New(db)
+				store := v2bridge.New(db, pair.Clock)
+				reg := hnsw.NewV2Registry(store, nil)
+				ft := fts.NewV2Index(store)
 				spec := spaces.SpaceSpec{Provider: "test", EndpointID: "test", Model: "orchard", Dim: tc.dim, Revision: "1", Pooling: "cls", Truncation: "256", Normalization: "l2", Quantization: "float32"}
 				e := engine.NewEngine(engine.EngineConfig{
-					Store: store, AuthStore: auth.NewStore(db), HNSWRegistry: reg, FTSIndex: ft, Embedder: client,
+					Store: store, AuthStore: auth.NewV2Store(db, pair.Clock), HNSWRegistry: reg, FTSIndex: ft, Embedder: client,
 					ReplicaProbe:     func() bool { return follower },
 					ActivationEngine: activation.New(store, activation.NewFTSAdapter(ft), activation.NewHNSWAdapter(reg), client),
-					Spaces:           &engine.SpaceConfig{DB: db, Clock: client, Spec: spec, Dimension: client.Dimension, Passage: client, CalibrationDisabled: true},
+					Spaces:           &engine.SpaceConfig{Clock: client, Spec: spec, Dimension: client.Dimension, Passage: client, CalibrationDisabled: true},
 				})
 				t.Cleanup(func() { e.Stop(); require.NoError(t, store.Close()) })
 				if follower {
 					replica = store
 					index = reg
-					applier = replication.NewApplier(db)
-					wireApplierToStore(applier, store, e)
 				} else {
 					primary = store
 				}
@@ -95,37 +88,22 @@ func TestReplicatedSpaceSwitch(t *testing.T) {
 				}
 				require.NoError(t, batch.Commit())
 			}
-			syncReplica := func(want int) int {
-				evictions := 0
+			syncReplica := func(want int) {
 				maxSize := 0
-				for {
-					entries, err := log.ReadSince(applier.LastApplied(), 128)
+				pair.Sync(t, func(entry codec.ReplicationEntry) {
+					payload, err := codec.EncodeReplicationEntry(entry)
 					require.NoError(t, err)
-					if len(entries) == 0 {
-						break
-					}
-					for _, entry := range entries {
-						payload, err := msgpack.Marshal(mbp.ReplEntry{Seq: entry.Seq, Op: uint8(entry.Op), Key: entry.Key, Value: entry.Value, TimestampNS: entry.TimestampNS})
+					maxSize = max(maxSize, len(payload))
+					require.Less(t, len(payload), mbp.MaxPayloadSize)
+					dim, err := replica.VaultEmbedDimOnDisk(ws)
+					require.NoError(t, err)
+					if dim > 0 {
+						status, err := follower.VaultSpaceStatus(ctx, name)
 						require.NoError(t, err)
-						maxSize = max(maxSize, len(payload))
-						require.NoError(t, mbp.WriteFrame(io.Discard, &mbp.Frame{Type: mbp.TypeReplEntry, Payload: payload}), "payload bytes %d", len(payload))
-						require.Less(t, len(payload), mbp.MaxPayloadSize)
-						cached := index.CachedVaultDim(ws)
-						require.NoError(t, applier.Apply(entry))
-						if cached != 0 && index.CachedVaultDim(ws) == 0 {
-							evictions++
-							index.VaultEmbedDim(ws)
-						}
-						dim, err := replica.VaultEmbedDimOnDisk(ws)
-						require.NoError(t, err)
-						if dim > 0 {
-							status, err := follower.VaultSpaceStatus(ctx, name)
-							require.NoError(t, err)
-							require.NotNil(t, status.Active)
-							require.Equal(t, dim, status.Active.RawDim)
-						}
+						require.NotNil(t, status.Active)
+						require.Equal(t, dim, status.Active.RawDim)
 					}
-				}
+				})
 				t.Logf("largest frame payload %d bytes", maxSize)
 				res, err := follower.Activate(ctx, &mbp.ActivateRequest{Vault: name, Context: []string{"pear tree"}, ReadOnly: true, IncludeWeak: true})
 				require.NoError(t, err)
@@ -133,7 +111,7 @@ func TestReplicatedSpaceSwitch(t *testing.T) {
 				require.NotEmpty(t, res.Activations)
 				require.Equal(t, want, index.VaultEmbedDim(ws))
 				require.Equal(t, tc.n, index.VaultVectors(ws))
-				return evictions
+
 			}
 			syncReplica(tc.dim)
 			client.dim.Store(int32(tc.next))
@@ -141,12 +119,12 @@ func TestReplicatedSpaceSwitch(t *testing.T) {
 			require.NoError(t, err)
 			require.Eventually(t, func() bool { return job.GetStatus() != vaultjob.StatusRunning }, 60*time.Second, 10*time.Millisecond)
 			require.Empty(t, job.GetErr())
-			require.Equal(t, 1, syncReplica(tc.next))
+			syncReplica(tc.next)
 			client.dim.Store(int32(tc.dim))
 			_, err = leader.RollbackVaultSpace(ctx, name)
 			require.NoError(t, err)
 			syncReplica(tc.dim)
-			require.NoError(t, applier.ResetTo(applier.LastApplied()))
+			index.ResetVault(ws)
 			require.Zero(t, index.CachedVaultDim(ws))
 		})
 	}

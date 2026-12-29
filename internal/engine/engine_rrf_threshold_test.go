@@ -48,7 +48,6 @@ func writeRRFThresholdFixture(t *testing.T, eng *Engine, ctx context.Context, va
 		})
 		require.NoError(t, err)
 	}
-	awaitFTS(t, eng)
 	return relevant
 }
 

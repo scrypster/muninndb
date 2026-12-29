@@ -83,7 +83,6 @@ func TestObservability_CountsLiveMemoriesWithoutKeywordPostings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	awaitFTS(t, eng)
 	if _, err := eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: resp.ID}); err != nil {
 		t.Fatal(err)
 	}

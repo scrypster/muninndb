@@ -250,3 +250,24 @@ func TestUpdateTrust_NotFound(t *testing.T) {
 	err := store.UpdateTrust(ctx, ws, ghost, storage.TrustVerified)
 	require.Error(t, err, "UpdateTrust must return an error for a non-existent engram")
 }
+
+func TestMetaDecodeCarriesTrust(t *testing.T) {
+	store := newV2Store(t)
+	ws := store.VaultPrefix("imp-meta-trust")
+
+	id, err := store.WriteEngram(t.Context(), ws, &storage.Engram{
+		Concept: "verified decision",
+		Content: "we chose pebble",
+		Trust:   storage.TrustVerified,
+	})
+	if err != nil {
+		t.Fatalf("WriteEngram: %v", err)
+	}
+	metas, err := store.GetMetadata(t.Context(), ws, []storage.ULID{id})
+	if err != nil || len(metas) != 1 || metas[0] == nil {
+		t.Fatalf("GetMetadata: %v (%v)", err, metas)
+	}
+	if metas[0].Trust != storage.TrustVerified {
+		t.Errorf("meta Trust = %v, want storage.TrustVerified", metas[0].Trust)
+	}
+}

@@ -435,9 +435,6 @@ func TestEngineStartClone_MemoriesAccessible(t *testing.T) {
 		}
 	}
 
-	// Wait for FTS worker to process jobs.
-	awaitFTS(t, eng)
-
 	job, err := eng.StartClone(ctx, "ma-source", "ma-cloned")
 	if err != nil {
 		cleanup()
@@ -489,8 +486,6 @@ func TestEngineStartMerge_AllMemoriesInTarget(t *testing.T) {
 		cleanup()
 		t.Fatalf("Write vault-b: %v", err)
 	}
-
-	awaitFTS(t, eng)
 
 	job, err := eng.StartMerge(ctx, "am-vault-a", "am-vault-b", false)
 	if err != nil {

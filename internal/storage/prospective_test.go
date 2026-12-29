@@ -1,9 +1,10 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"testing"
 
+	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 )
 
@@ -13,14 +14,11 @@ import (
 // existed and failed to compile (undefined ArmIntention/ScanArmedForEntity/
 // MarkIntentionFired/RelinkProspectiveIntent), pinning each behavior.
 
-// TestArmIntention_ScanRoundTrip pins the arm→scan round trip: one 0x2D key
-// per cue, retrievable via ScanArmedForEntity under any of its cue entities,
-// case-insensitively (entity identity is NormalizeEntityName).
 func TestArmIntention_ScanRoundTrip(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := keys.VaultPrefix("prospective-vault")
-	id := NewULID()
+	ws := store.VaultPrefix("prospective-vault")
+	id := storage.NewULID()
 
 	if err := store.ArmIntention(ctx, ws, id, []string{"Redis", "cache-layer"}, true); err != nil {
 		t.Fatalf("ArmIntention: %v", err)
@@ -59,7 +57,7 @@ func TestArmIntention_ScanRoundTrip(t *testing.T) {
 	}
 
 	// Vault isolation: another vault sees nothing.
-	otherWS := keys.VaultPrefix("some-other-vault")
+	otherWS := store.VaultPrefix("some-other-vault")
 	cross, err := store.ScanArmedForEntity(ctx, otherWS, "Redis")
 	if err != nil {
 		t.Fatalf("ScanArmedForEntity(cross-vault): %v", err)
@@ -69,14 +67,11 @@ func TestArmIntention_ScanRoundTrip(t *testing.T) {
 	}
 }
 
-// TestMarkIntentionFired_Recurring pins the recurring (one_shot=false) fire
-// path: FiredCount increments, LastFiredAt is stamped, and the cue keys stay
-// armed for future sessions.
 func TestMarkIntentionFired_Recurring(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := keys.VaultPrefix("prospective-vault")
-	id := NewULID()
+	ws := store.VaultPrefix("prospective-vault")
+	id := storage.NewULID()
 	cues := []string{"grafana", "alerting"}
 
 	if err := store.ArmIntention(ctx, ws, id, cues, false); err != nil {
@@ -106,14 +101,11 @@ func TestMarkIntentionFired_Recurring(t *testing.T) {
 	}
 }
 
-// TestMarkIntentionFired_OneShotDeletesAllCueKeys pins the one-shot fire path:
-// firing deletes EVERY cue key of the intention — including cues other than
-// the one that fired — so a consumed intention can never fire again.
 func TestMarkIntentionFired_OneShotDeletesAllCueKeys(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := keys.VaultPrefix("prospective-vault")
-	id := NewULID()
+	ws := store.VaultPrefix("prospective-vault")
+	id := storage.NewULID()
 	cues := []string{"stripe", "billing", "invoices"}
 
 	if err := store.ArmIntention(ctx, ws, id, cues, true); err != nil {
@@ -133,17 +125,11 @@ func TestMarkIntentionFired_OneShotDeletesAllCueKeys(t *testing.T) {
 	}
 }
 
-// TestRelinkProspectiveIntent_EntityMergeRewrites0x2D pins the entity-merge
-// obligation for the 0x2D index (mirrors the 0x26 relink in
-// RelinkRelationshipEntity): after merging cue entity A into B, the armed key
-// must be reachable under B, gone under A, and the stored cue list — used by
-// MarkIntentionFired to find every sibling key — must name B, on BOTH the
-// moved key and any sibling cue keys of the same intention.
 func TestRelinkProspectiveIntent_EntityMergeRewrites0x2D(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := keys.VaultPrefix("prospective-vault")
-	id := NewULID()
+	ws := store.VaultPrefix("prospective-vault")
+	id := storage.NewULID()
 
 	if err := store.ArmIntention(ctx, ws, id, []string{"postgres", "migration-plan"}, true); err != nil {
 		t.Fatalf("ArmIntention: %v", err)
@@ -202,14 +188,11 @@ func TestRelinkProspectiveIntent_EntityMergeRewrites0x2D(t *testing.T) {
 	}
 }
 
-// TestClearVault_Removes0x2D pins that ClearVault range-tombstones the armed
-// intention index — a re-created vault with the same name must not resurrect
-// old intentions.
 func TestClearVault_Removes0x2D(t *testing.T) {
-	store := newTestStore(t)
+	store := newV2Store(t)
 	ctx := context.Background()
-	ws := keys.VaultPrefix("prospective-clear-vault")
-	id := NewULID()
+	ws := store.VaultPrefix("prospective-clear-vault")
+	id := storage.NewULID()
 
 	if err := store.ArmIntention(ctx, ws, id, []string{"redis"}, false); err != nil {
 		t.Fatalf("ArmIntention: %v", err)

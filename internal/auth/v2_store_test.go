@@ -3,12 +3,15 @@ package auth_test
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"time"
+
+	legacyPrefix "github.com/scrypster/muninndb/internal/prefix"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
@@ -23,6 +26,7 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/prefix"
 	"github.com/scrypster/muninndb/internal/v2/storage"
 	"github.com/scrypster/muninndb/internal/v2/upgrade"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -285,13 +289,23 @@ func TestV2ImportedCredentials(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, legacy.Set([]byte("\xffmig_ver"), binary.BigEndian.AppendUint64(nil, 7), nil))
 	require.NoError(t, legacy.Set([]byte("\x2f\x02schema_version"), binary.BigEndian.AppendUint64(nil, 2), nil))
-	old := auth.NewStore(legacy)
+	old := auth.NewV2Store(v2test.New(t), clock)
 	old.SetClock(func() time.Time { return stamp })
 	expiry := stamp.Add(time.Hour)
 	token, key, err := old.GenerateAPIKey("example", "import", auth.ModeAppend, &expiry)
 	require.NoError(t, err)
 	capToken, c, err := old.GenerateCapability("example", "import", auth.ModeWrite, "workflow", &expiry)
 	require.NoError(t, err)
+	for kind, record := range map[byte]struct {
+		hash  []byte
+		value any
+	}{
+		legacyPrefix.APIKey: {key.StorageHash, key}, legacyPrefix.Capability: {c.StorageHash, c},
+	} {
+		data, err := json.Marshal(record.value)
+		require.NoError(t, err)
+		require.NoError(t, legacy.Set(append([]byte{kind}, record.hash...), data, nil))
+	}
 	require.NoError(t, legacy.Close())
 	session, err := upgrade.EnsureV2(dir, upgrade.Options{Target: upgrade.NewTarget(), AppliedAt: stamp})
 	require.NoError(t, err)
@@ -365,7 +379,7 @@ func TestV2WorkflowLifecycle(t *testing.T) {
 	clock := policy.NewManualClock(now.UnixNano())
 	s, db := openV2Auth(t, t.TempDir(), clock)
 	const name = "wf-ephemeral"
-	token, cap, err := s.CreateWorkflowVault(nil, name, "task", now, expiry)
+	token, cap, err := s.CreateWorkflowVault(name, "task", now, expiry)
 	require.NoError(t, err)
 	_, _, exists := db.LookupVault(name)
 	require.True(t, exists)
@@ -377,21 +391,24 @@ func TestV2WorkflowLifecycle(t *testing.T) {
 	got, err := s.ValidateCapability(token)
 	require.NoError(t, err)
 	require.Equal(t, cap.ID, got.ID)
-	_, _, err = s.CreateWorkflowVault(nil, name, "other", now, expiry)
+	_, _, err = s.CreateWorkflowVault(name, "other", now, expiry)
 	require.ErrorIs(t, err, auth.ErrWorkflowVaultExists)
-	ok, err := s.ReclaimWorkflowVault(nil, name, expiry, nil)
+	ok, err := s.ReclaimWorkflowVault(name, expiry, nil)
 	require.NoError(t, err)
 	require.False(t, ok)
-	ok, err = s.ReclaimWorkflowVault(nil, name, expiry.Add(time.Second), nil)
+	ok, err = s.ReclaimWorkflowVault(name, expiry.Add(time.Second), nil)
 	require.NoError(t, err)
 	require.True(t, ok)
 	_, _, exists = db.LookupVault(name)
 	require.False(t, exists)
 	_, err = s.ValidateCapability(token)
 	require.Error(t, err)
-	_, cap, err = s.CreateWorkflowVault(nil, name, "replacement", now, expiry)
+	_, cap, err = s.CreateWorkflowVault(name, "replacement", now, expiry)
 	require.NoError(t, err)
-	principals, err := s.QueueVaultRetirementCollect(nil, name, "")
+	var principals []string
+	s.RegisterRevocationHook(t, func(key, reason string) { principals = append(principals, key) })
+	removed, err := s.DeleteUnregisteredVault(name)
+	require.True(t, removed)
 	require.NoError(t, err)
 	require.Equal(t, []string{auth.CapabilityPrincipal(cap.StorageHash)}, principals)
 	inUse, err := s.VaultNameInUse(name)
@@ -406,7 +423,7 @@ func TestV2WorkflowReclaimGuards(t *testing.T) {
 	s, db := openV2Auth(t, t.TempDir(), clock)
 	bridge := v2bridge.New(db, clock)
 	for _, name := range []string{"wf-keyed", "wf-nonempty"} {
-		token, _, err := s.CreateWorkflowVault(nil, name, "task", now, expiry)
+		token, _, err := s.CreateWorkflowVault(name, "task", now, expiry)
 		require.NoError(t, err)
 		if name == "wf-keyed" {
 			_, _, err = s.GenerateAPIKey(name, "key", auth.ModeFull, nil)
@@ -414,7 +431,7 @@ func TestV2WorkflowReclaimGuards(t *testing.T) {
 			_, err = bridge.WriteEngram(t.Context(), bridge.VaultPrefix(name), &legacy.Engram{Concept: "orchard", Content: "pear"})
 		}
 		require.NoError(t, err)
-		reclaimed, err := s.ReclaimWorkflowVault(nil, name, expiry.Add(time.Minute), func() (func(), error) {
+		reclaimed, err := s.ReclaimWorkflowVault(name, expiry.Add(time.Minute), func() (func(), error) {
 			t.Error("started clearing a retained workflow")
 			return func() {}, nil
 		})
@@ -433,7 +450,7 @@ func TestV2ConcurrentWorkflowCreation(t *testing.T) {
 	results := make(chan error, 2)
 	for _, store := range []*auth.Store{s, peer} {
 		go func() {
-			_, _, err := store.CreateWorkflowVault(nil, "wf-concurrent", "task", now, now.Add(time.Hour))
+			_, _, err := store.CreateWorkflowVault("wf-concurrent", "task", now, now.Add(time.Hour))
 			results <- err
 		}()
 	}

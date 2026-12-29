@@ -6,22 +6,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
+	"github.com/stretchr/testify/require"
+
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
-	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
 
-// TestReindexFTSVault_SetsVersionMarker verifies that ReindexFTSVault writes
-// the FTS version marker (0x01) to the FTSVersionKey for the vault.
 func TestReindexFTSVault_SetsVersionMarker(t *testing.T) {
 	eng, store, cleanup := testEnvWithStore(t)
 	defer cleanup()
@@ -103,9 +99,6 @@ func TestReindexFTSVault_SearchWorksAfter(t *testing.T) {
 		t.Fatalf("WriteEngram: %v", err)
 	}
 
-	// Allow the async FTS worker to process any pending jobs before reindex.
-	awaitFTS(t, eng)
-
 	count, err := eng.ReindexFTSVault(ctx, vaultName)
 	if err != nil {
 		t.Fatalf("ReindexFTSVault: %v", err)
@@ -128,17 +121,21 @@ func TestReindexFTSVault_SearchWorksAfter(t *testing.T) {
 	}
 }
 
-func TestReindexFTSVault_AllFFWorkspace(t *testing.T) {
-	eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
+func TestReindexFTSVault_AllFFMemoryID(t *testing.T) {
+	eng, cleanup := testEnv(t)
 	defer cleanup()
 	ctx := context.Background()
 
-	ws := [8]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+	ws := eng.store.VaultPrefix("maxws")
+	var maxID storage.ULID
+	for i := range maxID {
+		maxID[i] = 0xff
+	}
 	if err := eng.store.WriteVaultName(ws, "maxws"); err != nil {
 		t.Fatalf("WriteVaultName: %v", err)
 	}
 	if _, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
-		Concept: "beacon",
+		ID: maxID, Concept: "beacon",
 		Content: "lighthouse signal",
 	}); err != nil {
 		t.Fatalf("WriteEngram: %v", err)
@@ -155,89 +152,8 @@ func TestReindexFTSVault_AllFFWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
-	if len(hits) != 1 {
-		t.Fatalf("hits = %d, want 1", len(hits))
-	}
-}
-
-func TestReindexFTSVault_RefreshesVersionCacheAcrossReindexAndClear(t *testing.T) {
-	opts := storage.DefaultOptions()
-	opts.FS = vfs.NewMem()
-	db, err := storage.OpenPebble("", opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
-	ftsIdx := fts.New(db)
-	embedder := activation.NewNoopEmbedder()
-	eng := NewEngine(EngineConfig{
-		Store:            store,
-		FTSIndex:         ftsIdx,
-		ActivationEngine: activation.New(store, activation.NewFTSAdapter(ftsIdx), nil, embedder),
-		TriggerSystem:    trigger.New(store, trigger.NewFTSAdapter(ftsIdx), nil, embedder),
-		Embedder:         embedder,
-	})
-	defer func() {
-		eng.Stop()
-		store.Close()
-	}()
-
-	ctx := context.Background()
-	const vault = "vcache"
-	ws := store.VaultPrefix(vault)
-	if err := store.WriteVaultName(ws, vault); err != nil {
-		t.Fatal(err)
-	}
-
-	// Direction 1: 0x00 cached before ReindexFTSVault -> must stop matching raw-only keys after rebuild sets 0x01.
-	if err := store.SetFTSVersionMarker(ws, 0x00); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ftsIdx.Search(ctx, ws, "running", 10); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := eng.Write(ctx, &mbp.WriteRequest{Vault: vault, Concept: "running", Content: "running water"}); err != nil {
-		t.Fatal(err)
-	}
-	awaitFTS(t, eng)
-	if _, err := eng.ReindexFTSVault(ctx, vault); err != nil {
-		t.Fatal(err)
-	}
-	rawID := storage.NewULID()
-	var dfBuf [8]byte
-	dfBuf[3] = 1
-	if err := db.Set(keys.TermStatsKey(ws, "running"), dfBuf[:], pebble.Sync); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Set(keys.FTSPostingKey(ws, "running", fts.FieldContent, [16]byte(rawID)), []byte{0x3f, 0x80, 0, 0, fts.FieldContent, 0, 1}, pebble.Sync); err != nil {
-		t.Fatal(err)
-	}
-	hits, err := ftsIdx.Search(ctx, ws, "running", 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, h := range hits {
-		if h.ID == [16]byte(rawID) {
-			t.Fatal("stale v0 cache still scanned raw fallback posting after ReindexFTSVault set v1")
-		}
-	}
-
-	// Direction 2: 0x01 cached -> ClearVault deletes 0x1B -> legacy raw-only posting must match again.
-	if err := eng.ClearVault(ctx, vault); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Set(keys.TermStatsKey(ws, "running"), dfBuf[:], pebble.Sync); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Set(keys.FTSPostingKey(ws, "running", fts.FieldContent, [16]byte(rawID)), []byte{0x3f, 0x80, 0, 0, fts.FieldContent, 0, 1}, pebble.Sync); err != nil {
-		t.Fatal(err)
-	}
-	hits, err = ftsIdx.Search(ctx, ws, "running", 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(hits) != 1 || hits[0].ID != [16]byte(rawID) {
-		t.Fatalf("stale v1 cache skipped legacy raw posting after ClearVault: got %+v", hits)
+	if len(hits) != 1 || hits[0].ID != maxID {
+		t.Fatalf("hits = %v, want max ID", hits)
 	}
 }
 
@@ -355,8 +271,8 @@ func TestReindexFTSVault_MixedStatesDurableAcrossReopen(t *testing.T) {
 	}
 }
 
-func TestReindexFTSVault_CancelledScanDoesNotStampVersionMarker(t *testing.T) {
-	eng, _, _, cleanup := newEngineOverDB(t, openMemPebble(t))
+func TestReindexFTSVault_CancellationPreservesIndex(t *testing.T) {
+	eng, cleanup := testEnv(t)
 	defer cleanup()
 	ctx := context.Background()
 
@@ -369,14 +285,24 @@ func TestReindexFTSVault_CancelledScanDoesNotStampVersionMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	store := eng.store.(*v2bridge.Store)
+	before, ok, err := ftsVersion(t, store, ws)
+	require.NoError(t, err)
+	require.True(t, ok)
+	hits, err := eng.fts.Search(ctx, ws, "alpha", 5)
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
 	cancelCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := eng.ReindexFTSVault(cancelCtx, vault); err == nil {
-		t.Fatal("expected cancellation error from ReindexFTSVault")
-	}
-	if ver, ok, err := eng.store.(*storage.PebbleStore).FTSVersionMarker(ws); err != nil || ok {
-		t.Fatalf("cancelled ReindexFTSVault stamped version marker (%d, %v, %v)", ver, ok, err)
-	}
+	_, err = eng.ReindexFTSVault(cancelCtx, vault)
+	require.ErrorIs(t, err, context.Canceled)
+	after, ok, err := ftsVersion(t, store, ws)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, before, after)
+	current, err := eng.fts.Search(ctx, ws, "alpha", 5)
+	require.NoError(t, err)
+	require.Equal(t, hits, current)
 }
 
 func ftsVersion(t *testing.T, store *v2bridge.Store, ws [8]byte) (byte, bool, error) {

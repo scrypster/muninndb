@@ -48,7 +48,10 @@ func newLabelEnv(t *testing.T, secret []byte) *labelEnv {
 
 func (le *labelEnv) open() {
 	le.t.Helper()
-	db := v2test.Open(le.t, v2.Options{Path: le.dir})
+	le.openStore(v2test.Open(le.t, v2.Options{Path: le.dir}))
+}
+
+func (le *labelEnv) openStore(db *v2.Store) {
 	store := v2bridge.New(db, policy.NewSystemClock())
 	ftsIdx := fts.NewV2Index(store)
 	embedder := &noopEmbedder{}
@@ -95,7 +98,6 @@ func (le *labelEnv) seed(ctx context.Context, vault string) []string {
 		require.NoError(le.t, err)
 		ids = append(ids, r.ID)
 	}
-	awaitFTS(le.t, le.eng)
 	return ids
 }
 
@@ -266,7 +268,6 @@ func TestFeedback_IdNotInRecallRejectedSilently(t *testing.T) {
 	le.seed(ctx, vault)
 	outsider, err := le.eng.Write(ctx, &mbp.WriteRequest{Vault: vault, Concept: "kiln", Content: "pottery kiln firing schedule unrelated"})
 	require.NoError(t, err)
-	awaitFTS(t, le.eng)
 	resp := le.recall(ctx, vault, false)
 	for _, a := range resp.Activations {
 		require.NotEqual(t, outsider.ID, a.ID, "fixture: the outsider must not be returned")
@@ -500,7 +501,6 @@ func TestFeedback_SelfLabellingFromProvenanceSession(t *testing.T) {
 	require.NoError(t, err)
 	anon, err := le.eng.Write(withMode(auth.ModeFull), &mbp.WriteRequest{Vault: vault, Concept: "switchback", Content: "ridge trail drainage switchback inventory"})
 	require.NoError(t, err)
-	awaitFTS(t, le.eng)
 	le.eng.WaitWriteTimeIdle()
 
 	ctx := caller("tok-a", "sess-mine")
@@ -563,7 +563,6 @@ func TestRecallEvent_EntrySourceFlags(t *testing.T) {
 	const vault = "source-flags"
 	_, err := le.eng.Write(ctx, &mbp.WriteRequest{Vault: vault, Concept: "tool shed", Content: "the tool shed padlock code changed", Tags: []string{"shed"}})
 	require.NoError(t, err)
-	awaitFTS(t, le.eng)
 	resp, err := le.eng.Activate(ctx, &mbp.ActivateRequest{Vault: vault, Context: []string{"unrelated mountain weather"}, MaxResults: 5,
 		Filters: []mbp.Filter{{Field: "tags_all", Op: "all", Value: []string{"shed"}}}})
 	require.NoError(t, err)

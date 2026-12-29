@@ -34,6 +34,7 @@ func Open(t testing.TB, opts storage.Options) *storage.Store {
 
 type Publisher struct {
 	*storage.Store
+	BeforePin    func() error
 	BeforeSubmit func() error
 	AfterCommit  func()
 }
@@ -60,4 +61,13 @@ func (p Publisher) Submit(ctx context.Context, g policy.Grant, cmd storage.Prepa
 		p.AfterCommit()
 	}
 	return commit, err
+}
+
+func (p Publisher) Pin(ctx context.Context, g policy.Grant) (storage.View, error) {
+	if p.BeforePin != nil {
+		if err := p.BeforePin(); err != nil {
+			return nil, err
+		}
+	}
+	return p.Store.Pin(ctx, g)
 }

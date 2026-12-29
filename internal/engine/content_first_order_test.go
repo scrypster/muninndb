@@ -152,9 +152,6 @@ func (c *cfEnv) write(vault, concept, content string, age time.Duration, entitie
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	if err := c.fts.IndexEngram(ws, [16]byte(id), concept, "", content, nil); err != nil {
-		c.t.Fatal(err)
-	}
 	if err := c.store.WriteVaultName(ws, vault); err != nil {
 		c.t.Fatal(err)
 	}

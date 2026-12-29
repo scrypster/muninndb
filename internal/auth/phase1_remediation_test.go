@@ -7,17 +7,18 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/stretchr/testify/require"
+
 	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/scrypster/muninndb/internal/auth"
-	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 	"github.com/scrypster/muninndb/internal/v2/v2test"
@@ -252,7 +253,7 @@ func TestWorkflowVaultRetirement_NotifiesRevocationHooks(t *testing.T) {
 	expiry := now.Add(time.Hour)
 
 	const vault = "wf-retire-notify"
-	_, capMeta, err := store.CreateWorkflowVault(nil, vault, "wf-cap", now, expiry)
+	_, capMeta, err := store.CreateWorkflowVault(vault, "wf-cap", now, expiry)
 	if err != nil {
 		t.Fatalf("CreateWorkflowVault: %v", err)
 	}
@@ -264,7 +265,7 @@ func TestWorkflowVaultRetirement_NotifiesRevocationHooks(t *testing.T) {
 		gotReason = reason
 	})
 
-	reclaimed, err := store.ReclaimWorkflowVault(nil, vault, expiry.Add(time.Minute), nil)
+	reclaimed, err := store.ReclaimWorkflowVault(vault, expiry.Add(time.Minute), nil)
 	if err != nil {
 		t.Fatalf("ReclaimWorkflowVault: %v", err)
 	}
@@ -306,90 +307,33 @@ func TestRevokeAdminSession_PersistenceFailureAndFailClosedReads(t *testing.T) {
 		}
 	})
 
-	t.Run("malformed revocation record fails closed and is never deleted", func(t *testing.T) {
-		db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-		if err != nil {
-			t.Fatalf("open pebble: %v", err)
-		}
-		defer db.Close()
-
+	t.Run("malformed revocation record fails closed", func(t *testing.T) {
+		db := v2test.New(t)
+		store := auth.NewV2Store(db, policy.NewSystemClock())
 		tok, err := auth.NewSessionTokenWithTTL("admin", secret, 2*time.Hour)
-		if err != nil {
-			t.Fatalf("NewSessionTokenWithTTL: %v", err)
-		}
+		require.NoError(t, err)
 		sum := sha256.Sum256([]byte(tok))
-		revKey := make([]byte, 18)
-		revKey[0] = prefix.AdminUser
-		revKey[1] = 0x00
-		copy(revKey[2:], sum[:16])
-		if err := db.Set(revKey, []byte{0x01, 0x02, 0x03}, pebble.Sync); err != nil {
-			t.Fatalf("seed malformed revocation: %v", err)
-		}
-
-		store := auth.NewStore(db)
-		if !store.IsAdminSessionRevoked(tok) {
-			t.Fatal("IsAdminSessionRevoked returned false for malformed revocation record, want true (fail closed)")
-		}
-		if err := store.ValidateAdminSession(tok, secret); !errors.Is(err, auth.ErrSessionRevoked) {
-			t.Fatalf("ValidateAdminSession = %v, want ErrSessionRevoked", err)
-		} else if errors.Is(err, auth.ErrSessionLoggedOut) {
-			t.Fatalf("malformed revocation record must not report ErrSessionLoggedOut: %v", err)
-		}
-		if got := store.RevokedAdminSessionCount(); got != 1 {
-			t.Fatalf("RevokedAdminSessionCount = %d, want 1", got)
-		}
-
-		val, closer, err := db.Get(revKey)
-		if err != nil {
-			t.Fatalf("malformed revocation key was deleted or unreadable: %v", err)
-		}
-		gotBytes := append([]byte(nil), val...)
-		_ = closer.Close()
-		if len(gotBytes) != 3 {
-			t.Fatalf("malformed revocation record mutated to len %d, want 3", len(gotBytes))
-		}
+		g, err := policy.IssueGrant(policy.GrantSpec{Principal: "auth", DatasetID: db.DatasetID(), Mode: policy.ModeAdmin, OpClass: policy.OpAdmin})
+		require.NoError(t, err)
+		cmd, err := storage.PreparePutAdminUser(codec.AdminUser{Username: fmt.Sprintf("\x00logout:%x", sum[:16]), Role: "logout", CreatedAt: time.Unix(1700000000, 0), PassHash: []byte{1, 2, 3}})
+		require.NoError(t, err)
+		_, err = db.Submit(t.Context(), g, cmd)
+		require.NoError(t, err)
+		require.True(t, store.IsAdminSessionRevoked(tok))
+		err = store.ValidateAdminSession(tok, secret)
+		require.ErrorIs(t, err, auth.ErrSessionRevoked)
+		require.NotErrorIs(t, err, auth.ErrSessionLoggedOut)
+		require.Equal(t, 1, store.RevokedAdminSessionCount())
 	})
-
 	t.Run("storage read error fails closed on IsAdminSessionRevoked", func(t *testing.T) {
 		var failReads atomic.Bool
-		fs := errorfs.Wrap(vfs.NewMem(), errorfs.InjectorFunc(func(op errorfs.Op, path string) error {
-			if failReads.Load() && op.OpKind() == errorfs.OpKindRead && strings.HasSuffix(path, ".sst") {
+		db := v2test.Publisher{Store: v2test.New(t), BeforePin: func() error {
+			if failReads.Load() {
 				return errorfs.ErrInjected
 			}
 			return nil
-		}))
-		cache := pebble.NewCache(0)
-		defer cache.Unref()
-		db, err := pebble.Open("", &pebble.Options{
-			FS:     fs,
-			Cache:  cache,
-			Levels: []pebble.LevelOptions{{FilterPolicy: nil}},
-		})
-		if err != nil {
-			t.Fatalf("open pebble: %v", err)
-		}
-		defer db.Close()
-
-		loKey := make([]byte, 18)
-		loKey[0] = prefix.AdminUser
-		loKey[1] = 0x00
-		hiKey := make([]byte, 18)
-		hiKey[0] = prefix.AdminUser
-		hiKey[1] = 0x00
-		for i := 2; i < 18; i++ {
-			hiKey[i] = 0xFF
-		}
-		if err := db.Set(loKey, make([]byte, 8), pebble.Sync); err != nil {
-			t.Fatalf("seed loKey: %v", err)
-		}
-		if err := db.Set(hiKey, make([]byte, 8), pebble.Sync); err != nil {
-			t.Fatalf("seed hiKey: %v", err)
-		}
-		if err := db.Flush(); err != nil {
-			t.Fatalf("db.Flush: %v", err)
-		}
-
-		store := auth.NewStore(db)
+		}}
+		store := auth.NewV2Store(db, policy.NewSystemClock())
 		tok, err := auth.NewSessionTokenWithTTL("admin", secret, 2*time.Hour)
 		if err != nil {
 			t.Fatalf("NewSessionTokenWithTTL tok: %v", err)

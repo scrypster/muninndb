@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/engine/circuit"
 	"github.com/scrypster/muninndb/internal/provider"
 	"github.com/scrypster/muninndb/internal/storage"
@@ -341,7 +340,7 @@ func (r *EnrichmentResult) CompletedStages() EnrichmentStages {
 
 func PendingEnrichmentStages(ctx context.Context, store EnrichmentStore, ref EngramRef, eng *Engram) (EnrichmentStages, error) {
 	flags, err := store.GetDigestFlags(ctx, ref)
-	if err != nil && !errors.Is(err, pebble.ErrNotFound) && !errors.Is(err, storage.ErrNotFound) {
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
 		return 0, fmt.Errorf("read enrichment flags: %w", err)
 	}
 	return AllEnrichmentStages.MissingFrom(eng) &^ EnrichmentStages(flags), nil
@@ -352,7 +351,7 @@ func EnrichContextWithCommittedEntities(ctx context.Context, store EnrichmentSto
 		return ctx, true, nil
 	}
 	flags, err := store.GetDigestFlags(ctx, ref)
-	if err != nil && !errors.Is(err, pebble.ErrNotFound) && !errors.Is(err, storage.ErrNotFound) {
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
 		return ctx, false, fmt.Errorf("read entity prerequisite flag: %w", err)
 	}
 	if flags&DigestEntities == 0 {

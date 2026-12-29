@@ -8,6 +8,7 @@ import (
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/v2/prefix"
+	"github.com/stretchr/testify/require"
 )
 
 func archiveViaDecay(t *testing.T, store *v2bridge.Store, ctx context.Context, ws [8]byte, src, dst storage.ULID, relType storage.RelType) {
@@ -153,4 +154,36 @@ func archiveRowExists(t *testing.T, store *v2bridge.Store, ws [8]byte, a, b stor
 		}
 	}
 	return false
+}
+
+func TestRestoreArchivedEdges_RestoresTopByConsolidation(t *testing.T) {
+	store := newV2Store(t)
+	ctx := t.Context()
+	ws := store.VaultPrefix("ranked-restore")
+	src, first, second, deep := storage.NewULID(), storage.NewULID(), storage.NewULID(), storage.NewULID()
+	seedEndpoints(t, store, ws, src, first, second, deep)
+	for _, pair := range []struct {
+		from, to storage.ULID
+		weight   float32
+	}{{src, first, 0.5}, {src, second, 0.9}, {second, deep, 0.8}} {
+		require.NoError(t, store.WriteAssociation(ctx, ws, pair.from, pair.to, &storage.Association{
+			TargetID: pair.to, Weight: pair.weight, RelType: storage.RelSupports, LastActivated: int32(time.Now().Add(-48 * time.Hour).Unix()),
+		}))
+	}
+	archived, err := store.DecayAssocWeights(ctx, ws, 24*time.Hour, 0.3, 0.05)
+	require.NoError(t, err)
+	require.Equal(t, 3, archived)
+	restored, err := store.RestoreArchivedEdgesTransitive(ctx, ws, src, 1, 1)
+	require.NoError(t, err)
+	require.Equal(t, []storage.ULID{second, deep}, restored)
+	weight, err := store.GetAssocWeight(ctx, ws, src, second)
+	require.NoError(t, err)
+	require.InDelta(t, 0.225, weight, 1e-6)
+	require.True(t, archiveRowExists(t, store, ws, src, first))
+	_, err = store.DeleteEngram(ctx, ws, first)
+	require.NoError(t, err)
+	require.False(t, archiveRowExists(t, store, ws, src, first))
+	left, err := store.RestoreArchivedEdges(ctx, ws, src, 10)
+	require.NoError(t, err)
+	require.Empty(t, left)
 }

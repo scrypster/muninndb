@@ -48,7 +48,6 @@ func hebReadGateProbe(t *testing.T, eng *Engine, vaultName string) float64 {
 	if err != nil {
 		t.Fatalf("Write(partner): %v", err)
 	}
-	awaitFTS(t, eng)
 
 	probeID, err := storage.ParseULID(probeResp.ID)
 	if err != nil {
@@ -187,7 +186,6 @@ func hebScaleProbe(t *testing.T, eng *Engine, vaultName string, prime bool) floa
 	if err != nil {
 		t.Fatalf("Write(partner): %v", err)
 	}
-	awaitFTS(t, eng)
 
 	probeID, err := storage.ParseULID(probeResp.ID)
 	if err != nil {

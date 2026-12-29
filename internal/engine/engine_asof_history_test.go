@@ -55,8 +55,6 @@ func TestAsOf_ReadsEvolvedPredecessor(t *testing.T) {
 	}
 	newID := newULID.String()
 
-	awaitFTS(t, eng)
-
 	// Bookkeeping precondition: the predecessor is soft-deleted AND carries a
 	// closed ValidUntil at the evolve boundary. If this fails the rest of the
 	// test is meaningless.
@@ -157,7 +155,6 @@ func TestAsOf_SoftDeletedByForgetStaysHidden(t *testing.T) {
 	if _, err := eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: resp.ID, Hard: false}); err != nil {
 		t.Fatalf("Forget: %v", err)
 	}
-	awaitFTS(t, eng)
 
 	baseReq := func() *mbp.ActivateRequest {
 		return &mbp.ActivateRequest{

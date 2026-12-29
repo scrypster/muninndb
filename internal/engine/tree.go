@@ -173,7 +173,7 @@ func (e *Engine) RememberTree(ctx context.Context, req *RememberTreeRequest) (*R
 			return nil, fmt.Errorf("RememberTree: queue node %q: %w", items[i].input.Concept, err)
 		}
 	}
-	if err := e.commitAndIndex(ws, batch.Commit, engrams...); err != nil {
+	if err := batch.Commit(); err != nil {
 		return nil, fmt.Errorf("RememberTree: commit batch: %w", err)
 	}
 
@@ -327,7 +327,7 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 		if err := batch.WriteOrdinal(ctx, ws, pid, child.ID, ord); err != nil {
 			return fmt.Errorf("queue ordinal: %w", err)
 		}
-		return clientEmbeddingError(e.commitAndIndex(ws, batch.Commit, child))
+		return clientEmbeddingError(batch.Commit())
 	}
 
 	if input.Ordinal != nil {

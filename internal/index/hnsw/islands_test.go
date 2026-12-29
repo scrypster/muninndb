@@ -11,16 +11,12 @@ import (
 	"testing"
 )
 
-// islandFixture inserts `outsiders` random unit vectors first, then `members`
-// vectors around one centroid (memberEps = 0 gives exact duplicates).
-func islandFixture(t *testing.T, outsiders, members int, memberEps float32) (idx *Index, isOut map[[16]byte]bool, memberIDs [][16]byte, centroid []float32) {
+func islandFixture(t *testing.T, outsiders, members int, memberEps float32) (idx *GraphImage, isOut map[[16]byte]bool, memberIDs [][16]byte, centroid []float32) {
 	t.Helper()
-	db := memPebble(t)
-	t.Cleanup(func() { db.Close() })
+
 	var ws [8]byte
 	copy(ws[:], "ISLAND01")
-	idx = New(db, ws)
-	t.Cleanup(idx.Close)
+	vectors := make(map[[16]byte][]float32)
 	rng := rand.New(rand.NewSource(33))
 	const dim = 32
 	isOut = map[[16]byte]bool{}
@@ -28,7 +24,7 @@ func islandFixture(t *testing.T, outsiders, members int, memberEps float32) (idx
 		var id [16]byte
 		rng.Read(id[:])
 		isOut[id] = true
-		idx.Insert(id, unitVec(rng, make([]float32, dim), 1.0))
+		vectors[id] = unitVec(rng, make([]float32, dim), 1.0)
 	}
 	centroid = unitVec(rng, make([]float32, dim), 1.0)
 	for i := 0; i < members; i++ {
@@ -39,20 +35,17 @@ func islandFixture(t *testing.T, outsiders, members int, memberEps float32) (idx
 		if memberEps > 0 {
 			v = unitVec(rng, centroid, memberEps)
 		}
-		idx.Insert(id, v)
+		vectors[id] = v
 	}
-	idx.ForceGraphForTest(t)
+	idx = buildVectors(t, vectors, ws)
 	return idx, isOut, memberIDs, centroid
 }
 
-// assertNoClosedMembers fails for every member with no layer-0 path to an
-// outsider, and when a search large enough to hold every vector misses one.
-func assertNoClosedMembers(t *testing.T, idx *Index, isOut map[[16]byte]bool, members [][16]byte, centroid []float32) {
+func assertNoClosedMembers(t *testing.T, idx *GraphImage, isOut map[[16]byte]bool, members [][16]byte, centroid []float32) {
 	t.Helper()
 	closed := 0
 	for _, m := range members {
-		g := idx.base.Load()
-		reach := reachable(g, g.slots[m])
+		reach := reachable(idx, idx.slots[m])
 		escapes := false
 		for id := range reach {
 			if isOut[id] {
@@ -68,7 +61,7 @@ func assertNoClosedMembers(t *testing.T, idx *Index, isOut map[[16]byte]bool, me
 		t.Errorf("%d of %d cluster members have no layer-0 path to any outsider (a closed island)", closed, len(members))
 	}
 	k := len(members) + len(isOut)
-	res, err := idx.Search(context.Background(), centroid, k)
+	res, _, _, err := idx.SearchLive(context.Background(), centroid, k, EfSearch, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,41 +76,30 @@ func assertNoClosedMembers(t *testing.T, idx *Index, isOut map[[16]byte]bool, me
 	}
 }
 
-// TestInsert_ClusterOfM0PlusOneIsNotClosed: M0 + 1 = 33 near-identical
-// vectors are the smallest closed island under nearest-only selection.
 func TestInsert_ClusterOfM0PlusOneIsNotClosed(t *testing.T) {
 	idx, isOut, members, centroid := islandFixture(t, 5, M0+1, 0.001)
 	assertNoClosedMembers(t, idx, isOut, members, centroid)
 }
 
-// TestInsert_ExactDuplicatesAreNotClosed: 40 bit-identical vectors (the same
-// text embedded alone each time, or a caller-supplied embedding repeated).
-// Every candidate is at the same distance from the base as from any selected
-// duplicate, so the diversity test alone cannot tell them apart.
 func TestInsert_ExactDuplicatesAreNotClosed(t *testing.T) {
 	idx, isOut, members, centroid := islandFixture(t, 5, 40, 0)
 	assertNoClosedMembers(t, idx, isOut, members, centroid)
 }
 
-// TestInsert_TopicLargerThanM0IsNotClosed: the non-duplicate case. ~40-member
-// topics of ordinary (not near-identical) vectors close the same way.
 func TestInsert_TopicLargerThanM0IsNotClosed(t *testing.T) {
 	// Hermetic (its own seeded corpus, store and index; no package state), so it
 	// runs in parallel and its -race cost overlaps the package's other heavy tests.
 	t.Parallel()
 	c := makeCorpus("topics", 128, 800, 7)
-	db := memPebble(t)
-	defer db.Close()
+
 	var ws [8]byte
 	copy(ws[:], "TOPICS01")
-	idx := buildCorpus(t, c, db, ws, nil)
+	idx := buildCorpus(t, c, ws)
 	if n := closedAgainstEntry(idx); n != 0 {
 		t.Errorf("%d of %d nodes cannot reach the entry point over layer-0 edges", n, len(c.vecs))
 	}
 }
 
-// TestSearch_RecallVsExact_ClusteredShapes: recall@10 against brute force on
-// shapes with clusters larger than M0.
 func TestSearch_RecallVsExact_ClusteredShapes(t *testing.T) {
 	// Hermetic (its own seeded corpus, store and index; no package state), so it
 	// runs in parallel and its -race cost overlaps the package's other heavy tests.
@@ -129,16 +111,15 @@ func TestSearch_RecallVsExact_ClusteredShapes(t *testing.T) {
 		shape := tc.shape
 		t.Run(shape, func(t *testing.T) {
 			c := makeCorpus(shape, tc.dim, tc.n, 11)
-			db := memPebble(t)
-			defer db.Close()
+
 			var ws [8]byte
 			copy(ws[:], "RECALL01")
-			idx := buildCorpus(t, c, db, ws, nil)
+			idx := buildCorpus(t, c, ws)
 			qs := makeQueries(c, 60, 5)
 			sum := map[string]float64{}
 			cnt := map[string]float64{}
 			for _, q := range qs {
-				got, err := idx.Search(context.Background(), q.q, 10)
+				got, _, _, err := idx.SearchLive(context.Background(), q.q, 10, EfSearch, nil, 0)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -162,74 +143,5 @@ func TestSearch_RecallVsExact_ClusteredShapes(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// TestLoadFromPebble_DiverseGraphReloadsIdentically: a persisted graph reloads
-// to the same graph — no repair fires — so a restart cannot change results.
-func TestLoadFromPebble_DiverseGraphReloadsIdentically(t *testing.T) {
-	// Hermetic (its own seeded corpus, store and index; no package state), so it
-	// runs in parallel and its -race cost overlaps the package's other heavy tests.
-	t.Parallel()
-	c := makeCorpus("topics", 128, 1000, 3)
-	db := memPebble(t)
-	defer db.Close()
-	var ws [8]byte
-	copy(ws[:], "RELOAD01")
-	live := buildCorpus(t, c, db, ws, nil)
-	re := graphIndex(db, ws)
-	if err := re.LoadFromPebble(); err != nil {
-		t.Fatal(err)
-	}
-	defer re.Close()
-	if d := sameStructure(live, re); d != 0 {
-		t.Errorf("reloaded graph differs at %d nodes", d)
-	}
-	qs := makeQueries(c, 200, 9)
-	same := 0
-	for _, q := range qs {
-		if sameIDs(topIDs(t, live, q.q, 10), topIDs(t, re, q.q, 10)) {
-			same++
-		}
-	}
-	if same != len(qs) {
-		t.Errorf("reloaded graph returned identical top-10 (ids and order) for %d of %d queries", same, len(qs))
-	}
-}
-
-func TestEntryPoint_LiveEqualsLoaded(t *testing.T) {
-	db := memPebble(t)
-	defer db.Close()
-	ws := [8]byte{7}
-	c := makeCorpus("uniform", 16, 100, 4)
-	idx := buildCorpus(t, c, db, ws, nil)
-	g := idx.base.Load()
-	var highest uint8
-	var smallest [16]byte
-	ties := 0
-	for _, id := range c.ids {
-		level := levelFor(Params{Space: ws}, id)
-		if level > highest {
-			highest, smallest, ties = level, id, 1
-		} else if level == highest {
-			ties++
-			if string(id[:]) < string(smallest[:]) {
-				smallest = id
-			}
-		}
-	}
-	if ties < 2 {
-		t.Fatal("fixture needs tied highest levels")
-	}
-	if g.ids[g.entry] != smallest {
-		t.Fatal("noncanonical live entry")
-	}
-	re := graphIndex(db, ws)
-	if err := re.LoadFromPebble(); err != nil {
-		t.Fatal(err)
-	}
-	loaded := re.base.Load()
-	if loaded.ids[loaded.entry] != smallest {
-		t.Fatal("noncanonical persisted entry")
 	}
 }

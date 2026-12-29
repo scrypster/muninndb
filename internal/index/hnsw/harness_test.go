@@ -66,9 +66,7 @@ func (h *harnessCell) mean() harnessCell {
 	return o
 }
 
-// harnessBuild builds c with the given arm and reports build time, the heap
-// retained by the index and the mean layer-0 out-degree.
-func harnessBuild(t testing.TB, c *corpus, legacy bool) (*Index, time.Duration, float64, float64) {
+func harnessBuild(t testing.TB, c *corpus, legacy bool) (*GraphImage, time.Duration, float64, float64) {
 	t.Helper()
 	runtime.GC()
 	var m0, m1 runtime.MemStats
@@ -76,20 +74,22 @@ func harnessBuild(t testing.TB, c *corpus, legacy bool) (*Index, time.Duration, 
 	var ws [8]byte
 	copy(ws[:], "HARNESS1")
 	start := time.Now()
-	idx := buildCorpus(t, c, nil, ws, func(idx *Index) { idx.legacy = legacy })
+	g, err := build(t.Context(), VectorSnapshot{Vectors: c.vecMap()}, Params{Space: ws, ForceGraphForTest: true}, false, legacy, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	bt := time.Since(start)
 	runtime.GC()
 	runtime.ReadMemStats(&m1)
 	tot := 0
-	g := idx.base.Load()
 	for i := range g.ids {
 		tot += len(g.neighbors(uint32(i), 0))
 	}
 	heap := float64(int64(m1.HeapAlloc)-int64(m0.HeapAlloc)) / 1e6
-	return idx, bt, heap, float64(tot) / float64(len(g.ids))
+	return g, bt, heap, float64(tot) / float64(len(g.ids))
 }
 
-func harnessEval(idx *Index, c *corpus, qs []query) map[string]*harnessCell {
+func harnessEval(idx *GraphImage, c *corpus, qs []query) map[string]*harnessCell {
 	vm := c.vecMap()
 	cs := c.clusterSet()
 	out := map[string]*harnessCell{}
@@ -99,9 +99,9 @@ func harnessEval(idx *Index, c *corpus, qs []query) map[string]*harnessCell {
 			cell = &harnessCell{class: q.class}
 			out[q.class] = cell
 		}
-		g10, _, stats, _ := idx.SearchLive(context.Background(), q.q, 10, nil, 0)
+		g10, _, stats, _ := idx.SearchLive(context.Background(), q.q, 10, EfSearch, nil, 0)
 		dist := stats.Distances
-		g50, _ := idx.Search(context.Background(), q.q, 50)
+		g50, _, _, _ := idx.SearchLive(context.Background(), q.q, 50, EfSearch, nil, 0)
 		w50, d50 := exactTopKD(c, q.q, 50, nil)
 		w10, k10, k50 := w50[:10], d50[9], d50[len(d50)-1]
 		cell.r10 += recallStrict(g10, w10)
@@ -227,10 +227,6 @@ func TestHarness_Full(t *testing.T) {
 	runHarness(t, 384, sizes, shapes, nq)
 }
 
-// TestHarness_RetiredTrigger re-measures SearchLive's "walked through ef
-// retired nodes" exact-pass trigger on the new graph: recall@10 against exact
-// search over LIVE vectors, how often the exact pass fired, and distances per
-// query, with the trigger on and off, plus the current rule for reference.
 func TestHarness_RetiredTrigger(t *testing.T) {
 	if os.Getenv("HNSW_HARNESS") == "" {
 		t.Skip("set HNSW_HARNESS=1")
@@ -264,7 +260,7 @@ func TestHarness_RetiredTrigger(t *testing.T) {
 				retired[c.ids[i]] = true
 			}
 		}
-		perm := r.Perm(len(c.vecs))
+
 		var qs []query
 		for i := 0; i < 200; i++ {
 			j := r.Intn(len(c.vecs))
@@ -283,17 +279,12 @@ func TestHarness_RetiredTrigger(t *testing.T) {
 		for _, arm := range []string{"current", "new", "new-noBeam"} {
 			var ws [8]byte
 			copy(ws[:], "HARNESS2")
-			idx := New(nil, ws)
-			idx.legacy = arm == "current"
-			idx.noRetiredBeamTrigger = arm == "new-noBeam"
-			for _, i := range perm {
-				idx.Insert(c.ids[i], c.vecs[i])
-			}
-			idx.ForceGraphForTest(t)
+			g, _, _, _ := harnessBuild(t, c, arm == "current")
+			idx := view{graph: g, dim: g.dim, count: len(g.ids)}
 			type acc struct{ r, ex, d, n float64 }
 			res := map[string]*acc{}
 			for _, q := range qs {
-				got, _, st, err := idx.SearchLive(context.Background(), q.q, 10, isRet, 16)
+				got, _, st, err := idx.search(t.Context(), q.q, 10, EfSearch, isRet, 16, false, arm == "new-noBeam")
 				if err != nil {
 					t.Fatal(err)
 				}

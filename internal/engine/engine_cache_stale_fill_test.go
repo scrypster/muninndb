@@ -52,7 +52,6 @@ func TestForgetDuringRecall_ForgetSticksAndRestoreWorks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	awaitFTS(t, eng)
 
 	ws := eng.store.ResolveVaultPrefix(vault)
 	tid, err := storage.ParseULID(target.ID)

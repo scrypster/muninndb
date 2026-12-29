@@ -15,12 +15,10 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/scrypster/muninndb/internal/audit"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/logging"
-	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/transport/rest"
 	"github.com/scrypster/muninndb/internal/v2/policy"
@@ -818,44 +816,13 @@ func TestUIEvents_LogoutReasonDeterministicBetweenCommitAndNotify(t *testing.T) 
 
 	t.Run("storage read error during revalidation emits auth_revoked not logout", func(t *testing.T) {
 		var failReads atomic.Bool
-		fs := errorfs.Wrap(vfs.NewMem(), errorfs.InjectorFunc(func(op errorfs.Op, path string) error {
-			if failReads.Load() && op.OpKind() == errorfs.OpKindRead && strings.HasSuffix(path, ".sst") {
+		db := v2test.Publisher{Store: v2test.New(t), BeforePin: func() error {
+			if failReads.Load() {
 				return errorfs.ErrInjected
 			}
 			return nil
-		}))
-		cache := pebble.NewCache(0)
-		defer cache.Unref()
-		db, err := pebble.Open("", &pebble.Options{
-			FS:     fs,
-			Cache:  cache,
-			Levels: []pebble.LevelOptions{{FilterPolicy: nil}},
-		})
-		if err != nil {
-			t.Fatalf("open pebble: %v", err)
-		}
-		defer db.Close()
-
-		loKey := make([]byte, 18)
-		loKey[0] = prefix.AdminUser
-		loKey[1] = 0x00
-		hiKey := make([]byte, 18)
-		hiKey[0] = prefix.AdminUser
-		hiKey[1] = 0x00
-		for i := 2; i < 18; i++ {
-			hiKey[i] = 0xFF
-		}
-		if err := db.Set(loKey, make([]byte, 8), pebble.Sync); err != nil {
-			t.Fatalf("seed loKey: %v", err)
-		}
-		if err := db.Set(hiKey, make([]byte, 8), pebble.Sync); err != nil {
-			t.Fatalf("seed hiKey: %v", err)
-		}
-		if err := db.Flush(); err != nil {
-			t.Fatalf("db.Flush: %v", err)
-		}
-
-		authStore := auth.NewStore(db)
+		}}
+		authStore := auth.NewV2Store(db, policy.NewSystemClock())
 		if err := authStore.CreateAdmin("admin", "secret-pass-123"); err != nil {
 			t.Fatal(err)
 		}

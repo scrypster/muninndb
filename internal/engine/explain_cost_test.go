@@ -121,10 +121,6 @@ func explainRatioAt(t *testing.T, n int) (recallP50, explainP50 time.Duration, a
 		if errs[i] != nil {
 			t.Fatal(errs[i])
 		}
-		e := items[i].Engram
-		if err := c.fts.IndexEngram(ws, [16]byte(ids[i]), e.Concept, "", e.Content, nil); err != nil {
-			t.Fatal(err)
-		}
 		for e := r.Intn(3); e > 0; e-- {
 			name := places[r.Intn(len(places))]
 			_ = c.store.UpsertEntityRecord(ctx, ws, storage.EntityRecord{Name: name, Type: "place", Source: "inline"}, "inline")

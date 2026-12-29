@@ -3,7 +3,6 @@ package storage
 import (
 	"archive/tar"
 	"compress/gzip"
-	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -14,9 +13,7 @@ import (
 
 	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage/erf"
-	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/types"
-	"github.com/vmihailenco/msgpack/v5"
 )
 
 // vaultScopedExportPrefixes lists every prefix scoped by a vault workspace
@@ -32,64 +29,6 @@ var vaultScopedExportPrefixes = []byte{
 	prefix.AssocWeightIndex, prefix.VaultCount, prefix.Provenance, prefix.BucketMigration,
 	prefix.Embedding, prefix.Episode, prefix.FTSVersion, prefix.Ordinal, prefix.ContentHash, prefix.RawTagRange,
 	prefix.UpsertKey, prefix.EmbedModel,
-}
-
-// ExportVaultData streams all vault-scoped keys to w as a gzip'd tar archive.
-//
-// The archive contains three entries:
-//   - manifest.json: JSON-encoded MuninnManifest
-//   - data.kvs: binary stream of (key_len uint32 BE)(key bytes)(val_len uint32 BE)(val bytes)
-//     where the 8 workspace bytes are stripped from bytes 1-8 of every key.
-//   - checksum.txt: SHA256 checksum of the data.kvs byte stream ("sha256:<hex>\n")
-//
-// Returns an ExportResult with the engram count and total key count.
-func (ps *PebbleStore) ExportVaultData(
-	ctx context.Context,
-	ws [8]byte,
-	vaultName string,
-	opts ExportOpts,
-	w io.Writer,
-) (*ExportResult, error) {
-	snap := ps.db.NewSnapshot()
-	defer snap.Close()
-	scan := func(visit func(key, value []byte) error) error {
-		for _, p := range vaultScopedExportPrefixes {
-			if p == prefix.EmbedModel {
-				if err := ps.scanVaultPrefix(ctx, snap, ws, p, func(key, value []byte) error {
-					if len(key) == 26 && key[9] == 'a' {
-						return visit(key, value)
-					}
-					if len(key) != 10 || key[9] != 's' {
-						return nil
-					}
-					m, err := portableManifest(value, opts.EmbedderModel, opts.Dimension)
-					if err != nil || m == nil {
-						return err
-					}
-					data, err := msgpack.Marshal(m)
-					if err != nil {
-						return err
-					}
-					return visit(key, data)
-				}); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := ps.scanVaultPrefix(ctx, snap, ws, p, visit); err != nil {
-				return fmt.Errorf("export prefix 0x%02x: %w", p, err)
-			}
-		}
-		return ctx.Err()
-	}
-	model, err := getFromReader(snap, keys.EmbedModelKey(ws))
-	if err != nil {
-		return nil, fmt.Errorf("export: read embedding model: %w", err)
-	}
-	if len(model) > 0 {
-		opts.EmbedderModel = string(model)
-	}
-	return WriteVaultArchive(vaultName, opts, ps.now(), w, scan)
 }
 
 func WriteVaultArchive(vaultName string, opts ExportOpts, at time.Time, w io.Writer, scan func(func([]byte, []byte) error) error) (*ExportResult, error) {

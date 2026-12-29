@@ -20,7 +20,6 @@ import (
 	"github.com/scrypster/muninndb/internal/provider"
 	rt "github.com/scrypster/muninndb/internal/runtime"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/v2/codec"
@@ -112,20 +111,6 @@ func (p passageClient) Embed(ctx context.Context, texts []string) ([]float32, er
 	return out, nil
 }
 
-func openLegacySpaceEngine(t *testing.T, dir, model string, c *spaceClient, clock *spaceClock, off bool) (*Engine, func()) {
-	t.Helper()
-	db, err := storage.OpenPebble(dir, nil)
-	require.NoError(t, err)
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 128})
-	index := fts.New(db)
-	reg := hnsw.NewRegistry(db)
-	spec := spaces.SpaceSpec{Provider: "test", EndpointID: "test", Model: model, Dim: c.dim, Revision: "1", Truncation: "256", Pooling: "cls", Quantization: "float32", Normalization: "l2"}
-	e := NewEngine(EngineConfig{Store: store, AuthStore: auth.NewStore(db), FTSIndex: index, HNSWRegistry: reg, Embedder: c, ActivationEngine: activation.New(store, activation.NewFTSAdapter(index), activation.NewHNSWAdapter(reg), c), Spaces: &SpaceConfig{DB: db, Clock: clock, Bundled: c.bundled, Dimension: c.dimension, Spec: spec, Passage: passageClient{c}, CalibrationDisabled: off}})
-	closeEngine := sync.OnceFunc(func() { e.Stop(); require.NoError(t, store.Close()) })
-	t.Cleanup(closeEngine)
-	return e, closeEngine
-}
-
 func spaceWait(t *testing.T, e *Engine, match func(SpaceStatus) bool) SpaceStatus {
 	t.Helper()
 	var status SpaceStatus
@@ -161,17 +146,10 @@ func openV2SpaceEngine(t *testing.T, dir, model string, c *spaceClient, clock *s
 }
 
 func TestLiveSpaceCalibrationAndRollback(t *testing.T) {
-	t.Run("legacy", func(t *testing.T) { testSpaceRollback(t, openLegacySpaceEngine) })
-	t.Run("v2", func(t *testing.T) { testSpaceRollback(t, openV2SpaceEngine) })
-}
-
-type spaceOpener func(*testing.T, string, string, *spaceClient, *spaceClock, bool) (*Engine, func())
-
-func testSpaceRollback(t *testing.T, openSpaceEngine spaceOpener) {
 	dir := t.TempDir()
 	clock := new(spaceClock)
 	first := &spaceClient{dim: 2}
-	e, stop := openSpaceEngine(t, dir, "custom", first, clock, false)
+	e, stop := openV2SpaceEngine(t, dir, "custom", first, clock, false)
 	ctx := t.Context()
 	require.NoError(t, e.RegisterVaultName("library"))
 	spaceWait(t, e, func(s SpaceStatus) bool { return s.Basis == "model_corpus_prior" })
@@ -189,7 +167,7 @@ func testSpaceRollback(t *testing.T, openSpaceEngine spaceOpener) {
 	require.Equal(t, int64(2), first.calls.Load())
 	stop()
 	second := &spaceClient{dim: 3, block: make(chan struct{}), started: make(chan struct{})}
-	e, stop = openSpaceEngine(t, dir, "custom-next", second, clock, false)
+	e, stop = openV2SpaceEngine(t, dir, "custom-next", second, clock, false)
 	select {
 	case <-second.started:
 	case <-time.After(5 * time.Second):
@@ -222,7 +200,7 @@ func testSpaceRollback(t *testing.T, openSpaceEngine spaceOpener) {
 	_, err = e.Write(ctx, &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: "lime blossom", Embedding: []float32{0, 0, 1}})
 	require.NoError(t, err)
 	stop()
-	e, stop = openSpaceEngine(t, dir, "custom-next", &spaceClient{dim: 3}, clock, false)
+	e, stop = openV2SpaceEngine(t, dir, "custom-next", &spaceClient{dim: 3}, clock, false)
 	spaceWait(t, e, func(s SpaceStatus) bool {
 		return s.RollbackEligible && !e.semantic.vault(e.store.ResolveVaultPrefix("library")).running.Load()
 	})
@@ -232,7 +210,7 @@ func testSpaceRollback(t *testing.T, openSpaceEngine spaceOpener) {
 	require.Equal(t, 2, e.GetVaultEmbedDim(ctx, "library"))
 	require.Equal(t, "vault_calibrated", status.Basis)
 	stop()
-	e, _ = openSpaceEngine(t, dir, "custom", &spaceClient{dim: 2}, clock, false)
+	e, _ = openV2SpaceEngine(t, dir, "custom", &spaceClient{dim: 2}, clock, false)
 	require.Eventually(t, func() bool {
 		ws := e.store.ResolveVaultPrefix("library")
 		return !e.semantic.vault(ws).running.Load() && e.hnswRegistry.VaultVectors(ws) == 66
@@ -371,7 +349,7 @@ func TestLiveSpaceOperatorRefresh(t *testing.T) {
 }
 
 func TestLiveSpaceInvalidCaller(t *testing.T) {
-	e, _ := openLegacySpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
+	e, _ := openV2SpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
 	ctx := t.Context()
 	ws := e.store.ResolveVaultPrefix("library")
 	for i, vec := range [][]float32{{0, 0}, {float32(math.NaN()), 1}, {float32(math.Inf(1)), 1}, {float32(math.Inf(-1)), 1}} {
@@ -379,12 +357,7 @@ func TestLiveSpaceInvalidCaller(t *testing.T) {
 		assert.ErrorIs(t, err, ErrInvalidRequest)
 	}
 	e.WaitWriteTimeIdle()
-	for _, prefix := range [][]byte{keys.HNSWNodeKey(ws, storage.ULID{}, 0xff)[:9], keys.CallerEmbeddingKey(ws, storage.ULID{})[:10]} {
-		it, err := e.semantic.persistence.prefix(prefix)
-		require.NoError(t, err)
-		assert.False(t, it.First(), "unexpected row under %x", prefix)
-		require.NoError(t, it.Close())
-	}
+	assert.Zero(t, e.hnswRegistry.VaultVectors(ws))
 	assert.Zero(t, e.store.GetVaultCount(ctx, ws))
 	_, err := e.Write(ctx, &mbp.WriteRequest{Vault: "library", Concept: "orchard", Content: "pear", Embedding: []float32{1, 0}})
 	require.NoError(t, err)
@@ -399,12 +372,8 @@ func TestLiveSpaceInvalidCaller(t *testing.T) {
 }
 
 func TestLiveSpaceRejectedWrite(t *testing.T) {
-	for name, open := range map[string]spaceOpener{"legacy": openLegacySpaceEngine, "v2": openV2SpaceEngine} {
-		t.Run(name, func(t *testing.T) {
-			e, _ := open(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
-			testRejectedSpaceWrite(t, e)
-		})
-	}
+	e, _ := openV2SpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
+	testRejectedSpaceWrite(t, e)
 }
 
 func testRejectedSpaceWrite(t *testing.T, e *Engine) {
@@ -418,15 +387,10 @@ func testRejectedSpaceWrite(t *testing.T, e *Engine) {
 	for _, name := range []string{"ghost-dim", "ghost-sup"} {
 		assert.False(t, e.VaultNameExists(name))
 		ws := e.store.ResolveVaultPrefix(name)
-		if bridge, ok := e.store.(*v2bridge.Store); ok {
-			_, found, err := bridge.ActiveSpacePtr(ctx, ws)
-			require.NoError(t, err)
-			assert.False(t, found)
-		} else {
-			raw, err := e.semantic.persistence.get(keys.SpaceManifestKey(ws))
-			require.NoError(t, err)
-			assert.Nil(t, raw)
-		}
+		bridge := e.store.(*v2bridge.Store)
+		_, found, err := bridge.ActiveSpacePtr(ctx, ws)
+		require.NoError(t, err)
+		assert.False(t, found)
 	}
 	require.NoError(t, e.RegisterVaultName("src"))
 	job, err := e.StartClone(ctx, "src", "ghost-dim")
@@ -451,25 +415,21 @@ func TestLiveSpaceTree(t *testing.T) {
 }
 
 func TestLiveSpaceLegacyMerge(t *testing.T) {
-	e, _ := openLegacySpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
+	e, _ := openV2SpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
 	ctx := t.Context()
 	require.NoError(t, e.RegisterVaultName("library"))
 	src, dst := e.store.ResolveVaultPrefix("legacy"), e.store.ResolveVaultPrefix("library")
 	_, err := e.store.WriteEngram(ctx, src, &storage.Engram{Concept: "orchard", Content: "pear", Embedding: []float32{1, 0}})
 	require.NoError(t, err)
 	n, err := e.store.MergeVaultData(ctx, src, dst, nil)
-	require.ErrorContains(t, err, "unattributed source embeddings")
+	require.ErrorContains(t, err, "incompatible embedding spaces")
 	require.Zero(t, n)
 	require.Zero(t, e.store.GetVaultCount(ctx, dst))
 }
 
 func TestLiveSpaceFirstWrite(t *testing.T) {
-	for name, open := range map[string]spaceOpener{"legacy": openLegacySpaceEngine, "v2": openV2SpaceEngine} {
-		t.Run(name, func(t *testing.T) {
-			e, _ := open(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
-			testFirstSpaceWrite(t, e)
-		})
-	}
+	e, _ := openV2SpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
+	testFirstSpaceWrite(t, e)
 }
 
 func testFirstSpaceWrite(t *testing.T, e *Engine) {
@@ -699,32 +659,6 @@ func TestLiveCalibrationBundledOptOut(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0.520, e.semantic.floor("library", ws, m, e.ResolveVaultPlasticity("library")).B)
 	require.Zero(t, c.calls.Load())
-}
-
-func TestReplicatedSpaceRevisions(t *testing.T) {
-	e, _ := openLegacySpaceEngine(t, t.TempDir(), "custom", &spaceClient{dim: 2}, new(spaceClock), true)
-	ws := e.store.ResolveVaultPrefix("library")
-	v := e.semantic.vault(ws)
-	batch := e.semantic.persistence.newBatch()
-	defer batch.Close()
-	id := storage.NewULID()
-	require.NoError(t, batch.Set(calibrationKey(ws, spaces.SpaceID{}), []byte{1}, nil))
-	require.Nil(t, e.BeginReplicatedSpaces(batch.Repr()))
-	require.NoError(t, batch.Set(keys.EmbeddingKey(ws, id), []byte{1}, nil))
-	require.NoError(t, batch.Set(keys.CallerEmbeddingKey(ws, id), []byte{1}, nil))
-	for range 1000 {
-		release := e.BeginReplicatedSpaces(batch.Repr())
-		require.NotNil(t, release)
-		release()
-	}
-	require.Equal(t, uint64(1000), v.revision.Load())
-	require.Zero(t, v.sampleRev.Load())
-	require.NoError(t, batch.Set(keys.EmbedModelKey(ws), []byte("replacement"), nil))
-	require.NoError(t, batch.Set(keys.SpaceManifestKey(ws), []byte{1}, nil))
-	release := e.BeginReplicatedSpaces(batch.Repr())
-	require.NotNil(t, release)
-	release()
-	require.Equal(t, uint64(1), v.sampleRev.Load())
 }
 
 func TestV2WorkflowVaultCopyAndRetirement(t *testing.T) {

@@ -224,9 +224,6 @@ func TestRead_SoftDeleteNotFound(t *testing.T) {
 		t.Fatalf("Write: %v", err)
 	}
 
-	// Allow async FTS worker to index
-	awaitFTS(t, eng)
-
 	// Soft-delete it
 	_, err = eng.Forget(ctx, &mbp.ForgetRequest{
 		Vault: "test",

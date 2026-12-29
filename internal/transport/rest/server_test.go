@@ -18,14 +18,13 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/cognitive"
-	"github.com/scrypster/muninndb/internal/config"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/plugin"
-	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
 	mbp "github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/stretchr/testify/require"
 )
 
 // testEngramID is a valid ULID used in handler tests that require a syntactically
@@ -1051,86 +1050,18 @@ func TestOnlineBackupEndpoint_MissingOutputDir(t *testing.T) {
 	}
 }
 
-func TestRemoveNode_SelfRemoval_Returns400(t *testing.T) {
-	dir := t.TempDir()
-	db, err := pebble.Open(dir, &pebble.Options{})
-	if err != nil {
-		t.Fatalf("pebble.Open: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-
-	repLog := replication.NewReplicationLog(db)
-	applier := replication.NewApplier(db)
-	epochStore, err := replication.NewEpochStore(db)
-	if err != nil {
-		t.Fatalf("NewEpochStore: %v", err)
-	}
-
-	cfg := &config.ClusterConfig{
-		Enabled:  true,
-		NodeID:   "cortex-1",
-		BindAddr: "127.0.0.1:0",
-		Role:     "primary",
-	}
-	coord := replication.NewClusterCoordinator(cfg, repLog, applier, epochStore)
-
-	eng := &MockEngine{}
-	server := NewServer("localhost:8080", eng, nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
-	server.SetCoordinator(coord)
-
-	req := httptest.NewRequest("DELETE", "/api/admin/cluster/nodes/cortex-1", nil)
-	w := httptest.NewRecorder()
-	server.mux.ServeHTTP(w, req)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for self-removal, got %d: %s", w.Code, w.Body.String())
-	}
-
-	var errResp ErrorResponse
-	if err := json.NewDecoder(w.Body).Decode(&errResp); err != nil {
-		t.Fatalf("decode error response: %v", err)
-	}
-	if errResp.Error.Message == "" {
-		t.Error("expected non-empty error message")
+func TestRemoveNodeFixedMembership(t *testing.T) {
+	server := NewServer("localhost:8080", &MockEngine{}, nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
+	defer server.Close()
+	server.SetCoordinator(newTestCoordinator(t))
+	for _, node := range []string{"primary", "replica"} {
+		req := httptest.NewRequest("DELETE", "/api/admin/cluster/nodes/"+node, nil)
+		w := httptest.NewRecorder()
+		server.mux.ServeHTTP(w, req)
+		require.Equal(t, http.StatusConflict, w.Code)
+		require.Contains(t, w.Body.String(), fixedMembershipMessage)
 	}
 }
-
-func TestRemoveNode_OtherNode_Returns200(t *testing.T) {
-	dir := t.TempDir()
-	db, err := pebble.Open(dir, &pebble.Options{})
-	if err != nil {
-		t.Fatalf("pebble.Open: %v", err)
-	}
-	t.Cleanup(func() { db.Close() })
-
-	repLog := replication.NewReplicationLog(db)
-	applier := replication.NewApplier(db)
-	epochStore, err := replication.NewEpochStore(db)
-	if err != nil {
-		t.Fatalf("NewEpochStore: %v", err)
-	}
-
-	cfg := &config.ClusterConfig{
-		Enabled:  true,
-		NodeID:   "cortex-1",
-		BindAddr: "127.0.0.1:0",
-		Role:     "primary",
-	}
-	coord := replication.NewClusterCoordinator(cfg, repLog, applier, epochStore)
-
-	eng := &MockEngine{}
-	server := NewServer("localhost:8080", eng, nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)
-	server.SetCoordinator(coord)
-
-	req := httptest.NewRequest("DELETE", "/api/admin/cluster/nodes/lobe-2", nil)
-	w := httptest.NewRecorder()
-	server.mux.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 for removing other node, got %d: %s", w.Code, w.Body.String())
-	}
-}
-
 func TestBatchCreateEngrams(t *testing.T) {
 	eng := &MockEngine{}
 	server := NewServer("localhost:8080", eng, nil, nil, nil, EmbedInfo{}, EnrichInfo{}, nil, "", nil)

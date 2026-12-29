@@ -1,14 +1,16 @@
-package storage
+package storage_test
 
 import (
 	"context"
 	"testing"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // benchCloneSink defeats escape analysis. Without it the shallow arm's copy is
 // elided entirely and reports the same 80 B/op as the bare read, which is how
 // the first run of this benchmark nearly argued that copy-on-read was free.
-var benchCloneSink *Engram
+var benchCloneSink *storage.Engram
 
 // BenchmarkGetEngramWarm is the measurement behind STO-20's choice of
 // copy-on-MUTATE over copy-on-READ (#858).
@@ -33,10 +35,10 @@ var benchCloneSink *Engram
 // writers pay the deep-copy cost and leaves every reader at 118 ns.
 func BenchmarkGetEngramWarm(b *testing.B) {
 	ctx := context.Background()
-	store := openTestStore(b)
+	store := newV2Store(b)
 	ws := store.VaultPrefix("clone-bench")
 
-	eng := &Engram{
+	eng := &storage.Engram{
 		Concept:   "Heron survey",
 		Content:   "a moderately long body of text about a field survey",
 		Tags:      []string{"survey", "field", "heron"},
@@ -49,7 +51,7 @@ func BenchmarkGetEngramWarm(b *testing.B) {
 		b.Fatalf("GetEngram (warm): %v", err)
 	}
 
-	shallow := func(e *Engram) *Engram { c := *e; return &c }
+	shallow := func(e *storage.Engram) *storage.Engram { c := *e; return &c }
 
 	b.Run("asis", func(b *testing.B) {
 		b.ReportAllocs()

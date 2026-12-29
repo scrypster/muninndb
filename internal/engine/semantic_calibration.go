@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	embedpkg "github.com/scrypster/muninndb/internal/plugin/embed"
@@ -24,7 +23,6 @@ import (
 )
 
 type SpaceConfig struct {
-	DB        *pebble.DB
 	Clock     spaces.Clock
 	Grace     time.Duration
 	Spec      spaces.SpaceSpec
@@ -37,8 +35,8 @@ type SpaceConfig struct {
 }
 
 type semanticEngine struct {
-	native      nativeSpaces
-	persistence spacePersistence
+	native nativeSpaces
+
 	engine      *Engine
 	cfg         SpaceConfig
 	manager     *provider.Manager
@@ -66,8 +64,8 @@ func (s *semanticEngine) vault(ws [8]byte) *semanticVault {
 
 func newSemanticEngine(e *Engine, cfg SpaceConfig) (*semanticEngine, error) {
 	native, _ := e.store.(nativeSpaces)
-	legacy, _ := e.store.(legacySpaces)
-	if (native == nil && (legacy == nil || cfg.DB == nil)) || cfg.Passage == nil || activation.IsNoopEmbedder(e.embedder) {
+
+	if native == nil || cfg.Passage == nil || activation.IsNoopEmbedder(e.embedder) {
 		return nil, errors.New("embedding spaces require storage and both embedding clients")
 	}
 	tm, err := spaces.NewTransitionManager(cfg.Clock, cfg.Grace)
@@ -76,7 +74,7 @@ func newSemanticEngine(e *Engine, cfg SpaceConfig) (*semanticEngine, error) {
 	}
 	s := &semanticEngine{
 		engine: e, cfg: cfg, transitions: tm,
-		native: native, persistence: pebbleSpaces{cfg.DB, legacy},
+		native: native,
 	}
 	if p, ok := e.embedder.(interface{ ProviderManager() *provider.Manager }); ok {
 		s.manager = p.ProviderManager()
@@ -229,15 +227,7 @@ func calibrationKey(ws [8]byte, id spaces.SpaceID) []byte {
 }
 
 func (s *semanticEngine) snapshot(ws [8]byte, id spaces.SpaceID) (calibration.Snapshot, error) {
-	if s.native != nil {
-		return s.native.ReadCalibration(ws, id)
-	}
-	var snap calibration.Snapshot
-	raw, err := s.persistence.get(calibrationKey(ws, id))
-	if err == nil && raw != nil {
-		err = json.Unmarshal(raw, &snap)
-	}
-	return snap, err
+	return s.native.ReadCalibration(ws, id)
 }
 
 func (s *semanticEngine) Update(ctx context.Context, t calibration.Target, apply func(calibration.Target, calibration.Policy, calibration.Snapshot) (calibration.Snapshot, bool)) error {
@@ -268,19 +258,7 @@ func (s *semanticEngine) Update(ctx context.Context, t calibration.Target, apply
 	if !save {
 		return nil
 	}
-	if s.native != nil {
-		return s.native.WriteCalibration(ctx, ws, t.Profile.SpaceID, next)
-	}
-	data, err := json.Marshal(next)
-	if err != nil {
-		return err
-	}
-	batch := s.persistence.newBatch()
-	defer batch.Close()
-	if err := batch.Set(calibrationKey(ws, t.Profile.SpaceID), data, nil); err != nil {
-		return err
-	}
-	return s.commit(ctx, t.Vault, ws, batch)
+	return s.native.WriteCalibration(ctx, ws, t.Profile.SpaceID, next)
 }
 
 func (s *semanticEngine) floor(name string, ws [8]byte, m spaceManifest, resolved auth.ResolvedPlasticity) calibration.Floor {

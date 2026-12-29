@@ -54,9 +54,6 @@ func TestTemporalFilter_CreatedAfter(t *testing.T) {
 		t.Fatalf("Write recent: %v", err)
 	}
 
-	// Allow async FTS worker to index
-	awaitFTS(t, eng)
-
 	// Activate with created_after=tMid — should return mid and recent, NOT old
 	// The passesMetaFilter logic: created_after passes if eng.CreatedAt.After(t)
 	// So tMid.After(tMid) == false — tMid itself would fail with strict After.
@@ -143,9 +140,6 @@ func TestTemporalFilter_CreatedBefore(t *testing.T) {
 		t.Fatalf("Write recent: %v", err)
 	}
 
-	// Allow async FTS worker to index
-	awaitFTS(t, eng)
-
 	// Activate with created_before=tMid+1s — should return old and mid, NOT recent
 	// passesMetaFilter: created_before passes if eng.CreatedAt.Before(t)
 	// tMid.Before(tMid+1s) == true, tRecent.Before(tMid+1s) == false
@@ -229,9 +223,6 @@ func TestTemporalFilter_CombinedRange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Write recent: %v", err)
 	}
-
-	// Allow async FTS worker to index
-	awaitFTS(t, eng)
 
 	// Activate with created_after=(tOld+1s) AND created_before=(tRecent-1s)
 	// Only tMid should pass both filters.
@@ -351,9 +342,6 @@ func TestCustomCreatedAt_FilterUsesCustomTimestamp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Write current: %v", err)
 	}
-
-	// Allow async FTS worker to index
-	awaitFTS(t, eng)
 
 	// Filter: created_before = 5 days ago
 	// Only the backdated engram (10 days ago) should appear; the current engram (~now) should not.

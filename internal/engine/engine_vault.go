@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/storage"
@@ -179,7 +178,7 @@ func (e *Engine) clearVault(ctx context.Context, vaultName string, remove bool) 
 
 	var retiredPrincipals []string
 	if remove {
-		retiredPrincipals, err = e.retireVault(ctx, ws, vaultName, "")
+		retiredPrincipals, err = e.retireVault(ctx, vaultName, "")
 	} else {
 		_, err = e.store.ClearVault(ctx, ws)
 	}
@@ -236,11 +235,6 @@ func (e *Engine) beginVaultClear(ctx context.Context, vaultName string, ws [8]by
 	if err := ctx.Err(); err != nil {
 		return abort(err)
 	}
-	if scope == clearAllData && e.ftsWorker != nil {
-		if err := e.ftsWorker.FlushVault(ctx, ws); err != nil {
-			return abort(fmt.Errorf("clear vault %q: wait for keyword index: %w", vaultName, err))
-		}
-	}
 	if e.hnswRegistry != nil {
 		e.hnswRegistry.BeginClear(ws)
 		releases = append(releases, func() { e.hnswRegistry.EndClear(ws) })
@@ -264,9 +258,6 @@ func (e *Engine) evictVault(vaultName string, ws [8]byte) {
 	// Runs inside the processors' clear boundary, so no embed hook can
 	// re-insert a pre-clear vector after this.
 	e.resetTwinVault(ws)
-	if e.fts != nil {
-		e.fts.InvalidateVault(ws)
-	}
 	e.invalidateKeywordCoverage(ws)
 	if e.activation != nil {
 		e.activation.ResetLog(wsVaultID(ws))
@@ -380,8 +371,6 @@ func (e *Engine) RegisterVaultName(name string) error {
 	return err
 }
 
-// VaultNameExists reports whether a vault with the given name is registered.
-// Delegates to PebbleStore.VaultNameExists (0x0F name→prefix index lookup).
 func (e *Engine) VaultNameExists(name string) bool {
 	return e.store.VaultNameExists(name)
 }
@@ -423,7 +412,7 @@ func (e *Engine) RenameVault(ctx context.Context, oldName, newName string) error
 		return fmt.Errorf("vault %q: %w", newName, ErrVaultNameCollision)
 	}
 	var retiredPrincipals []string
-	retiredPrincipals, err = e.retireVault(ctx, ws, oldName, newName)
+	retiredPrincipals, err = e.retireVault(ctx, oldName, newName)
 	if err != nil {
 		return fmt.Errorf("rename vault storage: %w", err)
 	}
@@ -465,8 +454,7 @@ func (e *Engine) CreateWorkflowVault(ctx context.Context, name, label string, no
 		return "", auth.Capability{}, errors.New("engine is shutting down")
 	}
 	defer e.endVaultOp()
-	registry, _ := e.store.(auth.WorkflowVaultRegistry)
-	return e.authStore.CreateWorkflowVault(registry, name, label, now, expiry)
+	return e.authStore.CreateWorkflowVault(name, label, now, expiry)
 }
 
 func (e *Engine) reclaimWorkflowVault(ctx context.Context, name string, now time.Time) error {
@@ -478,8 +466,7 @@ func (e *Engine) reclaimWorkflowVault(ctx context.Context, name string, now time
 	}
 	defer e.endVaultOp()
 	ws := e.store.VaultPrefix(name)
-	registry, _ := e.store.(auth.WorkflowVaultRegistry)
-	_, err := e.authStore.ReclaimWorkflowVault(registry, name, now, func() (func(), error) {
+	_, err := e.authStore.ReclaimWorkflowVault(name, now, func() (func(), error) {
 		if e.jobManager != nil && e.jobManager.HasActiveJobUsing(name, nil) {
 			return nil, ErrVaultJobActive
 		}
@@ -501,31 +488,11 @@ func (e *Engine) reclaimWorkflowVault(ctx context.Context, name string, now time
 	return err
 }
 
-func (e *Engine) retireVault(ctx context.Context, ws [8]byte, name, next string) ([]string, error) {
-	if native, ok := e.store.(interface {
-		RetireVault(context.Context, string, string) ([][]byte, error)
-	}); ok {
-		hashes, err := native.RetireVault(ctx, name, next)
-		var principals []string
-		for _, hash := range hashes {
-			principals = append(principals, auth.CapabilityPrincipal(hash))
-		}
-		return principals, err
-	}
-	legacy := e.store.(interface {
-		DeleteVault(context.Context, [8]byte, string, storage.VaultRetirement) (int64, error)
-		RenameVaultWithConfig([8]byte, string, string, storage.VaultRetirement) error
-	})
+func (e *Engine) retireVault(ctx context.Context, name, next string) ([]string, error) {
+	hashes, err := e.store.RetireVault(ctx, name, next)
 	var principals []string
-	retire := func(batch *pebble.Batch, name, next string) error {
-		var err error
-		principals, err = e.authStore.QueueVaultRetirementCollect(batch, name, next)
-		return err
+	for _, hash := range hashes {
+		principals = append(principals, auth.CapabilityPrincipal(hash))
 	}
-	if next != "" {
-		err := legacy.RenameVaultWithConfig(ws, name, next, retire)
-		return principals, err
-	}
-	_, err := legacy.DeleteVault(ctx, ws, name, retire)
 	return principals, err
 }

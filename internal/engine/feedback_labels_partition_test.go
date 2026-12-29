@@ -10,6 +10,7 @@ import (
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -26,7 +27,6 @@ func (le *labelEnv) seedN(ctx context.Context, vault string, n int) []string {
 		require.NoError(le.t, err)
 		ids = append(ids, r.ID)
 	}
-	awaitFTS(le.t, le.eng)
 	return ids
 }
 
@@ -93,7 +93,9 @@ func TestFeedback_ManyDistinctLabelsInMemoryBounded(t *testing.T) {
 		// TestFeedback_ConcurrentSameQueryMemory covers under -race.
 		t.Skip("100,000 labels: skipped under -short and -race")
 	}
-	le := newLabelEnv(t, testSecret)
+	le := &labelEnv{t: t, secret: testSecret}
+	le.openStore(v2test.New(t))
+	t.Cleanup(le.close)
 	ctx := caller("tok-a", "sess-a")
 	const vault = "many-labels"
 	ids := le.seedN(ctx, vault, 10)

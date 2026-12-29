@@ -3,54 +3,13 @@ package fts
 import (
 	"context"
 	"math"
-	"os"
 	"testing"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/v2test"
 )
-
-func openTestDB(t *testing.T) (*pebble.DB, func()) {
-	t.Helper()
-	dir, err := os.MkdirTemp("", "muninndb-fts-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := storage.OpenPebble(dir, storage.DefaultOptions())
-	if err != nil {
-		os.RemoveAll(dir)
-		t.Fatal(err)
-	}
-	return db, func() {
-		db.Close()
-		os.RemoveAll(dir)
-	}
-}
-
-// mustStats and mustIDF read the corpus statistics and a term's IDF the way a
-// search does, failing the test on a read error instead of returning a value
-// derived from one.
-func mustStats(t testing.TB, idx *Index, ws [8]byte) FTSStats {
-	t.Helper()
-	st, err := idx.readStats(idx.db, ws)
-	if err != nil {
-		t.Fatalf("readStats: %v", err)
-	}
-	return st
-}
-
-func mustIDF(t testing.TB, idx *Index, ws [8]byte, term string, n float64) float64 {
-	t.Helper()
-	idf, err := idx.getIDF(idx.db, ws, term, n)
-	if err != nil {
-		t.Fatalf("getIDF(%q): %v", term, err)
-	}
-	return idf
-}
 
 // TestIndexEngramUpdatesStats verifies that IndexEngram updates per-term document
 // frequency and global stats so that BM25 search returns non-zero scores.
@@ -160,161 +119,6 @@ func TestFTSMultipleEngrams(t *testing.T) {
 	}
 }
 
-// TestFTS_DualPathSearch verifies that Search handles both stemmed and
-// unstemmed query tokens, finding engrams indexed under stemmed keys.
-//
-// Test A: querying the unstemmed form ("running") finds an engram indexed as "run".
-// Test B: querying the already-stemmed form ("run") also finds the same engram.
-// Test C: a posting entry written directly under the unstemmed key ("running") for
-// a second engram is also returned — proving the dual-path union logic is active.
-func TestFTS_DualPathSearch(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-
-	idx := New(db)
-	ws := keys.VaultPrefix("dualpath")
-	ctx := context.Background()
-
-	// id1: indexed via IndexEngram — uses stemmed tokens internally.
-	// "running" → Porter2 stem → "run"; "dogs" → "dog".
-	var id1 [16]byte
-	id1[15] = 1
-
-	err := idx.IndexEngram(ws, id1, "running dogs", "", "they run fast", nil)
-	if err != nil {
-		t.Fatalf("IndexEngram: %v", err)
-	}
-
-	// Test A: searching "running" (unstemmed form) should find id1 indexed as "run".
-	// Search tokenizes "running" → stemmed "run" AND unstemmed "running".
-	// The union of both token forms is used; "run" has a posting → id1 is found.
-	resultsA, err := idx.Search(ctx, ws, "running", 5)
-	if err != nil {
-		t.Fatalf("Search A: %v", err)
-	}
-	if len(resultsA) == 0 {
-		t.Error("Test A: search for 'running' should find engram indexed as 'run', got 0 results")
-	} else {
-		found := false
-		for _, r := range resultsA {
-			if r.ID == id1 {
-				found = true
-			}
-		}
-		if !found {
-			t.Error("Test A: id1 not found when searching 'running'")
-		}
-	}
-
-	// Test B: searching the already-stemmed form "run" should also find id1.
-	resultsB, err := idx.Search(ctx, ws, "run", 5)
-	if err != nil {
-		t.Fatalf("Search B: %v", err)
-	}
-	if len(resultsB) == 0 {
-		t.Error("Test B: search for 'run' should find engram indexed as 'run', got 0 results")
-	} else {
-		found := false
-		for _, r := range resultsB {
-			if r.ID == id1 {
-				found = true
-			}
-		}
-		if !found {
-			t.Error("Test B: id1 not found when searching 'run'")
-		}
-	}
-
-	// Test C: write a posting entry directly under the unstemmed token "running"
-	// for a second engram (id2). This simulates a legacy / un-migrated index entry.
-	// Search("running") must return id2 via the raw-token path in the union.
-	var id2 [16]byte
-	id2[15] = 2
-
-	// Import keys package to write the raw posting directly.
-	// We write a minimal 7-byte posting value: TF=1.0, Field=FieldContent(0x03), DocLen=5.
-	import_keys := func() {
-		// The posting key format is: 0x05 | ws(8) | term | 0x00 | id(16)
-		// We can construct it with the exported FTSPostingKey helper.
-	}
-	_ = import_keys // used only to document the format; actual write is below.
-
-	// Build and write the raw posting key for the unstemmed token "running" + id2.
-	// We use Pebble directly to bypass IndexEngram's stemming.
-	{
-		// Construct key manually: same layout as keys.FTSPostingKey
-		// Format: 0x05 | ws[8] | term | 0x00 | field[1] | id[16]
-		term := "running"
-		termBytes := []byte(term)
-		key := make([]byte, 1+8+len(termBytes)+1+1+16)
-		key[0] = 0x05
-		copy(key[1:9], ws[:])
-		copy(key[9:9+len(termBytes)], termBytes)
-		key[9+len(termBytes)] = 0x00
-		key[10+len(termBytes)] = 0x03 // FieldContent
-		copy(key[11+len(termBytes):], id2[:])
-
-		// Encode a minimal 7-byte PostingValue: TF=1, Field=0x03 (content), DocLen=5.
-		import_pv := make([]byte, 7)
-		// TF float32(1.0) = 0x3F800000 big-endian
-		import_pv[0] = 0x3F
-		import_pv[1] = 0x80
-		import_pv[2] = 0x00
-		import_pv[3] = 0x00
-		import_pv[4] = 0x03 // FieldContent
-		import_pv[5] = 0x00 // DocLen high byte
-		import_pv[6] = 0x05 // DocLen low byte = 5
-
-		if err := db.Set(key, import_pv, nil); err != nil {
-			t.Fatalf("db.Set raw posting for id2: %v", err)
-		}
-
-		// Also update stats so id2 is counted.
-		if err := idx.UpdateStats(ws, 5); err != nil {
-			t.Fatalf("UpdateStats for id2: %v", err)
-		}
-
-		// Update term-stats (df) for "running" so IDF is non-zero.
-		import_tkey := make([]byte, 1+8+len(term))
-		import_tkey[0] = 0x09
-		copy(import_tkey[1:9], ws[:])
-		copy(import_tkey[9:], []byte(term))
-
-		// Write df=1 for "running".
-		import_df := make([]byte, 8)
-		import_df[0] = 0x00
-		import_df[1] = 0x00
-		import_df[2] = 0x00
-		import_df[3] = 0x01 // df=1 big-endian uint32
-		if err := db.Set(import_tkey, import_df, nil); err != nil {
-			t.Fatalf("db.Set term-stats for 'running': %v", err)
-		}
-	}
-
-	// Now search "running" — dual-path must include both stemmed "run" (→ id1)
-	// and unstemmed "running" (→ id2) in the result set.
-	resultsC, err := idx.Search(ctx, ws, "running", 10)
-	if err != nil {
-		t.Fatalf("Search C: %v", err)
-	}
-	if len(resultsC) == 0 {
-		t.Error("Test C: search for 'running' returned 0 results after writing id2 under unstemmed key")
-	}
-
-	// id2 must appear (via the raw "running" posting key path).
-	foundID2 := false
-	for _, r := range resultsC {
-		if r.ID == id2 {
-			foundID2 = true
-		}
-	}
-	if !foundID2 {
-		t.Error("Test C: id2 not found — dual-path unstemmed token lookup did not return it")
-	}
-}
-
-// TestFTS_DeleteEngram verifies that after deleting an engram from the FTS index
-// it no longer appears in search results.
 func TestFTS_DeleteEngram(t *testing.T) {
 	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
 	idx := NewV2Index(store)
@@ -363,9 +167,6 @@ func TestFTS_DeleteEngram(t *testing.T) {
 	}
 }
 
-// TestFTS_DeleteEngram_NotIndexed verifies that calling DeleteEngram with an ID
-// that was never indexed is idempotent and returns nil error.
-// Tests the empty-token early-return path in DeleteEngram.
 func TestFTS_DeleteEngram_NotIndexed(t *testing.T) {
 	store := v2bridge.New(v2test.New(t), policy.NewSystemClock())
 	ws := store.VaultPrefix("del-noop-test")
@@ -373,59 +174,6 @@ func TestFTS_DeleteEngram_NotIndexed(t *testing.T) {
 	_, err := store.DeleteEngram(t.Context(), ws, neverIndexedID)
 	if err != nil {
 		t.Errorf("DeleteEngram on never-indexed id with empty fields: expected nil error, got %v", err)
-	}
-}
-
-func TestFTS_ReindexedVaultSkipsDualPath(t *testing.T) {
-	db, cleanup := openTestDB(t)
-	defer cleanup()
-	idx := New(db)
-	ctx := context.Background()
-
-	ws := [8]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22}
-	id1 := [16]byte{0x01}
-	id2 := [16]byte{0x02}
-
-	// Index engram id1 properly via IndexEngram so TermStatsKey and FTSStatsKey are written.
-	// "run quickly" → stemmed tokens include "run"; id1 will be findable via the stemmed path.
-	if err := idx.IndexEngram(ws, id1, "run quickly", "", "", nil); err != nil {
-		t.Fatalf("IndexEngram: %v", err)
-	}
-
-	// Write a raw "running" posting for id2 ONLY — simulating legacy data.
-	// This bypasses IndexEngram intentionally so there's no stemmed posting for id2.
-	postingKey := keys.FTSPostingKey(ws, "running", FieldContent, id2)
-	if err := db.Set(postingKey, []byte{}, pebble.NoSync); err != nil {
-		t.Fatalf("Set raw posting: %v", err)
-	}
-
-	// Mark vault as reindexed (FTSVersionKey = 0x01).
-	versionKey := keys.FTSVersionKey(ws)
-	if err := db.Set(versionKey, []byte{0x01}, pebble.NoSync); err != nil {
-		t.Fatalf("Set version key: %v", err)
-	}
-
-	// Search "running" — should stem to "run", find id1, but NOT find id2 (raw fallback skipped).
-	results, err := idx.Search(ctx, ws, "running", 10)
-	if err != nil {
-		t.Fatalf("Search: %v", err)
-	}
-
-	foundID1 := false
-	foundID2 := false
-	for _, r := range results {
-		if [16]byte(r.ID) == id1 {
-			foundID1 = true
-		}
-		if [16]byte(r.ID) == id2 {
-			foundID2 = true
-		}
-	}
-	if !foundID1 {
-		t.Errorf("expected id1 (stemmed 'run' match) to be found, but it was not. Results: %+v", results)
-	}
-	if foundID2 {
-		t.Errorf("expected id2 (raw 'running' only) to NOT be found after reindex, but it was. Raw fallback was not skipped.")
 	}
 }
 

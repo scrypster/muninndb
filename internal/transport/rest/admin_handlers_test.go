@@ -7,14 +7,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/audit"
 	"github.com/scrypster/muninndb/internal/auth"
-	"github.com/scrypster/muninndb/internal/config"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/v2/policy"
@@ -410,40 +408,62 @@ func TestHandlePlugins_EmptyRegistry(t *testing.T) {
 	}
 }
 
-// newTestCoordinator creates a minimal ClusterCoordinator backed by an in-memory pebble DB.
-func newTestCoordinator(t *testing.T) *replication.ClusterCoordinator {
-	t.Helper()
-	return newTestCoordinatorWithSecret(t, "")
+type testCoordinator struct {
+	mu      sync.Mutex
+	entries []replication.ReplicationEntry
+	notify  chan struct{}
+	secret  string
+	halt    string
 }
 
-// newTestCoordinatorWithSecret creates a minimal ClusterCoordinator with an optional
-// cluster secret. Pass a non-empty secret to test cluster auth middleware behaviour.
-func newTestCoordinatorWithSecret(t *testing.T, secret string) *replication.ClusterCoordinator {
-	t.Helper()
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem()})
-	if err != nil {
-		t.Fatalf("open pebble: %v", err)
+func newTestCoordinator(t *testing.T) *testCoordinator { return newTestCoordinatorWithSecret(t, "") }
+func newTestCoordinatorWithSecret(t *testing.T, secret string) *testCoordinator {
+	return &testCoordinator{secret: secret, notify: make(chan struct{}, 1)}
+}
+func (c *testCoordinator) Role() replication.NodeRole {
+	if c.halt != "" {
+		return replication.RoleReplica
 	}
-	t.Cleanup(func() { db.Close() })
-
-	repLog := replication.NewReplicationLog(db)
-	applier := replication.NewApplier(db)
-	epochStore, err := replication.NewEpochStore(db)
-	if err != nil {
-		t.Fatalf("new epoch store: %v", err)
+	return replication.RolePrimary
+}
+func (c *testCoordinator) IsLeader() bool        { return c.Role() == replication.RolePrimary }
+func (c *testCoordinator) CurrentEpoch() uint64  { return 1 }
+func (c *testCoordinator) FencingToken() uint64  { return 1 }
+func (c *testCoordinator) CortexID() string      { return "primary" }
+func (c *testCoordinator) ClusterSecret() string { return c.secret }
+func (c *testCoordinator) KnownNodes() []replication.NodeInfo {
+	return []replication.NodeInfo{{NodeID: "test-node", Role: c.Role()}}
+}
+func (c *testCoordinator) ReconciledMembers() []replication.NodeInfo { return c.KnownNodes() }
+func (c *testCoordinator) ReplicationLag() uint64                    { return 0 }
+func (c *testCoordinator) ReplicationHalt() (string, bool)           { return c.halt, c.halt != "" }
+func (c *testCoordinator) UnknownLoss() bool                         { return false }
+func (c *testCoordinator) CognitiveConsistency() replication.CCSResult {
+	return replication.CCSResult{Assessment: "excellent", Score: 1, NodeScores: map[string]float64{"test-node": 1}}
+}
+func (c *testCoordinator) GracefulFailover(context.Context, string) error  { return nil }
+func (c *testCoordinator) Promote(context.Context) error                   { return nil }
+func (c *testCoordinator) TLSManager() *replication.ClusterTLS             { return nil }
+func (c *testCoordinator) JoinTokenManager() *replication.JoinTokenManager { return nil }
+func (c *testCoordinator) Subscribe() (<-chan struct{}, func()) {
+	return c.notify, func() {}
+}
+func (c *testCoordinator) ReadSince(after uint64, limit int) ([]replication.ReplicationEntry, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if after >= uint64(len(c.entries)) {
+		return nil, nil
 	}
-	cfg := &config.ClusterConfig{
-		Enabled:       true,
-		NodeID:        "test-node",
-		BindAddr:      "127.0.0.1:0",
-		Role:          "primary",
-		LeaseTTL:      10,
-		HeartbeatMS:   1000,
-		ClusterSecret: secret,
+	return slices.Clone(c.entries[after:min(int(after)+limit, len(c.entries))]), nil
+}
+func (c *testCoordinator) publish(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = append(c.entries, replication.ReplicationEntry{Seq: uint64(len(c.entries) + 1), Op: replication.OpSet, Key: []byte(key)})
+	select {
+	case c.notify <- struct{}{}:
+	default:
 	}
-	coord := replication.NewClusterCoordinator(cfg, repLog, applier, epochStore)
-	t.Cleanup(func() { coord.Stop() })
-	return coord
 }
 
 // TestReplicationStatus_ClusterDisabled verifies {"enabled":false} when no coordinator.

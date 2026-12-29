@@ -65,25 +65,8 @@ type StoreBatch interface {
 	// true). An already-closed ValidUntil is preserved (evolving an
 	// already-expired fact must not destroy the earlier window end).
 	SupersedeEngram(ctx context.Context, ws [8]byte, id ULID, validUntil time.Time) error
-	// StampValidUntil queues a ValidUntil stamp — and ONLY that — for an
-	// existing engram: the batch form of PebbleStore.StampValidUntil, which is
-	// how a supersedes link retires its target (state stays active, UpdatedAt
-	// is not moved). With onlyIfOpen an already-closed window is left as it is.
-	// It lets a writer commit an engram, its supersedes edge and the target's
-	// retirement as one atomic batch — the inline-supersedes write path
-	// (COG-38).
 	StampValidUntil(ctx context.Context, ws [8]byte, id ULID, until time.Time, onlyIfOpen bool) error
-	// WriteEntityEngramLink queues the 0x20 forward and 0x23 reverse entity-link
-	// keys into the batch. Like PebbleStore.WriteEntityEngramLink, it does not
-	// touch the 0x1F entity record — callers that need the record created must
-	// use UpsertEntityRecord separately, and callers carrying links to an
-	// existing record must fund the mention-count ledger post-commit via
-	// IncrementEntityMentionCount (one increment per link created, matching
-	// DeleteEngram's one decrement per link destroyed).
 	WriteEntityEngramLink(ctx context.Context, ws [8]byte, engramID ULID, entityName string) error
-	// WriteRelationshipRecord queues the 0x21 relationship record and both 0x26
-	// relationship-entity index keys into the batch. Same encoding as
-	// PebbleStore.UpsertRelationshipRecord.
 	WriteRelationshipRecord(ctx context.Context, ws [8]byte, engramID ULID, record RelationshipRecord) error
 	RepointUpsertKey(ws [8]byte, keyHash [32]byte, id ULID)
 	// Commit atomically commits all queued writes.
@@ -122,10 +105,6 @@ type EngineStore interface {
 	// relevance_bucket, access count, timestamps). Updates both 0x01 and 0x02 keys.
 	UpdateMetadata(ctx context.Context, wsPrefix [8]byte, id ULID, meta *EngramMeta) error
 
-	// TouchAccess bumps AccessCount (+1) and LastAccess (=now) under the
-	// per-engram stripe lock, leaving every other field (State, Confidence,
-	// Relevance, Stability) untouched. The single reinforcement primitive
-	// (#682) — see PebbleStore.TouchAccess for the locking rationale.
 	TouchAccess(ctx context.Context, wsPrefix [8]byte, id ULID) error
 
 	// UpdateRelevance updates the relevance and stability of an engram.
@@ -347,4 +326,9 @@ type EngineStore interface {
 
 	// Close flushes all pending writes and closes the Pebble database.
 	Close() error
+}
+
+type EngramBatchItem struct {
+	WSPrefix [8]byte
+	Engram   *Engram
 }

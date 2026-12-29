@@ -4,20 +4,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/cockroachdb/pebble"
 )
 
 // ErrKeyNotFound is returned by RevokeAPIKey when the key does not exist.
 var ErrKeyNotFound = errors.New("api key not found")
 
-// GenerateAPIKey creates a new API key for the given vault.
-// Returns the raw token (shown once) and the key metadata.
-// expiresAt is optional; pass nil for a key that never expires.
 func (s *Store) GenerateAPIKey(vault, label, mode string, expiresAt *time.Time) (token string, key APIKey, err error) {
 	if err = s.refuseNonLeaderWrite(); err != nil {
 		return
@@ -54,29 +48,7 @@ func (s *Store) GenerateAPIKey(vault, label, mode string, expiresAt *time.Time) 
 		ExpiresAt:   expiresAt,
 	}
 
-	if s.v2 != nil {
-		err = s.v2.putKey(key, h)
-		return
-	}
-	data, marshalErr := json.Marshal(key)
-	if marshalErr != nil {
-		err = fmt.Errorf("marshal key: %w", marshalErr)
-		return
-	}
-
-	batch := s.db.NewBatch()
-	if setErr := batch.Set(apiKeyStorageKey(storageHash), data, nil); setErr != nil {
-		batch.Close()
-		err = setErr
-		return
-	}
-	if setErr := batch.Set(apiKeyVaultIdxKey(vault, keyID), storageHash, nil); setErr != nil {
-		batch.Close()
-		err = setErr
-		return
-	}
-	err = s.commit(batch)
-	batch.Close()
+	err = s.v2.putKey(key, h)
 	return
 }
 
@@ -105,20 +77,7 @@ func (s *Store) ValidateAPIKey(token string) (APIKey, error) {
 }
 
 func (s *Store) keyByHash(h [32]byte) (APIKey, error) {
-	if s.v2 != nil {
-		return s.v2.keyByHash(h)
-	}
-	data, closer, err := s.db.Get(apiKeyStorageKey(h[:16]))
-	if err != nil {
-		return APIKey{}, fmt.Errorf("invalid key")
-	}
-	defer closer.Close()
-
-	var key APIKey
-	if err := json.Unmarshal(data, &key); err != nil {
-		return APIKey{}, fmt.Errorf("corrupt key record: %w", err)
-	}
-	return key, nil
+	return s.v2.keyByHash(h)
 }
 
 // ErrKeyNoLongerValid is returned by APIKeyStillValid for a key that validated
@@ -164,61 +123,13 @@ func (s *Store) APIKeyStillValid(key *APIKey) error {
 }
 
 func (s *Store) currentKey(key *APIKey) (APIKey, error) {
-	if s.v2 != nil {
-		return s.v2.currentKey(key)
-	}
-	data, closer, err := s.db.Get(apiKeyStorageKey(key.StorageHash))
-	if err != nil {
-		return APIKey{}, ErrKeyNoLongerValid
-	}
-	defer closer.Close()
-
-	var current APIKey
-	if err := json.Unmarshal(data, &current); err != nil {
-		return APIKey{}, ErrKeyNoLongerValid
-	}
-	return current, nil
+	return s.v2.currentKey(key)
 }
 
-// ListAPIKeys returns all API key metadata for a vault (tokens not included).
 func (s *Store) ListAPIKeys(vault string) ([]APIKey, error) {
-	if s.v2 != nil {
-		return s.v2.listKeys(vault)
-	}
-	prefix := apiKeyVaultIdxPrefix(vault)
-	upper := make([]byte, len(prefix))
-	copy(upper, prefix)
-	upper[len(upper)-1]++
-
-	iter, err := s.db.NewIter(&pebble.IterOptions{
-		LowerBound: prefix,
-		UpperBound: upper,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("new iter: %w", err)
-	}
-	defer iter.Close()
-
-	var keys []APIKey
-	for iter.First(); iter.Valid(); iter.Next() {
-		storageHash := make([]byte, 16)
-		copy(storageHash, iter.Value())
-
-		data, closer, err := s.db.Get(apiKeyStorageKey(storageHash))
-		if err != nil {
-			continue
-		}
-		var key APIKey
-		if jsonErr := json.Unmarshal(data, &key); jsonErr == nil {
-			keys = append(keys, key)
-		}
-		closer.Close()
-	}
-	return keys, iter.Error()
+	return s.v2.listKeys(vault)
 }
 
-// RevokeAPIKey removes the key with the given display ID from the given vault.
-// Returns ErrKeyNotFound if the key does not exist or the ID is invalid.
 func (s *Store) RevokeAPIKey(vault, keyID string) error {
 	if err := s.refuseNonLeaderWrite(); err != nil {
 		return err
@@ -228,32 +139,8 @@ func (s *Store) RevokeAPIKey(vault, keyID string) error {
 		return ErrKeyNotFound
 	}
 
-	if s.v2 != nil {
-		hash, err := s.v2.revoke(vault, keyID, false)
-		if err != nil {
-			return err
-		}
-		s.notifyPrincipalRevoked(APIKeyPrincipal(hash), "api_key_revoked")
-		return nil
-	}
-	idxKey := apiKeyVaultIdxKey(vault, idBytes)
-	storageHash, closer, err := s.db.Get(idxKey)
+	hash, err := s.v2.revoke(vault, keyID, false)
 	if err != nil {
-		return ErrKeyNotFound
-	}
-	hash := make([]byte, 16)
-	copy(hash, storageHash)
-	closer.Close()
-
-	batch := s.db.NewBatch()
-	defer batch.Close()
-	if err := batch.Delete(apiKeyStorageKey(hash), nil); err != nil {
-		return err
-	}
-	if err := batch.Delete(idxKey, nil); err != nil {
-		return err
-	}
-	if err := s.commit(batch); err != nil {
 		return err
 	}
 	s.notifyPrincipalRevoked(APIKeyPrincipal(hash), "api_key_revoked")

@@ -71,7 +71,7 @@ func graphGeneration(t *testing.T) {
 	_, err = store.WriteEngram(ctx, ws, &storage.Engram{ID: extra, Concept: "extra", Content: "graph", Embedding: negative})
 	require.NoError(t, err)
 	require.NoError(t, reg.RebuildVault(ws))
-	reg.WaitRepairs()
+
 	status := reg.RebuildStatus(ws)
 	require.NotNil(t, status)
 	require.Equal(t, "complete", status.State)

@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/stretchr/testify/require"
 
 	"github.com/scrypster/muninndb/internal/plugin"
@@ -19,7 +18,7 @@ import (
 func digestFlags(t *testing.T, eng *Engine, ws [8]byte, id storage.ULID) uint16 {
 	t.Helper()
 	flags, err := eng.store.GetDigestFlags(context.Background(), ws, plugin.ULID(id))
-	if errors.Is(err, pebble.ErrNotFound) {
+	if errors.Is(err, storage.ErrNotFound) {
 		return 0
 	}
 	require.NoError(t, err)

@@ -63,8 +63,6 @@ func TestRecall_ValidTimeGate(t *testing.T) {
 	futureID := writeValidityEngram(t, eng, vault,
 		"validity gate future", "validity gate test content future fact", &futureFrom, nil)
 
-	awaitFTS(t, eng)
-
 	baseReq := func() *mbp.ActivateRequest {
 		return &mbp.ActivateRequest{
 			Vault:      vault,
@@ -430,7 +428,6 @@ func TestCOG19_Pin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	awaitFTS(t, eng)
 
 	// Every invalidation surface is a stamp: the record must survive it.
 	nts := time.Now().Add(-time.Second).UTC()

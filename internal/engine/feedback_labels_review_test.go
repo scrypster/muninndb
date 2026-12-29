@@ -97,10 +97,8 @@ func TestFeedback_SubstitutedOldIDPointsAtHead(t *testing.T) {
 	const vault = "substituted"
 	old, err := le.eng.Write(ctx, &mbp.WriteRequest{Vault: vault, Content: "the beehive entrance reducer stays on until april"})
 	require.NoError(t, err)
-	awaitFTS(t, le.eng)
 	head, err := le.eng.Evolve(ctx, vault, old.ID, "the hive entrance reducer comes off in march", "earlier spring", nil, "")
 	require.NoError(t, err)
-	awaitFTS(t, le.eng)
 	resp, err := le.eng.Activate(ctx, &mbp.ActivateRequest{Vault: vault, Context: []string{"beehive entrance reducer april"}, MaxResults: 5, Threshold: 0.001, IncludeWeak: true})
 	require.NoError(t, err)
 	require.NotEmpty(t, resp.Activations)

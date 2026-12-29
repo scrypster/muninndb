@@ -10,10 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/logging"
-	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/ui"
 	"github.com/scrypster/muninndb/internal/v2/policy"
@@ -73,8 +71,7 @@ func TestUIEvents_GapFrameOnOverrun(t *testing.T) {
 }
 
 func TestUIEvents_CancelOnLogoutAndShutdown(t *testing.T) {
-	opts := storage.DefaultOptions()
-	opts.FS = vfs.NewMem()
+
 	db := v2test.New(t)
 
 	authStore := auth.NewV2Store(db, policy.NewSystemClock())

@@ -36,7 +36,6 @@ func writeApiaryCorpus(t *testing.T, eng *Engine, vault string) storage.ULID {
 	if err != nil {
 		t.Fatal(err)
 	}
-	awaitFTS(t, eng)
 	return id
 }
 

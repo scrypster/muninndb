@@ -24,7 +24,7 @@ type v2Store struct {
 }
 
 func NewV2Store(backend V2AuthBackend, clock policy.Clock) *Store {
-	s := NewStore(nil)
+	s := &Store{vaults: VaultAccess{users: make(map[string]vaultUsers)}, revokeHooks: make(map[any]func(principalKey, reason string))}
 	s.v2 = &v2Store{backend: backend, clock: clock}
 	s.SetClock(func() time.Time { return time.Unix(0, clock.NowUnixNano()).UTC() })
 	return s

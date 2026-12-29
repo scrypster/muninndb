@@ -6,11 +6,14 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/cockroachdb/pebble/vfs"
+	"github.com/scrypster/muninndb/internal/v2/v2test"
+
 	"github.com/stretchr/testify/require"
 
-	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/codec"
 )
 
 // TestWrite_IdempotentID_ReturnsSameID verifies that two Write calls with the same
@@ -239,21 +242,28 @@ func TestDuplicateContentRecordsEverySuccessfulOperation(t *testing.T) {
 }
 
 func TestUnreadableReceiptFailsOnlyItsOperation(t *testing.T) {
-	node := ffOpen(t, "journal", vfs.NewMem())
-	defer node.close(t)
 	ctx := t.Context()
 	req := writeReq("journal", "entry", "elk")
 	req.IdempotentID = "damaged"
-	key := keys.IdempotencyKey(req.IdempotentID)
-	require.NoError(t, node.db.Set(key, []byte("{"), nil))
-	_, err := node.eng.Write(ctx, req)
+	eng, _, stop := testEnvWithEngineStore(t, v2test.New(t), func(s *v2bridge.Store) storage.EngineStore { return unreadableReceiptStore{s} })
+	defer stop()
+	_, err := eng.Write(ctx, req)
 	require.Error(t, err)
-	rows, errs := node.eng.WriteBatch(ctx, []*mbp.WriteRequest{req, writeReq("journal", "entry", "fox"), req})
+	rows, errs := eng.WriteBatch(ctx, []*mbp.WriteRequest{req, writeReq("journal", "entry", "fox"), req})
 	require.Error(t, errs[0])
 	require.NoError(t, errs[1])
 	require.Error(t, errs[2])
 	require.NotEmpty(t, rows[1].ID)
-	stat, err := node.eng.Stat(ctx, &mbp.StatRequest{Vault: req.Vault})
+	stat, err := eng.Stat(ctx, &mbp.StatRequest{Vault: req.Vault})
 	require.NoError(t, err)
 	require.EqualValues(t, 1, stat.EngramCount)
+}
+
+type unreadableReceiptStore struct{ *v2bridge.Store }
+
+func (s unreadableReceiptStore) CheckIdempotency(ctx context.Context, op string) (*storage.IdempotencyReceipt, error) {
+	if op == "damaged" {
+		return nil, codec.ErrMalformedPayload
+	}
+	return s.Store.CheckIdempotency(ctx, op)
 }

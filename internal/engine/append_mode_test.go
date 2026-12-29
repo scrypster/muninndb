@@ -38,7 +38,6 @@ var appendAdditive = map[string]bool{
 // appendInfra: engine wiring/lifecycle/getters with no credential-reachable
 // data-mutation path (workers, plugins, the store handle, lifecycle).
 var appendInfra = map[string]bool{
-	"BeginReplicatedSpaces": true, "ResetReplicatedSpaces": true,
 	"ClearCognitiveWorkers": true, "SetCognitiveWorkers": true, "SetCoordinator": true,
 	"SetEnrichPlugin": true, "SetLatencyTracker": true, "SetOnWrite": true,
 	"SetReplayEnrichTimeout": true, "SetRetroactiveProcessors": true, "SetTransitionWorker": true,

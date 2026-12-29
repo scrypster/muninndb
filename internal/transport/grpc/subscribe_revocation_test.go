@@ -8,13 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
-	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	transportgrpc "github.com/scrypster/muninndb/internal/transport/grpc"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
@@ -42,8 +40,7 @@ type pushServer struct {
 
 func newPushServer(t *testing.T, configure func(*transportgrpc.Server)) *pushServer {
 	t.Helper()
-	opts := storage.DefaultOptions()
-	opts.FS = vfs.NewMem()
+
 	db := v2test.New(t)
 	store := v2bridge.New(db, policy.NewSystemClock())
 	ftsIdx := fts.NewV2Index(store)

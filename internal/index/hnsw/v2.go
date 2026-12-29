@@ -55,7 +55,10 @@ func (g *vectorGeneration) unpin() {
 }
 
 func NewV2Registry(backend V2VectorBackend, budget *MemoryBudget) *Registry {
-	r := NewRegistryWithBudget(nil, 0, 0, budget)
+	if budget == nil {
+		budget = &MemoryBudget{}
+	}
+	r := &Registry{budget: budget}
 	r.v2 = &vectorRegistry{backend: backend, vaults: make(map[[8]byte]*vectorVault)}
 	return r
 }
@@ -487,7 +490,7 @@ func loadV2(ctx context.Context, v v2.View, m codec.HNSWManifest, snap VectorSna
 		g.ids = append(g.ids, key)
 	}
 	slices.SortFunc(g.ids, func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) })
-	flat := small(n, d) && !m.Legacy
+	flat := small(n, d) && !p.ForceGraphForTest && !m.Legacy
 	size := flatBytes(n, d)
 	if !flat {
 		for _, key := range g.ids {
