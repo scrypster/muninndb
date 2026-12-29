@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"sort"
+	"sync"
 	"sync/atomic"
 
 	"github.com/cockroachdb/pebble"
@@ -16,11 +17,14 @@ import (
 )
 
 type pinnedView struct {
-	store  *Store
-	root   *snapshotRoot
-	grant  policy.Grant
-	scope  prefix.Scope
-	closed atomic.Bool
+	store           *Store
+	root            *snapshotRoot
+	grant           policy.Grant
+	scope           prefix.Scope
+	closed          atomic.Bool
+	entityIndexOnce sync.Once
+	entityNames     map[[8]byte]string
+	entityIndexErr  error
 }
 
 func (v *pinnedView) Stamp() Stamp {
@@ -1101,53 +1105,7 @@ func (e *viewEntities) ListLiveCoOccurrences(entity string) ([]CoOccurrencePair,
 }
 
 func (e *viewEntities) Timeline(entity string, limit int) ([]EntityTimelineEntry, error) {
-	norm := normalizeEntityName(entity)
-	lo := prefix.EntityTimelineRevPrefix(e.scope, norm)
-	it, err := e.root.snap.NewIter(&pebble.IterOptions{
-		LowerBound: lo,
-		UpperBound: prefix.PrefixUpperBound(lo),
-	})
-	if err != nil {
-		return nil, err
-	}
-	var out []EntityTimelineEntry
-	for it.First(); it.Valid(); it.Next() {
-		_, _, createdAtNs, id, err := prefix.ParseEntityTimelineRevKey(it.Key())
-		if err != nil {
-			continue
-		}
-		hdr, found, err := (*viewMemories)(e).GetHeader(id)
-		if err != nil {
-			it.Close()
-			return nil, err
-		}
-		if !found || hdr.State.IsRetired() {
-			continue
-		}
-		out = append(out, EntityTimelineEntry{
-			ID:          id,
-			CreatedAtNs: createdAtNs,
-			Header:      hdr,
-		})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	iterErr := it.Error()
-	closeErr := it.Close()
-	if iterErr != nil {
-		return nil, iterErr
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].CreatedAtNs != out[j].CreatedAtNs {
-			return out[i].CreatedAtNs < out[j].CreatedAtNs
-		}
-		return bytes.Compare(out[i].ID[:], out[j].ID[:]) < 0
-	})
-	return out, nil
+	return (*pinnedView)(e).timeline(normalizeEntityName(entity), limit, 0, [16]byte{})
 }
 
 func scanTrailingIDs(r pebble.Reader, lo, hi []byte) ([][16]byte, error) {

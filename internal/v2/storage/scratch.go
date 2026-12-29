@@ -26,6 +26,7 @@ type cmdScratch struct {
 	clearedScopes     map[prefix.Scope]bool
 	newIncarnations   map[[16]byte][16]byte
 	vaultNames        map[string][16]byte
+	removedNames      map[string]bool
 }
 
 func newCmdScratch(base *pebble.Batch) *cmdScratch {
@@ -37,6 +38,7 @@ func newCmdScratch(base *pebble.Batch) *cmdScratch {
 		clearedScopes:     make(map[prefix.Scope]bool),
 		newIncarnations:   make(map[[16]byte][16]byte),
 		vaultNames:        make(map[string][16]byte),
+		removedNames:      make(map[string]bool),
 	}
 }
 

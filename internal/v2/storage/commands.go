@@ -45,6 +45,9 @@ func (s *Store) executeCommand(scratch *cmdScratch, grant policy.Grant, req Prep
 		return s.execCreateVault(scratch, physicalDatasetID, req.(*PreparedCreateVault))
 	}
 
+	if datasetCommand(req.preparedKind()) && grant.VaultID() == [16]byte{} {
+		return req.(domainMutation).execute(scratch, prefix.Scope{DatasetID: physicalDatasetID}, nowNs)
+	}
 	incID, ok := incarnations[grant.VaultID()]
 	if !ok {
 		return nil, ErrVaultNotFound
@@ -59,6 +62,9 @@ func (s *Store) executeCommand(scratch *cmdScratch, grant policy.Grant, req Prep
 		IncarnationID: incID,
 	}
 
+	if localCommand(req.preparedKind()) {
+		scope.DatasetID = logicalDatasetID
+	}
 	return s.executeVaultCommand(scratch, grant, scope, req, nowNs)
 }
 
@@ -66,6 +72,8 @@ func (s *Store) executeVaultCommand(scratch *cmdScratch, grant policy.Grant, sco
 	switch cmd := req.(type) {
 	case *PreparedRemember:
 		return s.execRemember(scratch, grant, scope, cmd, nowNs)
+	case domainMutation:
+		return cmd.execute(scratch, scope, nowNs)
 	case *PreparedUpdateTags:
 		return s.execUpdateTags(scratch, scope, cmd, nowNs)
 	case *PreparedSoftDelete:
@@ -119,6 +127,12 @@ func (s *Store) executeVaultCommand(scratch *cmdScratch, grant policy.Grant, sco
 }
 
 func (s *Store) execCreateVault(scratch *cmdScratch, physicalDatasetID [16]byte, cmd *PreparedCreateVault) (CreateVaultResult, error) {
+	byIDKey := prefix.GlobalVaultNameByIDKey(physicalDatasetID, cmd.vaultID)
+	if _, found, err := scratch.Get(byIDKey); err != nil {
+		return CreateVaultResult{}, err
+	} else if found {
+		return CreateVaultResult{}, ErrVaultExists
+	}
 	byNameKey := prefix.GlobalVaultByNameKey(physicalDatasetID, cmd.name)
 	if _, found, err := scratch.Get(byNameKey); err != nil {
 		return CreateVaultResult{}, err
@@ -137,7 +151,7 @@ func (s *Store) execCreateVault(scratch *cmdScratch, physicalDatasetID [16]byte,
 		return CreateVaultResult{}, err
 	}
 	scratch.Set(byNameKey, encReg)
-	scratch.Set(prefix.GlobalVaultNameByIDKey(physicalDatasetID, cmd.vaultID), encReg)
+	scratch.Set(byIDKey, encReg)
 
 	scope := prefix.Scope{
 		DatasetID:     physicalDatasetID,
@@ -668,6 +682,25 @@ func eligibleForFTS(h *codec.HeaderV2) bool {
 	return !h.State.IsRetired() || h.CarriesSupersessionSignature()
 }
 
+func rebuildFTSScratch(w *cmdScratch, scope prefix.Scope, h *codec.HeaderV2) error {
+	body, _, err := scratchRow(w, prefix.BodyV2Key(scope, h.ID), codec.DecodeBodyV2)
+	if err != nil {
+		return err
+	}
+	ledger := BuildDocLedger(FTSDocument{Concept: h.Concept, CreatedBy: h.CreatedBy, Content: string(body.Content), Tags: h.Tags})
+	return applyFTSUpsert(w, scope, h.ID, ledger)
+}
+
+func reconcileFTSScratch(w *cmdScratch, scope prefix.Scope, h *codec.HeaderV2, wasEligible bool) error {
+	if eligibleForFTS(h) == wasEligible {
+		return nil
+	}
+	if wasEligible {
+		return applyFTSDelete(w, scope, h.ID)
+	}
+	return rebuildFTSScratch(w, scope, h)
+}
+
 func (s *Store) execUpdateTags(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedUpdateTags, nowNs int64) (UpdateTagsResult, error) {
 	hdr, found, err := readHeaderScratch(scratch, scope, cmd.id)
 	if err != nil {
@@ -689,25 +722,7 @@ func (s *Store) execUpdateTags(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 	}
 
 	if eligibleForFTS(hdr) {
-		bodyRaw, foundBody, err := scratch.Get(prefix.BodyV2Key(scope, hdr.ID))
-		if err != nil {
-			return UpdateTagsResult{}, err
-		}
-		var content string
-		if foundBody {
-			b, err := codec.DecodeBodyV2(bodyRaw)
-			if err != nil {
-				return UpdateTagsResult{}, err
-			}
-			content = string(b.Content)
-		}
-		ledger := BuildDocLedger(FTSDocument{
-			Concept:   hdr.Concept,
-			CreatedBy: hdr.CreatedBy,
-			Content:   content,
-			Tags:      hdr.Tags,
-		})
-		if err := applyFTSUpsert(scratch, scope, hdr.ID, ledger); err != nil {
+		if err := rebuildFTSScratch(scratch, scope, hdr); err != nil {
 			return UpdateTagsResult{}, err
 		}
 	}
@@ -728,7 +743,11 @@ func (s *Store) execSoftDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		return SoftDeleteResult{}, ErrNotFound
 	}
 	if cmd.hasNotTrueSince {
+		wasEligible := eligibleForFTS(hdr)
 		hdr.SetValidUntil(cmd.notTrueSince)
+		if err := reconcileFTSScratch(scratch, scope, hdr, wasEligible); err != nil {
+			return SoftDeleteResult{}, err
+		}
 		hdr.RecordRev++
 		hdr.SetUpdatedAt(nowNs)
 		if err := writeHeaderScratch(scratch, scope, hdr); err != nil {
@@ -743,6 +762,10 @@ func (s *Store) execSoftDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		}, nil
 	}
 
+	return softDeleteHeader(scratch, scope, hdr, nowNs)
+}
+
+func softDeleteHeader(scratch *cmdScratch, scope prefix.Scope, hdr *codec.HeaderV2, nowNs int64) (SoftDeleteResult, error) {
 	wasRetired := hdr.State.IsRetired()
 	oldState := hdr.State
 	hdr.State = codec.StateSoftDeleted
@@ -803,6 +826,7 @@ func (s *Store) execRestore(scratch *cmdScratch, scope prefix.Scope, cmd *Prepar
 	if hdr.State != codec.StateSoftDeleted && !hdr.HasValidUntil() {
 		return RestoreResult{}, ErrInvalidRequest
 	}
+	wasEligible := eligibleForFTS(hdr)
 	wasSoftDeleted := hdr.State == codec.StateSoftDeleted
 	if wasSoftDeleted {
 		hdr.State = codec.StateActive
@@ -832,32 +856,9 @@ func (s *Store) execRestore(scratch *cmdScratch, scope prefix.Scope, cmd *Prepar
 		if err := setRetiredBitScratch(scratch, scope, hdr.DenseOrdinal, false); err != nil {
 			return RestoreResult{}, err
 		}
-
-		if _, hasLedger, err := readFTSDocLedgerScratch(scratch, scope, hdr.ID); err != nil {
-			return RestoreResult{}, err
-		} else if !hasLedger {
-			bodyRaw, foundBody, err := scratch.Get(prefix.BodyV2Key(scope, hdr.ID))
-			if err != nil {
-				return RestoreResult{}, err
-			}
-			var content string
-			if foundBody {
-				b, err := codec.DecodeBodyV2(bodyRaw)
-				if err != nil {
-					return RestoreResult{}, err
-				}
-				content = string(b.Content)
-			}
-			ledger := BuildDocLedger(FTSDocument{
-				Concept:   hdr.Concept,
-				CreatedBy: hdr.CreatedBy,
-				Content:   content,
-				Tags:      hdr.Tags,
-			})
-			if err := applyFTSUpsert(scratch, scope, hdr.ID, ledger); err != nil {
-				return RestoreResult{}, err
-			}
-		}
+	}
+	if err := reconcileFTSScratch(scratch, scope, hdr, wasEligible); err != nil {
+		return RestoreResult{}, err
 	}
 
 	if err := syncLineagePathHeaderScratch(scratch, scope, hdr); err != nil {
@@ -1600,25 +1601,7 @@ func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 
 	if tagsChanged {
 		updateTagIndexesScratch(scratch, scope, hdr.ID, oldTags, hdr.Tags)
-		bodyRaw, foundBody, err := scratch.Get(prefix.BodyV2Key(scope, hdr.ID))
-		if err != nil {
-			return ApplyEnrichmentResult{}, err
-		}
-		var content string
-		if foundBody {
-			b, err := codec.DecodeBodyV2(bodyRaw)
-			if err != nil {
-				return ApplyEnrichmentResult{}, err
-			}
-			content = string(b.Content)
-		}
-		ledger := BuildDocLedger(FTSDocument{
-			Concept:   hdr.Concept,
-			CreatedBy: hdr.CreatedBy,
-			Content:   content,
-			Tags:      hdr.Tags,
-		})
-		if err := applyFTSUpsert(scratch, scope, hdr.ID, ledger); err != nil {
+		if err := rebuildFTSScratch(scratch, scope, hdr); err != nil {
 			return ApplyEnrichmentResult{}, err
 		}
 	}
@@ -1729,11 +1712,7 @@ func (s *Store) execClearVault(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		return ClearVaultResult{}, err
 	}
 
-	ranges := prefix.VaultClearRanges(scope)
-	for _, rng := range ranges {
-		scratch.DeleteRange(rng.Lower, rng.Upper)
-	}
-	scratch.clearedScopes[scope] = true
+	clearScope(scratch, scope)
 
 	reg.IncarnationID = cmd.newIncarnationID
 	reg.Rev++
@@ -1966,6 +1945,7 @@ func applyLineagePlanScratch(scratch *cmdScratch, scope prefix.Scope, stats *cod
 		}
 		wasRetired := hdr.State.IsRetired()
 		oldState := hdr.State
+		wasEligible := eligibleForFTS(hdr)
 		if patch.SetLineageID {
 			hdr.LineageID = patch.LineageID
 		}
@@ -1975,6 +1955,9 @@ func applyLineagePlanScratch(scratch *cmdScratch, scope prefix.Scope, stats *cod
 		if patch.SoftDelete {
 			hdr.State = codec.StateSoftDeleted
 			hdr.SetDeletedAt(patch.DeletedAtNs)
+		}
+		if err := reconcileFTSScratch(scratch, scope, hdr, wasEligible); err != nil {
+			return err
 		}
 		hdr.RecordRev++
 		hdr.SetUpdatedAt(nowNs)
@@ -2587,7 +2570,7 @@ func cascadeAssociationsForHardDeleteScratch(scratch *cmdScratch, scope prefix.S
 		scratch.Delete(prefix.AssocEdgeKey(scope, src, relType, dst))
 		scratch.Delete(kv.Key)
 	}
-	return nil
+	return deleteArchivedAssociationsScratch(scratch, scope, id)
 }
 
 func removeDigestStatesForHardDeleteScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte) error {

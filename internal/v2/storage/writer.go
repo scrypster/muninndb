@@ -380,6 +380,9 @@ func (s *Store) Pin(ctx context.Context, g policy.Grant) (View, error) {
 		_ = s.releaseRoot(root)
 		return nil, policy.ErrPermissionDenied
 	}
+	if g.VaultID() == [16]byte{} && g.OpClass() == policy.OpAdmin {
+		return &pinnedView{store: s, root: root, grant: g, scope: prefix.Scope{DatasetID: root.physicalDataset}}, nil
+	}
 	incID, ok := root.vaultIncarnations[g.VaultID()]
 	if !ok {
 		_ = s.releaseRoot(root)
@@ -435,7 +438,7 @@ func (s *Store) submit(ctx context.Context, g policy.Grant, req Prepared, cluste
 		return Commit{}, policy.ErrPermissionDenied
 	}
 	var zeroID [16]byte
-	if owned.preparedKind() != cmdCreateVault && g.Incarnation() == zeroID {
+	if !datasetCommand(owned.preparedKind()) && g.Incarnation() == zeroID {
 		return Commit{}, ErrIncarnationMismatch
 	}
 
@@ -1906,6 +1909,10 @@ func rewriteReplicationOpsDataset(ops []codec.ReplicationOp, fromDataset, toData
 func (s *Store) handleClientBatch(envelopes []*writeEnvelope) {
 	remaining := envelopes
 	for len(remaining) > 0 {
+		if s.fenced.Load() {
+			s.failBatch(remaining, s.fencedError())
+			return
+		}
 		consumed := s.handleClientBatchChunk(remaining)
 		if consumed <= 0 {
 			return
@@ -1915,16 +1922,21 @@ func (s *Store) handleClientBatch(envelopes []*writeEnvelope) {
 }
 
 func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
+	local := localCommand(envelopes[0].prepared.preparedKind())
+	for i, env := range envelopes {
+		if localCommand(env.prepared.preparedKind()) != local {
+			envelopes = envelopes[:i]
+			break
+		}
+	}
 	if halted, err := dbHasReplicationHalt(s.db); err != nil || halted {
 		s.failBatch(envelopes, ErrReplicationHalted)
 		return len(envelopes)
 	}
 	auth := s.roleFence
-	if auth.Role != RoleStandalone {
-		if !s.leaderAuthorityValid(auth) {
-			s.failBatch(envelopes, ErrNotLeader)
-			return len(envelopes)
-		}
+	if auth.Role == RoleUnknown || !local && auth.Role != RoleStandalone && !s.leaderAuthorityValid(auth) {
+		s.failBatch(envelopes, ErrNotLeader)
+		return len(envelopes)
 	}
 
 	s.pubMu.Lock()
@@ -1962,11 +1974,15 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 			outcomes[i] = envelopeResult{err: err}
 			continue
 		}
+		if local && !scratch.localOnly() {
+			outcomes[i] = envelopeResult{err: ErrInvalidRequest}
+			continue
+		}
 		if scratchExceedsSingleRowLimit(scratch) {
 			outcomes[i] = envelopeResult{err: ErrTooLarge}
 			continue
 		}
-		if auth.Role == RoleLeader {
+		if !local && auth.Role == RoleLeader {
 			cmdDecoded, cmdWire := scratchReplicatedOpSizes(scratch)
 			if addSaturatingBytes(baseDecoded, cmdDecoded) > maxFollowerDecoded || addSaturatingBytes(baseWire, cmdWire) > maxWire {
 				outcomes[i] = envelopeResult{err: ErrTooLarge}
@@ -1985,7 +2001,14 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 			continue
 		}
 		replOps = append(replOps, ops...)
+		for name := range scratch.removedNames {
+			delete(workingNames, name)
+		}
 		for k, v := range scratch.newIncarnations {
+			if v == [16]byte{} {
+				delete(workingIncarnations, k)
+				continue
+			}
 			workingIncarnations[k] = v
 		}
 		for k, v := range scratch.vaultNames {
@@ -2020,11 +2043,14 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 		return consumed
 	}
 
-	nextSeq := baseRoot.seq + 1
+	nextSeq := baseRoot.seq
+	if !local {
+		nextSeq++
+	}
 	nextReplMeta := s.replMeta
 	cluster := chunk[0].cluster
 
-	if auth.Role == RoleLeader {
+	if !local && auth.Role == RoleLeader {
 		if !s.leaderAuthorityValid(auth) {
 			s.failBatch(chunk, ErrNotLeader)
 			return consumed
@@ -2092,26 +2118,33 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 		}
 	}
 
-	nodeRoot := codec.NodeRoot{
-		Format:          2,
-		MinReader:       2,
-		ActiveDataset:   baseRoot.datasetID,
-		PhysicalDataset: baseRoot.physicalDataset,
-		ActiveSeq:       nextSeq,
-		HistoryID:       s.historyID,
-		RootRev:         nextSeq,
+	for scope := range clearedScopes {
+		if err := deleteLocalScope(indexedBatch, baseRoot.datasetID, scope.VaultID, scope.IncarnationID); err != nil {
+			s.failBatch(chunk, err)
+			return consumed
+		}
 	}
-	encRoot, err := codec.EncodeNodeRoot(nodeRoot)
-	if err != nil {
-		s.failBatch(chunk, err)
-		return consumed
+	if !local {
+		nodeRoot := codec.NodeRoot{
+			Format:          2,
+			MinReader:       2,
+			ActiveDataset:   baseRoot.datasetID,
+			PhysicalDataset: baseRoot.physicalDataset,
+			ActiveSeq:       nextSeq,
+			HistoryID:       s.historyID,
+			RootRev:         nextSeq,
+		}
+		encRoot, err := codec.EncodeNodeRoot(nodeRoot)
+		if err != nil {
+			s.failBatch(chunk, err)
+			return consumed
+		}
+		if err := indexedBatch.Set(prefix.NodeRootKey(), encRoot, nil); err != nil {
+			s.failBatch(chunk, err)
+			return consumed
+		}
 	}
-	if err := indexedBatch.Set(prefix.NodeRootKey(), encRoot, nil); err != nil {
-		s.failBatch(chunk, err)
-		return consumed
-	}
-
-	if auth.Role == RoleLeader && !s.leaderAuthorityValid(auth) {
+	if !local && auth.Role == RoleLeader && !s.leaderAuthorityValid(auth) {
 		s.failBatch(chunk, ErrNotLeader)
 		return consumed
 	}
@@ -2126,7 +2159,7 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 		return len(envelopes)
 	}
 
-	if auth.Role == RoleLeader && !s.leaderAuthorityValid(auth) {
+	if !local && auth.Role == RoleLeader && !s.leaderAuthorityValid(auth) {
 		s.failBatch(envelopes, s.fenceAfterSync(cluster))
 		return len(envelopes)
 	}
@@ -2394,6 +2427,9 @@ func (s *Store) applyReplicaEntry(peer policy.PeerGrant, entry codec.Replication
 		}
 	}
 
+	if err := dropRetiredImages(batch, baseRoot, baseRoot.datasetID, workingIncarnations); err != nil {
+		return ReplicationPosition{}, err
+	}
 	encEntry, err := codec.EncodeReplicationEntry(entry)
 	if err != nil {
 		return ReplicationPosition{}, err
@@ -2631,6 +2667,14 @@ func (s *Store) commitStagedSnapshot(
 	batch := s.db.NewBatch()
 	defer batch.Close()
 
+	retainedImages := staged.vaultIncarnations
+	if allowRollback {
+		retainedImages = nil
+	}
+	if err := dropRetiredImages(batch, baseRoot, manifest.DatasetID, retainedImages); err != nil {
+		cleanupStaged()
+		return err
+	}
 	if hasRecovery && recovery.ClearHalt() {
 		if err := batch.Delete(prefix.ReplicationHaltKey(), nil); err != nil {
 			cleanupStaged()

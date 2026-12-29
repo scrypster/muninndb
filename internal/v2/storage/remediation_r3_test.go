@@ -1573,6 +1573,11 @@ func TestR3_P2_5_EntityAndRelationshipKeyPayloadParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	badArchKey := prefix.ArchiveAssocKey(scope, engramID, uint16(codec.RelSupports), targetID)
+	badAPIKey := prefix.GlobalAPIKeyKey(datasetID, [32]byte{1})
+	badAPIValue, err := codec.EncodeImportedFields(badAPIKey, []byte("NOT-VALID-JSON!!!"))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	baseSnap, err := leader.ExportSnapshot(ctx)
 	if err != nil {
@@ -1591,6 +1596,7 @@ func TestR3_P2_5_EntityAndRelationshipKeyPayloadParity(t *testing.T) {
 		{name: "entity-name-mismatch", key: badEntKey, val: badEntVal},
 		{name: "relationship-tuple-mismatch", key: badRelKey, val: badRelVal},
 		{name: "archive-assoc-reltype-mismatch", key: badArchKey, val: badArchVal},
+		{name: "invalid-imported-api-key", key: badAPIKey, val: badAPIValue},
 	}
 
 	for _, tc := range cases {

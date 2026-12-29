@@ -160,6 +160,48 @@ type ReplicaSink interface {
 }
 
 type View interface {
+	ListVaults() ([]codec.VaultRegistration, error)
+	GetAdminUser(name string) (codec.AdminUser, bool, error)
+	ListAdminUsers() ([]codec.AdminUser, error)
+	GetVaultConfig(vault string) (codec.VaultConfig, bool, error)
+	GetAPIKey(id string) (codec.APIKey, bool, error)
+	GetCapability(id string) (codec.Capability, bool, error)
+	GetAPIKeyByHash(hash [32]byte) (codec.APIKey, bool, error)
+	GetCapabilityByHash(hash [32]byte) (codec.Capability, bool, error)
+	ListAPIKeys(vault string) ([]codec.APIKey, error)
+	ListCapabilities(vault string) ([]codec.Capability, error)
+	GetProviderHealth(id [32]byte) (codec.ProviderHealth, bool, error)
+	ListProviderHealth() ([]codec.ProviderHealth, error)
+	LoadHNSWManifest(space [32]byte) (codec.HNSWManifest, bool, error)
+	LoadHNSWChunk(space [32]byte, gen uint64, idx uint32) ([]byte, bool, error)
+	ListContradictions(limit int) ([]codec.Contradiction, error)
+	ListPASTransitions(limit int) ([]codec.PASTransition, error)
+	ListEpisodes(limit int) ([]codec.Episode, error)
+	ListRecallEvents(limit int) ([]codec.RecallEvent, error)
+	ListProspectiveIntents(limit int) ([]codec.ProspectiveIntent, error)
+	ListEntities(limit int) ([]codec.EntityRecord, error)
+	GetEpisode(id [16]byte) (codec.Episode, bool, error)
+	GetCoherence() (codec.Coherence, bool, error)
+	GetVaultWeights() (codec.VaultWeights, bool, error)
+	GetDreamState() (codec.DreamState, bool, error)
+	GetRecallReadOnlyHeader(id [16]byte) (codec.RecallReadOnlyHeader, bool, error)
+	GetRecallLabel(event, id [16]byte, cred [8]byte) (codec.RecallLabel, bool, error)
+	GetRecallDayMarker(day, id [16]byte, cred [8]byte) (codec.RecallDayMarker, bool, error)
+	ListEpisodeFrames(id [16]byte) ([]codec.EpisodeFrame, error)
+	ListOrdinals(parent [16]byte) ([]codec.Ordinal, error)
+	ListWorkJobs(dueBeforeNs int64, limit int) ([]codec.WorkJob, error)
+	ListByState(state codec.LifecycleState, limit int, afterID [16]byte) ([][16]byte, error)
+	ListByTag(tag string, limit int) ([][16]byte, error)
+	ListByCreator(creator string, limit int) ([][16]byte, error)
+	ListByRawTagRange(rawPrefix string, limit int) ([][16]byte, error)
+	ListByCreatedDesc(limit int, beforeID [16]byte) ([][16]byte, error)
+	RecentActive(topK int) ([][16]byte, error)
+	GetAssociations(srcIDs [][16]byte, maxPerNode int) (map[[16]byte][]AssocRecord, error)
+	GetReverseAssociations(dst [16]byte, maxPerNode int) ([]AssocRecord, error)
+	GetEntity(nameHash [8]byte) (codec.EntityRecord, bool, error)
+	EntityTimeline(hash [8]byte, limit int, afterCreatedNs int64, afterID [16]byte) ([]EntityTimelineEntry, error)
+	GetEntityClusters(minCount, limit int) ([]EntityCluster, error)
+	GetRelationshipsForEntity(hash [8]byte, limit int) ([]codec.RelationshipRecord, error)
 	ActiveSpacePtr() (codec.ActiveSpacePtr, bool, error)
 	SpaceTransitionCursor([32]byte) (SpaceTransitionCursor, bool, error)
 	CalibrationSnapshot([32]byte) (calibration.Snapshot, bool, error)
@@ -330,6 +372,11 @@ const (
 	cmdSetSpaceTransitionCursor
 	cmdSetSpaceObligation
 	cmdSaveCalibrationSnapshot
+	cmdDomain
+	cmdAdmin
+	cmdDatasetAdmin
+	cmdProvider
+	cmdHNSW
 )
 
 type InlineAssocInput struct {

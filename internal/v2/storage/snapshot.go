@@ -961,7 +961,7 @@ func StageSnapshot(
 			cleanupFile()
 			return nil, ErrReplicationDigest
 		}
-		if err := validateSpaceRow(kv.Key, kv.Value, manifest.DatasetID, codec.ValidateKeyAndEnvelope); err != nil {
+		if err := validateSpaceRow(kv.Key, kv.Value, manifest.DatasetID, codec.ValidateSnapshotKeyAndEnvelope); err != nil {
 			cleanupFile()
 			return nil, err
 		}
@@ -1500,7 +1500,7 @@ func deleteDatasetRanges(db *pebble.DB, datasetID [16]byte) error {
 			return err
 		}
 	}
-	for _, top := range []byte{prefix.VaultAuthoritative, prefix.VaultDerivedIndex, prefix.VaultPrivateState, prefix.VaultLocalAccelerator} {
+	for _, top := range []byte{prefix.VaultAuthoritative, prefix.VaultDerivedIndex, prefix.VaultPrivateState} {
 		rng := prefix.VaultTopDatasetRange(top, datasetID)
 		if err := batch.DeleteRange(rng.Lower, rng.Upper, nil); err != nil {
 			return err
@@ -1554,7 +1554,7 @@ func sweepOrphanDatasets(db *pebble.DB, activePhysical [16]byte) error {
 			return err
 		}
 	}
-	for _, top := range []byte{prefix.VaultAuthoritative, prefix.VaultDerivedIndex, prefix.VaultPrivateState, prefix.VaultLocalAccelerator} {
+	for _, top := range []byte{prefix.VaultAuthoritative, prefix.VaultDerivedIndex, prefix.VaultPrivateState} {
 		if err := collectOrphans([]byte{top}, 1); err != nil {
 			return err
 		}
@@ -1735,7 +1735,7 @@ func (s *Store) stageSnapshotIntoPebble(
 			cleanupStaged()
 			return nil, ErrReplicationDigest
 		}
-		if err := validateSpaceRow(kv.Key, kv.Value, manifest.DatasetID, codec.ValidateKeyAndEnvelope); err != nil {
+		if err := validateSpaceRow(kv.Key, kv.Value, manifest.DatasetID, codec.ValidateSnapshotKeyAndEnvelope); err != nil {
 			cleanupStaged()
 			return nil, err
 		}

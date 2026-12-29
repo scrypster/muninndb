@@ -6,6 +6,34 @@ func ValidateKeyAndEnvelope(key, value []byte) error {
 	if len(key)+len(value) > MaxSingleRowBytes {
 		return ErrPayloadTooLarge
 	}
+	if len(key) > 0 {
+		switch key[0] {
+		case prefix.ProviderHealth:
+			if _, err := prefix.ParseProviderHealthKey(key); err != nil {
+				return err
+			}
+			return validateDomain(key, value)
+		case prefix.VaultLocalAccelerator:
+			if len(key) > 49 && key[49] == prefix.KindAccelHNSWGraphChunk {
+				_, space, gen, _, err := prefix.ParseHNSWGraphChunkKey(key)
+				if err != nil || space == [32]byte{} || gen == 0 {
+					return prefix.ErrInvalidKey
+				}
+				_, err = DecodeHNSWGraphChunk(value)
+				return err
+			}
+			if _, _, err := prefix.ParseHNSWManifestKey(key); err != nil {
+				return err
+			}
+			return validateDomain(key, value)
+		}
+	}
+	return ValidateSnapshotKeyAndEnvelope(key, value)
+}
+func ValidateSnapshotKeyAndEnvelope(key, value []byte) error {
+	if len(key)+len(value) > MaxSingleRowBytes {
+		return ErrPayloadTooLarge
+	}
 	if err := prefix.ValidateSnapshotKey(key); err != nil {
 		return err
 	}
@@ -71,7 +99,9 @@ func validateGlobalValue(key, value []byte) error {
 			return ErrMalformedPayload
 		}
 		return nil
-	case prefix.KindGlobalAdminUser, prefix.KindGlobalAPIKey, prefix.KindGlobalCapability, prefix.KindGlobalAPIKeyVaultIdx, prefix.KindGlobalCapabilityVaultIdx, prefix.KindGlobalVaultConfig, prefix.KindGlobalLegacyTruncatedVerifier, prefix.KindGlobalLegacyOpReceiptLocator, prefix.KindGlobalSealedLegacyArchive:
+	case prefix.KindGlobalAdminUser, prefix.KindGlobalAPIKey, prefix.KindGlobalCapability, prefix.KindGlobalAPIKeyVaultIdx, prefix.KindGlobalCapabilityVaultIdx, prefix.KindGlobalVaultConfig, prefix.KindGlobalBulkStagingJob:
+		return validateDomain(key, value)
+	case prefix.KindGlobalLegacyTruncatedVerifier, prefix.KindGlobalLegacyOpReceiptLocator, prefix.KindGlobalSealedLegacyArchive:
 		_, err := DecodeImportedFields(key, value)
 		return err
 	default:
@@ -250,8 +280,7 @@ func validateAuthValue(key, value []byte) error {
 		}
 		return nil
 	case prefix.KindAuthContradiction, prefix.KindAuthPASTransition, prefix.KindAuthOrdinal, prefix.KindAuthEpisode, prefix.KindAuthEpisodeFrame, prefix.KindAuthCoherence, prefix.KindAuthVaultWeights:
-		_, err := DecodeImportedFields(key, value)
-		return err
+		return validateDomain(key, value)
 	default:
 		return ErrPrefixKindMismatch
 	}
@@ -372,9 +401,8 @@ func validatePrivValue(key, value []byte) error {
 		return DecodeMarker(value)
 	case prefix.KindPrivSpaceObligation, prefix.KindPrivSpaceTransitionCursor, prefix.KindPrivCalibrationSnapshot:
 		return validatePrivateSpaceValue(key, value)
-	case prefix.KindPrivDreamState, prefix.KindPrivRecallEvent, prefix.KindPrivRecallReadOnlyHeader, prefix.KindPrivRecallLabel, prefix.KindPrivRecallDayMarker, prefix.KindPrivProspectiveIntent:
-		_, err := DecodeImportedFields(key, value)
-		return err
+	case prefix.KindPrivDreamState, prefix.KindPrivRecallEvent, prefix.KindPrivRecallReadOnlyHeader, prefix.KindPrivRecallLabel, prefix.KindPrivRecallDayMarker, prefix.KindPrivProspectiveIntent, prefix.KindPrivPendingEffectBundle:
+		return validateDomain(key, value)
 	default:
 		return ErrPrefixKindMismatch
 	}

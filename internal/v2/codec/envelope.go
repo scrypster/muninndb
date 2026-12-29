@@ -66,7 +66,7 @@ const (
 
 func IsValidEnvelopeKind(kind byte) bool {
 	return (kind >= KindNodeRoot && kind <= KindReplChainProof) ||
-		(kind >= KindHeaderV2 && kind <= KindImportedFields)
+		(kind >= KindHeaderV2 && kind <= KindHNSWManifest)
 }
 
 func ValidateEnvelope(raw []byte) error {

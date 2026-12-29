@@ -521,6 +521,13 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 		}
 	}
 
+	localGrant := domainGrant(t, follower, "snap-bound")
+	local := domainSubmit(t, follower, localGrant)
+	space := [32]byte{1}
+	local(PrepareSetProviderHealth(codec.ProviderHealth{BackendID: space, StatusCode: 429}))
+	image := codec.HNSWManifest{SpaceID: space, Generation: 5, Sequence: 50, Count: 2, Dim: 4, Chunks: 1}
+	local(PrepareSaveHNSWImage(image, [][]byte{{1}}))
+
 	m3 := snap3.Manifest()
 	proofs3 := readSnapshotProofs(t, snap3)
 	zeroRowsManifest, err := buildTestSnapshotManifest(datasetID, historyID, m3.Term, m3.LeaderID, m3.Position, proofs3, nil, auth)
@@ -662,6 +669,20 @@ func TestR2_P1_4_CryptographicallyBoundSnapshotsAndRecoveryGrant(t *testing.T) {
 	if halted, _ := dbHasReplicationHalt(follower.db); halted {
 		t.Fatalf("ClearHalt=true RecoveryGrant must clear repl_halt")
 	}
+
+	rolledBack := domainPin(t, follower, localGrant)
+	if _, ok, err := rolledBack.LoadHNSWManifest(space); ok || err != nil {
+		t.Error("manifest survived rollback", err)
+	}
+	if _, ok, err := rolledBack.LoadHNSWChunk(space, 5, 0); ok || err != nil {
+		t.Error("chunk survived rollback", err)
+	}
+	if h, ok, err := rolledBack.GetProviderHealth(space); !ok || err != nil || h.StatusCode != 429 {
+		t.Fatal("lost provider health", err)
+	}
+	rolledBack.Close()
+	image.Generation, image.Sequence, image.Count = 6, 1, 1
+	local(PrepareSaveHNSWImage(image, [][]byte{{2}}))
 
 	brokenProofs := []codec.ReplicationChainProof{
 		proofs3[1],

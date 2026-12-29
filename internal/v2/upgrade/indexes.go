@@ -155,8 +155,7 @@ func indexRows(src pebble.Reader, dst *pebble.DB) error {
 			return err
 		}
 		if k[0] == prefix.ProviderHealth {
-			_, err := codec.DecodeImportedFields(k, v)
-			return err
+			return codec.ValidateKeyAndEnvelope(k, v)
 		}
 		if k[0] == prefix.Replication {
 			switch {
