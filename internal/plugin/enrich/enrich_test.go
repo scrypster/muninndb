@@ -93,8 +93,8 @@ func TestEnrichServiceNew_InvalidScheme(t *testing.T) {
 func TestEnrichService_Init(t *testing.T) {
 	mock := NewMockLLMProvider()
 	es := &EnrichService{
-		provider: mock,
-		name:     "enrich-mock",
+		name:        "enrich-mock",
+		newProvider: func(*plugin.ProviderConfig) (LLMProvider, error) { return mock, nil },
 		provCfg: &plugin.ProviderConfig{
 			Scheme:  plugin.SchemeOllama,
 			BaseURL: "http://localhost:11434",
@@ -106,31 +106,26 @@ func TestEnrichService_Init(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Init failed: %v", err)
 	}
-	if es.pipeline == nil {
+	rt := es.runtime.Load()
+	if rt == nil || rt.pipeline == nil {
 		t.Fatal("pipeline should be initialized after Init")
 	}
-	if es.limiter == nil {
+	if rt.limiter == nil {
 		t.Fatal("limiter should be initialized after Init")
 	}
 }
 
 func TestEnrichService_Init_ProviderError(t *testing.T) {
-	mock := NewMockLLMProvider()
-	mock.customComplete = func(ctx context.Context, system, user string) (string, error) {
-		return "", context.DeadlineExceeded
-	}
-	// Override Init to fail
 	failInit := &failingInitProvider{}
 	es := &EnrichService{
-		provider: failInit,
-		name:     "enrich-fail",
+		name:        "enrich-fail",
+		newProvider: func(*plugin.ProviderConfig) (LLMProvider, error) { return failInit, nil },
 		provCfg: &plugin.ProviderConfig{
 			Scheme:  plugin.SchemeOllama,
 			BaseURL: "http://localhost:11434",
 			Model:   "test",
 		},
 	}
-	_ = mock
 
 	err := es.Init(context.Background(), plugin.PluginConfig{})
 	if err == nil {
@@ -150,10 +145,8 @@ func (f *failingInitProvider) Complete(_ context.Context, _, _ string) (string, 
 func (f *failingInitProvider) Close() error { return nil }
 
 func TestEnrichService_Enrich_NotInitialized(t *testing.T) {
-	es := &EnrichService{
-		provider: NewMockLLMProvider(),
-		name:     "enrich-mock",
-	}
+	es := &EnrichService{name: "enrich-mock"}
+	es.runtime.Store(&enrichRuntime{provider: NewMockLLMProvider()})
 
 	eng := &storage.Engram{ID: storage.NewULID(), Concept: "c", Content: "x"}
 	_, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages)
@@ -164,10 +157,10 @@ func TestEnrichService_Enrich_NotInitialized(t *testing.T) {
 
 func TestEnrichService_Enrich_WhenClosed(t *testing.T) {
 	es := &EnrichService{
-		provider: NewMockLLMProvider(),
-		name:     "enrich-mock",
-		closed:   true,
+		name:   "enrich-mock",
+		closed: true,
 	}
+	es.runtime.Store(&enrichRuntime{provider: NewMockLLMProvider()})
 
 	eng := &storage.Engram{ID: storage.NewULID(), Concept: "c", Content: "x"}
 	_, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages)
@@ -181,12 +174,8 @@ func TestEnrichService_Enrich_Success(t *testing.T) {
 	limiter := NewTokenBucketLimiter(100.0, 100.0)
 	pipeline := NewPipeline(mock, limiter)
 
-	es := &EnrichService{
-		provider: mock,
-		pipeline: pipeline,
-		limiter:  limiter,
-		name:     "enrich-mock",
-	}
+	es := &EnrichService{name: "enrich-mock"}
+	es.runtime.Store(&enrichRuntime{provider: mock, pipeline: pipeline, limiter: limiter})
 
 	eng := &storage.Engram{ID: storage.NewULID(), Concept: "test", Content: "hello world"}
 	result, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages)
@@ -235,16 +224,15 @@ func TestEnrichService_HTTP429Then200HonorsRetryAfter(t *testing.T) {
 	pipeline := NewPipeline(provider, NewTokenBucketLimiter(100, 100))
 	pipeline.SetConfig(&config.PluginConfig{EnrichMode: "light"})
 	es := &EnrichService{
-		provider: provider,
-		pipeline: pipeline,
-		breaker:  circuit.New(5, time.Hour),
-		nowFn:    readNow,
+		breaker: circuit.New(5, time.Hour),
+		nowFn:   readNow,
 		waitFn: func(_ context.Context, wait time.Duration) error {
 			advance(wait)
 			return nil
 		},
 		jitterFn: func(wait time.Duration) time.Duration { return wait },
 	}
+	es.runtime.Store(&enrichRuntime{provider: provider, pipeline: pipeline})
 	eng := &storage.Engram{ID: storage.NewULID(), Concept: "original", Content: "pending"}
 
 	if _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); !plugin.IsRetryableProviderError(err) {
@@ -303,10 +291,8 @@ func TestEnrichService_OlderConcurrentSuccessCannotClearNewThrottle(t *testing.T
 	pipeline := NewPipeline(mock, NewTokenBucketLimiter(100, 100))
 	pipeline.SetConfig(&config.PluginConfig{EnrichMode: "light"})
 	es := &EnrichService{
-		provider: mock,
-		pipeline: pipeline,
-		breaker:  circuit.New(5, time.Hour),
-		nowFn:    readNow,
+		breaker: circuit.New(5, time.Hour),
+		nowFn:   readNow,
 		waitFn: func(_ context.Context, wait time.Duration) error {
 			waitsMu.Lock()
 			waits = append(waits, wait)
@@ -318,6 +304,7 @@ func TestEnrichService_OlderConcurrentSuccessCannotClearNewThrottle(t *testing.T
 		},
 		jitterFn: func(wait time.Duration) time.Duration { return wait },
 	}
+	es.runtime.Store(&enrichRuntime{provider: mock, pipeline: pipeline})
 	eng := &storage.Engram{ID: storage.NewULID()}
 	results := make(chan error, 2)
 	go func() { _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); results <- err }()
@@ -356,10 +343,8 @@ func TestEnrichService_RepeatedThrottleUsesBoundedExponentialBackoff(t *testing.
 	pipeline := NewPipeline(mock, NewTokenBucketLimiter(100, 100))
 	pipeline.SetConfig(&config.PluginConfig{EnrichMode: "light"})
 	es := &EnrichService{
-		provider: mock,
-		pipeline: pipeline,
-		breaker:  circuit.New(100, time.Hour),
-		nowFn:    func() time.Time { return now },
+		breaker: circuit.New(100, time.Hour),
+		nowFn:   func() time.Time { return now },
 		waitFn: func(_ context.Context, wait time.Duration) error {
 			waits = append(waits, wait)
 			now = now.Add(wait)
@@ -367,6 +352,7 @@ func TestEnrichService_RepeatedThrottleUsesBoundedExponentialBackoff(t *testing.
 		},
 		jitterFn: func(wait time.Duration) time.Duration { return wait },
 	}
+	es.runtime.Store(&enrichRuntime{provider: mock, pipeline: pipeline})
 	eng := &storage.Engram{ID: storage.NewULID()}
 
 	for range 4 {
@@ -408,16 +394,15 @@ func TestEnrichService_BackpressureWaitHonorsContextCancellation(t *testing.T) {
 	pipeline := NewPipeline(mock, NewTokenBucketLimiter(100, 100))
 	pipeline.SetConfig(&config.PluginConfig{EnrichMode: "light"})
 	es := &EnrichService{
-		provider: mock,
-		pipeline: pipeline,
-		breaker:  circuit.New(5, time.Hour),
-		nowFn:    func() time.Time { return now },
+		breaker: circuit.New(5, time.Hour),
+		nowFn:   func() time.Time { return now },
 		waitFn: func(ctx context.Context, _ time.Duration) error {
 			<-ctx.Done()
 			return ctx.Err()
 		},
 		jitterFn: func(wait time.Duration) time.Duration { return wait },
 	}
+	es.runtime.Store(&enrichRuntime{provider: mock, pipeline: pipeline})
 	eng := &storage.Engram{ID: storage.NewULID()}
 	_, _ = es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages)
 
@@ -439,7 +424,8 @@ func TestEnrichService_AuthenticationFailureStillOpensCircuit(t *testing.T) {
 	}
 	pipeline := NewPipeline(mock, NewTokenBucketLimiter(100, 100))
 	pipeline.SetConfig(&config.PluginConfig{EnrichMode: "light"})
-	es := &EnrichService{provider: mock, pipeline: pipeline, breaker: circuit.New(1, time.Hour)}
+	es := &EnrichService{breaker: circuit.New(1, time.Hour)}
+	es.runtime.Store(&enrichRuntime{provider: mock, pipeline: pipeline})
 	eng := &storage.Engram{ID: storage.NewULID()}
 
 	if _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); err == nil || plugin.IsRetryableProviderError(err) {
@@ -471,7 +457,8 @@ func TestEnrichService_CallerCancellationDoesNotOpenCircuit(t *testing.T) {
 	}
 	pipeline := NewPipeline(mock, NewTokenBucketLimiter(100, 100))
 	pipeline.SetConfig(&config.PluginConfig{EnrichMode: "light"})
-	es := &EnrichService{provider: mock, pipeline: pipeline, breaker: circuit.New(1, time.Hour)}
+	es := &EnrichService{breaker: circuit.New(1, time.Hour)}
+	es.runtime.Store(&enrichRuntime{provider: mock, pipeline: pipeline})
 	eng := &storage.Engram{ID: storage.NewULID()}
 
 	if _, err := es.Enrich(context.Background(), eng, plugin.AllEnrichmentStages); !errors.Is(err, context.DeadlineExceeded) {
@@ -519,7 +506,8 @@ func TestEnrichService_CreateRateLimiter(t *testing.T) {
 
 func TestEnrichService_SkippedStagesDoNotTripBreaker(t *testing.T) {
 	mock := NewMockLLMProvider()
-	svc := &EnrichService{pipeline: NewPipeline(mock, NewTokenBucketLimiter(100, 100)), breaker: circuit.New(breakerMaxFails, breakerResetAfter)}
+	svc := &EnrichService{breaker: circuit.New(breakerMaxFails, breakerResetAfter)}
+	svc.runtime.Store(&enrichRuntime{provider: mock, pipeline: NewPipeline(mock, NewTokenBucketLimiter(100, 100))})
 	svc.SetEnrichConfig(&config.PluginConfig{EnrichMode: "light"})
 	for i := range 200 {
 		_, err := svc.Enrich(t.Context(), &storage.Engram{Summary: "already done"}, plugin.AllEnrichmentStages)
@@ -534,16 +522,17 @@ func TestEnrichService_SkippedStagesDoNotTripBreaker(t *testing.T) {
 
 func TestEnrichService_StageUpdateAppliesToNextRun(t *testing.T) {
 	mock := NewMockLLMProvider()
-	svc := &EnrichService{pipeline: NewPipeline(mock, NewTokenBucketLimiter(100, 100))}
+	svc := &EnrichService{}
+	svc.runtime.Store(&enrichRuntime{provider: mock, pipeline: NewPipeline(mock, NewTokenBucketLimiter(100, 100))})
 	mock.customComplete = func(_ context.Context, system, _ string) (string, error) {
 		if system == DefaultPrompts().EntitiesSystem {
 			svc.SetEnrichConfig(&config.PluginConfig{EnrichMode: "light"})
 			return `{"entities":[]}`, nil
 		}
 		if system == DefaultPrompts().ClassifySystem {
-			return `{"memory_type":"fact"}`, nil
+			return `{"memory_type":"fact","type_label":"","category":"","subcategory":"","tags":[]}`, nil
 		}
-		return `{"summary":"done"}`, nil
+		return `{"summary":"done","key_points":[]}`, nil
 	}
 	eng := &storage.Engram{Content: "test"}
 	first, err := svc.Enrich(t.Context(), eng, plugin.AllEnrichmentStages)

@@ -247,16 +247,8 @@ type Engine struct {
 	// Useful for Ollama cold-start scenarios (MUNINN_ENRICH_TIMEOUT env var).
 	replayEnrichTimeout time.Duration
 
-	// replayFailMu guards replayFailCounts for atomic read-modify-write.
-	// A plain mutex + map is used instead of sync.Map to avoid the TOCTOU
-	// race inherent in Load-then-Store on sync.Map.
-	replayFailMu sync.Mutex
-	// replayFailCounts tracks how many times each engram has consecutively
-	// failed enrichment during replay calls in this server session.
-	// After maxReplayFails failures, the engram is skipped by subsequent
-	// ReplayEnrichment calls. Keys are storage.ULID; values are int.
-	// Resets on server restart. Cleared per-engram by ResetReplayFailCount.
-	replayFailCounts map[storage.ULID]int
+	replayFailMu     sync.Mutex
+	replayFailCounts map[replayFailKey]int
 
 	// contradictionsDeclared is the per-vault ([8]byte ws prefix -> struct{})
 	// in-process record that THIS process has written a RelContradicts edge in
@@ -554,7 +546,7 @@ func NewEngine(cfg EngineConfig) *Engine {
 		stopCancel:       stopCancel,
 		hnswRegistry:     cfg.HNSWRegistry,
 		jobManager:       vaultjob.NewManager(),
-		replayFailCounts: make(map[storage.ULID]int),
+		replayFailCounts: make(map[replayFailKey]int),
 		qidKey:           auth.NewQueryIDKey(cfg.QueryIDSecret),
 	}
 	if cfg.ReplicaProbe != nil {
@@ -562,6 +554,9 @@ func NewEngine(cfg EngineConfig) *Engine {
 	}
 	if cfg.WriteGate != nil {
 		e.SetWriteGate(cfg.WriteGate)
+	}
+	if cfg.QueryEmbedTimeout > 0 && cfg.ActivationEngine != nil {
+		cfg.ActivationEngine.SetQueryEmbedTimeout(cfg.QueryEmbedTimeout)
 	}
 	if cfg.WriteTwinMode != writetwin.Off {
 		e.twin = newWriteTwin(cfg.WriteTwinMode)

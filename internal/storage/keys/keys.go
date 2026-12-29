@@ -1214,3 +1214,20 @@ func SupersedesRestoreMarkKey(ws [8]byte) []byte {
 	copy(key[1:9], ws[:])
 	return key
 }
+
+func DigestFailureKey(ws [8]byte, id [16]byte, stage uint16) []byte {
+	key := make([]byte, 1+8+16+2)
+	key[0] = prefix.DigestFailure
+	copy(key[1:9], ws[:])
+	copy(key[9:25], id[:])
+	binary.BigEndian.PutUint16(key[25:27], stage)
+	return key
+}
+
+func DigestFailureEngramPrefix(ws [8]byte, id [16]byte) []byte {
+	key := make([]byte, 1+8+16)
+	key[0] = prefix.DigestFailure
+	copy(key[1:9], ws[:])
+	copy(key[9:25], id[:])
+	return key
+}

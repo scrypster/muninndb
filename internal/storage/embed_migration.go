@@ -143,6 +143,17 @@ func (ps *PebbleStore) queueEmbedReset(batch *pebble.Batch, ws [8]byte, row embe
 			return false, err
 		}
 	}
+	failKey := keys.DigestFailureKey(ws, id, DigestEmbedFlag)
+	failVal, err := ps.pointGet(failKey)
+	if err != nil {
+		return false, err
+	}
+	clearFailure := failVal != nil
+	if clearFailure {
+		if err := batch.Delete(failKey, nil); err != nil {
+			return false, err
+		}
+	}
 
 	patched, err := withoutEmbedding(raw)
 	if err != nil {
@@ -161,7 +172,7 @@ func (ps *PebbleStore) queueEmbedReset(batch *pebble.Batch, ws [8]byte, row embe
 			return false, err
 		}
 	}
-	return writeDigest, nil
+	return writeDigest || clearFailure, nil
 }
 
 func withoutEmbedding(raw []byte) ([]byte, error) {

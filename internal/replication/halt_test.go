@@ -17,6 +17,7 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/vmihailenco/msgpack/v5"
 
+	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
@@ -810,15 +811,105 @@ func TestSkipFromSnapshot_ShipsMetadataExceptTheRefusal(t *testing.T) {
 		key  []byte
 		skip bool
 	}{
-		"a log entry":          {replicationEntryKey(7), true},
-		"the refusal record":   {replHaltKey(), true},
-		"the sequence counter": {seqCounterKey(), false},
-		"the apply cursor":     {lastAppliedKey(), false},
-		"the cluster epoch":    {clusterEpochKey(), false},
-		"an ordinary data key": {[]byte("probe/key"), false},
+		"a log entry":           {replicationEntryKey(7), true},
+		"the refusal record":    {replHaltKey(), true},
+		"provider health state": {[]byte{prefix.ProviderHealth, 1, 2, 3}, true},
+		"the sequence counter":  {seqCounterKey(), false},
+		"the apply cursor":      {lastAppliedKey(), false},
+		"the cluster epoch":     {clusterEpochKey(), false},
+		"an ordinary data key":  {[]byte("probe/key"), false},
 	} {
 		if got := skipFromSnapshot(tc.key); got != tc.skip {
 			t.Errorf("%s: skipped = %v, want %v", name, got, tc.skip)
 		}
+	}
+}
+
+func TestSnapshot_PreservesReceiverProviderHealthAndExcludesSenderHealth(t *testing.T) {
+	senderDB := newTestDB(t)
+	receiverDB := newTestDB(t)
+	repLog := NewReplicationLog(senderDB)
+
+	leaderHealthKey := []byte{prefix.ProviderHealth, 0xAA, 0xBB, 0xCC}
+	leaderHealthVal := []byte(`{"state":"paused_operator_action","status_code":402}`)
+	followerHealthKey := []byte{prefix.ProviderHealth, 0x11, 0x22, 0x33}
+	followerHealthVal := []byte(`{"state":"rate_limited","status_code":429}`)
+	leaderDataKey := []byte("leader-data-key")
+	leaderDataVal := []byte("leader-data-val")
+	staleFollowerKey := []byte("stale-follower-key")
+
+	if err := senderDB.Set(leaderHealthKey, leaderHealthVal, pebble.Sync); err != nil {
+		t.Fatalf("set leader health: %v", err)
+	}
+	if err := senderDB.Set(leaderDataKey, leaderDataVal, pebble.Sync); err != nil {
+		t.Fatalf("set leader data: %v", err)
+	}
+	if err := receiverDB.Set(followerHealthKey, followerHealthVal, pebble.Sync); err != nil {
+		t.Fatalf("set follower health: %v", err)
+	}
+	if err := receiverDB.Set(staleFollowerKey, []byte("old"), pebble.Sync); err != nil {
+		t.Fatalf("set stale follower data: %v", err)
+	}
+
+	sender := NewSnapshotSender(senderDB, repLog)
+	receiver := NewSnapshotReceiver(receiverDB)
+	senderConn, receiverConn := snapPipeConn(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sendErrCh := make(chan error, 1)
+	go func() {
+		_, err := sender.Send(ctx, senderConn)
+		sendErrCh <- err
+	}()
+	if _, err := receiver.Receive(ctx, receiverConn); err != nil {
+		t.Fatalf("receive snapshot: %v", err)
+	}
+	if err := <-sendErrCh; err != nil {
+		t.Fatalf("send snapshot: %v", err)
+	}
+
+	gotFollowerHealth, closer, err := receiverDB.Get(followerHealthKey)
+	if err != nil {
+		t.Fatalf("follower provider health deleted by resnapshot: %v", err)
+	}
+	if string(gotFollowerHealth) != string(followerHealthVal) {
+		_ = closer.Close()
+		t.Fatalf("follower provider health = %q, want %q", gotFollowerHealth, followerHealthVal)
+	}
+	_ = closer.Close()
+
+	if _, closer, err := receiverDB.Get(leaderHealthKey); !errors.Is(err, pebble.ErrNotFound) {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		t.Fatalf("leader provider health leaked into follower snapshot (err=%v)", err)
+	}
+	if _, closer, err := receiverDB.Get(staleFollowerKey); !errors.Is(err, pebble.ErrNotFound) {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		t.Fatalf("stale follower key should have been wiped (err=%v)", err)
+	}
+	gotLeaderData, closer, err := receiverDB.Get(leaderDataKey)
+	if err != nil {
+		t.Fatalf("leader data missing on follower: %v", err)
+	}
+	if string(gotLeaderData) != string(leaderDataVal) {
+		_ = closer.Close()
+		t.Fatalf("leader data = %q, want %q", gotLeaderData, leaderDataVal)
+	}
+	_ = closer.Close()
+
+	spoofKey := []byte{prefix.ProviderHealth, 0xDE, 0xAD}
+	if err := receiver.applyChunk([]mbp.KVPair{{Key: spoofKey, Value: []byte("spoofed")}}); err != nil {
+		t.Fatalf("applyChunk: %v", err)
+	}
+	if _, closer, err := receiverDB.Get(spoofKey); !errors.Is(err, pebble.ErrNotFound) {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		t.Fatalf("applyChunk should ignore remote provider health keys (err=%v)", err)
 	}
 }

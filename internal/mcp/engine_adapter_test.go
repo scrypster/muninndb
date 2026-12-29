@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -409,5 +410,43 @@ func TestAdapterUpdateTags_InvalidULID(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "invalid engram id") {
 		t.Errorf("error should name the bad id, got: %v", err)
+	}
+}
+
+type countingRetryEnricher struct {
+	calls atomic.Int32
+}
+
+func (c *countingRetryEnricher) Name() string                                    { return "counting-retry" }
+func (c *countingRetryEnricher) Tier() plugin.PluginTier                         { return plugin.TierEnrich }
+func (c *countingRetryEnricher) Init(context.Context, plugin.PluginConfig) error { return nil }
+func (c *countingRetryEnricher) Close() error                                    { return nil }
+func (c *countingRetryEnricher) Enrich(_ context.Context, _ *plugin.Engram, _ plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
+	c.calls.Add(1)
+	return &plugin.EnrichmentResult{Summary: "should never run"}, nil
+}
+
+func TestRetryEnrich_ExpiredActiveRowMakesZeroProviderCalls(t *testing.T) {
+	eng, _, cleanup := newRealEngineAdapter(t)
+	defer cleanup()
+	ctx := t.Context()
+	store := eng.Store()
+	ws := store.ResolveVaultPrefix("expired-mcp")
+	id, err := store.WriteEngram(ctx, ws, &storage.Engram{
+		State:      storage.StateActive,
+		Concept:    "expired mcp row",
+		Content:    "expired private text",
+		ValidUntil: time.Now().Add(-time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enricher := &countingRetryEnricher{}
+	adapter := NewEngineAdapter(eng, enricher, plugin.NewStoreAdapter(store, nil))
+	if res, err := adapter.RetryEnrich(ctx, "expired-mcp", id.String()); !errors.Is(err, plugin.ErrEnrichmentSupersededDeleted) || res != nil {
+		t.Fatalf("MCP RetryEnrich on expired row = (%+v, %v), want ErrEnrichmentSupersededDeleted", res, err)
+	}
+	if enricher.calls.Load() != 0 {
+		t.Fatalf("MCP RetryEnrich made %d provider calls for expired row, want 0", enricher.calls.Load())
 	}
 }

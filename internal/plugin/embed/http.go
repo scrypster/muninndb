@@ -6,14 +6,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/plugin"
+	"github.com/scrypster/muninndb/internal/provider"
 )
 
-const dimensionProbe = "dimension detection probe"
+const (
+	dimensionProbe      = "dimension detection probe"
+	defaultHTTPTimeout  = 10 * time.Second
+	ollamaClientTimeout = 2 * time.Minute
+	dialTimeout         = 5 * time.Second
+)
 
 type embeddingClient struct {
 	client    *http.Client
@@ -25,14 +32,15 @@ type embeddingClient struct {
 }
 
 func (p *embeddingClient) configure(name string, cfg ProviderHTTPConfig) error {
-	timeout := 10 * time.Second
+	timeout := defaultHTTPTimeout
 	if name == "ollama" {
-		timeout = 0
+		timeout = ollamaClientTimeout
 		cfg.APIKey = ""
 	} else if cfg.APIKey == "" {
-		return fmt.Errorf("API authentication failed — check MUNINNDB_EMBED_API_KEY")
+		return fmt.Errorf("%w: API authentication failed — check MUNINNDB_EMBED_API_KEY", provider.ErrConfigInvalid)
 	}
 	transport := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: dialTimeout}).DialContext,
 		MaxIdleConns:        10,
 		MaxIdleConnsPerHost: 10,
 		IdleConnTimeout:     90 * time.Second,
@@ -49,6 +57,15 @@ func (p *embeddingClient) configure(name string, cfg ProviderHTTPConfig) error {
 }
 
 func (p *embeddingClient) post(ctx context.Context, path string, request, response any) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timeout := defaultHTTPTimeout
+		if p.client != nil && p.client.Timeout > 0 {
+			timeout = p.client.Timeout
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	body, err := json.Marshal(request)
 	if err != nil {
 		return fmt.Errorf("%s embed: %w", p.name, err)
@@ -81,10 +98,24 @@ func (p *embeddingClient) post(ctx context.Context, path string, request, respon
 
 func (p *embeddingClient) finishProbe(rows embeddingRows, err error) (int, error) {
 	if err != nil {
-		if p.apiKey != "" && plugin.IsProviderError(err) {
-			return 0, fmt.Errorf("API authentication failed — check MUNINNDB_EMBED_API_KEY (%w)", err)
+		cls := provider.ClassifyProbeError(err)
+		switch cls.Class {
+		case provider.ErrorClassOperatorAction:
+			switch cls.StatusCode {
+			case http.StatusUnauthorized, http.StatusForbidden:
+				return 0, fmt.Errorf("API authentication failed — check MUNINNDB_EMBED_API_KEY (%w)", err)
+			case http.StatusPaymentRequired:
+				return 0, fmt.Errorf("provider billing or quota action required (%w)", err)
+			case http.StatusNotFound:
+				return 0, fmt.Errorf("provider model or endpoint not found (%w)", err)
+			default:
+				return 0, fmt.Errorf("provider rejected probe (%w)", err)
+			}
+		case provider.ErrorClassRateLimited:
+			return 0, fmt.Errorf("provider rate limited during probe (%w)", err)
+		default:
+			return 0, err
 		}
-		return 0, err
 	}
 	dim, err := rows.probeDimension(p.name)
 	if err != nil {

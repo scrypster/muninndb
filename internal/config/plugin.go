@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/scrypster/muninndb/internal/provider"
 )
 
 const pluginConfigFile = "plugin_config.json"
@@ -72,7 +74,7 @@ func (c *PluginConfig) ValidateEnrichMode() error {
 	case "", "full", "light":
 		return nil
 	default:
-		return fmt.Errorf("invalid enrich_mode %q, expected full or light", c.EnrichMode)
+		return fmt.Errorf("%w: invalid enrich_mode %q, expected full or light", provider.ErrConfigInvalid, c.EnrichMode)
 	}
 }
 

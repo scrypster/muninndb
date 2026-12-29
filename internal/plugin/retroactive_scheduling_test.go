@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/provider"
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
@@ -15,14 +17,18 @@ func TestRetroactiveProviderOutageWithWrites(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		row := &Engram{ID: ULID{2}, Content: "document"}
 		store := newFlagAwareStore(&Engram{ID: ULID{1}, Content: "first"}, row)
-		attempts := 0
+		var out atomic.Bool
+		var probeAttempts atomic.Int32
 		enrich := &enrichMockForRetro{enrichFunc: func(_ context.Context, item *Engram) (*EnrichmentResult, error) {
-			if item.ID != row.ID {
+			if item.ID == (ULID{1}) {
+				out.Store(true)
 				return &EnrichmentResult{Summary: "first"}, nil
 			}
-			attempts++
-			if attempts <= 80 {
-				return nil, &ProviderError{StatusCode: 503, Retryable: true}
+			if out.Load() {
+				if probeAttempts.Add(1) <= 4 {
+					return nil, &ProviderError{StatusCode: 503, Retryable: true}
+				}
+				out.Store(false)
 			}
 			return &EnrichmentResult{Summary: "ready"}, nil
 		}}
@@ -31,23 +37,23 @@ func TestRetroactiveProviderOutageWithWrites(t *testing.T) {
 		defer rp.Stop()
 		synctest.Wait()
 
-		retrySeconds := []int{3, 6, 12, 24, 48, 96, 192, 300}
-		for attempt := 1; attempt <= 80; attempt++ {
-			delay := time.Duration(retrySeconds[min(attempt-1, len(retrySeconds)-1)]) * time.Second
-			for range 3 {
-				rp.Notify()
-				synctest.Wait()
-			}
-			time.Sleep(delay - time.Nanosecond)
-			synctest.Wait()
-			if got := rp.Stats(); got.Errors != int64(attempt) || got.Processed != 1 {
-				t.Fatalf("before retry %d: stats=%+v", attempt, got)
-			}
-			time.Sleep(time.Nanosecond)
+		if got := rp.ProviderManager().State(); got != provider.StateDegradedTransient {
+			t.Fatalf("state during 503 outage = %v, want degraded_transient", got)
+		}
+		callsDuringOutage := probeAttempts.Load()
+		for range 10 {
+			rp.Notify()
 			synctest.Wait()
 		}
-		if got := rp.Stats(); got.Processed != 2 || got.Errors != 80 || attempts != 81 || store.flags[row.ID] != DigestEnrich {
-			t.Fatalf("after provider recovery: stats=%+v flags=%v", got, store.flags)
+		if probeAttempts.Load() != callsDuringOutage {
+			t.Fatalf("write notifications fanned out during outage: calls %d -> %d", callsDuringOutage, probeAttempts.Load())
+		}
+
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+
+		if got := rp.Stats(); got.Processed != 2 || store.flags[row.ID] != DigestEnrich {
+			t.Fatalf("after provider recovery: stats=%+v flags=%v state=%v", got, store.flags, rp.ProviderManager().State())
 		}
 	})
 }

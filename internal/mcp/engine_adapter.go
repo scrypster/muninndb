@@ -692,10 +692,12 @@ func (a *mcpEngineAdapter) ApplyEnrichment(ctx context.Context, vault string, re
 		return nil, err
 	}
 	return &ApplyEnrichmentResult{
-		ID:            result.ID.String(),
-		Status:        "applied",
-		AppliedStages: result.AppliedStages,
-		UpdatedAt:     result.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		ID:                   result.ID.String(),
+		Status:               "applied",
+		AppliedStages:        result.AppliedStages,
+		AppliedRelationships: result.AppliedRelationships,
+		SkippedRelationships: result.SkippedRelationships,
+		UpdatedAt:            result.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		DigestFlags: map[string]bool{
 			"entities":       result.DigestFlags&plugin.DigestEntities != 0,
 			"relationships":  result.DigestFlags&plugin.DigestRelationships != 0,

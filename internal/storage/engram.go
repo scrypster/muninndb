@@ -604,6 +604,10 @@ func (ps *PebbleStore) deleteEngramLocked(ctx context.Context, ws [8]byte, id UL
 	batch.Delete(keys.LeaseKey(ws, id), nil)
 	batch.Delete(keys.EmbeddingKey(ws, id), nil)
 	batch.Delete(keys.EnrichmentStageRevKey(ws, id), nil)
+	failures := keys.DigestFailureEngramPrefix(ws, id)
+	if err := batch.DeleteRange(failures, keys.PrefixUpperBound(failures), nil); err != nil {
+		return nil, nil, err
+	}
 	entityNames, err := ps.deleteEntityLinks(ws, id, batch)
 	if err != nil {
 		return nil, nil, err

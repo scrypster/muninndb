@@ -499,7 +499,7 @@ func TestOllamaProvider_DynamicTimeout(t *testing.T) {
 		{true, []time.Duration{40 * time.Second, 40 * time.Second, 40 * time.Second, 40 * time.Second}},
 	} {
 		svc := ollamaEmbedService(t, tc.legacy, "?batch_size=3", func([]string) {})
-		provider := svc.provider.(*OllamaProvider)
+		provider := svc.runtime.Load().provider.(*OllamaProvider)
 		capture := &deadlineCapturingTransport{inner: provider.client.Transport}
 		provider.client.Transport = capture
 		if _, err := provider.EmbedBatch(t.Context(), []string{"1", "2", "3", "4"}); err != nil {

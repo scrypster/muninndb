@@ -13,11 +13,12 @@ import (
 
 // BatchEmbedder splits large text arrays into chunks before sending to provider.
 type BatchEmbedder struct {
-	provider    Provider
-	limiter     *TokenBucketLimiter
-	batchSize   int // max texts per request
-	stats       *llmstats.LLMCallStats
-	verboseLogs atomic.Bool // safe for concurrent read/write
+	provider     Provider
+	limiter      *TokenBucketLimiter
+	queryLimiter *TokenBucketLimiter
+	batchSize    int // max texts per request
+	stats        *llmstats.LLMCallStats
+	verboseLogs  atomic.Bool // safe for concurrent read/write
 }
 
 // NewBatchEmbedder creates a new BatchEmbedder.
@@ -30,6 +31,10 @@ func NewBatchEmbedder(provider Provider, limiter *TokenBucketLimiter, stats *llm
 	}
 }
 
+func (b *BatchEmbedder) SetQueryLimiter(limiter *TokenBucketLimiter) {
+	b.queryLimiter = limiter
+}
+
 // SetVerboseLogs enables or disables per-call log entries. Safe to call concurrently.
 func (b *BatchEmbedder) SetVerboseLogs(flag *bool) {
 	b.verboseLogs.Store(flag != nil && *flag)
@@ -40,6 +45,7 @@ func (b *BatchEmbedder) Embed(ctx context.Context, texts []string) ([]float32, e
 	if len(texts) > embedlane.MaxQueryTexts && embedlane.IsQuery(ctx) {
 		ctx = embedlane.WithBatch(ctx)
 	}
+	isQuery := embedlane.IsQuery(ctx) && len(texts) <= embedlane.MaxQueryTexts
 	result := make([]float32, 0)
 
 	for i := 0; i < len(texts); i += b.batchSize {
@@ -48,9 +54,12 @@ func (b *BatchEmbedder) Embed(ctx context.Context, texts []string) ([]float32, e
 			end = len(texts)
 		}
 
-		// Wait for rate limit token if limiter exists
-		if b.limiter != nil {
-			if err := b.limiter.Wait(ctx); err != nil {
+		activeLimiter := b.limiter
+		if isQuery {
+			activeLimiter = b.queryLimiter
+		}
+		if activeLimiter != nil {
+			if err := activeLimiter.Wait(ctx); err != nil {
 				return nil, err
 			}
 		}

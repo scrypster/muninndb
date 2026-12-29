@@ -179,7 +179,7 @@ func TestOllamaProvider_RequestSizesAndOrder(t *testing.T) {
 			}
 			embed := svc.Embed
 			if tc.direct {
-				embed = svc.provider.EmbedBatch
+				embed = svc.runtime.Load().provider.EmbedBatch
 			}
 			got, err := embed(t.Context(), texts)
 			if err != nil {

@@ -91,10 +91,13 @@ func TestParseOpenAIURL_InvalidBaseURL(t *testing.T) {
 		"openai://text-embedding-3-small?base_url=http://localhost:65536",
 		// query string in base_url rejected to avoid silent config mismatch
 		"openai://text-embedding-3-small?base_url=http%3A%2F%2Flocalhost%3A8080%2Fv1%3Fkey%3Dfoo",
+		"openai://model?base_url=https://gateway.invalid/%zz",
+		"openai://model?base_url=",
 	}
 	for _, providerURL := range tests {
-		if _, err := ParseProviderURL(providerURL); err == nil {
-			t.Errorf("expected parse error for provider URL %q", providerURL)
+		cfg, err := ParseProviderURL(providerURL)
+		if err == nil {
+			t.Errorf("expected parse error for provider URL %q, got cfg=%+v", providerURL, cfg)
 		}
 	}
 }

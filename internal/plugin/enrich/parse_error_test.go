@@ -117,7 +117,7 @@ func TestParseError_SuccessfulParsingIsUnchanged(t *testing.T) {
 		t.Errorf("entities = %+v", entities)
 	}
 
-	summary, _, err := ParseSummarizeResponse(`{"summary": "A database."}`)
+	summary, _, err := ParseSummarizeResponse(`{"summary": "A database.", "key_points": []}`)
 	if err != nil {
 		t.Fatalf("valid summarize response failed to parse: %v", err)
 	}

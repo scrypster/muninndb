@@ -171,6 +171,24 @@ func (ps *PebbleStore) SetDigestFlag(ctx context.Context, ws [8]byte, id ULID, f
 }
 
 func (ps *PebbleStore) SetDigestFlagLocked(ctx context.Context, ws [8]byte, id ULID, flag uint16) error {
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	if err := ps.queueDigestFlags(batch, ws, id, flag); err != nil {
+		return err
+	}
+	if batch.Count() == 0 {
+		return nil
+	}
+	testRMWPoint("SetDigestFlag", ws, id)
+	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
+		return fmt.Errorf("SetDigestFlag: commit: %w", err)
+	}
+	testCommittedPoint("SetDigestFlag", ws, id)
+	ps.replicateBatch(batch)
+	return nil
+}
+
+func (ps *PebbleStore) queueDigestFlags(batch *pebble.Batch, ws [8]byte, id ULID, flag uint16) error {
 	stageBits := flag & digestVaultScopedMask
 	globalBits := flag &^ digestVaultScopedMask
 
@@ -231,13 +249,6 @@ func (ps *PebbleStore) SetDigestFlagLocked(ctx context.Context, ws [8]byte, id U
 		}
 	}
 
-	if !stageDirty && !globalDirty {
-		return nil
-	}
-
-	testRMWPoint("SetDigestFlag", ws, id)
-	batch := ps.db.NewBatch()
-	defer batch.Close()
 	if stageDirty {
 		if err := batch.Set(keys.EnrichmentStageRevKey(ws, [16]byte(id)), nextVault, nil); err != nil {
 			return err
@@ -248,11 +259,6 @@ func (ps *PebbleStore) SetDigestFlagLocked(ctx context.Context, ws [8]byte, id U
 			return err
 		}
 	}
-	if err := ps.commitBatch(batch, pebble.NoSync); err != nil {
-		return fmt.Errorf("SetDigestFlag: commit: %w", err)
-	}
-	testCommittedPoint("SetDigestFlag", ws, id)
-	ps.replicateBatch(batch)
 	return nil
 }
 
@@ -524,7 +530,7 @@ func (it *PluginEngramIterator) nextCandidate() bool {
 			it.iterErr = err
 			return false
 		}
-		if flags&it.span.exclude != 0 {
+		if flags&it.span.exclude&^legacyDigestEnrichFailed != 0 {
 			continue
 		}
 		data := it.iter.Value()
@@ -532,11 +538,69 @@ func (it *PluginEngramIterator) nextCandidate() bool {
 			continue
 		}
 		state := LifecycleState(data[erf.OffsetState])
-		if state != StateSoftDeleted && state != StateArchived {
-			return true
+		if state == StateSoftDeleted || state == StateArchived {
+			continue
 		}
+		if it.span.exclude&DigestEnrichFlag != 0 {
+			if validUntil := erf.GetValidUntil(data); !validUntil.IsZero() && !validUntil.After(it.ps.now()) {
+				continue
+			}
+		}
+		ws := [8]byte(key[1:9])
+		id := ULID([16]byte(key[9:]))
+		failedEnrich := flags&it.span.exclude&legacyDigestEnrichFailed != 0
+		if failedEnrich || it.span.exclude&(DigestEmbedFlag|DigestEnrichFlag) != 0 {
+			hasFailure, err := it.hasAnyDigestFailure(ws, id)
+			if err != nil {
+				it.iterErr = err
+				return false
+			}
+			if failedEnrich && !hasFailure {
+				continue
+			}
+			if hasFailure {
+				record, err := erf.Decode(data)
+				if err != nil {
+					continue
+				}
+				eng := fromERFEngram(record)
+				failed, err := it.ps.FailedStagesForEngram(it.ctx, ws, eng)
+				if err != nil {
+					it.iterErr = err
+					return false
+				}
+				if it.span.exclude&DigestEmbedFlag != 0 && failed&DigestEmbedFlag != 0 {
+					continue
+				}
+				if failedEnrich || it.span.exclude&DigestEnrichFlag != 0 {
+					remaining := missingEnrichmentStagesForScan(eng, flags)
+					effectiveFailed := failed
+					if effectiveFailed&DigestEntitiesFlag != 0 && flags&DigestEntitiesFlag == 0 {
+						effectiveFailed |= DigestRelationshipsFlag
+					}
+					if remaining != 0 && remaining&^effectiveFailed == 0 {
+						continue
+					}
+				}
+			}
+		}
+		return true
 	}
 	return false
+}
+
+func (it *PluginEngramIterator) hasAnyDigestFailure(ws [8]byte, id ULID) (bool, error) {
+	pfx := keys.DigestFailureEngramPrefix(ws, [16]byte(id))
+	iter, err := it.ps.db.NewIter(&pebble.IterOptions{
+		LowerBound: pfx,
+		UpperBound: keys.PrefixUpperBound(pfx),
+	})
+	if err != nil {
+		return false, err
+	}
+	defer iter.Close()
+	ok := iter.First()
+	return ok, iter.Error()
 }
 
 func (it *PluginEngramIterator) Next() bool {

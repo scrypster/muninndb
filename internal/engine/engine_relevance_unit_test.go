@@ -116,6 +116,22 @@ func TestRelevanceBands_D5ExclusionTable(t *testing.T) {
 			wantBases: []string{activation.BasisSemanticDegraded},
 		},
 		{
+			name:      "semantic degraded takes precedence over rrf_fusion",
+			cal:       activation.RelevanceCalibration{ContentCeiling: 1.0, FusionMode: activation.FusionRRF, SemanticBaseline: 0.52},
+			degraded:  true,
+			rows:      []activation.ScoredEngram{scored(0.02)},
+			wantBands: []string{activation.RelevanceUncalibrated},
+			wantBases: []string{activation.BasisSemanticDegraded},
+		},
+		{
+			name:      "semantic degraded takes precedence over weighted_sum_fusion",
+			cal:       activation.RelevanceCalibration{ContentCeiling: 1.0, FusionMode: activation.FusionWeightedSum, SemanticBaseline: 0.52},
+			degraded:  true,
+			rows:      []activation.ScoredEngram{scored(0.05)},
+			wantBands: []string{activation.RelevanceUncalibrated},
+			wantBases: []string{activation.BasisSemanticDegraded},
+		},
+		{
 			name:      "no content channel is uncalibrated",
 			cal:       activation.RelevanceCalibration{ContentCeiling: 0, FusionMode: activation.FusionACTR, SemanticBaseline: 0.52},
 			rows:      []activation.ScoredEngram{scored(0.05)},

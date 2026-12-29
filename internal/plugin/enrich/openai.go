@@ -4,23 +4,25 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/plugin"
+	"github.com/scrypster/muninndb/internal/provider"
 )
 
-// OpenAILLMProvider is an HTTP client for OpenAI's /v1/chat/completions endpoint.
 type OpenAILLMProvider struct {
-	client  *http.Client
-	baseURL string
-	model   string
-	apiKey  string
+	client             *http.Client
+	baseURL            string
+	model              string
+	apiKey             string
+	fallbackJSONObject atomic.Bool
 }
 
-// openaiChatRequest is the request structure for OpenAI chat API.
 type openaiChatRequest struct {
 	Model          string                `json:"model"`
 	Messages       []openaiMessage       `json:"messages"`
@@ -29,26 +31,33 @@ type openaiChatRequest struct {
 	ResponseFormat *openaiResponseFormat `json:"response_format,omitempty"`
 }
 
-// openaiMessage is a message in the OpenAI chat API.
 type openaiMessage struct {
 	Role      string          `json:"role"`
 	Content   string          `json:"content"`
+	Refusal   string          `json:"refusal,omitempty"`
 	Reasoning json.RawMessage `json:"reasoning,omitempty"`
 }
 
-// openaiResponseFormat specifies JSON response format for OpenAI.
+type openaiJSONSchemaSpec struct {
+	Name   string         `json:"name"`
+	Strict bool           `json:"strict"`
+	Schema map[string]any `json:"schema"`
+}
+
 type openaiResponseFormat struct {
-	Type string `json:"type"`
+	Type       string                `json:"type"`
+	JSONSchema *openaiJSONSchemaSpec `json:"json_schema,omitempty"`
 }
 
-// openaiChatResponse is the response structure from OpenAI chat API.
+type openaiChoice struct {
+	Message      openaiMessage `json:"message"`
+	FinishReason string        `json:"finish_reason,omitempty"`
+}
+
 type openaiChatResponse struct {
-	Choices []struct {
-		Message openaiMessage `json:"message"`
-	} `json:"choices"`
+	Choices []openaiChoice `json:"choices"`
 }
 
-// NewOpenAILLMProvider creates a new OpenAI provider.
 func NewOpenAILLMProvider() *OpenAILLMProvider {
 	return &OpenAILLMProvider{
 		client: &http.Client{
@@ -58,26 +67,24 @@ func NewOpenAILLMProvider() *OpenAILLMProvider {
 	}
 }
 
-// Name returns the provider name.
 func (p *OpenAILLMProvider) Name() string {
 	return "openai"
 }
 
-// Init initializes the provider and validates connectivity.
 func (p *OpenAILLMProvider) Init(ctx context.Context, cfg LLMProviderConfig) error {
 	p.baseURL = cfg.BaseURL
 	p.model = cfg.Model
 	p.apiKey = cfg.APIKey
 
 	if p.apiKey == "" {
-		return fmt.Errorf("openai provider requires API key")
+		return fmt.Errorf("%w: openai provider requires API key", provider.ErrConfigInvalid)
 	}
 
-	// Send a probe completion request to validate connectivity.
-	// The user message must contain the word "json" because Complete always
-	// sets response_format:json_object — OpenAI rejects requests where none
-	// of the messages mention json when that format is requested.
-	_, err := p.Complete(ctx, "You are a connectivity probe. Respond with valid JSON only.", `{"ok":true}`)
+	_, err := p.CompleteStructured(ctx, CompletionRequest{
+		System:    "You are a connectivity probe. Respond with valid JSON only.",
+		User:      `{"ok":true}`,
+		MaxTokens: 64,
+	})
 	if err != nil {
 		return fmt.Errorf("openai connectivity check failed: %w", err)
 	}
@@ -85,34 +92,86 @@ func (p *OpenAILLMProvider) Init(ctx context.Context, cfg LLMProviderConfig) err
 	return nil
 }
 
-// Complete sends a chat completion request to OpenAI.
 func (p *OpenAILLMProvider) Complete(ctx context.Context, system, user string) (string, error) {
-	req := openaiChatRequest{
+	resp, err := p.CompleteStructured(ctx, CompletionRequest{
+		System:    system,
+		User:      user,
+		MaxTokens: TokensSummaryV1,
+	})
+	if err != nil {
+		return "", err
+	}
+	return resp.Content, nil
+}
+
+func (p *OpenAILLMProvider) CompleteStructured(ctx context.Context, req CompletionRequest) (CompletionResponse, error) {
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		if req.Schema != nil && req.Schema.MaxTokens > 0 {
+			maxTokens = req.Schema.MaxTokens
+		} else {
+			maxTokens = TokensSummaryV1
+		}
+	}
+
+	useJSONSchema := req.Schema != nil && !p.fallbackJSONObject.Load()
+	resp, err := p.doChat(ctx, req.System, req.User, maxTokens, req.Schema, useJSONSchema, req.ConsumeCall)
+	if err != nil && useJSONSchema {
+		var provErr *plugin.ProviderError
+		if errors.As(err, &provErr) && provErr.StatusCode == http.StatusBadRequest {
+			fallbackResp, fallbackErr := p.doChat(ctx, req.System, req.User, maxTokens, nil, false, req.ConsumeCall)
+			if fallbackErr == nil {
+				p.fallbackJSONObject.Store(true)
+				return fallbackResp, nil
+			}
+			return CompletionResponse{}, fallbackErr
+		}
+	}
+	return resp, err
+}
+
+func (p *OpenAILLMProvider) doChat(ctx context.Context, system, user string, maxTokens int, schema *StageSchema, useJSONSchema bool, consumeCall func() error) (CompletionResponse, error) {
+	if consumeCall != nil {
+		if err := consumeCall(); err != nil {
+			return CompletionResponse{}, err
+		}
+	}
+	format := &openaiResponseFormat{Type: "json_object"}
+	if useJSONSchema && schema != nil {
+		format = &openaiResponseFormat{
+			Type: "json_schema",
+			JSONSchema: &openaiJSONSchemaSpec{
+				Name:   schema.ToolName,
+				Strict: true,
+				Schema: schema.JSONSchema,
+			},
+		}
+	}
+
+	wireReq := openaiChatRequest{
 		Model:       p.model,
 		Temperature: 0.0,
-		MaxTokens:   1024,
+		MaxTokens:   maxTokens,
 		Messages: []openaiMessage{
 			{Role: "system", Content: system},
 			{Role: "user", Content: user},
 		},
-		ResponseFormat: &openaiResponseFormat{
-			Type: "json_object",
-		},
+		ResponseFormat: format,
 	}
 
-	body, err := json.Marshal(req)
+	body, err := json.Marshal(wireReq)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal request: %w", err)
+		return CompletionResponse{}, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	httpReq, err := http.NewRequestWithContext(
 		ctx,
-		"POST",
+		http.MethodPost,
 		p.baseURL+"/v1/chat/completions",
 		bytes.NewReader(body),
 	)
 	if err != nil {
-		return "", fmt.Errorf("failed to create request: %w", err)
+		return CompletionResponse{}, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -120,36 +179,85 @@ func (p *OpenAILLMProvider) Complete(ctx context.Context, system, user string) (
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
-		return "", providerTransportError(p.Name(), err)
+		return CompletionResponse{}, providerTransportError(p.Name(), err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", providerHTTPError(p.Name(), resp)
+		return CompletionResponse{}, providerHTTPError(p.Name(), resp)
 	}
 
-	var chatResp openaiChatResponse
-	if err := json.NewDecoder(resp.Body).Decode(&chatResp); err != nil {
-		return "", fmt.Errorf("failed to parse response: %w", err)
+	var chatResp struct {
+		Choices []struct {
+			Message *struct {
+				Role      string          `json:"role"`
+				Content   *string         `json:"content"`
+				Refusal   string          `json:"refusal,omitempty"`
+				Reasoning json.RawMessage `json:"reasoning,omitempty"`
+			} `json:"message"`
+			FinishReason string `json:"finish_reason,omitempty"`
+		} `json:"choices"`
+	}
+	if err := decodeProviderJSONResponse(p.Name(), resp.Body, &chatResp); err != nil {
+		return CompletionResponse{}, err
 	}
 
 	if len(chatResp.Choices) == 0 {
-		return "", fmt.Errorf("openai response has no choices")
+		return CompletionResponse{}, providerEnvelopeError(p.Name(), errors.New("openai response has no choices"))
 	}
 
-	msg := chatResp.Choices[0].Message
-	if content := strings.TrimSpace(msg.Content); content != "" {
-		return content, nil
+	choice := chatResp.Choices[0]
+	refusal := ""
+	if choice.Message != nil {
+		refusal = choice.Message.Refusal
+	}
+	reason := normalizeOpenAIFinishReason(choice.FinishReason, refusal)
+	if reason == FinishReasonRefusal {
+		return CompletionResponse{FinishReason: FinishReasonRefusal}, nil
+	}
+	if choice.Message == nil {
+		if reason == FinishReasonLength {
+			return CompletionResponse{FinishReason: FinishReasonLength}, nil
+		}
+		return CompletionResponse{}, providerEnvelopeError(p.Name(), errors.New("openai response choice missing message"))
+	}
+
+	msg := choice.Message
+	if msg.Content != nil {
+		if content := strings.TrimSpace(*msg.Content); content != "" {
+			return CompletionResponse{Content: content, FinishReason: reason}, nil
+		}
 	}
 	reasoning, err := reasoningPayload(msg.Reasoning)
 	if err != nil {
-		return "", fmt.Errorf("failed to parse openai reasoning payload: %w", err)
+		return CompletionResponse{}, providerEnvelopeError(p.Name(), fmt.Errorf("failed to parse openai reasoning payload: %w", err))
 	}
 	if reasoning != "" {
-		return reasoning, nil
+		return CompletionResponse{Content: reasoning, FinishReason: reason}, nil
+	}
+	if reason == FinishReasonLength {
+		return CompletionResponse{FinishReason: FinishReasonLength}, nil
 	}
 
-	return "", fmt.Errorf("openai response has no content or reasoning")
+	return CompletionResponse{}, providerEnvelopeError(p.Name(), errors.New("openai response has no content or reasoning"))
+}
+
+func normalizeOpenAIFinishReason(raw, refusal string) FinishReason {
+	if strings.TrimSpace(refusal) != "" {
+		return FinishReasonRefusal
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "stop":
+		return FinishReasonStop
+	case "length":
+		return FinishReasonLength
+	case "content_filter":
+		return FinishReasonRefusal
+	case "tool_calls", "function_call":
+		return FinishReasonTool
+	default:
+		return FinishReasonUnknown
+	}
 }
 
 func reasoningPayload(raw json.RawMessage) (string, error) {
@@ -167,7 +275,6 @@ func reasoningPayload(raw json.RawMessage) (string, error) {
 	return trimmed, nil
 }
 
-// Close releases HTTP connections.
 func (p *OpenAILLMProvider) Close() error {
 	p.client.CloseIdleConnections()
 	return nil

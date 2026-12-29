@@ -324,6 +324,7 @@ func dialMBP(t testing.TB, addr, token, vault string) *mbpClient {
 // reply is one response frame, with the error payload decoded when it is one.
 type reply struct {
 	frameType uint8
+	flags     uint16
 	payload   []byte
 	code      mbp.ErrorCode
 	message   string
@@ -351,7 +352,7 @@ func (c *mbpClient) sendFlags(frameType uint8, flags uint16, payload []byte) rep
 	if f.CorrelationID != c.next {
 		c.t.Fatalf("answer to frame 0x%02x carries correlation id %d, want %d", frameType, f.CorrelationID, c.next)
 	}
-	out := reply{frameType: f.Type, payload: f.Payload}
+	out := reply{frameType: f.Type, flags: f.Flags, payload: f.Payload}
 	if f.Type == mbp.TypeError {
 		var ep mbp.ErrorPayload
 		if err := mbp.DecodeMsgpack(f.Payload, &ep); err != nil {

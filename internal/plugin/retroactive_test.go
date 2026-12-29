@@ -52,7 +52,7 @@ func TestRetroactiveProcessor_RetryableProviderErrorRemainsPendingThenEnriches(t
 					Provider:      "fake",
 					StatusCode:    429,
 					Retryable:     true,
-					RetryAfter:    time.Second,
+					RetryAfter:    10 * time.Millisecond,
 					HasRetryAfter: true,
 				})
 			}
@@ -70,10 +70,19 @@ func TestRetroactiveProcessor_RetryableProviderErrorRemainsPendingThenEnriches(t
 		t.Fatalf("429 set digest flags %v; engram must remain pending", store.setFlags)
 	}
 
+	if err := rp.RetryProvider(context.Background()); err == nil {
+		t.Fatal("RetryProvider before Retry-After deadline succeeded, want throttle error")
+	}
+	if wait := time.Until(rp.ProviderManager().Status().RetryNotBefore); wait > 0 {
+		time.Sleep(wait + time.Millisecond)
+	}
 	store.scanResult = &mockIterator{engrams: []*Engram{eng}}
+	if err := rp.RetryProvider(context.Background()); err != nil {
+		t.Fatalf("RetryProvider after recovery: %v", err)
+	}
 	rp.processBatch(context.Background())
-	if enrichPlugin.callCount != 2 {
-		t.Fatalf("calls after recovery = %d, want 2", enrichPlugin.callCount)
+	if enrichPlugin.callCount != 3 {
+		t.Fatalf("calls after recovery = %d, want 3 (1 throttled + 1 recovery probe + 1 enriched)", enrichPlugin.callCount)
 	}
 	if rp.Stats().Processed != 1 {
 		t.Fatalf("processed = %d, want original engram enriched", rp.Stats().Processed)
@@ -128,8 +137,15 @@ func TestRetroactiveEnrichmentRetriesProviderConfigurationErrors(t *testing.T) {
 			if enrich.callCount != 1 || len(store.flags) != 0 {
 				t.Fatalf("provider calls=%d flags=%v", enrich.callCount, store.flags)
 			}
+			rp.processBatch(t.Context())
+			if enrich.callCount != 1 {
+				t.Fatalf("paused provider must not retry without operator action, got %d calls", enrich.callCount)
+			}
 			enrich.enrichErr = nil
 			enrich.enrichResult = &EnrichmentResult{Summary: "ready"}
+			if err := rp.RetryProvider(t.Context()); err != nil {
+				t.Fatalf("RetryProvider: %v", err)
+			}
 			rp.processBatch(t.Context())
 			if rp.Stats().Processed != 2 || store.flags[ULID{1}] != DigestEnrich || store.flags[ULID{2}] != DigestEnrich {
 				t.Fatalf("after recovery: stats=%+v flags=%v", rp.Stats(), store.flags)
@@ -205,10 +221,14 @@ func TestRetroactiveProcessor_ContentFourxxLatchesAndFollowersDrain(t *testing.T
 				t.Fatalf("rejected record %s flags=%x", row.ID, flag)
 			}
 		}
+		callsBeforeNotify := enrich.callCount
+		if callsBeforeNotify != len(rows)+1 {
+			t.Fatalf("expected %d calls (1001 rows + 1 systemic-400 canary), got %d", len(rows)+1, callsBeforeNotify)
+		}
 		rp.Notify()
 		synctest.Wait()
-		if enrich.callCount != len(rows) {
-			t.Fatalf("retried rejected records, got %d calls", enrich.callCount)
+		if enrich.callCount != callsBeforeNotify {
+			t.Fatalf("retried rejected records, got %d calls (was %d)", enrich.callCount, callsBeforeNotify)
 		}
 	})
 }
@@ -921,10 +941,10 @@ func TestRetroactiveEmbeddingRetriesTransientFailure(t *testing.T) {
 		{"cancelled", context.Canceled, 1},
 		{"timeout", context.DeadlineExceeded, 1},
 		{"unavailable", &ProviderError{StatusCode: 503, Retryable: true}, 1},
-		{"quota", &ProviderError{StatusCode: 429, Retryable: true}, 1},
+		{"quota", &ProviderError{StatusCode: 429, Retryable: true, RetryAfter: 10 * time.Millisecond, HasRetryAfter: true}, 1},
 		{"missing model", &ProviderError{StatusCode: 404}, 1},
 		{"credentials", &ProviderError{StatusCode: 401}, 1},
-		{"rejects every input", &ProviderError{StatusCode: 400}, 7},
+		{"rejects every input", &ProviderError{StatusCode: 400}, 9},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			items := make([]*Engram, 65)
@@ -939,6 +959,12 @@ func TestRetroactiveEmbeddingRetriesTransientFailure(t *testing.T) {
 				t.Errorf("transient failure: attempted %d batches and marked %d rows", p.callCount.Load(), len(s.flags))
 			}
 			p.embedErr = nil
+			if wait := time.Until(rp.ProviderManager().Status().RetryNotBefore); wait > 0 {
+				time.Sleep(wait + time.Millisecond)
+			}
+			if err := rp.RetryProvider(t.Context()); err != nil {
+				t.Fatalf("RetryProvider: %v", err)
+			}
 			rp.processBatch(t.Context())
 			if rp.Stats().Processed != int64(len(items)) {
 				t.Errorf("after recovery processed %d of %d", rp.Stats().Processed, len(items))

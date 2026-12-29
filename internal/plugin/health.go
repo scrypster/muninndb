@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/provider"
 )
 
 // PluginHealthChecker periodically checks the health of registered plugins.
@@ -58,9 +60,11 @@ func (h *PluginHealthChecker) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-embedTicker.C:
-			// Check embed plugin
 			embed := h.registry.GetEmbed()
 			if embed != nil {
+				if shouldSkipHealthProbe(embed) {
+					continue
+				}
 				name := embed.Name()
 				err := probeEmbed(ctx, embed)
 				if err != nil {
@@ -70,16 +74,17 @@ func (h *PluginHealthChecker) run(ctx context.Context) {
 						slog.Warn("plugin marked unhealthy", "name", name, "error", err)
 					}
 				} else {
-					// Success - reset failure count and mark healthy
 					failures[name] = 0
 					h.registry.SetHealthy(name, true)
 				}
 			}
 
 		case <-enrichTicker.C:
-			// Check enrich plugin
 			enrich := h.registry.GetEnrich()
 			if enrich != nil {
+				if shouldSkipHealthProbe(enrich) {
+					continue
+				}
 				name := enrich.Name()
 				err := h.probeEnrich(ctx, enrich)
 				if err != nil {
@@ -89,13 +94,25 @@ func (h *PluginHealthChecker) run(ctx context.Context) {
 						slog.Warn("plugin marked unhealthy", "name", name, "error", err)
 					}
 				} else {
-					// Success - reset failure count and mark healthy
 					failures[name] = 0
 					h.registry.SetHealthy(name, true)
 				}
 			}
 		}
 	}
+}
+
+func shouldSkipHealthProbe(p Plugin) bool {
+	sp, ok := p.(SupervisedPlugin)
+	if !ok {
+		return false
+	}
+	mgr := sp.ProviderManager()
+	if mgr == nil {
+		return false
+	}
+	st := mgr.State()
+	return st == provider.StatePausedOperatorAction || st == provider.StateThrottled || st == provider.StateInitializing
 }
 
 // probeEmbed attempts to embed a health check text.

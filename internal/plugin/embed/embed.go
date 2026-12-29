@@ -2,116 +2,118 @@ package embed
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/config"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/plugin/llmstats"
+	"github.com/scrypster/muninndb/internal/provider"
 )
 
 // Provider is the internal interface for provider HTTP clients.
 type Provider interface {
-	// Name returns the provider identifier for logging.
 	Name() string
-
-	// Init validates connectivity and detects dimension.
-	// Returns the detected embedding dimension or an error.
 	Init(ctx context.Context, cfg ProviderHTTPConfig) (dimension int, err error)
-
-	// EmbedBatch sends a batch of texts and returns embeddings.
-	// Returns a flat []float32 of length len(texts) * dimension.
 	EmbedBatch(ctx context.Context, texts []string) ([]float32, error)
-
-	// MaxBatchSize returns the maximum texts per API call for this provider.
 	MaxBatchSize() int
-
-	// Close releases HTTP connections.
 	Close() error
 }
 
 // ProviderHTTPConfig is the resolved configuration for an HTTP provider.
 type ProviderHTTPConfig struct {
-	BaseURL string // "http://localhost:11434" or "https://api.openai.com"
-	Model   string // "nomic-embed-text" or "text-embedding-3-small"
-	APIKey  string // empty for Ollama, required for cloud providers
-	DataDir string // local data directory for asset extraction (local provider only)
+	BaseURL string
+	Model   string
+	APIKey  string
+	DataDir string
 
-	// User-supplied local ONNX model overrides (local provider only, #583).
-	LocalModelPath     string // path to a user-supplied .onnx model file
-	LocalTokenizerPath string // path to its HuggingFace tokenizer.json
-	LocalPooling       string // "cls" (default) or "mean"
-	LocalMaxTokens     int    // max sequence length; 0 = provider default
+	LocalModelPath     string
+	LocalTokenizerPath string
+	LocalPooling       string
+	LocalMaxTokens     int
+}
+
+type embedRuntime struct {
+	provider     Provider
+	batcher      *BatchEmbedder
+	limiter      *TokenBucketLimiter
+	queryLimiter *TokenBucketLimiter
+	dim          int
 }
 
 // EmbedService implements plugin.EmbedPlugin.
 type EmbedService struct {
-	provider        Provider
+	runtime         atomic.Pointer[embedRuntime]
 	cfg             plugin.PluginConfig
 	provCfg         *plugin.ProviderConfig
-	dim             int    // detected at Init time
-	name            string // "embed-ollama", "embed-openai", "embed-voyage"
-	batcher         *BatchEmbedder
-	limiter         *TokenBucketLimiter
+	name            string
 	stats           llmstats.LLMCallStats
 	verboseLogsFlag *bool
+	manager         *provider.Manager
+	stateStore      provider.StateStore
 	mu              sync.Mutex
 	closed          bool
 }
 
+func newEmbedProvider(provCfg *plugin.ProviderConfig) (Provider, error) {
+	if provCfg == nil {
+		return nil, fmt.Errorf("missing embed provider configuration")
+	}
+	switch provCfg.Scheme {
+	case plugin.SchemeLocal:
+		return &LocalProvider{}, nil
+	case plugin.SchemeOllama:
+		return &OllamaProvider{batchSize: provCfg.BatchSize}, nil
+	case plugin.SchemeOpenAI:
+		return &OpenAIProvider{}, nil
+	case plugin.SchemeVoyage:
+		return &VoyageProvider{}, nil
+	case plugin.SchemeCohere:
+		return &CohereProvider{}, nil
+	case plugin.SchemeGoogle:
+		return &GoogleProvider{}, nil
+	case plugin.SchemeJina:
+		return &JinaProvider{}, nil
+	case plugin.SchemeMistral:
+		return &MistralProvider{}, nil
+	default:
+		return nil, fmt.Errorf("unsupported embed provider scheme: %q", provCfg.Scheme)
+	}
+}
+
 // NewEmbedService creates an EmbedService from a parsed provider URL.
-// Auto-detects the provider type from the URL scheme.
 func NewEmbedService(providerURL string) (*EmbedService, error) {
 	provCfg, err := plugin.ParseProviderURL(providerURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse provider URL: %w", err)
 	}
-
-	var prov Provider
-	switch provCfg.Scheme {
-	case plugin.SchemeLocal:
-		prov = &LocalProvider{}
-	case plugin.SchemeOllama:
-		prov = &OllamaProvider{batchSize: provCfg.BatchSize}
-	case plugin.SchemeOpenAI:
-		prov = &OpenAIProvider{}
-	case plugin.SchemeVoyage:
-		prov = &VoyageProvider{}
-	case plugin.SchemeCohere:
-		prov = &CohereProvider{}
-	case plugin.SchemeGoogle:
-		prov = &GoogleProvider{}
-	case plugin.SchemeJina:
-		prov = &JinaProvider{}
-	case plugin.SchemeMistral:
-		prov = &MistralProvider{}
-	default:
-		return nil, fmt.Errorf("unsupported embed provider scheme: %q", provCfg.Scheme)
+	prov, err := newEmbedProvider(provCfg)
+	if err != nil {
+		return nil, err
 	}
-
-	name := fmt.Sprintf("embed-%s", provCfg.Scheme)
 
 	es := &EmbedService{
-		provider: prov,
-		provCfg:  provCfg,
-		name:     name,
+		provCfg: provCfg,
+		name:    fmt.Sprintf("embed-%s", provCfg.Scheme),
 	}
-
+	es.runtime.Store(&embedRuntime{provider: prov})
 	return es, nil
 }
 
-// Name returns the plugin identifier.
+func (s *EmbedService) SetStateStore(store provider.StateStore) {
+	s.mu.Lock()
+	s.stateStore = store
+	s.mu.Unlock()
+}
+
 func (s *EmbedService) Name() string {
 	return s.name
 }
 
-// Model returns the resolved model identifier for the active provider (e.g.
-// "bge-small-en-v1.5", "text-embedding-3-small"). Used to key the semantic
-// noise-baseline registry (COG-26, baseline.go) so the abstention floor is
-// looked up for the model that actually produced this vault's vectors, never
-// guessed. Empty only if provider config resolution somehow left Model unset.
 func (s *EmbedService) Model() string {
 	if s.provCfg == nil {
 		return ""
@@ -119,21 +121,27 @@ func (s *EmbedService) Model() string {
 	return s.provCfg.Model
 }
 
-// Tier returns the plugin tier.
 func (s *EmbedService) Tier() plugin.PluginTier {
 	return plugin.TierEmbed
 }
 
-// Init validates configuration and external connectivity.
 func (s *EmbedService) Init(ctx context.Context, cfg plugin.PluginConfig) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.initAndPublish(ctx, cfg)
+}
 
-	s.cfg = cfg
+func (s *EmbedService) initAndPublish(ctx context.Context, cfg plugin.PluginConfig) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return fmt.Errorf("embed service is closed")
+	}
+	provCfg := s.provCfg
+	verboseFlag := s.verboseLogsFlag
+	s.mu.Unlock()
 
 	provHTTPCfg := ProviderHTTPConfig{
-		BaseURL:            s.provCfg.BaseURL,
-		Model:              s.provCfg.Model,
+		BaseURL:            provCfg.BaseURL,
+		Model:              provCfg.Model,
 		APIKey:             cfg.APIKey,
 		DataDir:            cfg.DataDir,
 		LocalModelPath:     cfg.LocalModelPath,
@@ -144,162 +152,302 @@ func (s *EmbedService) Init(ctx context.Context, cfg plugin.PluginConfig) error 
 
 	slog.Info("initializing embed provider",
 		"name", s.name,
-		"base_url", provHTTPCfg.BaseURL,
+		"base_url", provider.RedactEndpoint(provHTTPCfg.BaseURL),
 		"model", provHTTPCfg.Model,
 	)
 
-	// Initialize provider and detect dimension
-	dim, err := s.provider.Init(ctx, provHTTPCfg)
+	freshProv, err := newEmbedProvider(provCfg)
 	if err != nil {
 		return fmt.Errorf("provider init failed: %w", err)
 	}
 
-	s.dim = dim
+	dim, err := freshProv.Init(ctx, provHTTPCfg)
+	if err != nil {
+		_ = freshProv.Close()
+		return fmt.Errorf("provider init failed: %w", err)
+	}
+	if err := ValidateDimension(dim); err != nil {
+		_ = freshProv.Close()
+		return fmt.Errorf("provider init failed: %w", err)
+	}
 
-	// Validate dimension
-	validDims := map[int]bool{384: true, 768: true, 1024: true, 1536: true}
-	if !validDims[s.dim] {
-		slog.Warn("detected embedding dimension not in standard set",
-			"dimension", s.dim,
-			"standard_dimensions", []int{384, 768, 1024, 1536},
-		)
+	batchLimiter := s.createRateLimiter(provCfg.Scheme, cfg.Options)
+	queryLimiter := s.createRateLimiter(provCfg.Scheme, cfg.Options)
+	batcher := NewBatchEmbedder(freshProv, batchLimiter, &s.stats)
+	batcher.SetQueryLimiter(queryLimiter)
+	batcher.SetVerboseLogs(verboseFlag)
+
+	rt := &embedRuntime{
+		provider:     freshProv,
+		batcher:      batcher,
+		limiter:      batchLimiter,
+		queryLimiter: queryLimiter,
+		dim:          dim,
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = freshProv.Close()
+		return fmt.Errorf("embed service is closed")
+	}
+	if s.verboseLogsFlag != verboseFlag {
+		rt.batcher.SetVerboseLogs(s.verboseLogsFlag)
+	}
+	prev := s.runtime.Swap(rt)
+	s.cfg = cfg
+	s.mu.Unlock()
+
+	if prev != nil && prev.provider != nil && prev.provider != freshProv {
+		_ = prev.provider.Close()
 	}
 
 	slog.Info("embed provider initialized",
 		"name", s.name,
-		"dimension", s.dim,
-		"max_batch_size", s.provider.MaxBatchSize(),
+		"dimension", dim,
+		"max_batch_size", freshProv.MaxBatchSize(),
 	)
-
-	// Set up rate limiter based on provider
-	s.limiter = s.createRateLimiter(s.provCfg.Scheme, cfg.Options)
-
-	// Set up batch embedder
-	s.batcher = NewBatchEmbedder(s.provider, s.limiter, &s.stats)
-	s.batcher.SetVerboseLogs(s.verboseLogsFlag)
 
 	return nil
 }
 
-// Embed converts texts to embeddings.
+func (s *EmbedService) PrepareSupervised(cfg plugin.PluginConfig, accounts *provider.AccountCoordinator, clk provider.Clock) (*provider.Manager, error) {
+	if s.provCfg != nil && s.provCfg.Scheme != plugin.SchemeLocal && s.provCfg.Scheme != plugin.SchemeOllama && cfg.APIKey == "" {
+		return nil, fmt.Errorf("%w: API authentication failed — check MUNINNDB_EMBED_API_KEY", provider.ErrConfigInvalid)
+	}
+
+	backend := provider.BackendID{
+		Endpoint:      s.provCfg.BaseURL,
+		CredentialRef: provider.CredentialRef(cfg.APIKey),
+		Model:         s.provCfg.Model,
+		Purpose:       "embed",
+	}
+
+	s.mu.Lock()
+	s.cfg = cfg
+	stateStore := s.stateStore
+	s.mu.Unlock()
+
+	mgr := provider.NewManager(provider.ManagerConfig{
+		Name:         s.name,
+		Backend:      backend,
+		InitialState: provider.StateInitializing,
+		Clock:        clk,
+		Accounts:     accounts,
+		StateStore:   stateStore,
+		Probe: func(pctx context.Context) error {
+			return s.initAndPublish(pctx, cfg)
+		},
+		Canary: func(cctx context.Context) error {
+			return s.probeCanary(cctx)
+		},
+	})
+
+	s.mu.Lock()
+	s.manager = mgr
+	s.mu.Unlock()
+	return mgr, nil
+}
+
+func (s *EmbedService) RunStartupProbe(ctx context.Context) error {
+	s.mu.Lock()
+	mgr := s.manager
+	cfg := s.cfg
+	s.mu.Unlock()
+	if mgr == nil {
+		return s.initAndPublish(ctx, cfg)
+	}
+	if mgr.ShouldSkipStartupProbe() {
+		snap := mgr.Status()
+		return &provider.StateError{
+			Name:       s.name,
+			State:      snap.State,
+			StatusCode: snap.StatusCode,
+			Reason:     snap.LastError,
+		}
+	}
+	epoch := mgr.AdmissionEpoch()
+	initErr := s.initAndPublish(ctx, cfg)
+	if initErr != nil && errors.Is(initErr, provider.ErrConfigInvalid) {
+		mgr.Stop()
+		s.mu.Lock()
+		if s.manager == mgr {
+			s.manager = nil
+		}
+		s.mu.Unlock()
+		return initErr
+	}
+	mgr.RecordProbeOutcomeAtEpoch(epoch.StateEpoch, epoch.AccountEpoch, initErr)
+	return initErr
+}
+
+func (s *EmbedService) InitSupervised(ctx context.Context, cfg plugin.PluginConfig, accounts *provider.AccountCoordinator, clk provider.Clock) (*provider.Manager, error) {
+	mgr, err := s.PrepareSupervised(cfg, accounts, clk)
+	if err != nil {
+		return nil, err
+	}
+	initErr := s.RunStartupProbe(ctx)
+	if initErr != nil && errors.Is(initErr, provider.ErrConfigInvalid) {
+		return nil, initErr
+	}
+	return mgr, initErr
+}
+
+func (s *EmbedService) probeCanary(ctx context.Context) error {
+	s.mu.Lock()
+	closed := s.closed
+	cfg := s.cfg
+	s.mu.Unlock()
+	if closed {
+		return fmt.Errorf("embed service is closed")
+	}
+	rt := s.runtime.Load()
+	if rt == nil || rt.batcher == nil {
+		return s.initAndPublish(ctx, cfg)
+	}
+	_, err := rt.batcher.Embed(ctx, []string{"ok"})
+	return err
+}
+
+func (s *EmbedService) ProviderManager() *provider.Manager {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.manager
+}
+
 func (s *EmbedService) Embed(ctx context.Context, texts []string) ([]float32, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("embed service is closed")
 	}
-	batcher := s.batcher
+	mgr := s.manager
 	s.mu.Unlock()
 
-	if batcher == nil {
-		return nil, fmt.Errorf("embed service not initialized")
+	if mgr != nil {
+		epoch, runCtx, cancel, err := mgr.Admit(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer cancel()
+		rt := s.runtime.Load()
+		if rt == nil || rt.batcher == nil {
+			return nil, fmt.Errorf("embed service not initialized")
+		}
+		vecs, err := rt.batcher.Embed(runCtx, texts)
+		if err != nil {
+			cls := provider.ClassifyError(err)
+			if cls.Class == provider.ErrorClassOperatorAction || cls.Class == provider.ErrorClassRateLimited {
+				outcome := mgr.ObserveItemError(runCtx, epoch, "", err)
+				err = provider.MarkObserved(mgr, outcome, err)
+			}
+			return nil, err
+		}
+		return vecs, nil
 	}
 
-	return batcher.Embed(ctx, texts)
+	rt := s.runtime.Load()
+	if rt == nil || rt.batcher == nil {
+		return nil, fmt.Errorf("embed service not initialized")
+	}
+	return rt.batcher.Embed(ctx, texts)
 }
 
-// Dimension returns the embedding vector dimension.
 func (s *EmbedService) Dimension() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.dim
+	if rt := s.runtime.Load(); rt != nil {
+		return rt.dim
+	}
+	return 0
 }
 
-// MaxBatchSize delegates to the underlying provider's optimal batch size.
 func (s *EmbedService) MaxBatchSize() int {
-	return s.provider.MaxBatchSize()
+	if rt := s.runtime.Load(); rt != nil && rt.provider != nil {
+		return rt.provider.MaxBatchSize()
+	}
+	return 0
 }
 
-// LLMStats returns a point-in-time snapshot of LLM call metrics.
 func (s *EmbedService) LLMStats() llmstats.Snapshot {
 	return s.stats.Snapshot()
 }
 
-// SetVerboseLogs sets the verbose logs flag for per-call log entries.
 func (s *EmbedService) SetVerboseLogs(flag *bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.verboseLogsFlag = flag
-	if s.batcher != nil {
-		s.batcher.SetVerboseLogs(flag)
+	s.mu.Unlock()
+	if rt := s.runtime.Load(); rt != nil && rt.batcher != nil {
+		rt.batcher.SetVerboseLogs(flag)
 	}
 }
 
-// SetServerConfig propagates server-level plugin configuration to the embed service.
 func (s *EmbedService) SetServerConfig(cfg *config.PluginConfig) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if cfg != nil {
 		s.verboseLogsFlag = cfg.LLMVerboseLogs
 	}
-	if s.batcher != nil {
-		s.batcher.SetVerboseLogs(s.verboseLogsFlag)
+	flag := s.verboseLogsFlag
+	s.mu.Unlock()
+	if rt := s.runtime.Load(); rt != nil && rt.batcher != nil {
+		rt.batcher.SetVerboseLogs(flag)
 	}
 }
 
-// Close releases external connections.
 func (s *EmbedService) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
+	mgr := s.manager
+	s.mu.Unlock()
 
-	if s.provider != nil {
-		if err := s.provider.Close(); err != nil {
+	if mgr != nil {
+		mgr.Stop()
+	}
+
+	rt := s.runtime.Load()
+	if rt != nil && rt.provider != nil {
+		if err := rt.provider.Close(); err != nil {
 			slog.Error("error closing embed provider", "error", err)
 			return err
 		}
 	}
-
 	return nil
 }
 
-// HardwareAccelerated implements plugin.HardwareAwarePlugin by delegating to
-// the inner provider if it supports hardware detection.
 func (s *EmbedService) HardwareAccelerated() bool {
-	s.mu.Lock()
-	prov := s.provider
-	s.mu.Unlock()
-	if h, ok := prov.(plugin.HardwareAwarePlugin); ok {
-		return h.HardwareAccelerated()
+	if rt := s.runtime.Load(); rt != nil && rt.provider != nil {
+		if h, ok := rt.provider.(plugin.HardwareAwarePlugin); ok {
+			return h.HardwareAccelerated()
+		}
 	}
 	return false
 }
 
-// createRateLimiter creates a rate limiter appropriate for the provider.
 func (s *EmbedService) createRateLimiter(scheme plugin.ProviderScheme, options map[string]string) *TokenBucketLimiter {
-	// Ollama and the bundled local model run on this machine: there is no
-	// remote quota to protect. Rate-limiting the in-process model would also
-	// couple its lanes — batch calls drawing down the bucket a recall's query
-	// embed then waits on. Consequence: the "rate_per_sec" plugin option below
-	// is IGNORED for the local provider (and, as before, for Ollama).
 	if scheme == plugin.SchemeOllama || scheme == plugin.SchemeLocal {
 		return nil
 	}
 
-	// Default rates from spec
 	var ratePerSec float64
 	switch scheme {
 	case plugin.SchemeOpenAI:
-		ratePerSec = 50.0 // 3000 RPM / 60
+		ratePerSec = 50.0
 	case plugin.SchemeVoyage:
-		ratePerSec = 5.0 // 300 RPM / 60
+		ratePerSec = 5.0
 	case plugin.SchemeCohere:
-		ratePerSec = 16.0 // ~1000 RPM / 60
+		ratePerSec = 16.0
 	case plugin.SchemeGoogle:
-		ratePerSec = 25.0 // 1500 RPM / 60
+		ratePerSec = 25.0
 	case plugin.SchemeJina:
-		ratePerSec = 8.0 // 500 RPM / 60
+		ratePerSec = 8.0
 	case plugin.SchemeMistral:
-		ratePerSec = 10.0 // ~600 RPM / 60
+		ratePerSec = 10.0
 	default:
-		ratePerSec = 10.0 // conservative default
+		ratePerSec = 10.0
 	}
 
-	// Allow override via options
 	if options != nil {
 		if customRate, ok := options["rate_per_sec"]; ok {
 			if parsedRate, err := time.ParseDuration(customRate); err == nil {
@@ -308,5 +456,5 @@ func (s *EmbedService) createRateLimiter(scheme plugin.ProviderScheme, options m
 		}
 	}
 
-	return NewTokenBucketLimiter(ratePerSec, ratePerSec*10) // max burst = 10 seconds
+	return NewTokenBucketLimiter(ratePerSec, ratePerSec*10)
 }

@@ -1608,8 +1608,11 @@ func TestBuildEnricher_OpenAIURL(t *testing.T) {
 	t.Setenv("MUNINN_ANTHROPIC_KEY", "")
 	gotAuth := rejectingOpenAI(t)
 	result, failure := buildEnricher(context.Background(), plugincfg.PluginConfig{})
-	if result != nil || failure == nil {
-		t.Fatalf("a rejected key must disable enrichment with a recorded failure, got result=%v failure=%v", result, failure)
+	if result != nil {
+		defer result.Close()
+	}
+	if result == nil || failure == nil {
+		t.Fatalf("a rejected key must stay attached in paused state with recorded failure, got result=%v failure=%v", result, failure)
 	}
 	if got := gotAuth(); got != "Bearer fake-key" {
 		t.Errorf("probe sent Authorization %q, want the MUNINN_ENRICH_API_KEY value", got)
@@ -1620,14 +1623,14 @@ func TestBuildEnricher_AnthropicURL(t *testing.T) {
 	t.Setenv("MUNINN_ENRICH_URL", "anthropic://claude-haiku-4-5-20251001")
 	t.Setenv("MUNINN_ENRICH_API_KEY", "")
 	t.Setenv("MUNINN_ANTHROPIC_KEY", "fake-anthropic-key")
-	// The Anthropic provider has no base-URL override, so the connectivity
-	// probe cannot be pointed at a local server. A cancelled context makes the
-	// probe fail before it dials; the key alias is what this test covers.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	result, failure := buildEnricher(ctx, plugincfg.PluginConfig{})
-	if result != nil || failure == nil {
-		t.Fatalf("an unreachable provider must disable enrichment with a recorded failure, got result=%v failure=%v", result, failure)
+	if result != nil {
+		defer result.Close()
+	}
+	if result == nil || failure == nil {
+		t.Fatalf("an unreachable provider must stay attached behind supervisor with recorded failure, got result=%v failure=%v", result, failure)
 	}
 	if failure.name != "enrich-anthropic" {
 		t.Errorf("failure name = %q, want enrich-anthropic", failure.name)
@@ -1659,8 +1662,11 @@ func TestBuildEnricher_SavedConfigAPIKey(t *testing.T) {
 		EnrichAPIKey: "saved-key",
 	}
 	result, failure := buildEnricher(context.Background(), cfg)
-	if result != nil || failure == nil {
-		t.Fatalf("a rejected key must disable enrichment with a recorded failure, got result=%v failure=%v", result, failure)
+	if result != nil {
+		defer result.Close()
+	}
+	if result == nil || failure == nil {
+		t.Fatalf("a rejected key must stay attached in paused state with recorded failure, got result=%v failure=%v", result, failure)
 	}
 	if got := gotAuth(); got != "Bearer saved-key" {
 		t.Errorf("probe sent Authorization %q, want the saved-config key", got)

@@ -159,9 +159,7 @@ func TestOpenAIProvider_Complete_Success(t *testing.T) {
 		}
 
 		resp := openaiChatResponse{
-			Choices: []struct {
-				Message openaiMessage `json:"message"`
-			}{
+			Choices: []openaiChoice{
 				{Message: openaiMessage{Role: "assistant", Content: "test response"}},
 			},
 		}
@@ -186,9 +184,7 @@ func TestOpenAIProvider_Complete_Success(t *testing.T) {
 func TestOpenAIProvider_Complete_UsesReasoningFallback(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		resp := openaiChatResponse{
-			Choices: []struct {
-				Message openaiMessage `json:"message"`
-			}{
+			Choices: []openaiChoice{
 				{Message: openaiMessage{Role: "assistant", Content: "", Reasoning: json.RawMessage(`"{\"ok\":true}"`)}},
 			},
 		}
@@ -213,9 +209,7 @@ func TestOpenAIProvider_Complete_UsesReasoningFallback(t *testing.T) {
 func TestOpenAIProvider_Complete_UsesStructuredReasoningFallback(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		resp := openaiChatResponse{
-			Choices: []struct {
-				Message openaiMessage `json:"message"`
-			}{
+			Choices: []openaiChoice{
 				{Message: openaiMessage{Role: "assistant", Reasoning: json.RawMessage(`{"ok":true}`)}},
 			},
 		}
@@ -316,9 +310,7 @@ func TestOpenAIProvider_Init_MissingKey(t *testing.T) {
 func TestOpenAIProvider_Init_Success(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		resp := openaiChatResponse{
-			Choices: []struct {
-				Message openaiMessage `json:"message"`
-			}{
+			Choices: []openaiChoice{
 				{Message: openaiMessage{Role: "assistant", Content: "OK"}},
 			},
 		}
@@ -340,9 +332,7 @@ func TestOpenAIProvider_Init_Success(t *testing.T) {
 func TestOpenAIProvider_Init_SuccessWithReasoningFallback(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		resp := openaiChatResponse{
-			Choices: []struct {
-				Message openaiMessage `json:"message"`
-			}{
+			Choices: []openaiChoice{
 				{Message: openaiMessage{Role: "assistant", Reasoning: json.RawMessage(`"{\"ok\":true}"`)}},
 			},
 		}
@@ -384,9 +374,7 @@ func TestOpenAIProvider_Init_ProbeContainsJSON(t *testing.T) {
 			t.Errorf("no probe message contains 'json' — OpenAI rejects response_format=json_object when 'json' does not appear in any message")
 		}
 		resp := openaiChatResponse{
-			Choices: []struct {
-				Message openaiMessage `json:"message"`
-			}{
+			Choices: []openaiChoice{
 				{Message: openaiMessage{Role: "assistant", Content: `{"ok":true}`}},
 			},
 		}
@@ -441,10 +429,7 @@ func TestAnthropicProvider_Complete_Success(t *testing.T) {
 		}
 
 		resp := anthropicMessagesResponse{
-			Content: []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			}{
+			Content: []anthropicContentBlock{
 				{Type: "text", Text: "anthropic response"},
 			},
 		}
@@ -505,10 +490,7 @@ func TestAnthropicProvider_Complete_NoContent(t *testing.T) {
 func TestAnthropicProvider_Complete_NoTextBlocks(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		resp := anthropicMessagesResponse{
-			Content: []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			}{
+			Content: []anthropicContentBlock{
 				{Type: "image", Text: ""},
 			},
 		}
@@ -559,10 +541,7 @@ func TestAnthropicProvider_Init_MissingKey(t *testing.T) {
 func TestAnthropicProvider_Init_Success(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		resp := anthropicMessagesResponse{
-			Content: []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			}{
+			Content: []anthropicContentBlock{
 				{Type: "text", Text: "OK"},
 			},
 		}
@@ -622,15 +601,10 @@ func TestGoogleProvider_Complete_Success(t *testing.T) {
 			t.Errorf("expected systemInstruction to be set")
 		}
 
-		resp := googleGenerateResponse{}
-		resp.Candidates = []struct {
-			Content struct {
-				Parts []googlePart `json:"parts"`
-			} `json:"content"`
-		}{
-			{Content: struct {
-				Parts []googlePart `json:"parts"`
-			}{Parts: []googlePart{{Text: "google response"}}}},
+		resp := googleGenerateResponse{
+			Candidates: []googleCandidate{
+				{Content: googleCandidateContent{Parts: []googlePart{{Text: "google response"}}}},
+			},
 		}
 		json.NewEncoder(w).Encode(resp)
 	}))
@@ -717,15 +691,10 @@ func TestGoogleProvider_Init_MissingKey(t *testing.T) {
 
 func TestGoogleProvider_Init_Success(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		resp := googleGenerateResponse{}
-		resp.Candidates = []struct {
-			Content struct {
-				Parts []googlePart `json:"parts"`
-			} `json:"content"`
-		}{
-			{Content: struct {
-				Parts []googlePart `json:"parts"`
-			}{Parts: []googlePart{{Text: `{"ok":true}`}}}},
+		resp := googleGenerateResponse{
+			Candidates: []googleCandidate{
+				{Content: googleCandidateContent{Parts: []googlePart{{Text: `{"ok":true}`}}}},
+			},
 		}
 		json.NewEncoder(w).Encode(resp)
 	}))

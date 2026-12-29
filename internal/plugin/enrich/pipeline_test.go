@@ -105,7 +105,7 @@ func (m *MockLLMProvider) Complete(ctx context.Context, system, user string) (st
 		if m.entityResponse != "" {
 			return m.entityResponse, nil
 		}
-		return `{"entities": [{"name": "PostgreSQL", "type": "database", "confidence": 0.95}]}`, nil
+		return `{"entities": [{"name": "app", "type": "service", "confidence": 0.9}, {"name": "PostgreSQL", "type": "database", "confidence": 0.95}]}`, nil
 	}
 	if contains(system, "relationship") {
 		return `{"relationships": [{"from": "app", "to": "PostgreSQL", "type": "uses", "weight": 0.9}]}`, nil
@@ -114,7 +114,7 @@ func (m *MockLLMProvider) Complete(ctx context.Context, system, user string) (st
 		return `{"summary": "This is a test summary.", "key_points": ["point 1", "point 2"]}`, nil
 	}
 	if contains(system, "memory classification") {
-		return `{"memory_type": "decision", "category": "infrastructure", "subcategory": "databases", "tags": ["db"]}`, nil
+		return `{"memory_type": "decision", "type_label": "", "category": "infrastructure", "subcategory": "databases", "tags": ["db"]}`, nil
 	}
 
 	return "{}", nil
@@ -188,7 +188,7 @@ func TestPipelineRun_ThrottleKeepsCompletedStages(t *testing.T) {
 	mock.customComplete = func(context.Context, string, string) (string, error) {
 		mock.callCount++
 		if mock.callCount == 1 {
-			return `{"entities":[{"name":"app"}]}`, nil
+			return `{"entities":[{"name":"app","type":"service","confidence":0.9}]}`, nil
 		}
 		return "", throttle
 	}
@@ -332,7 +332,7 @@ func TestDisableEntitiesStage(t *testing.T) {
 		}
 		if strings.Contains(system, "memory classification") {
 			calledStages = append(calledStages, "classification")
-			return `{"memory_type": "fact", "category": "test", "subcategory": "sub", "tags": []}`, nil
+			return `{"memory_type": "fact", "type_label": "", "category": "test", "subcategory": "sub", "tags": []}`, nil
 		}
 		return `{}`, nil
 	}
@@ -465,7 +465,7 @@ func TestSkipIfPresent_Summary(t *testing.T) {
 			return `{"relationships": []}`, nil
 		}
 		if strings.Contains(system, "memory classification") {
-			return `{"memory_type": "fact", "category": "c", "subcategory": "s", "tags": []}`, nil
+			return `{"memory_type": "fact", "type_label": "", "category": "c", "subcategory": "s", "tags": []}`, nil
 		}
 		return `{}`, nil
 	}
@@ -496,7 +496,7 @@ func TestSkipIfPresent_Classification(t *testing.T) {
 	mock.customComplete = func(_ context.Context, system, _ string) (string, error) {
 		if strings.Contains(system, "memory classification") {
 			calledClassify = true
-			return `{"memory_type": "task"}`, nil
+			return `{"memory_type": "task", "type_label": "", "category": "", "subcategory": "", "tags": []}`, nil
 		}
 		if strings.Contains(system, "entity extraction") {
 			return `{"entities": [{"name": "X", "type": "tool", "confidence": 0.9}]}`, nil
@@ -548,7 +548,7 @@ func TestFullModeBackwardCompat(t *testing.T) {
 	mock.customComplete = func(_ context.Context, system, _ string) (string, error) {
 		callCount.Add(1)
 		if strings.Contains(system, "entity extraction") {
-			return `{"entities": [{"name": "Go", "type": "language", "confidence": 0.95}]}`, nil
+			return `{"entities": [{"name": "app", "type": "service", "confidence": 0.9}, {"name": "Go", "type": "language", "confidence": 0.95}]}`, nil
 		}
 		if strings.Contains(system, "relationship") {
 			return `{"relationships": [{"from": "app", "to": "Go", "type": "uses", "weight": 0.9}]}`, nil
@@ -578,8 +578,8 @@ func TestFullModeBackwardCompat(t *testing.T) {
 	if result.Summary != "Full summary." {
 		t.Fatalf("expected summary, got %q", result.Summary)
 	}
-	if len(result.Entities) != 1 {
-		t.Fatalf("expected 1 entity, got %d", len(result.Entities))
+	if len(result.Entities) != 2 {
+		t.Fatalf("expected 2 entities, got %d", len(result.Entities))
 	}
 	if len(result.Relationships) != 1 {
 		t.Fatalf("expected 1 relationship, got %d", len(result.Relationships))
@@ -638,7 +638,7 @@ func TestDisableRelationshipsStage_EntitiesStillExtracted(t *testing.T) {
 			return `{"summary": "s", "key_points": ["k"]}`, nil
 		}
 		if strings.Contains(system, "memory classification") {
-			return `{"memory_type": "fact", "category": "c", "subcategory": "s", "tags": []}`, nil
+			return `{"memory_type": "fact", "type_label": "", "category": "c", "subcategory": "s", "tags": []}`, nil
 		}
 		return `{}`, nil
 	}

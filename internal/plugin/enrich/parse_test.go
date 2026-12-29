@@ -143,50 +143,54 @@ func TestParseRelationships_ValidJSON(t *testing.T) {
 	}
 }
 
-// TestNormalizeEntityType tests entity type normalization and validation.
 func TestNormalizeEntityType_Valid(t *testing.T) {
 	tests := map[string]string{
-		// Known types — returned as-is after normalisation.
 		"person":       "person",
 		"PERSON":       "person",
 		"database":     "database",
 		"tool":         "tool",
 		"ORGANIZATION": "organization",
-		// UI-colour-map types that were previously missing from the allowlist
-		// and were silently coerced to "service".
-		"technology": "technology",
-		"location":   "location",
-		"concept":    "concept",
-		"product":    "product",
-		"event":      "event",
-		// Unknown types are passed through (not coerced to "service").
-		"unknown": "unknown",
-		"library": "library",
-		"LIBRARY": "library", // still normalised to lowercase
+		"technology":   "technology",
+		"location":     "location",
+		"concept":      "concept",
+		"product":      "product",
+		"event":        "event",
+		"service":      "service",
+		"language":     "language",
+		"framework":    "framework",
+		"project":      "project",
 	}
 
 	for input, expected := range tests {
-		result := normalizeEntityType(input)
-		if result != expected {
-			t.Errorf("normalizeEntityType(%q): got %q, want %q", input, result, expected)
+		result, ok := normalizeEntityType(input)
+		if !ok || result != expected {
+			t.Errorf("normalizeEntityType(%q): got (%q, %v), want (%q, true)", input, result, ok, expected)
 		}
 	}
 }
 
-// TestNormalizeEntityType_UnknownPassThrough verifies that unknown entity types
-// are returned as their normalised string rather than silently coerced to
-// "service". This prevents data corruption when an LLM returns a valid semantic
-// type (e.g. "library", "concept", "event") that is not yet in the allowlist.
-func TestNormalizeEntityType_UnknownPassThrough(t *testing.T) {
-	unknownTypes := []string{"library", "algorithm", "protocol", "api", "config", "file"}
+func TestNormalizeEntityType_UnknownRejected(t *testing.T) {
+	unknownTypes := []string{"planet", "unknown", "library", "algorithm", "protocol", "api", "config", "file", ""}
 	for _, typ := range unknownTypes {
-		result := normalizeEntityType(typ)
-		if result == "service" {
-			t.Errorf("normalizeEntityType(%q) = %q, must not coerce unknown types to \"service\"", typ, result)
+		if result, ok := normalizeEntityType(typ); ok || result != "" {
+			t.Errorf("normalizeEntityType(%q) = (%q, %v), want (\"\", false)", typ, result, ok)
 		}
-		if result != typ {
-			t.Errorf("normalizeEntityType(%q) = %q, want pass-through %q", typ, result, typ)
-		}
+	}
+}
+
+func TestParseEntityResponse_RejectsUnsupportedEntityType(t *testing.T) {
+	raw := `{"entities":[{"name":"Mars","type":"planet","confidence":0.9}]}`
+	if _, err := ParseEntityResponse(raw); err == nil {
+		t.Fatal("expected ParseEntityResponse to reject unsupported entity type planet")
+	}
+}
+
+func TestParseClassification_RejectsTagsOnlyAndUnknownMemoryType(t *testing.T) {
+	if _, _, _, _, _, err := ParseClassificationResponse(`{"tags":["only-tag"]}`); err == nil {
+		t.Fatal("expected ParseClassificationResponse to reject tags-only payload")
+	}
+	if _, _, _, _, _, err := ParseClassificationResponse(`{"memory_type":"invalid_type","tags":["a"]}`); err == nil {
+		t.Fatal("expected ParseClassificationResponse to reject unsupported memory_type")
 	}
 }
 
@@ -338,51 +342,25 @@ func TestExtractJSON_PlainCodeFences(t *testing.T) {
 	}
 }
 
-// TestExtractJSON_DuplicateOutput covers models (e.g. llama3.2) that repeat
-// their JSON output in a single completion. The parser must return only the
-// first complete object and ignore everything after it.
-func TestExtractJSON_DuplicateOutput(t *testing.T) {
+func TestExtractJSON_PreservesTrailingPayloadForStrictDecoding(t *testing.T) {
 	raw := `{"entities": [{"name": "foo", "type": "tool"}]} {"entities": [{"name": "bar", "type": "tool"}]}`
 	extracted := extractJSON(raw)
-	// Must stop at the end of the first object — second object must not appear.
-	if contains(extracted, `"bar"`) {
-		t.Fatalf("extractJSON grabbed both duplicate objects: %q", extracted)
-	}
-	if !contains(extracted, `"foo"`) {
-		t.Fatalf("extractJSON dropped the first object: %q", extracted)
+	if extracted != raw {
+		t.Fatalf("extractJSON truncated trailing payload: got %q, want %q", extracted, raw)
 	}
 }
 
-// TestParseEntityResponse_DuplicateOutput is the end-to-end version of the
-// above: ParseEntityResponse must succeed and return only the first object's
-// entities when the LLM repeats itself.
-func TestParseEntityResponse_DuplicateOutput(t *testing.T) {
+func TestParseEntityResponse_RejectsTrailingDuplicateOutput(t *testing.T) {
 	raw := `{"entities": [{"name": "fb-automate", "type": "tool", "confidence": 1.0}]} {"entities": [{"name": "reply-comment", "type": "project", "confidence": 0.7}]}`
-	entities, err := ParseEntityResponse(raw)
-	if err != nil {
-		t.Fatalf("ParseEntityResponse failed on duplicate output: %v", err)
-	}
-	if len(entities) != 1 {
-		t.Fatalf("expected 1 entity from first object, got %d: %+v", len(entities), entities)
-	}
-	if entities[0].Name != "fb-automate" {
-		t.Fatalf("expected 'fb-automate', got %q", entities[0].Name)
+	if _, err := ParseEntityResponse(raw); err == nil {
+		t.Fatal("ParseEntityResponse accepted trailing duplicate JSON object, want error")
 	}
 }
 
-// TestParseSummarizeResponse_DuplicateOutput ensures summarization parsing
-// handles the llama3.2 duplicate-output pattern.
-func TestParseSummarizeResponse_DuplicateOutput(t *testing.T) {
+func TestParseSummarizeResponse_RejectsTrailingDuplicateOutput(t *testing.T) {
 	raw := `{"summary": "first summary", "key_points": ["point A"]} {"summary": "second summary", "key_points": ["point B"]}`
-	summary, keyPoints, err := ParseSummarizeResponse(raw)
-	if err != nil {
-		t.Fatalf("ParseSummarizeResponse failed on duplicate output: %v", err)
-	}
-	if summary != "first summary" {
-		t.Fatalf("expected 'first summary', got %q", summary)
-	}
-	if len(keyPoints) != 1 || keyPoints[0] != "point A" {
-		t.Fatalf("expected ['point A'], got %v", keyPoints)
+	if _, _, err := ParseSummarizeResponse(raw); err == nil {
+		t.Fatal("ParseSummarizeResponse accepted trailing duplicate JSON object, want error")
 	}
 }
 
@@ -423,6 +401,49 @@ func TestParseSummary_WithMarkdownFences(t *testing.T) {
 	}
 	if len(kp) != 1 || kp[0] != "a" {
 		t.Fatalf("unexpected key_points: %v", kp)
+	}
+}
+
+func TestParse_RejectsLeadingStandaloneJSONValueWhileKeepingProseFallback(t *testing.T) {
+	leadingScalars := []string{"null", "true", "false", "123", "-4.5", `"prefix"`, "1e999", "-1e99999", "1e-999"}
+	for _, lead := range leadingScalars {
+		t.Run("rejects_"+lead, func(t *testing.T) {
+			if _, _, err := ParseSummarizeResponse(lead + ` {"summary":"accepted","key_points":[]}`); err == nil {
+				t.Fatalf("ParseSummarizeResponse accepted leading JSON value %s", lead)
+			}
+			if _, err := ParseEntityResponse(lead + ` {"entities":[]}`); err == nil {
+				t.Fatalf("ParseEntityResponse accepted leading JSON value %s", lead)
+			}
+			if _, err := ParseRelationshipResponse(lead + ` {"relationships":[]}`); err == nil {
+				t.Fatalf("ParseRelationshipResponse accepted leading JSON value %s", lead)
+			}
+			if _, _, _, _, _, err := ParseClassificationResponse(lead + ` {"memory_type":"fact","type_label":"fact","category":"c","subcategory":"s","tags":[]}`); err == nil {
+				t.Fatalf("ParseClassificationResponse accepted leading JSON value %s", lead)
+			}
+		})
+	}
+
+	prosePrefixes := []string{
+		"Here is the JSON:\n",
+		"Here is the result: ",
+		"1) Here is the JSON:\n",
+	}
+	for _, prose := range prosePrefixes {
+		t.Run("accepts_prose", func(t *testing.T) {
+			summary, _, err := ParseSummarizeResponse(prose + `{"summary":"accepted","key_points":[]}`)
+			if err != nil || summary != "accepted" {
+				t.Fatalf("ParseSummarizeResponse(%q) = (%q, %v), want accepted", prose, summary, err)
+			}
+			if _, err := ParseEntityResponse(prose + `{"entities":[]}`); err != nil {
+				t.Fatalf("ParseEntityResponse(%q): %v", prose, err)
+			}
+			if _, err := ParseRelationshipResponse(prose + `{"relationships":[]}`); err != nil {
+				t.Fatalf("ParseRelationshipResponse(%q): %v", prose, err)
+			}
+			if mt, _, _, _, _, err := ParseClassificationResponse(prose + `{"memory_type":"fact","type_label":"fact","category":"c","subcategory":"s","tags":[]}`); err != nil || mt != "fact" {
+				t.Fatalf("ParseClassificationResponse(%q) = (%q, %v), want fact", prose, mt, err)
+			}
+		})
 	}
 }
 

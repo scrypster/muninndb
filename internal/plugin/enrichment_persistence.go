@@ -6,29 +6,53 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
-type atomicEnrichmentStore interface {
-	ApplyEnrichmentAtomic(ctx context.Context, ref EngramRef, stages EnrichmentStages, result *EnrichmentResult) error
+var (
+	ErrEnrichmentSupersededDeleted = storage.ErrSupersededDeleted
+	ErrEnrichmentConflict          = storage.ErrEnrichmentConflict
+	ErrEmbeddingIndexDeferred      = errors.New("embedding committed durably; HNSW indexing deferred")
+)
+
+type AtomicEnrichmentOptions struct {
+	RequireLive       bool
+	ExpectedInputHash [32]byte
+	ExpectedUpdatedAt time.Time
+	ExtraDigestFlags  uint16
+	FailedStageFlags  uint16
 }
 
-// PersistEnrichmentResult writes an enrichment result and marks per-stage flags
-// only after the corresponding stage data has been stored successfully.
+type AtomicEnrichmentOutcome = storage.EnrichmentApplyOutcome
+
+type AtomicEnrichmentStore interface {
+	ApplyEnrichmentAtomic(ctx context.Context, ref EngramRef, stages EnrichmentStages, result *EnrichmentResult, opts AtomicEnrichmentOptions) error
+	ApplyEnrichmentAtomicWithOutcome(ctx context.Context, ref EngramRef, stages EnrichmentStages, result *EnrichmentResult, opts AtomicEnrichmentOptions) (AtomicEnrichmentOutcome, error)
+}
+
+type AtomicEmbeddingStore interface {
+	ApplyEmbeddingAtomic(ctx context.Context, ref EngramRef, vec []float32, flag uint16, expectedInputHash [32]byte) (bool, error)
+}
+
 func PersistEnrichmentResult(ctx context.Context, store EnrichmentStore, ref EngramRef, stages EnrichmentStages, result *EnrichmentResult) error {
-	return persistEnrichmentResult(ctx, store, ref, stages, result, false)
+	return persistEnrichmentResult(ctx, store, ref, stages, result, false, AtomicEnrichmentOptions{})
 }
 
-func persistEnrichmentResult(ctx context.Context, store EnrichmentStore, ref EngramRef, stages EnrichmentStages, result *EnrichmentResult, failFast bool) error {
+func PersistEnrichmentResultWithOptions(ctx context.Context, store EnrichmentStore, ref EngramRef, stages EnrichmentStages, result *EnrichmentResult, opts AtomicEnrichmentOptions) error {
+	return persistEnrichmentResult(ctx, store, ref, stages, result, false, opts)
+}
+
+func persistEnrichmentResult(ctx context.Context, store EnrichmentStore, ref EngramRef, stages EnrichmentStages, result *EnrichmentResult, failFast bool, opts AtomicEnrichmentOptions) error {
 	if result == nil {
 		return fmt.Errorf("enrich returned nil result")
 	}
 	stages &= result.CompletedStages()
-	if stages == 0 {
-		return nil
+	if atomicStore, ok := store.(AtomicEnrichmentStore); ok {
+		return atomicStore.ApplyEnrichmentAtomic(ctx, ref, stages, result, opts)
 	}
-	if atomicStore, ok := store.(atomicEnrichmentStore); ok {
-		return atomicStore.ApplyEnrichmentAtomic(ctx, ref, stages, result)
-	}
+
 	var digest EnrichmentResult
 	if stages&DigestSummarized != 0 {
 		digest.Summary, digest.KeyPoints = result.Summary, result.KeyPoints

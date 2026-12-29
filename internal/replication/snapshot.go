@@ -12,6 +12,7 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/vmihailenco/msgpack/v5"
 
+	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage/migrate"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
@@ -145,6 +146,9 @@ func (s *SnapshotSender) Send(ctx context.Context, conn *PeerConn) (uint64, erro
 // This filter is only expressible because #726 gave replication its own prefix.
 // Under 0x19 it would also have dropped every idempotency receipt.
 func skipFromSnapshot(k []byte) bool {
+	if len(k) > 0 && k[0] == prefix.ProviderHealth {
+		return true
+	}
 	if _, isEntry := entrySeqFromKey(k); isEntry {
 		return true
 	}
@@ -337,7 +341,8 @@ func (r *SnapshotReceiver) WipeForResnapshot() error {
 		// prefix), but the exact match is still what we want: a prefix skip over
 		// the whole replication namespace would strand the OLD log entries and
 		// the old lastApplied watermark across a re-snapshot.
-		if bytes.Equal(k, epochKey) || bytes.Equal(k, schemaKey) || bytes.Equal(k, snapCompleteKey) {
+		if bytes.Equal(k, epochKey) || bytes.Equal(k, schemaKey) || bytes.Equal(k, snapCompleteKey) ||
+			(len(k) > 0 && k[0] == prefix.ProviderHealth) {
 			continue
 		}
 		if err := batch.Delete(k, nil); err != nil {
@@ -453,7 +458,8 @@ func (r *SnapshotReceiver) applyChunk(pairs []mbp.KVPair) error {
 			continue
 		}
 		if bytes.Equal(kv.Key, snapCompleteKey) || bytes.Equal(kv.Key, schemaKey) ||
-			bytes.Equal(kv.Key, cursorKey) || bytes.Equal(kv.Key, roleKey) {
+			bytes.Equal(kv.Key, cursorKey) || bytes.Equal(kv.Key, roleKey) ||
+			(len(kv.Key) > 0 && kv.Key[0] == prefix.ProviderHealth) {
 			continue
 		}
 		if err := batch.Set(kv.Key, kv.Value, nil); err != nil {

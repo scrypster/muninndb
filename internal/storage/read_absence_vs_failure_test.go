@@ -72,7 +72,7 @@ type absenceVsFailureCase struct {
 // requires every pointGet-routed reader to appear here.
 var absenceVsFailureCases = []absenceVsFailureCase{
 	{
-		method:         "SetDigestFlagLocked",
+		method:         "queueDigestFlags",
 		routesPointGet: true,
 		faultPrefix:    prefix.EnrichmentStageRev,
 		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {
@@ -104,6 +104,23 @@ var absenceVsFailureCases = []absenceVsFailureCase{
 		},
 		call: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
 			return s.UpdateDigest(context.Background(), ws, src, "updated summary", nil, "", "")
+		},
+	},
+	{
+		method:      "SetDigestFlagIfLive",
+		faultPrefix: prefix.EnrichmentStageRev,
+		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {
+			seedEndpoints(t, s, ws, src, dst)
+			if err := s.SetDigestFlag(t.Context(), ws, src, digestClassifiedFlag); err != nil {
+				t.Fatal(err)
+			}
+			return keys.EnrichmentStageRevKey(ws, src)
+		},
+		absent: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			return s.SetDigestFlagIfLive(context.Background(), ws, dst, digestSummarizedFlag, [32]byte{})
+		},
+		call: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			return s.SetDigestFlagIfLive(context.Background(), ws, src, digestSummarizedFlag, [32]byte{})
 		},
 	},
 	{
@@ -144,6 +161,26 @@ var absenceVsFailureCases = []absenceVsFailureCase{
 		},
 		call: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
 			return s.UpdateEmbedding(context.Background(), ws, src, []float32{2, 1})
+		},
+	},
+	{
+		method:         "ApplyEmbeddingAtomic",
+		routesPointGet: true,
+		faultPrefix:    prefix.Engram,
+		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {
+			seedEndpoints(t, s, ws, src, dst)
+			if err := s.UpdateEmbedding(t.Context(), ws, src, []float32{1, 2}); err != nil {
+				t.Fatal(err)
+			}
+			return keys.EmbeddingKey(ws, src)
+		},
+		absent: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			_, err := s.ApplyEmbeddingAtomic(context.Background(), ws, dst, []float32{2, 1}, DigestEmbedFlag, [32]byte{}, nil)
+			return err
+		},
+		call: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			_, err := s.ApplyEmbeddingAtomic(context.Background(), ws, src, []float32{2, 1}, DigestEmbedFlag, [32]byte{}, nil)
+			return err
 		},
 	},
 	{

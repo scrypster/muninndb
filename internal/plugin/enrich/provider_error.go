@@ -1,71 +1,60 @@
 package enrich
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/plugin"
+	"github.com/scrypster/muninndb/internal/provider"
 )
 
-func providerHTTPError(provider string, resp *http.Response) error {
-	// Drain a bounded amount so the standard transport can reuse the
-	// connection, but never retain or log the provider's response body.
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	retryAfter, hasRetryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
-	return &plugin.ProviderError{
-		Provider:      provider,
-		StatusCode:    resp.StatusCode,
-		Retryable:     retryableHTTPStatus(resp.StatusCode),
-		RetryAfter:    retryAfter,
-		HasRetryAfter: hasRetryAfter,
-	}
+func providerHTTPError(providerName string, resp *http.Response) error {
+	return plugin.ProviderHTTPError(providerName, resp)
 }
 
-func providerTransportError(provider string, err error) error {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("%s provider request: %w", provider, err)
+func providerTransportError(providerName string, err error) error {
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%s provider request: %w", providerName, err)
 	}
-	return &plugin.ProviderError{Provider: provider, Retryable: true, Err: err}
+	return &plugin.ProviderError{Provider: providerName, Retryable: true, Err: err}
+}
+
+func providerEnvelopeError(providerName string, err error) error {
+	envErr := &provider.ProviderEnvelopeError{Provider: providerName, Err: err}
+	return &plugin.ProviderError{Provider: providerName, Retryable: true, Err: envErr}
+}
+
+func decodeProviderJSONResponse(providerName string, body io.Reader, dst any) error {
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return providerTransportError(providerName, err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return providerTransportError(providerName, io.ErrUnexpectedEOF)
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		var synErr *json.SyntaxError
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+			(errors.As(err, &synErr) && strings.Contains(synErr.Error(), "unexpected end of JSON input")) {
+			return providerTransportError(providerName, fmt.Errorf("%w: %v", io.ErrUnexpectedEOF, err))
+		}
+		return providerEnvelopeError(providerName, fmt.Errorf("failed to parse response: %w", err))
+	}
+	return nil
 }
 
 func retryableHTTPStatus(status int) bool {
-	switch status {
-	case http.StatusRequestTimeout,
-		http.StatusTooManyRequests,
-		http.StatusInternalServerError,
-		http.StatusBadGateway,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
-		return true
-	default:
-		return false
-	}
+	cls := provider.ClassifyHTTPStatus(status, 0, false).Class
+	return cls == provider.ErrorClassTransient || cls == provider.ErrorClassRateLimited
 }
 
 func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return 0, false
-	}
-	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds >= 0 {
-		const maxRetryAfterSeconds = int64(^uint64(0)>>1) / int64(time.Second)
-		if seconds > maxRetryAfterSeconds {
-			return 0, false
-		}
-		return time.Duration(seconds) * time.Second, true
-	}
-	when, err := http.ParseTime(value)
-	if err != nil {
-		return 0, false
-	}
-	if !when.After(now) {
-		return 0, true
-	}
-	return when.Sub(now), true
+	return provider.ParseRetryAfter(value, now)
 }

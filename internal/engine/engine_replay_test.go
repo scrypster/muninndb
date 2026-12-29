@@ -2,14 +2,21 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/config"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/plugin/enrich"
+	"github.com/scrypster/muninndb/internal/provider"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
@@ -1353,4 +1360,1034 @@ func TestReplayEnrichment_SkipsDisabledStages(t *testing.T) {
 	if _, err := eng.ReplayEnrichment(ctx, "default", []string{"entities"}, 50, false); err == nil {
 		t.Error("expected error for a disabled stage")
 	}
+}
+
+func TestReplayEnrichment_SkipsExpiredEngramsAndCandidates(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	ws := eng.store.ResolveVaultPrefix("default")
+
+	if _, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
+		State:      storage.StateActive,
+		Concept:    "expired",
+		Content:    "past valid until",
+		ValidUntil: time.Now().Add(-time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	liveID, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
+		State:   storage.StateActive,
+		Concept: "live",
+		Content: "still valid",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cands, _, _, err := eng.GetEnrichmentCandidates(ctx, "default", nil, storage.ULID{}, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cands) != 1 || cands[0].ID != liveID {
+		t.Fatalf("candidates = %+v, want only live %s", cands, liveID)
+	}
+
+	mock := &mockEnrichPlugin{}
+	eng.SetEnrichPlugin(mock)
+	res, err := eng.ReplayEnrichment(ctx, "default", nil, 50, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Processed != 1 || res.Skipped != 1 || mock.calls != 1 {
+		t.Fatalf("replay with expired = %+v (calls=%d), want Processed=1 Skipped=1 calls=1", res, mock.calls)
+	}
+}
+
+func TestReplayEnrichment_PausedOrTransientProviderDoesNotIncrementFailCount(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	writeTestEngrams(t, ctx, eng, "default", 2)
+
+	pausedErr := &provider.StateError{Name: "enrich-openai", State: provider.StatePausedOperatorAction, StatusCode: 402, Reason: "billing"}
+	var failMode string
+	failMode = "paused"
+	mock := &mockEnrichPlugin{
+		enrichFn: func(_ context.Context, _ *storage.Engram) (*plugin.EnrichmentResult, error) {
+			switch failMode {
+			case "paused":
+				return nil, pausedErr
+			case "transient":
+				return nil, &plugin.ProviderError{Provider: "openai", StatusCode: 503, Retryable: true}
+			default:
+				return &plugin.EnrichmentResult{Summary: "recovered", KeyPoints: []string{"ok"}}, nil
+			}
+		},
+	}
+	eng.SetEnrichPlugin(mock)
+
+	for i := 0; i < maxReplayFails+2; i++ {
+		res, err := eng.ReplayEnrichment(ctx, "default", []string{"summary"}, 50, false)
+		if err != nil {
+			t.Fatalf("paused replay %d: %v", i, err)
+		}
+		if res.Remaining != 2 || res.Failed != 0 {
+			t.Fatalf("paused replay %d = %+v, want Remaining=2 Failed=0", i, res)
+		}
+	}
+
+	failMode = "transient"
+	for i := 0; i < maxReplayFails+2; i++ {
+		res, err := eng.ReplayEnrichment(ctx, "default", []string{"summary"}, 50, false)
+		if err != nil {
+			t.Fatalf("transient replay %d: %v", i, err)
+		}
+		if res.Failed != 2 || res.Skipped != 0 {
+			t.Fatalf("transient replay %d = %+v, want Failed=2 Skipped=0", i, res)
+		}
+	}
+
+	failMode = "ok"
+	res, err := eng.ReplayEnrichment(ctx, "default", []string{"summary"}, 50, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Processed != 2 || res.Skipped != 0 {
+		t.Fatalf("recovery replay = %+v, want Processed=2 Skipped=0 (provider outage must not exhaust per-engram fail counts)", res)
+	}
+}
+
+func TestReplayEnrichment_ConcurrentTrashDuringEnrichLeavesZeroOrphans(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	ws := eng.store.ResolveVaultPrefix("default")
+	id, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
+		State:   storage.StateActive,
+		Concept: "race target",
+		Content: "Alpha calls Beta",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mock := &mockEnrichPlugin{
+		enrichFn: func(ctx context.Context, _ *storage.Engram) (*plugin.EnrichmentResult, error) {
+			if err := eng.store.SoftDelete(ctx, ws, id); err != nil {
+				t.Errorf("SoftDelete: %v", err)
+			}
+			return &plugin.EnrichmentResult{
+				Summary: "should not land",
+				Entities: []plugin.ExtractedEntity{
+					{Name: "Alpha", Type: "service", Confidence: 0.9},
+					{Name: "Beta", Type: "service", Confidence: 0.9},
+				},
+				Relationships: []plugin.ExtractedRelation{
+					{FromEntity: "Alpha", ToEntity: "Beta", RelType: "uses", Weight: 0.8},
+				},
+			}, nil
+		},
+	}
+	eng.SetEnrichPlugin(mock)
+
+	res, err := eng.ReplayEnrichment(ctx, "default", nil, 50, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Skipped != 1 || res.Processed != 0 || res.Failed != 0 {
+		t.Fatalf("replay after concurrent trash = %+v, want Skipped=1", res)
+	}
+	if rec, err := eng.store.GetEntityRecord(ctx, ws, "Alpha"); err != nil || rec != nil {
+		t.Fatalf("orphan entity leaked after concurrent trash: rec=%+v err=%v", rec, err)
+	}
+}
+
+func TestApplyEnrichment_RejectsTrashedEngram(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	ws := eng.store.ResolveVaultPrefix("default")
+	id, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
+		State:   storage.StateActive,
+		Concept: "trash me",
+		Content: "content",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := eng.GetEngram(ctx, "default", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.store.SoftDelete(ctx, ws, id); err != nil {
+		t.Fatal(err)
+	}
+	_, err = eng.ApplyEnrichment(ctx, "default", &EnrichmentApplyRequest{
+		ID:                id.String(),
+		ExpectedUpdatedAt: before.UpdatedAt,
+		Summary:           "orphan summary",
+		StagesCompleted:   []string{"summary", "entities"},
+	})
+	if !errors.Is(err, plugin.ErrEnrichmentSupersededDeleted) {
+		t.Fatalf("ApplyEnrichment on trashed engram err = %v, want ErrEnrichmentSupersededDeleted", err)
+	}
+	flags, err := eng.store.GetDigestFlags(ctx, ws, id)
+	if err == nil && flags != 0 {
+		t.Fatalf("trashed engram acquired digest flags %#x", flags)
+	}
+}
+
+func TestReplayEnrichment_StageAndInputHashScopedFailureCounts(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	ws := eng.store.ResolveVaultPrefix("default")
+	id, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
+		State:   storage.StateActive,
+		Concept: "stage scoped replay",
+		Content: "some content",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var entityCalls, summaryCalls int
+	mock := &stageAwareMockEnrich{
+		fn: func(_ context.Context, _ *storage.Engram, stages plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
+			if stages&plugin.DigestEntities != 0 {
+				entityCalls++
+				return nil, &plugin.StageError{
+					Stage: plugin.DigestEntities,
+					Err:   &plugin.ProviderError{Provider: "openai", StatusCode: 413},
+				}
+			}
+			if stages&plugin.DigestSummarized != 0 {
+				summaryCalls++
+				return &plugin.EnrichmentResult{Summary: "good summary", KeyPoints: []string{"k1"}}, nil
+			}
+			return nil, plugin.ErrNothingToEnrich
+		},
+	}
+	eng.SetEnrichPlugin(mock)
+
+	for i := 0; i < maxReplayFails; i++ {
+		res, err := eng.ReplayEnrichment(ctx, "default", []string{"entities"}, 10, false)
+		if err != nil {
+			t.Fatalf("entities replay %d: %v", i, err)
+		}
+		if res.Failed != 1 {
+			t.Fatalf("entities replay %d = %+v, want Failed=1", i, res)
+		}
+	}
+
+	resSkip, err := eng.ReplayEnrichment(ctx, "default", []string{"entities"}, 10, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resSkip.Skipped != 1 || entityCalls != maxReplayFails {
+		t.Fatalf("4th entities replay = %+v (calls=%d), want skipped at %d", resSkip, entityCalls, maxReplayFails)
+	}
+
+	resSum, err := eng.ReplayEnrichment(ctx, "default", []string{"summary"}, 10, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resSum.Processed != 1 || summaryCalls != 1 {
+		t.Fatalf("summary-only replay after 3 entity 413s = %+v (summaryCalls=%d), want Processed=1 calls=1", resSum, summaryCalls)
+	}
+
+	cur, err := eng.GetEngram(ctx, "default", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur.Concept = "updated concept"
+	cur.UpdatedAt = cur.UpdatedAt.Add(time.Second)
+	if _, err := eng.store.WriteEngram(ctx, ws, cur); err != nil {
+		t.Fatal(err)
+	}
+
+	resEdited, err := eng.ReplayEnrichment(ctx, "default", []string{"entities"}, 10, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resEdited.Failed != 1 || entityCalls != maxReplayFails+1 {
+		t.Fatalf("entities replay after Concept edit = %+v (calls=%d), want retried", resEdited, entityCalls)
+	}
+}
+
+type stageAwareMockEnrich struct {
+	fn func(context.Context, *storage.Engram, plugin.EnrichmentStages) (*plugin.EnrichmentResult, error)
+}
+
+func (m *stageAwareMockEnrich) Name() string                                    { return "mock-stage-enrich" }
+func (m *stageAwareMockEnrich) Tier() plugin.PluginTier                         { return plugin.TierEnrich }
+func (m *stageAwareMockEnrich) Init(context.Context, plugin.PluginConfig) error { return nil }
+func (m *stageAwareMockEnrich) Close() error                                    { return nil }
+func (m *stageAwareMockEnrich) Enrich(ctx context.Context, eng *storage.Engram, stages plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
+	return m.fn(ctx, eng, stages)
+}
+
+func TestReplayEnrichment_RelationshipsFirstDoesNotCompleteBeforeEntitiesExist(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	ws := eng.store.ResolveVaultPrefix("default")
+	id, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
+		State:   storage.StateActive,
+		Concept: "graph",
+		Content: "Alpha connects to Beta",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var calls []plugin.EnrichmentStages
+	mock := &stageAwareMockEnrich{
+		fn: func(ctx context.Context, _ *storage.Engram, stages plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
+			calls = append(calls, stages)
+			res := &plugin.EnrichmentResult{}
+			if stages&plugin.DigestEntities != 0 {
+				res.Entities = []plugin.ExtractedEntity{
+					{Name: "Alpha", Type: "service", Confidence: 0.9},
+					{Name: "Beta", Type: "database", Confidence: 0.9},
+				}
+			}
+			if stages&plugin.DigestRelationships != 0 {
+				committed, ok := plugin.CommittedEntitiesFromContext(ctx)
+				if ok && len(committed) >= 2 {
+					res.Relationships = []plugin.ExtractedRelation{
+						{FromEntity: "Alpha", ToEntity: "Beta", RelType: "connects_to", Weight: 0.9},
+					}
+				} else {
+					res.Relationships = []plugin.ExtractedRelation{}
+				}
+			}
+			return res, nil
+		},
+	}
+	eng.SetEnrichPlugin(mock)
+
+	r1, err := eng.ReplayEnrichment(ctx, "default", []string{"relationships"}, 10, false)
+	if err != nil {
+		t.Fatalf("relationships-first replay: %v", err)
+	}
+	if len(calls) != 0 || r1.Processed != 0 || r1.Skipped != 1 {
+		t.Fatalf("relationships before entities: res=%+v calls=%v, want 0 calls and Skipped=1", r1, calls)
+	}
+	flags, _ := eng.store.GetDigestFlags(ctx, ws, id)
+	if flags&plugin.DigestRelationships != 0 {
+		t.Fatalf("DigestRelationships wrongly marked complete before entities ran: flags=%#x", flags)
+	}
+
+	r2, err := eng.ReplayEnrichment(ctx, "default", []string{"entities"}, 10, false)
+	if err != nil || r2.Processed != 1 {
+		t.Fatalf("entities replay = (%+v, %v), want Processed=1", r2, err)
+	}
+
+	r3, err := eng.ReplayEnrichment(ctx, "default", []string{"relationships"}, 10, false)
+	if err != nil || r3.Processed != 1 {
+		t.Fatalf("relationships after entities = (%+v, %v), want Processed=1", r3, err)
+	}
+	var rels []storage.RelationshipRecord
+	_ = eng.store.ScanEngramRelationships(ctx, ws, id, func(r storage.RelationshipRecord) error {
+		rels = append(rels, r)
+		return nil
+	})
+	if len(rels) != 1 || rels[0].FromEntity != "Alpha" || rels[0].ToEntity != "Beta" {
+		t.Fatalf("relationships after entities+relationships replay = %+v, want Alpha->Beta", rels)
+	}
+}
+
+func TestReplayEnrichment_Joined413And401Or429PrioritizesOutage(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		secondErr error
+		wantStop  bool
+	}{
+		{
+			name:      "413 plus 401 stops replay early",
+			secondErr: &plugin.ProviderError{Provider: "openai", StatusCode: 401},
+			wantStop:  true,
+		},
+		{
+			name:      "413 plus 429 leaves engram eligible",
+			secondErr: &plugin.ProviderError{Provider: "openai", StatusCode: 429, Retryable: true},
+			wantStop:  false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, cleanup := testEnv(t)
+			defer cleanup()
+			ctx := t.Context()
+			writeTestEngrams(t, ctx, eng, "default", 2)
+
+			outageActive := true
+			mock := &stageAwareMockEnrich{
+				fn: func(_ context.Context, _ *storage.Engram, _ plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
+					if outageActive {
+						return nil, errors.Join(
+							&plugin.StageError{Stage: plugin.DigestEntities, Err: &plugin.ProviderError{Provider: "openai", StatusCode: 413}},
+							&plugin.StageError{Stage: plugin.DigestClassified, Err: tc.secondErr},
+						)
+					}
+					return &plugin.EnrichmentResult{
+						Summary:       "ok",
+						MemoryType:    "fact",
+						TypeLabel:     "note",
+						Entities:      []plugin.ExtractedEntity{},
+						Relationships: []plugin.ExtractedRelation{},
+					}, nil
+				},
+			}
+			eng.SetEnrichPlugin(mock)
+
+			for i := 0; i < maxReplayFails+1; i++ {
+				res, err := eng.ReplayEnrichment(ctx, "default", nil, 10, false)
+				if err != nil {
+					t.Fatalf("run %d: %v", i, err)
+				}
+				if tc.wantStop && res.Remaining != 2 {
+					t.Fatalf("run %d with 413+401: Remaining=%d, want 2 (stopped early)", i, res.Remaining)
+				}
+			}
+
+			outageActive = false
+			res, err := eng.ReplayEnrichment(ctx, "default", nil, 10, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Processed != 2 || res.Skipped != 0 {
+				t.Fatalf("recovery after 413+outage = %+v, want Processed=2 Skipped=0", res)
+			}
+		})
+	}
+}
+
+func TestApplyEnrichment_SkippedRelationshipsNotReportedAsApplied(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	ws := eng.store.ResolveVaultPrefix("default")
+	id, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
+		State:   storage.StateActive,
+		Concept: "links",
+		Content: "content",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := eng.GetEngram(ctx, "default", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := eng.ApplyEnrichment(ctx, "default", &EnrichmentApplyRequest{
+		ID:                id.String(),
+		ExpectedUpdatedAt: before.UpdatedAt,
+		Relationships: []EnrichmentApplyRelationship{
+			{FromEntity: "GhostA", ToEntity: "GhostB", RelType: "uses", Weight: 0.9},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyEnrichment: %v", err)
+	}
+	if slices.Contains(res.AppliedStages, "relationships") {
+		t.Fatalf("skipped-only relationships reported as applied: %+v", res)
+	}
+	if res.AppliedRelationships != 0 || res.SkippedRelationships != 1 {
+		t.Fatalf("skipped-only relationship counts = (applied=%d skipped=%d), want (0, 1)", res.AppliedRelationships, res.SkippedRelationships)
+	}
+	if res.DigestFlags&plugin.DigestRelationships != 0 {
+		t.Fatalf("DigestRelationships flag set despite 0 links applied: flags=%#x", res.DigestFlags)
+	}
+
+	mixed, err := eng.ApplyEnrichment(ctx, "default", &EnrichmentApplyRequest{
+		ID:                id.String(),
+		ExpectedUpdatedAt: res.UpdatedAt,
+		Entities: []EnrichmentApplyEntity{
+			{Name: "RealA", Type: "service", Confidence: 0.9},
+			{Name: "RealB", Type: "database", Confidence: 0.9},
+		},
+		Relationships: []EnrichmentApplyRelationship{
+			{FromEntity: "RealA", ToEntity: "RealB", RelType: "uses", Weight: 0.9},
+			{FromEntity: "RealA", ToEntity: "GhostB", RelType: "uses", Weight: 0.5},
+		},
+	})
+	if err != nil {
+		t.Fatalf("mixed ApplyEnrichment: %v", err)
+	}
+	if !slices.Contains(mixed.AppliedStages, "relationships") || mixed.AppliedRelationships != 1 || mixed.SkippedRelationships != 1 {
+		t.Fatalf("mixed ApplyEnrichment = %+v, want relationships stage with applied=1 skipped=1", mixed)
+	}
+}
+
+func TestReplayEnrichment_RelationshipsCompletesWhenEntitiesCompletedEmpty(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	ws := eng.store.ResolveVaultPrefix("default")
+	id, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
+		State:   storage.StateActive,
+		Concept: "plain note",
+		Content: "no named entities here",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.store.ApplyEnrichmentAtomic(ctx, ws, id, storage.EnrichmentBundle{
+		ApplyEntities: true,
+		Entities:      []storage.EntityRecord{},
+		Source:        "plugin:enrich",
+		RequireLive:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls int
+	eng.SetEnrichPlugin(&stageAwareMockEnrich{
+		fn: func(ctx context.Context, _ *storage.Engram, stages plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
+			calls++
+			committed, ok := plugin.CommittedEntitiesFromContext(ctx)
+			if !ok || len(committed) != 0 {
+				t.Errorf("committed entities = (%v, ok=%v), want empty slice with ok=true", committed, ok)
+			}
+			if stages != plugin.DigestRelationships {
+				t.Errorf("stages = %#x, want DigestRelationships", stages)
+			}
+			return &plugin.EnrichmentResult{Relationships: []plugin.ExtractedRelation{}}, nil
+		},
+	})
+
+	res, err := eng.ReplayEnrichment(ctx, "default", []string{"relationships"}, 10, false)
+	if err != nil {
+		t.Fatalf("ReplayEnrichment: %v", err)
+	}
+	if res.Processed != 1 || calls != 1 {
+		t.Fatalf("relationships replay after completed-empty entities = %+v (calls=%d), want Processed=1 calls=1", res, calls)
+	}
+	flags, err := eng.store.GetDigestFlags(ctx, ws, id)
+	if err != nil || flags&plugin.DigestRelationships == 0 {
+		t.Fatalf("DigestRelationships not set after completed-empty entities: flags=%#x err=%v", flags, err)
+	}
+}
+
+func TestReplayEnrichment_ManualCompletionAndConceptEditNotOverwritten(t *testing.T) {
+	t.Run("manual fact+label and empty summary survive late replay", func(t *testing.T) {
+		eng, cleanup := testEnv(t)
+		defer cleanup()
+		ctx := t.Context()
+		ws := eng.store.ResolveVaultPrefix("default")
+		id, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
+			State:   storage.StateActive,
+			Concept: "replay manual race",
+			Content: "Alpha connects to Beta",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		before, err := eng.GetEngram(ctx, "default", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		eng.SetEnrichPlugin(&stageAwareMockEnrich{
+			fn: func(ctx context.Context, _ *storage.Engram, _ plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
+				if _, err := eng.ApplyEnrichment(ctx, "default", &EnrichmentApplyRequest{
+					ID:                id.String(),
+					ExpectedUpdatedAt: before.UpdatedAt,
+					MemoryType:        "fact",
+					TypeLabel:         "manual_label",
+					StagesCompleted:   []string{"classification", "summary"},
+				}); err != nil {
+					t.Errorf("manual ApplyEnrichment: %v", err)
+				}
+				return &plugin.EnrichmentResult{
+					Summary:    "late replay summary",
+					KeyPoints:  []string{"late kp"},
+					MemoryType: "decision",
+					TypeLabel:  "replay_label",
+					Entities: []plugin.ExtractedEntity{
+						{Name: "Alpha", Type: "service", Confidence: 0.9},
+						{Name: "Beta", Type: "database", Confidence: 0.9},
+					},
+					Relationships: []plugin.ExtractedRelation{
+						{FromEntity: "Alpha", ToEntity: "Beta", RelType: "uses", Weight: 0.8},
+					},
+				}, nil
+			},
+		})
+
+		res, err := eng.ReplayEnrichment(ctx, "default", nil, 10, false)
+		if err != nil {
+			t.Fatalf("ReplayEnrichment: %v", err)
+		}
+		if res.Processed != 1 {
+			t.Fatalf("replay res = %+v, want Processed=1", res)
+		}
+		got, err := eng.store.GetEngramUncached(ctx, ws, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.MemoryType != storage.TypeFact || got.TypeLabel != "manual_label" {
+			t.Fatalf("late replay overwrote manual classification: type=%v label=%q", got.MemoryType, got.TypeLabel)
+		}
+		if got.Summary != "" || len(got.KeyPoints) != 0 {
+			t.Fatalf("late replay filled manual empty summary: summary=%q kp=%v", got.Summary, got.KeyPoints)
+		}
+		if rec, err := eng.store.GetEntityRecord(ctx, ws, "Alpha"); err != nil || rec == nil {
+			t.Fatalf("unclaimed entities stage did not persist: rec=%+v err=%v", rec, err)
+		}
+	})
+
+	t.Run("concept-only edit during replay skips stale write", func(t *testing.T) {
+		eng, cleanup := testEnv(t)
+		defer cleanup()
+		ctx := t.Context()
+		ws := eng.store.ResolveVaultPrefix("default")
+		id, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
+			State:   storage.StateActive,
+			Concept: "v1 concept",
+			Content: "unchanged content",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		eng.SetEnrichPlugin(&stageAwareMockEnrich{
+			fn: func(ctx context.Context, _ *storage.Engram, _ plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
+				cur, err := eng.store.GetEngramUncached(ctx, ws, id)
+				if err != nil {
+					t.Errorf("GetEngramUncached: %v", err)
+					return nil, err
+				}
+				cur.Concept = "v2 concept"
+				cur.UpdatedAt = cur.UpdatedAt.Add(time.Second)
+				if _, err := eng.store.WriteEngram(ctx, ws, cur); err != nil {
+					t.Errorf("WriteEngram: %v", err)
+				}
+				return &plugin.EnrichmentResult{
+					Summary:    "stale replay summary",
+					MemoryType: "decision",
+					TypeLabel:  "stale",
+					Entities:   []plugin.ExtractedEntity{{Name: "Ghost", Type: "service", Confidence: 0.9}},
+				}, nil
+			},
+		})
+
+		res, err := eng.ReplayEnrichment(ctx, "default", nil, 10, false)
+		if err != nil {
+			t.Fatalf("ReplayEnrichment: %v", err)
+		}
+		if res.Skipped != 1 || res.Processed != 0 {
+			t.Fatalf("replay after concept edit = %+v, want Skipped=1 Processed=0", res)
+		}
+		got, err := eng.store.GetEngramUncached(ctx, ws, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Concept != "v2 concept" || got.Summary != "" || got.MemoryType != storage.TypeFact || got.TypeLabel != "" {
+			t.Fatalf("stale replay polluted concept-edited engram: %+v", got)
+		}
+		if flags, err := eng.store.GetDigestFlags(ctx, ws, id); err == nil && flags != 0 {
+			t.Fatalf("stale replay set flags after concept edit: %#x", flags)
+		}
+	})
+}
+
+func TestReplayEnrichment_SystemicHTTP400PausesManagerAndRecoversAfterRestore(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	ws := eng.store.ResolveVaultPrefix("default")
+
+	var return400 atomic.Bool
+	var postCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		postCount.Add(1)
+		if return400.Load() {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"bad request schema"}}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"summary":"valid summary","key_points":["point one"]}`,
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	svc, err := enrich.NewEnrichService("openai://gpt-4o-mini?base_url=" + srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	svc.SetEnrichConfig(&config.PluginConfig{EnrichMode: "light"})
+
+	mgr, err := svc.InitSupervised(ctx, plugin.PluginConfig{APIKey: "sk-replay-400"}, nil, nil)
+	if err != nil {
+		t.Fatalf("InitSupervised: %v", err)
+	}
+	eng.SetEnrichPlugin(svc)
+
+	id1, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{State: storage.StateActive, Concept: "mem1", Content: "first body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{State: storage.StateActive, Concept: "mem2", Content: "second body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return400.Store(true)
+	for round := 1; round <= 3; round++ {
+		beforePosts := postCount.Load()
+		if _, err := eng.ReplayEnrichment(ctx, "default", []string{"summary"}, 10, false); err != nil {
+			t.Fatalf("replay round %d: %v", round, err)
+		}
+		if mgr.State() != provider.StatePausedOperatorAction {
+			t.Fatalf("round %d manager state = %v, want paused_operator_action", round, mgr.State())
+		}
+		if round >= 2 && postCount.Load() != beforePosts {
+			t.Fatalf("round %d sent %d HTTP requests while paused, want 0", round, postCount.Load()-beforePosts)
+		}
+	}
+
+	return400.Store(false)
+	if err := mgr.Retry(ctx); err != nil {
+		t.Fatalf("manager Retry after restore: %v", err)
+	}
+	if mgr.State() != provider.StateHealthy {
+		t.Fatalf("manager state after Retry = %v, want healthy", mgr.State())
+	}
+
+	res4, err := eng.ReplayEnrichment(ctx, "default", []string{"summary"}, 10, false)
+	if err != nil {
+		t.Fatalf("replay 4 after restore: %v", err)
+	}
+	if res4.Processed != 2 || res4.Skipped != 0 || res4.Failed != 0 {
+		t.Fatalf("replay 4 after restore = %+v, want Processed=2 Skipped=0 Failed=0", res4)
+	}
+	for _, id := range []storage.ULID{id1, id2} {
+		got, err := eng.store.GetEngramUncached(ctx, ws, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Summary != "valid summary" {
+			t.Fatalf("engram %s summary = %q, want %q", id, got.Summary, "valid summary")
+		}
+	}
+}
+
+func TestReplayEnrichment_HTMLMaintenanceHTTP200RecoversWithoutPoisoning(t *testing.T) {
+	eng, cleanup := testEnv(t)
+	defer cleanup()
+	ctx := t.Context()
+	ws := eng.store.ResolveVaultPrefix("default")
+
+	var maintenance atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if maintenance.Load() {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html><body>Maintenance</body></html>"))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"summary":"recovered summary","key_points":["k"]}`,
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	svc, err := enrich.NewEnrichService("openai://gpt-4o-mini?base_url=" + srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	svc.SetEnrichConfig(&config.PluginConfig{EnrichMode: "light"})
+
+	mgr, err := svc.InitSupervised(ctx, plugin.PluginConfig{APIKey: "sk-replay-html"}, nil, nil)
+	if err != nil {
+		t.Fatalf("InitSupervised: %v", err)
+	}
+	eng.SetEnrichPlugin(svc)
+
+	id1, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{State: storage.StateActive, Concept: "m1", Content: "body 1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{State: storage.StateActive, Concept: "m2", Content: "body 2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	maintenance.Store(true)
+	for round := 1; round <= 3; round++ {
+		if _, err := eng.ReplayEnrichment(ctx, "default", []string{"summary"}, 10, false); err != nil {
+			t.Fatalf("maintenance replay %d: %v", round, err)
+		}
+		if mgr.State() != provider.StateDegradedTransient {
+			t.Fatalf("maintenance replay %d manager state = %v, want degraded_transient", round, mgr.State())
+		}
+	}
+
+	maintenance.Store(false)
+	if err := mgr.Retry(ctx); err != nil {
+		t.Fatalf("Retry after maintenance: %v", err)
+	}
+	res4, err := eng.ReplayEnrichment(ctx, "default", []string{"summary"}, 10, false)
+	if err != nil {
+		t.Fatalf("replay 4 after maintenance: %v", err)
+	}
+	if res4.Processed != 2 || res4.Skipped != 0 || res4.Failed != 0 {
+		t.Fatalf("replay 4 after maintenance = %+v, want Processed=2 Skipped=0 Failed=0", res4)
+	}
+	for _, id := range []storage.ULID{id1, id2} {
+		got, err := eng.store.GetEngramUncached(ctx, ws, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Summary != "recovered summary" {
+			t.Fatalf("engram %s summary = %q, want %q", id, got.Summary, "recovered summary")
+		}
+	}
+}
+
+func TestReplayEnrichment_DryRunMatchesLiveEligibility(t *testing.T) {
+	t.Run("relationship-only dry run on fresh record skips without pebble not found error", func(t *testing.T) {
+		eng, cleanup := testEnv(t)
+		defer cleanup()
+		ctx := t.Context()
+		ws := eng.store.ResolveVaultPrefix("default")
+
+		if _, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
+			State:   storage.StateActive,
+			Concept: "fresh memory",
+			Content: "no digest flags written yet",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := eng.ReplayEnrichment(ctx, "default", []string{"relationships"}, 10, true)
+		if err != nil {
+			t.Fatalf("relationship-only dry run returned error: %v", err)
+		}
+		if res.Processed != 0 || res.Skipped != 1 || !res.DryRun {
+			t.Fatalf("relationship-only dry run = %+v, want Processed=0 Skipped=1 DryRun=true", res)
+		}
+	})
+
+	t.Run("dry run excludes suppressed memories matching live execution", func(t *testing.T) {
+		eng, cleanup := testEnv(t)
+		defer cleanup()
+		ctx := t.Context()
+		ws := eng.store.ResolveVaultPrefix("default")
+
+		for i := 0; i < 2; i++ {
+			if _, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
+				State:   storage.StateActive,
+				Concept: fmt.Sprintf("suppressed-%d", i),
+				Content: "too large for entities",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		eng.SetEnrichPlugin(&stageAwareMockEnrich{
+			fn: func(context.Context, *storage.Engram, plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
+				return nil, &plugin.StageError{
+					Stage: plugin.DigestEntities,
+					Err:   &plugin.ProviderError{Provider: "openai", StatusCode: http.StatusRequestEntityTooLarge},
+				}
+			},
+		})
+
+		for round := 0; round < maxReplayFails; round++ {
+			if _, err := eng.ReplayEnrichment(ctx, "default", []string{"entities"}, 10, false); err != nil {
+				t.Fatalf("suppress round %d: %v", round, err)
+			}
+		}
+
+		dryRes, err := eng.ReplayEnrichment(ctx, "default", []string{"entities"}, 10, true)
+		if err != nil {
+			t.Fatalf("dry run after suppression: %v", err)
+		}
+		liveRes, err := eng.ReplayEnrichment(ctx, "default", []string{"entities"}, 10, false)
+		if err != nil {
+			t.Fatalf("live run after suppression: %v", err)
+		}
+		if dryRes.Processed != 0 || dryRes.Skipped != 2 {
+			t.Fatalf("dry run after suppression = %+v, want Processed=0 Skipped=2", dryRes)
+		}
+		if liveRes.Processed != dryRes.Processed || liveRes.Skipped != dryRes.Skipped {
+			t.Fatalf("dry run %+v diverged from live %+v", dryRes, liveRes)
+		}
+	})
+}
+
+func TestReplayAndRetryEnrichment_CachedSummary400StillFlushesDeferredClassificationCanary(t *testing.T) {
+	setup := func(t *testing.T) (*Engine, *enrich.EnrichService, *provider.Manager, storage.ULID, func() []string) {
+		t.Helper()
+		eng, cleanup := testEnv(t)
+		t.Cleanup(cleanup)
+		ctx := t.Context()
+		ws := eng.store.ResolveVaultPrefix("default")
+
+		var canarySchemaNames []string
+		var mu sync.Mutex
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+				ResponseFormat *struct {
+					Type       string `json:"type"`
+					JSONSchema *struct {
+						Name string `json:"name"`
+					} `json:"json_schema"`
+				} `json:"response_format"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			userContent := ""
+			for _, m := range req.Messages {
+				if m.Role == "user" {
+					userContent = m.Content
+				}
+			}
+			if userContent == `{"ok":true}` {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"finish_reason": "stop",
+						"message":       map[string]any{"role": "assistant", "content": `{"ok":true}`},
+					}},
+				})
+				return
+			}
+			if userContent == "ok" {
+				mu.Lock()
+				if req.ResponseFormat != nil && req.ResponseFormat.JSONSchema != nil {
+					canarySchemaNames = append(canarySchemaNames, req.ResponseFormat.JSONSchema.Name)
+				}
+				n := len(canarySchemaNames)
+				mu.Unlock()
+				if n == 1 && req.ResponseFormat != nil && req.ResponseFormat.Type == "json_schema" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"choices": []map[string]any{{
+							"finish_reason": "stop",
+							"message":       map[string]any{"role": "assistant", "content": `{"summary":"ok","key_points":[]}`},
+						}},
+					})
+					return
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"classification schema rejected"}}`))
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"item bad request"}}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		svc, err := enrich.NewEnrichService("openai://gpt-4o-mini?base_url=" + srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = svc.Close() })
+		svc.SetEnrichConfig(&config.PluginConfig{EnrichMode: "full"})
+
+		mgr, err := svc.InitSupervised(ctx, plugin.PluginConfig{APIKey: "sk-r6-1"}, nil, nil)
+		if err != nil {
+			t.Fatalf("InitSupervised: %v", err)
+		}
+		eng.SetEnrichPlugin(svc)
+
+		id, err := eng.store.WriteEngram(ctx, ws, &storage.Engram{
+			State:   storage.StateActive,
+			Concept: "r6-1",
+			Content: "cached summary and deferred classification",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.ReplayEnrichment(ctx, "default", []string{"summary"}, 10, false); err != nil {
+			t.Fatalf("initial summary replay: %v", err)
+		}
+		getCanaries := func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]string(nil), canarySchemaNames...)
+		}
+		if got := getCanaries(); len(got) != 1 || got[0] != "summarize_memory" {
+			t.Fatalf("canaries after summary replay = %v, want [summarize_memory]", got)
+		}
+		if mgr.State() != provider.StateHealthy {
+			t.Fatalf("state after summary replay = %v, want healthy", mgr.State())
+		}
+		return eng, svc, mgr, id, getCanaries
+	}
+
+	t.Run("replay classification and summary flushes deferred classification canary", func(t *testing.T) {
+		eng, _, mgr, _, getCanaries := setup(t)
+		ctx := t.Context()
+
+		if _, err := eng.ReplayEnrichment(ctx, "default", []string{"classification", "summary"}, 10, false); err != nil {
+			t.Fatalf("classification+summary replay: %v", err)
+		}
+		if got := getCanaries(); len(got) != 2 || got[0] != "summarize_memory" || got[1] != "classify_memory" {
+			t.Fatalf("canaries after classification+summary replay = %v, want [summarize_memory classify_memory]", got)
+		}
+		if mgr.State() != provider.StatePausedOperatorAction || mgr.Status().StatusCode != http.StatusBadRequest {
+			t.Fatalf("manager status after replay = (%v, %d), want (paused_operator_action, 400)", mgr.State(), mgr.Status().StatusCode)
+		}
+		if got := mgr.Status().Consecutive400s; got != 0 {
+			t.Fatalf("leftover pending 400s = %d, want 0", got)
+		}
+	})
+
+	t.Run("direct RetryEnrichment flushes deferred classification canary after cached summary", func(t *testing.T) {
+		eng, svc, mgr, id, getCanaries := setup(t)
+		ctx := t.Context()
+		ws := eng.store.ResolveVaultPrefix("default")
+
+		if err := eng.store.SetDigestFlag(ctx, ws, id, uint16(plugin.DigestEntities|plugin.DigestRelationships)); err != nil {
+			t.Fatal(err)
+		}
+		record, err := eng.store.GetEngramUncached(ctx, ws, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		retryErr := plugin.RetryEnrichment(ctx, plugin.NewEnrichmentStore(eng.store, "retry:r6-1"), svc, plugin.EngramRef{WS: ws, ID: id}, record)
+		var se *provider.StateError
+		if !errors.As(retryErr, &se) {
+			t.Fatalf("RetryEnrichment err = %T (%v), want *provider.StateError", retryErr, retryErr)
+		}
+		if se.State != provider.StatePausedOperatorAction || se.StatusCode != http.StatusBadRequest {
+			t.Fatalf("StateError = (%v, %d), want (paused_operator_action, 400)", se.State, se.StatusCode)
+		}
+		if got := getCanaries(); len(got) != 2 || got[0] != "summarize_memory" || got[1] != "classify_memory" {
+			t.Fatalf("canaries after RetryEnrichment = %v, want [summarize_memory classify_memory]", got)
+		}
+		if mgr.State() != provider.StatePausedOperatorAction || mgr.Status().StatusCode != http.StatusBadRequest {
+			t.Fatalf("manager status after RetryEnrichment = (%v, %d), want (paused_operator_action, 400)", mgr.State(), mgr.Status().StatusCode)
+		}
+		if got := mgr.Status().Consecutive400s; got != 0 {
+			t.Fatalf("leftover pending 400s = %d, want 0", got)
+		}
+	})
 }

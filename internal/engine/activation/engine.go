@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/scrypster/muninndb/internal/embedlane"
+	"github.com/scrypster/muninndb/internal/provider"
 	"github.com/scrypster/muninndb/internal/rankorder"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
@@ -455,18 +456,14 @@ const (
 	// DegradedStoredEmbeddingRead: phase6's post-load read of stored
 	// embeddings failed, so some candidates scored with vectorScore=0.
 	DegradedStoredEmbeddingRead = "stored_embedding_read"
+	DegradedDimMismatch         = "dim_mismatch"
 )
 
-// defaultEmbedBudgetFraction is the fraction of a caller's REMAINING context
-// deadline that phase1 reserves for the embed call, leaving the rest for
-// phase2's BM25/FTS retrieval and phase6 scoring to complete the graceful
-// degradation path (#658). Deliberately a fraction of the caller's own
-// budget rather than an absolute duration: a vault whose embedder normally
-// answers in 50ms and a vault behind a slow remote provider need entirely
-// different absolute timeouts, but the same proportional split serves both
-// self-derived shapes without imposing either one's latency profile on the
-// other (see docs/internals's per-vault calibration principle).
-const defaultEmbedBudgetFraction = 0.5
+const (
+	defaultQueryEmbedTimeout   = 1500 * time.Millisecond
+	defaultEmbedBudgetFraction = 0.25
+	embedDeadlineReserve       = 50 * time.Millisecond
+)
 
 // PassesValidity is the valid-time recall gate (COG-19: default recall never
 // returns an engram whose ValidUntil <= now). Validity is a HARD filter —
@@ -716,7 +713,10 @@ type ActivationEngine struct {
 	// reads it: phase 4's activation-log recency and phase 6's `now` (recency
 	// and decay on weighted_sum and CGDN, validity windows). nil = time.Now.
 	// Test-only. See SetScoreClockForTesting.
-	scoreClock func() time.Time
+	scoreClock          func() time.Time
+	queryEmbedTimeoutNs atomic.Int64
+	queryBreakerMu      sync.RWMutex
+	queryBreaker        *provider.QueryCircuitBreaker
 }
 
 // SetScoreClockForTesting pins the clock scoring reads. Production never calls
@@ -759,18 +759,50 @@ func New(store ActivationStore, fts FTSIndex, hnsw HNSWIndex, embedder Embedder)
 		w.AccessFrequency = 0.05 * scale   // ≈ 0.077
 		w.Recency = 0.05 * scale           // ≈ 0.077
 	}
-	e := &ActivationEngine{
-		store:    store,
-		fts:      fts,
-		hnsw:     hnsw,
-		embedder: embedder,
-		assocLog: &ActivationLog{},
-		weights:  w,
-		logCh:    make(chan logItem, 4096),
-		logDone:  make(chan struct{}),
+	var sup *provider.Manager
+	if sp, ok := embedder.(interface{ ProviderManager() *provider.Manager }); ok {
+		sup = sp.ProviderManager()
 	}
+	e := &ActivationEngine{
+		store:        store,
+		fts:          fts,
+		hnsw:         hnsw,
+		embedder:     embedder,
+		assocLog:     &ActivationLog{},
+		weights:      w,
+		logCh:        make(chan logItem, 4096),
+		logDone:      make(chan struct{}),
+		queryBreaker: provider.NewQueryCircuitBreaker(provider.QueryBreakerConfig{Supervisor: sup}),
+	}
+	e.queryEmbedTimeoutNs.Store(int64(defaultQueryEmbedTimeout))
 	go e.drainLog()
 	return e
+}
+
+func (e *ActivationEngine) SetQueryEmbedTimeout(d time.Duration) {
+	if d > 0 {
+		e.queryEmbedTimeoutNs.Store(int64(d))
+	}
+}
+
+func (e *ActivationEngine) QueryEmbedTimeout() time.Duration {
+	if ns := e.queryEmbedTimeoutNs.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return defaultQueryEmbedTimeout
+}
+
+func (e *ActivationEngine) SetQueryCircuitBreaker(cb *provider.QueryCircuitBreaker) {
+	e.queryBreakerMu.Lock()
+	e.queryBreaker = cb
+	e.queryBreakerMu.Unlock()
+}
+
+func (e *ActivationEngine) QueryCircuitBreaker() *provider.QueryCircuitBreaker {
+	e.queryBreakerMu.RLock()
+	cb := e.queryBreaker
+	e.queryBreakerMu.RUnlock()
+	return cb
 }
 
 // drainLog is the single goroutine that writes to assocLog.
@@ -892,20 +924,13 @@ func (e *ActivationEngine) Run(ctx context.Context, req *ActivateRequest) (*Acti
 		}
 	}
 
-	// Phase 1: embed + tokenize
-	p1, err := e.phase1(ctx, req)
-	if err != nil {
-		return nil, fmt.Errorf("activation phase1: %w", err)
-	}
-
-	// Phase 2: parallel candidate retrieval
 	ws := req.VaultPrefix
 	if ws == ([8]byte{}) {
 		ws = e.vaultWorkspace(req.VaultID)
 	}
-	sets, err := e.phase2(ctx, req, p1, ws)
+	p1, sets, err := e.phase1And2(ctx, req, ws)
 	if err != nil {
-		return nil, fmt.Errorf("activation phase2: %w", err)
+		return nil, err
 	}
 
 	// Phase 3: RRF fusion
@@ -1043,33 +1068,81 @@ func isZeroVector(vec []float32) bool {
 	return true
 }
 
-// embedBudgetContext derives a sub-context for the embed call that reserves
-// the rest of ctx's remaining deadline for the BM25 fallback path (#658). If
-// ctx carries no deadline, or fraction is out of (0, 1], it returns ctx
-// unmodified — there is no caller budget to protect, so today's
-// wait-as-long-as-ctx-allows behavior is preserved. The returned cancel func
-// must always be called (defer is safe even on the ctx passthrough — Go's
-// context.WithTimeout returns a no-op-safe CancelFunc, and for the
-// passthrough case the caller's own cancellation already governs ctx).
-func embedBudgetContext(ctx context.Context, fraction float64) (context.Context, context.CancelFunc) {
+func embedBudgetContext(ctx context.Context, queryTimeout time.Duration, fraction float64) (context.Context, context.CancelFunc, bool) {
+	if queryTimeout <= 0 {
+		queryTimeout = defaultQueryEmbedTimeout
+	}
 	if fraction <= 0 || fraction > 1 {
 		fraction = defaultEmbedBudgetFraction
 	}
 	deadline, ok := ctx.Deadline()
 	if !ok {
-		return ctx, func() {}
+		c, cancel := context.WithTimeout(ctx, queryTimeout)
+		return c, cancel, true
 	}
 	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		// Already past deadline — nothing to reserve; let the embed call fail
-		// immediately through the existing ctx-already-done path.
-		return ctx, func() {}
+	if remaining <= embedDeadlineReserve {
+		return ctx, func() {}, false
 	}
-	budget := time.Duration(float64(remaining) * fraction)
-	if budget <= 0 || budget >= remaining {
-		return ctx, func() {}
+	budget := queryTimeout
+	if fracBudget := time.Duration(float64(remaining) * fraction); fracBudget > 0 && fracBudget < budget {
+		budget = fracBudget
 	}
-	return context.WithTimeout(ctx, budget)
+	if reserveBudget := remaining - embedDeadlineReserve; reserveBudget < budget {
+		budget = reserveBudget
+	}
+	if budget <= 0 {
+		return ctx, func() {}, false
+	}
+	c, cancel := context.WithTimeout(ctx, budget)
+	return c, cancel, true
+}
+
+func (e *ActivationEngine) computeQueryEmbedding(embedCtx context.Context, req *ActivateRequest, result *phase1Result, finish func(error)) {
+	vec, err := e.embedder.Embed(embedlane.WithQuery(embedCtx), req.Context)
+	if err != nil {
+		if errors.Is(err, provider.ErrZeroVector) {
+			if finish != nil {
+				finish(nil)
+			}
+			slog.Warn("activation: embed backend returned empty/zero vector for non-trivial query, degrading to BM25-only recall",
+				"vault", req.VaultID, "query_len", len(result.queryStr))
+			result.semanticDegraded = true
+			result.semanticDegradedReason = DegradedEmbedZeroVector
+			return
+		}
+		if finish != nil {
+			finish(err)
+		}
+		result.semanticDegraded = true
+		if errors.Is(err, context.DeadlineExceeded) || provider.IsTimeoutError(err) {
+			result.semanticDegradedReason = DegradedEmbedTimeout
+			slog.Warn("activation: query embed exceeded its budget (embedder busy or slow), degrading to BM25-only recall",
+				"vault", req.VaultID, "error", err)
+		} else {
+			result.semanticDegradedReason = DegradedEmbedUnavailable
+			slog.Warn("activation: embed backend unreachable, degrading to BM25-only recall",
+				"vault", req.VaultID, "error", err)
+		}
+		return
+	}
+	if n := len(req.Context); n > 1 && len(vec) > 0 && len(vec)%n == 0 {
+		vec = meanPoolEmbeddings(vec, n)
+	}
+	if strings.TrimSpace(result.queryStr) != "" && isZeroVector(vec) {
+		if finish != nil {
+			finish(nil)
+		}
+		slog.Warn("activation: embed backend returned empty/zero vector for non-trivial query, degrading to BM25-only recall",
+			"vault", req.VaultID, "query_len", len(result.queryStr))
+		result.semanticDegraded = true
+		result.semanticDegradedReason = DegradedEmbedZeroVector
+		return
+	}
+	if finish != nil {
+		finish(nil)
+	}
+	result.embedding = vec
 }
 
 func (e *ActivationEngine) phase1(ctx context.Context, req *ActivateRequest) (*phase1Result, error) {
@@ -1085,62 +1158,197 @@ func (e *ActivationEngine) phase1(ctx context.Context, req *ActivateRequest) (*p
 		return result, nil
 	}
 
-	// Only compute embedding if HNSW is available — the embedding is used
-	// exclusively for vector search in phase2.  When HNSW is nil (common in
-	// benchmarks and lightweight deployments), this avoids the hashEmbedder
-	// CPU cost entirely (~13% of activation CPU).
-	if e.embedder != nil && e.hnsw != nil {
-		embedCtx, cancelEmbed := embedBudgetContext(ctx, req.EmbedBudgetFraction)
+	if e.embedder != nil && !IsNoopEmbedder(e.embedder) && e.hnsw != nil {
+		embedCtx, cancelEmbed, hasBudget := embedBudgetContext(ctx, e.QueryEmbedTimeout(), req.EmbedBudgetFraction)
 		defer cancelEmbed()
-		// Mark this — and only this — embed as a recall query, so an embedder
-		// with scheduling lanes (the bundled local one) serves it ahead of
-		// background batch embeds instead of queueing it behind them. The
-		// mark rides on embedCtx alone; nothing else in recall inherits it.
-		vec, err := e.embedder.Embed(embedlane.WithQuery(embedCtx), req.Context)
-		if err != nil {
-			// Degrade to BM25+decay recall instead of aborting: FTS still
-			// returns useful results, and phase2 already takes the FTS-only
-			// path when len(embedding)==0. The embed budget exists precisely
-			// so this fallback still has time to run (#658).
+		if !hasBudget {
 			result.semanticDegraded = true
-			if errors.Is(err, context.DeadlineExceeded) {
-				// The budget ran out first: the embedder's lane was busy or it
-				// was slow. Distinct from "unreachable" — the backend is up.
-				result.semanticDegradedReason = DegradedEmbedTimeout
-				slog.Warn("activation: query embed exceeded its budget (embedder busy or slow), degrading to BM25-only recall",
-					"vault", req.VaultID, "error", err)
-			} else {
-				result.semanticDegradedReason = DegradedEmbedUnavailable
-				slog.Warn("activation: embed backend unreachable, degrading to BM25-only recall",
-					"vault", req.VaultID, "error", err)
-			}
+			result.semanticDegradedReason = DegradedEmbedTimeout
+			slog.Warn("activation: remaining deadline inside embed reserve, skipping query embed and degrading to BM25-only recall",
+				"vault", req.VaultID)
 			return result, nil
 		}
-		// Embed returns a flat len(texts)*dim slice — each phrase's vector
-		// concatenated. A multi-phrase context must be pooled back into a single
-		// dim-sized query vector; feeding the raw N*dim slice to the dim-sized
-		// HNSW index makes CosineSimilarity's length guard return 0 for every
-		// node, silently zeroing the vector signal for any 2+ phrase context (#498).
-		if n := len(req.Context); n > 1 && len(vec) > 0 && len(vec)%n == 0 {
-			vec = meanPoolEmbeddings(vec, n)
+		var finish func(error)
+		if cb := e.QueryCircuitBreaker(); cb != nil {
+			var err error
+			finish, err = cb.Allow()
+			if err != nil {
+				result.semanticDegraded = true
+				var bo *provider.BreakerOpenError
+				if errors.As(err, &bo) && bo.Timeout {
+					result.semanticDegradedReason = DegradedEmbedTimeout
+				} else {
+					result.semanticDegradedReason = DegradedEmbedUnavailable
+				}
+				return result, nil
+			}
 		}
-		result.embedding = vec
-
-		// Sanity check: err == nil is not proof of a usable embedding. A
-		// normalized embedder (bge-small, L2-normed) never emits an all-zero
-		// vector for real text, so an empty/all-zero result for a non-trivial
-		// query is itself a silent degradation -- same failure class as the
-		// connection-refused case above, just without an error to catch it.
-		// Without this, phase2/phase6 silently fall back to FTS-only /
-		// vectorScore=0 with no signal at all that semantic recall is broken.
-		if strings.TrimSpace(result.queryStr) != "" && isZeroVector(result.embedding) {
-			slog.Warn("activation: embed backend returned empty/zero vector for non-trivial query, degrading to BM25-only recall",
-				"vault", req.VaultID, "query_len", len(result.queryStr))
-			result.semanticDegraded = true
-			result.semanticDegradedReason = DegradedEmbedZeroVector
-		}
+		e.computeQueryEmbedding(embedCtx, req, result, finish)
 	}
 	return result, nil
+}
+
+func (e *ActivationEngine) phase1And2(ctx context.Context, req *ActivateRequest, ws [8]byte) (*phase1Result, *candidateSets, error) {
+	p1 := &phase1Result{
+		queryStr: strings.Join(req.Context, " "),
+	}
+	if e.embedder != nil {
+		p1.tokens = e.embedder.Tokenize(p1.queryStr)
+	}
+
+	if len(req.Embedding) > 0 {
+		p1.embedding = req.Embedding
+		sets, err := e.phase2(ctx, req, p1, ws)
+		if err != nil {
+			return nil, nil, fmt.Errorf("activation phase2: %w", err)
+		}
+		return p1, sets, nil
+	}
+
+	if e.hnsw == nil || IsNoopEmbedder(e.embedder) {
+		sets, err := e.phase2(ctx, req, p1, ws)
+		if err != nil {
+			return nil, nil, fmt.Errorf("activation phase2: %w", err)
+		}
+		return p1, sets, nil
+	}
+
+	var sets candidateSets
+	k := req.CandidatesPerIndex
+	if k <= 0 {
+		k = 30
+	}
+	isRetired, shadowBudget := e.retiredScope(ctx, req, ws)
+	since, before, hasTimeBounds := extractTimeBounds(req.Filters)
+	tagsAll, tagsAny, tagPrefix := extractTagFilters(req.Filters)
+	hasTagFilters := len(tagsAll) > 0 || len(tagsAny) > 0 || len(tagPrefix) > 0
+	tagSince := since
+	if tagSince.IsZero() {
+		tagSince = time.Unix(0, 0)
+	}
+	tagUntil := before
+	if tagUntil.IsZero() {
+		tagUntil = time.Now()
+	}
+
+	embedCtx, cancelEmbed, hasBudget := embedBudgetContext(ctx, e.QueryEmbedTimeout(), req.EmbedBudgetFraction)
+	defer cancelEmbed()
+	if !hasBudget {
+		p1.semanticDegraded = true
+		p1.semanticDegradedReason = DegradedEmbedTimeout
+		slog.Warn("activation: remaining deadline inside embed reserve, skipping query embed and degrading to BM25-only recall",
+			"vault", req.VaultID)
+		sets, p2Err := e.phase2WithRetired(ctx, req, p1, ws, isRetired, shadowBudget)
+		if p2Err != nil {
+			return nil, nil, fmt.Errorf("activation phase2: %w", p2Err)
+		}
+		return p1, sets, nil
+	}
+
+	var finish func(error)
+	if cb := e.QueryCircuitBreaker(); cb != nil {
+		var err error
+		finish, err = cb.Allow()
+		if err != nil {
+			p1.semanticDegraded = true
+			var bo *provider.BreakerOpenError
+			if errors.As(err, &bo) && bo.Timeout {
+				p1.semanticDegradedReason = DegradedEmbedTimeout
+			} else {
+				p1.semanticDegradedReason = DegradedEmbedUnavailable
+			}
+			slog.Warn("activation: query embed fast-failed via circuit breaker, degrading to BM25-only recall",
+				"vault", req.VaultID, "error", err)
+			sets, p2Err := e.phase2WithRetired(ctx, req, p1, ws, isRetired, shadowBudget)
+			if p2Err != nil {
+				return nil, nil, fmt.Errorf("activation phase2: %w", p2Err)
+			}
+			return p1, sets, nil
+		}
+	}
+
+	g, gctx := errgroup.WithContext(ctx)
+
+	g.Go(func() error {
+		if e.fts == nil {
+			return nil
+		}
+		results, shadows, err := e.searchFTS(gctx, ws, p1.queryStr, k, isRetired, shadowBudget)
+		if err != nil {
+			slog.Warn("activation: fts search degraded", "vault", req.VaultID, "error", err)
+			return nil
+		}
+		sets.fts = results
+		sets.ftsShadow = shadows
+		return nil
+	})
+
+	g.Go(func() error {
+		e.computeQueryEmbedding(embedCtx, req, p1, finish)
+		if len(p1.embedding) == 0 || p1.semanticDegraded {
+			return nil
+		}
+		results, shadows, err := e.searchHNSW(gctx, ws, p1.embedding, k, isRetired, shadowBudget)
+		if err != nil {
+			var dimErr *types.DimMismatchError
+			if errors.As(err, &dimErr) {
+				p1.embedding = nil
+				p1.semanticDegraded = true
+				p1.semanticDegradedReason = DegradedDimMismatch
+				slog.Warn("activation: query embedding dimension does not match vault vectors — recall degraded to BM25-only; run `muninn vault reembed` after changing embedding models",
+					"vault", req.VaultID, "query_dim", dimErr.Got, "vault_dim", dimErr.Want)
+			} else {
+				slog.Warn("activation: hnsw search degraded", "vault", req.VaultID, "err", err)
+			}
+			return nil
+		}
+		sets.vector = results
+		sets.vectorShadow = shadows
+		return nil
+	})
+
+	g.Go(func() error {
+		ids, err := e.store.RecentActive(gctx, ws, k)
+		if err != nil {
+			return nil
+		}
+		sets.decay = ids
+		return nil
+	})
+
+	if hasTimeBounds {
+		g.Go(func() error {
+			beforeTS := before
+			if beforeTS.IsZero() {
+				beforeTS = time.Now()
+			}
+			ids, err := e.store.EngramIDsByCreatedRangeNewestFirst(gctx, ws, since, beforeTS, k*3)
+			if err != nil {
+				return nil
+			}
+			sets.time = ids
+			return nil
+		})
+	}
+
+	if hasTagFilters {
+		g.Go(func() error {
+			sets.tag = e.seedTagCandidates(gctx, ws, tagsAll, tagsAny, tagPrefix, tagSince, tagUntil, k*3)
+			return nil
+		})
+	}
+
+	if req.PASEnabled && e.transStore != nil {
+		g.Go(func() error {
+			sets.transition = e.getTransitionCandidates(gctx, ws, req.VaultID, req.PASMaxInjections)
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		return nil, nil, fmt.Errorf("activation phase2: %w", err)
+	}
+	return p1, &sets, nil
 }
 
 // meanPoolEmbeddings averages n equal-length vectors concatenated in flat
@@ -1388,12 +1596,16 @@ func (e *ActivationEngine) searchHNSW(ctx context.Context, ws [8]byte, vec []flo
 }
 
 func (e *ActivationEngine) phase2(ctx context.Context, req *ActivateRequest, p1 *phase1Result, ws [8]byte) (*candidateSets, error) {
+	isRetired, shadowBudget := e.retiredScope(ctx, req, ws)
+	return e.phase2WithRetired(ctx, req, p1, ws, isRetired, shadowBudget)
+}
+
+func (e *ActivationEngine) phase2WithRetired(ctx context.Context, req *ActivateRequest, p1 *phase1Result, ws [8]byte, isRetired func([16]byte) bool, shadowBudget int) (*candidateSets, error) {
 	var sets candidateSets
 	k := req.CandidatesPerIndex
 	if k <= 0 {
 		k = 30
 	}
-	isRetired, shadowBudget := e.retiredScope(ctx, req, ws)
 
 	// Extract time bounds from filters for Phase 3: time-bounded candidate injection.
 	since, before, hasTimeBounds := extractTimeBounds(req.Filters)
@@ -1473,6 +1685,9 @@ func (e *ActivationEngine) phase2(ctx context.Context, req *ActivateRequest, p1 
 		if err != nil {
 			var dimErr *types.DimMismatchError
 			if errors.As(err, &dimErr) {
+				p1.embedding = nil
+				p1.semanticDegraded = true
+				p1.semanticDegradedReason = DegradedDimMismatch
 				// The active embedder's dimension does not match this vault's
 				// existing vectors (#582). FTS results below still apply — same
 				// degrade-not-abort contract as an unreachable embed backend (#578).
@@ -2100,6 +2315,9 @@ func (e *ActivationEngine) phase6Score(
 	// vector) so the final ActivateResult carries one loud, honest signal.
 	semanticDegraded := p1.semanticDegraded
 	semanticDegradedReason := p1.semanticDegradedReason
+	if p1.semanticDegraded {
+		redistributeDegradedWeights(&w)
+	}
 
 	// Guard: RRF and CGDN are mutually exclusive scoring paths.
 	// If both are enabled, RRF takes precedence (checked first below).
@@ -2337,7 +2555,7 @@ func (e *ActivationEngine) phase6Score(
 	//     even though the engram's embedding is right there once loaded (#714-A2).
 	// A non-zero vectorScore from the HNSW pool is never overwritten.
 	// ftsScore is left at zero: BM25 requires corpus-level IDF statistics unavailable here.
-	if len(p1.embedding) > 0 {
+	if len(p1.embedding) > 0 && !p1.semanticDegraded {
 		embeds := make([][]float32, len(all))
 		var fallbackIdx []int
 		var fallbackIDs []storage.ULID
@@ -3579,6 +3797,14 @@ func resolveWeights(req *Weights, def DefaultWeights) resolvedWeights {
 		rw.ACTRHebScale = float64(*req.ACTRHebScale)
 	}
 	return rw
+}
+
+func redistributeDegradedWeights(w *resolvedWeights) {
+	if w.UseRRFFusion || w.FullTextRelevance <= 0 || w.SemanticSimilarity <= 0 {
+		return
+	}
+	w.FullTextRelevance += w.SemanticSimilarity
+	w.SemanticSimilarity = 0
 }
 
 func buildWhy(eng *storage.Engram, c ScoreComponents, hopPath []storage.ULID, hopConcepts []string, queryStr string, useACTR bool) string {

@@ -43,6 +43,7 @@ import (
 	"github.com/scrypster/muninndb/internal/plugin"
 	embedpkg "github.com/scrypster/muninndb/internal/plugin/embed"
 	enrichpkg "github.com/scrypster/muninndb/internal/plugin/enrich"
+	"github.com/scrypster/muninndb/internal/provider"
 	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/migrate"
@@ -207,35 +208,46 @@ func resolveEnrichInfo(cfg plugincfg.PluginConfig) rest.EnrichInfo {
 //   - enrichURL is not an openai:// URL
 //   - enrichURL already has an explicit base_url param
 //   - openAIOverride is empty or resolves to the default api.openai.com
-func injectOpenAIBaseURL(enrichURL, openAIOverride string) string {
+func injectOpenAIBaseURL(enrichURL, openAIOverride string) (string, error) {
 	if !strings.HasPrefix(strings.ToLower(enrichURL), "openai://") {
-		return enrichURL
+		return enrichURL, nil
 	}
 	parsed, err := neturl.Parse(enrichURL)
-	if err != nil || parsed.Query().Get("base_url") != "" {
-		return enrichURL
+	if err != nil {
+		return "", err
+	}
+	q, err := neturl.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("invalid openai enrich URL query: %w", err)
+	}
+	if _, hasBase := q["base_url"]; hasBase {
+		return enrichURL, nil
 	}
 	if openAIOverride == "" {
-		return enrichURL
+		return enrichURL, nil
 	}
-	// If MUNINN_OPENAI_URL is itself an openai:// URL, extract its base_url param.
-	// If it's a plain http(s) URL, use it directly as the base URL.
 	baseURL := openAIOverride
 	if strings.HasPrefix(strings.ToLower(openAIOverride), "openai://") {
 		p, err := neturl.Parse(openAIOverride)
 		if err != nil {
-			return enrichURL
+			return "", fmt.Errorf("invalid MUNINN_OPENAI_URL: %w", err)
 		}
-		b := p.Query().Get("base_url")
-		if b == "" {
-			return enrichURL // openai:// with no base_url = default api.openai.com, nothing to inject
+		pq, err := neturl.ParseQuery(p.RawQuery)
+		if err != nil {
+			return "", fmt.Errorf("invalid MUNINN_OPENAI_URL query: %w", err)
 		}
-		baseURL = b
+		values, hasOverrideBase := pq["base_url"]
+		if !hasOverrideBase {
+			return enrichURL, nil
+		}
+		if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
+			return "", fmt.Errorf("invalid MUNINN_OPENAI_URL: base_url must be a single non-empty URL")
+		}
+		baseURL = strings.TrimSpace(values[0])
 	}
-	q := parsed.Query()
 	q.Set("base_url", baseURL)
 	parsed.RawQuery = q.Encode()
-	return parsed.String()
+	return parsed.String(), nil
 }
 
 // resolveOpenAIEmbedProviderURL resolves an OpenAI embed URL override into a
@@ -261,15 +273,7 @@ func resolveOpenAIEmbedProviderURL(raw string) (string, error) {
 }
 
 func sanitizeProviderURLForLog(providerURL string) string {
-	parsed, err := neturl.Parse(providerURL)
-	if err != nil {
-		return providerURL
-	}
-	if strings.EqualFold(parsed.Scheme, "openai") {
-		parsed.RawQuery = ""
-		return parsed.String()
-	}
-	return providerURL
+	return provider.RedactEndpoint(providerURL)
 }
 
 // buildAuditLogger constructs the audit.Logger from env config and data dir.
@@ -333,6 +337,26 @@ func openAIEmbedLogAttrs(providerURL string) []any {
 // Returns both the activation.Embedder (for query embedding) and the underlying
 // plugin.EmbedPlugin (for the RetroactiveProcessor), or nil for the plugin if noop.
 func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir string) (activation.Embedder, plugin.EmbedPlugin, error) {
+	return buildEmbedderWithStateStore(ctx, cfg, dataDir, nil)
+}
+
+func buildEmbedderWithStateStore(ctx context.Context, cfg plugincfg.PluginConfig, dataDir string, stateStore provider.StateStore) (activation.Embedder, plugin.EmbedPlugin, error) {
+	embedder, plug, probe, err := buildEmbedderPrepared(ctx, cfg, dataDir, stateStore, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if probe != nil {
+		if probeErr := probe(ctx); probeErr != nil && errors.Is(probeErr, provider.ErrConfigInvalid) {
+			if plug != nil {
+				_ = plug.Close()
+			}
+			return nil, nil, probeErr
+		}
+	}
+	return embedder, plug, nil
+}
+
+func buildEmbedderPrepared(ctx context.Context, cfg plugincfg.PluginConfig, dataDir string, stateStore provider.StateStore, accounts *provider.AccountCoordinator) (activation.Embedder, plugin.EmbedPlugin, func(context.Context) error, error) {
 	const (
 		ollamaURL  = "MUNINN_OLLAMA_URL"
 		openaiKey  = "MUNINN_OPENAI_KEY"
@@ -346,11 +370,10 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 	)
 
 	openAIEnvOverride := strings.TrimSpace(os.Getenv(openaiURL))
-	openAIEnvOverrideInvalid := false
+	var openAIEnvOverrideErr error
 	if openAIEnvOverride != "" {
 		if _, err := resolveOpenAIEmbedProviderURL(openAIEnvOverride); err != nil {
-			openAIEnvOverrideInvalid = true
-			slog.Warn("invalid OpenAI URL override detected, OpenAI embedder disabled", "env_var", openaiURL, "error", err)
+			openAIEnvOverrideErr = err
 		}
 	}
 
@@ -373,10 +396,10 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 	}
 	if userLocalModel {
 		if cfg.EmbedModelPath == "" || cfg.EmbedTokenizerPath == "" {
-			return nil, nil, fmt.Errorf("embed_model_path and embed_tokenizer_path must both be set (got model=%q, tokenizer=%q)", cfg.EmbedModelPath, cfg.EmbedTokenizerPath)
+			return nil, nil, nil, fmt.Errorf("%w: embed_model_path and embed_tokenizer_path must both be set (got model=%q, tokenizer=%q)", provider.ErrConfigInvalid, cfg.EmbedModelPath, cfg.EmbedTokenizerPath)
 		}
 		if os.Getenv(localEmbed) == "0" {
-			return nil, nil, fmt.Errorf("%s=0 conflicts with the configured user local embed model (embed_model_path) — unset one of them", localEmbed)
+			return nil, nil, nil, fmt.Errorf("%w: %s=0 conflicts with the configured user local embed model (embed_model_path) — unset one of them", provider.ErrConfigInvalid, localEmbed)
 		}
 		// An env provider would silently win over the explicitly configured
 		// user model (env precedence) and could quietly embed at the wrong
@@ -384,7 +407,7 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 		// must not fight each other: fail loud.
 		for _, v := range []string{ollamaURL, openaiKey, voyageKey, cohereKey, googleKey, jinaKey, mistralKey} {
 			if os.Getenv(v) != "" {
-				return nil, nil, fmt.Errorf("%s conflicts with the configured user local embed model (embed_model_path) — unset one of them", v)
+				return nil, nil, nil, fmt.Errorf("%w: %s conflicts with the configured user local embed model (embed_model_path) — unset one of them", provider.ErrConfigInvalid, v)
 			}
 		}
 	}
@@ -405,70 +428,117 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 		return svc
 	}
 
-	// 1. Env var: Ollama
+	prepareSupervisedEmbedService := func(providerURL string, pcfg plugin.PluginConfig, providerLabel string) (*embedpkg.EmbedService, func(context.Context) error, error) {
+		logURL := sanitizeProviderURLForLog(providerURL)
+		svc, err := embedpkg.NewEmbedService(providerURL)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: embed provider %q URL invalid: %v", provider.ErrConfigInvalid, providerLabel, err)
+		}
+		if stateStore != nil {
+			svc.SetStateStore(stateStore)
+		}
+		svc.SetServerConfig(&cfg)
+		mgr, prepErr := svc.PrepareSupervised(pcfg, accounts, nil)
+		if prepErr != nil {
+			_ = svc.Close()
+			if errors.Is(prepErr, provider.ErrConfigInvalid) {
+				return nil, nil, fmt.Errorf("embed provider %q configuration invalid: %w", providerLabel, prepErr)
+			}
+			return nil, nil, fmt.Errorf("%w: embed provider %q configuration invalid: %v", provider.ErrConfigInvalid, providerLabel, prepErr)
+		}
+		probeFn := func(probeCtx context.Context) error {
+			initErr := svc.RunStartupProbe(probeCtx)
+			if initErr != nil {
+				if errors.Is(initErr, provider.ErrConfigInvalid) {
+					return fmt.Errorf("embed provider %q configuration invalid: %w", providerLabel, initErr)
+				}
+				if mgr.State() != provider.StatePausedOperatorAction {
+					slog.Warn("configured embed provider unreachable at startup, attached behind supervisor (refusing to substitute a different model)",
+						"embed_provider", providerLabel, "url", logURL, "state", mgr.State().String(), "error", initErr)
+				}
+				fmt.Fprintln(os.Stderr, "")
+				fmt.Fprintf(os.Stderr, "  ⚠  Configured embed provider %q could not be reached at startup (state=%s).\n", providerLabel, mgr.State().String())
+				fmt.Fprintln(os.Stderr, "     Semantic search is DISABLED, not silently switched to a different model —")
+				fmt.Fprintln(os.Stderr, "     substituting models would split this vault into incompatible embedding spaces.")
+				fmt.Fprintln(os.Stderr, "     The configured backend remains attached and will promote live on recovery.")
+				fmt.Fprintln(os.Stderr, "")
+			}
+			return initErr
+		}
+		return svc, probeFn, nil
+	}
+
 	if url := os.Getenv(ollamaURL); url != "" {
 		if err := plugin.ValidateOllamaURL(url); err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", ollamaURL, err)
+			return nil, nil, nil, fmt.Errorf("%w: %s: %v", provider.ErrConfigInvalid, ollamaURL, err)
 		}
 		slog.Info("initializing Ollama embedder", "url", sanitizeProviderURLForLog(url))
-		if svc := tryEmbedService(url, plugin.PluginConfig{}); svc != nil {
-			return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+		svc, probe, err := prepareSupervisedEmbedService(url, plugin.PluginConfig{}, "ollama")
+		if err != nil {
+			return nil, nil, nil, err
 		}
+		return embedpkg.NewEmbedServiceAdapter(svc), svc, probe, nil
 	}
 
-	// 1. Env var: OpenAI
 	if key := os.Getenv(openaiKey); key != "" {
-		if !openAIEnvOverrideInvalid {
-			openaiProviderURL, err := resolveOpenAIEmbedProviderURL(openAIEnvOverride)
-			if err != nil {
-				slog.Warn("failed to resolve OpenAI provider URL, skipping OpenAI embedder", "error", err)
-			} else {
-				slog.Info("initializing OpenAI embedder", openAIEmbedLogAttrs(openaiProviderURL)...)
-				if svc := tryEmbedService(openaiProviderURL, plugin.PluginConfig{APIKey: key}); svc != nil {
-					return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
-				}
-			}
+		if openAIEnvOverrideErr != nil {
+			return nil, nil, nil, fmt.Errorf("%w: invalid %s: %v", provider.ErrConfigInvalid, openaiURL, openAIEnvOverrideErr)
 		}
+		openaiProviderURL, err := resolveOpenAIEmbedProviderURL(openAIEnvOverride)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("%w: invalid OpenAI embed URL: %v", provider.ErrConfigInvalid, err)
+		}
+		slog.Info("initializing OpenAI embedder", openAIEmbedLogAttrs(openaiProviderURL)...)
+		svc, probe, err := prepareSupervisedEmbedService(openaiProviderURL, plugin.PluginConfig{APIKey: key}, "openai")
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return embedpkg.NewEmbedServiceAdapter(svc), svc, probe, nil
 	}
 
-	// 1. Env var: Voyage
 	if key := os.Getenv(voyageKey); key != "" {
 		slog.Info("initializing Voyage embedder")
-		if svc := tryEmbedService("voyage://voyage-3", plugin.PluginConfig{APIKey: key}); svc != nil {
-			return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+		svc, probe, err := prepareSupervisedEmbedService("voyage://voyage-3", plugin.PluginConfig{APIKey: key}, "voyage")
+		if err != nil {
+			return nil, nil, nil, err
 		}
+		return embedpkg.NewEmbedServiceAdapter(svc), svc, probe, nil
 	}
 
-	// 1. Env var: Cohere
 	if key := os.Getenv(cohereKey); key != "" {
 		slog.Info("initializing Cohere embedder")
-		if svc := tryEmbedService("cohere://embed-v4", plugin.PluginConfig{APIKey: key}); svc != nil {
-			return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+		svc, probe, err := prepareSupervisedEmbedService("cohere://embed-v4", plugin.PluginConfig{APIKey: key}, "cohere")
+		if err != nil {
+			return nil, nil, nil, err
 		}
+		return embedpkg.NewEmbedServiceAdapter(svc), svc, probe, nil
 	}
 
-	// 1. Env var: Google
 	if key := os.Getenv(googleKey); key != "" {
 		slog.Info("initializing Google embedder")
-		if svc := tryEmbedService("google://text-embedding-004", plugin.PluginConfig{APIKey: key}); svc != nil {
-			return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+		svc, probe, err := prepareSupervisedEmbedService("google://text-embedding-004", plugin.PluginConfig{APIKey: key}, "google")
+		if err != nil {
+			return nil, nil, nil, err
 		}
+		return embedpkg.NewEmbedServiceAdapter(svc), svc, probe, nil
 	}
 
-	// 1. Env var: Jina
 	if key := os.Getenv(jinaKey); key != "" {
 		slog.Info("initializing Jina embedder")
-		if svc := tryEmbedService("jina://jina-embeddings-v3", plugin.PluginConfig{APIKey: key}); svc != nil {
-			return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+		svc, probe, err := prepareSupervisedEmbedService("jina://jina-embeddings-v3", plugin.PluginConfig{APIKey: key}, "jina")
+		if err != nil {
+			return nil, nil, nil, err
 		}
+		return embedpkg.NewEmbedServiceAdapter(svc), svc, probe, nil
 	}
 
-	// 1. Env var: Mistral
 	if key := os.Getenv(mistralKey); key != "" {
 		slog.Info("initializing Mistral embedder")
-		if svc := tryEmbedService("mistral://mistral-embed", plugin.PluginConfig{APIKey: key}); svc != nil {
-			return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+		svc, probe, err := prepareSupervisedEmbedService("mistral://mistral-embed", plugin.PluginConfig{APIKey: key}, "mistral")
+		if err != nil {
+			return nil, nil, nil, err
 		}
+		return embedpkg.NewEmbedServiceAdapter(svc), svc, probe, nil
 	}
 
 	// explicitExternalProvider is true when the saved config names a specific
@@ -486,7 +556,7 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 			if userLocalModel {
 				svc, err := embedpkg.NewEmbedService("local://user-model")
 				if err != nil {
-					return nil, nil, fmt.Errorf("user local embed model: %w", err)
+					return nil, nil, nil, fmt.Errorf("user local embed model: %w", err)
 				}
 				slog.Info("initializing user-supplied local ONNX embedder from saved config",
 					"model_path", cfg.EmbedModelPath, "tokenizer_path", cfg.EmbedTokenizerPath)
@@ -503,7 +573,7 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 					// falls back to the bundled one — a broken path, tokenizer, or
 					// probe is a deterministic configuration error the operator
 					// must fix, unlike a transient provider outage (#582/#585).
-					return nil, nil, fmt.Errorf("user-supplied local embed model failed to initialize (refusing to fall back to the bundled model): %w", err)
+					return nil, nil, nil, fmt.Errorf("user-supplied local embed model failed to initialize (refusing to fall back to the bundled model): %w", err)
 				}
 				// A filename hinting at the e5 family combined with e5-unsuitable
 				// settings is the silent-degradation class this feature guards
@@ -519,27 +589,28 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 					}
 				}
 				return embedpkg.NewEmbedServiceAdapter(embedpkg.NewPrefixedEmbedPlugin(svc, cfg.EmbedQueryPrefix)),
-					embedpkg.NewPrefixedEmbedPlugin(svc, cfg.EmbedPassagePrefix), nil
+					embedpkg.NewPrefixedEmbedPlugin(svc, cfg.EmbedPassagePrefix), nil, nil
 			}
 			if os.Getenv(localEmbed) != "0" && embedpkg.LocalAvailable() {
 				slog.Info("initializing bundled local ONNX embedder from saved config", "data_dir", dataDir)
 				if svc := tryEmbedService("local://bge-small-en-v1.5", plugin.PluginConfig{DataDir: dataDir}); svc != nil {
-					return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+					return embedpkg.NewEmbedServiceAdapter(svc), svc, nil, nil
 				}
 				slog.Warn("bundled local embedder init failed (saved config), falling back")
 			}
 		case "ollama":
 			if err := plugin.ValidateOllamaURL(cfg.EmbedURL); err != nil {
-				return nil, nil, fmt.Errorf("embed_url: %w", err)
+				return nil, nil, nil, fmt.Errorf("%w: embed_url: %v", provider.ErrConfigInvalid, err)
 			}
 			slog.Info("initializing Ollama embedder from saved config", "url", sanitizeProviderURLForLog(cfg.EmbedURL))
-			if svc := tryEmbedService(cfg.EmbedURL, plugin.PluginConfig{}); svc != nil {
-				return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+			svc, probe, err := prepareSupervisedEmbedService(cfg.EmbedURL, plugin.PluginConfig{}, "ollama")
+			if err != nil {
+				return nil, nil, nil, err
 			}
+			return embedpkg.NewEmbedServiceAdapter(svc), svc, probe, nil
 		case "openai":
-			if openAIEnvOverrideInvalid {
-				slog.Warn("invalid OpenAI URL override is set, skipping OpenAI embedder from saved config", "env_var", openaiURL)
-				break
+			if openAIEnvOverrideErr != nil {
+				return nil, nil, nil, fmt.Errorf("%w: invalid %s: %v", provider.ErrConfigInvalid, openaiURL, openAIEnvOverrideErr)
 			}
 			openaiSource := cfg.EmbedURL
 			if openAIEnvOverride != "" {
@@ -547,42 +618,49 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 			}
 			openaiProviderURL, err := resolveOpenAIEmbedProviderURL(openaiSource)
 			if err != nil {
-				if strings.TrimSpace(openaiSource) != "" {
-					slog.Warn("invalid OpenAI URL in saved config, skipping OpenAI embedder", "error", err)
-				} else {
-					slog.Warn("failed to resolve OpenAI provider URL from saved config, skipping OpenAI embedder", "error", err)
-				}
-				break
+				return nil, nil, nil, fmt.Errorf("%w: invalid OpenAI embed URL: %v", provider.ErrConfigInvalid, err)
 			}
 			slog.Info("initializing OpenAI embedder from saved config", openAIEmbedLogAttrs(openaiProviderURL)...)
-			if svc := tryEmbedService(openaiProviderURL, plugin.PluginConfig{APIKey: cfg.EmbedAPIKey}); svc != nil {
-				return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+			svc, probe, err := prepareSupervisedEmbedService(openaiProviderURL, plugin.PluginConfig{APIKey: cfg.EmbedAPIKey}, "openai")
+			if err != nil {
+				return nil, nil, nil, err
 			}
+			return embedpkg.NewEmbedServiceAdapter(svc), svc, probe, nil
 		case "voyage":
 			slog.Info("initializing Voyage embedder from saved config")
-			if svc := tryEmbedService("voyage://voyage-3", plugin.PluginConfig{APIKey: cfg.EmbedAPIKey}); svc != nil {
-				return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+			svc, probe, err := prepareSupervisedEmbedService("voyage://voyage-3", plugin.PluginConfig{APIKey: cfg.EmbedAPIKey}, "voyage")
+			if err != nil {
+				return nil, nil, nil, err
 			}
+			return embedpkg.NewEmbedServiceAdapter(svc), svc, probe, nil
 		case "cohere":
 			slog.Info("initializing Cohere embedder from saved config")
-			if svc := tryEmbedService("cohere://embed-v4", plugin.PluginConfig{APIKey: cfg.EmbedAPIKey}); svc != nil {
-				return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+			svc, probe, err := prepareSupervisedEmbedService("cohere://embed-v4", plugin.PluginConfig{APIKey: cfg.EmbedAPIKey}, "cohere")
+			if err != nil {
+				return nil, nil, nil, err
 			}
+			return embedpkg.NewEmbedServiceAdapter(svc), svc, probe, nil
 		case "google":
 			slog.Info("initializing Google embedder from saved config")
-			if svc := tryEmbedService("google://text-embedding-004", plugin.PluginConfig{APIKey: cfg.EmbedAPIKey}); svc != nil {
-				return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+			svc, probe, err := prepareSupervisedEmbedService("google://text-embedding-004", plugin.PluginConfig{APIKey: cfg.EmbedAPIKey}, "google")
+			if err != nil {
+				return nil, nil, nil, err
 			}
+			return embedpkg.NewEmbedServiceAdapter(svc), svc, probe, nil
 		case "jina":
 			slog.Info("initializing Jina embedder from saved config")
-			if svc := tryEmbedService("jina://jina-embeddings-v3", plugin.PluginConfig{APIKey: cfg.EmbedAPIKey}); svc != nil {
-				return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+			svc, probe, err := prepareSupervisedEmbedService("jina://jina-embeddings-v3", plugin.PluginConfig{APIKey: cfg.EmbedAPIKey}, "jina")
+			if err != nil {
+				return nil, nil, nil, err
 			}
+			return embedpkg.NewEmbedServiceAdapter(svc), svc, probe, nil
 		case "mistral":
 			slog.Info("initializing Mistral embedder from saved config")
-			if svc := tryEmbedService("mistral://mistral-embed", plugin.PluginConfig{APIKey: cfg.EmbedAPIKey}); svc != nil {
-				return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+			svc, probe, err := prepareSupervisedEmbedService("mistral://mistral-embed", plugin.PluginConfig{APIKey: cfg.EmbedAPIKey}, "mistral")
+			if err != nil {
+				return nil, nil, nil, err
 			}
+			return embedpkg.NewEmbedServiceAdapter(svc), svc, probe, nil
 		}
 	}
 
@@ -594,7 +672,7 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 	if !explicitExternalProvider && cfg.EmbedProvider != "none" && os.Getenv(localEmbed) != "0" && embedpkg.LocalAvailable() {
 		slog.Info("initializing bundled local ONNX embedder", "data_dir", dataDir)
 		if svc := tryEmbedService("local://bge-small-en-v1.5", plugin.PluginConfig{DataDir: dataDir}); svc != nil {
-			return embedpkg.NewEmbedServiceAdapter(svc), svc, nil
+			return embedpkg.NewEmbedServiceAdapter(svc), svc, nil, nil
 		}
 		slog.Warn("bundled local embedder init failed, falling back to noop")
 	}
@@ -602,7 +680,7 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 	// 4. Noop
 	if explicitExternalProvider {
 		slog.Error("configured embed provider unreachable at startup, refusing to substitute a different model — semantic similarity disabled",
-			"embed_provider", cfg.EmbedProvider, "embed_url", cfg.EmbedURL)
+			"embed_provider", cfg.EmbedProvider, "embed_url", sanitizeProviderURLForLog(cfg.EmbedURL))
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintf(os.Stderr, "  ⚠  Configured embed provider %q could not be reached at startup.\n", cfg.EmbedProvider)
 		fmt.Fprintln(os.Stderr, "     Semantic search is DISABLED, not silently switched to a different model —")
@@ -610,7 +688,7 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 		fmt.Fprintln(os.Stderr, "     Fix the provider and restart, or run `muninn vault plasticity` / edit plugin_config.json")
 		fmt.Fprintln(os.Stderr, "     to switch providers, then `muninn vault reembed <name>` if you do change models.")
 		fmt.Fprintln(os.Stderr, "")
-		return activation.NewNoopEmbedder(), nil, nil
+		return activation.NewNoopEmbedder(), nil, nil, nil
 	}
 
 	slog.Warn("no embedder configured, semantic similarity disabled")
@@ -619,7 +697,7 @@ func buildEmbedder(ctx context.Context, cfg plugincfg.PluginConfig, dataDir stri
 	fmt.Fprintln(os.Stderr, "     To use a cloud embedder: set MUNINN_OPENAI_KEY (optionally MUNINN_OPENAI_URL), MUNINN_COHERE_KEY, MUNINN_GOOGLE_KEY, etc.")
 	fmt.Fprintln(os.Stderr, "     To disable this warning: set MUNINN_LOCAL_EMBED=0")
 	fmt.Fprintln(os.Stderr, "")
-	return activation.NewNoopEmbedder(), nil, nil
+	return activation.NewNoopEmbedder(), nil, nil, nil
 }
 
 // buildEnricher constructs an EnrichService from environment variables.
@@ -686,6 +764,27 @@ func logUnconfiguredVaults(listVaults func() ([]string, error), unconfigured fun
 // returns (nil, *enrichInitFailure) so the caller can record the failure in
 // the plugin registry; LLM enrichment stays disabled either way.
 func buildEnricher(ctx context.Context, cfg plugincfg.PluginConfig) (plugin.EnrichPlugin, *enrichInitFailure) {
+	return buildEnricherWithStateStore(ctx, cfg, nil)
+}
+
+func buildEnricherWithStateStore(ctx context.Context, cfg plugincfg.PluginConfig, stateStore provider.StateStore) (plugin.EnrichPlugin, *enrichInitFailure) {
+	plug, probe, failure := buildEnricherPrepared(cfg, stateStore, nil)
+	if failure != nil || plug == nil {
+		return plug, failure
+	}
+	if probe != nil {
+		if probeFailure := probe(ctx); probeFailure != nil {
+			if errors.Is(probeFailure.err, provider.ErrConfigInvalid) {
+				_ = plug.Close()
+				return nil, probeFailure
+			}
+			return plug, probeFailure
+		}
+	}
+	return plug, nil
+}
+
+func buildEnricherPrepared(cfg plugincfg.PluginConfig, stateStore provider.StateStore, accounts *provider.AccountCoordinator) (plugin.EnrichPlugin, func(context.Context) *enrichInitFailure, *enrichInitFailure) {
 	enrichURL := os.Getenv("MUNINN_ENRICH_URL")
 
 	// Fall back to saved config if env var is not set.
@@ -695,19 +794,27 @@ func buildEnricher(ctx context.Context, cfg plugincfg.PluginConfig) (plugin.Enri
 
 	if enrichURL == "" {
 		slog.Info("no enrich plugin configured, LLM enrichment disabled")
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	if err := cfg.ValidateEnrichMode(); err != nil {
 		slog.Warn("LLM enrichment disabled", "err", err)
-		return nil, &enrichInitFailure{name: enrichFailureName(enrichURL), err: err}
+		return nil, nil, &enrichInitFailure{name: enrichFailureName(enrichURL), err: err}
 	}
-	enrichURL = injectOpenAIBaseURL(enrichURL, strings.TrimSpace(os.Getenv("MUNINN_OPENAI_URL")))
-	slog.Info("initializing enrich plugin", "url", enrichURL)
+	injectedURL, err := injectOpenAIBaseURL(enrichURL, strings.TrimSpace(os.Getenv("MUNINN_OPENAI_URL")))
+	if err != nil {
+		wrapped := fmt.Errorf("%w: %v", provider.ErrConfigInvalid, err)
+		slog.Warn("enrich plugin URL parse failed, LLM enrichment disabled", "err", wrapped)
+		return nil, nil, &enrichInitFailure{name: enrichFailureName(enrichURL), err: wrapped}
+	}
+	enrichURL = injectedURL
+	logURL := sanitizeProviderURLForLog(enrichURL)
+	slog.Info("initializing enrich plugin", "url", logURL)
 	svc, err := enrichpkg.NewEnrichService(enrichURL)
 	if err != nil {
-		slog.Warn("enrich plugin URL parse failed, LLM enrichment disabled", "err", err)
-		return nil, &enrichInitFailure{name: enrichFailureName(enrichURL), err: err}
+		wrapped := fmt.Errorf("%w: %v", provider.ErrConfigInvalid, err)
+		slog.Warn("enrich plugin URL parse failed, LLM enrichment disabled", "err", wrapped)
+		return nil, nil, &enrichInitFailure{name: enrichFailureName(enrichURL), err: wrapped}
 	}
 
 	// MUNINN_ANTHROPIC_KEY is an alias for MUNINN_ENRICH_API_KEY when using Anthropic.
@@ -721,18 +828,110 @@ func buildEnricher(ctx context.Context, cfg plugincfg.PluginConfig) (plugin.Enri
 	if apiKey == "" {
 		apiKey = cfg.EnrichAPIKey // saved config fallback
 	}
+	if stateStore != nil {
+		svc.SetStateStore(stateStore)
+	}
 	svc.SetEnrichConfig(&cfg)
-	if err := svc.Init(ctx, plugin.PluginConfig{APIKey: apiKey}); err != nil {
-		slog.Warn("enrich plugin init failed (LLM provider may be down), LLM enrichment disabled", "err", err)
-		return nil, &enrichInitFailure{name: svc.Name(), err: err}
+	mgr, prepErr := svc.PrepareSupervised(plugin.PluginConfig{APIKey: apiKey}, accounts, nil)
+	if prepErr != nil {
+		slog.Warn("enrich plugin init failed due to local configuration error, LLM enrichment disabled", "err", prepErr)
+		_ = svc.Close()
+		return nil, nil, &enrichInitFailure{name: svc.Name(), err: prepErr}
 	}
 
-	stages := svc.EnabledStages()
-	if len(stages) == 0 {
-		slog.Warn("all enrichment stages are disabled, background enrichment will mark memories complete without processing them")
+	probeFn := func(probeCtx context.Context) *enrichInitFailure {
+		initErr := svc.RunStartupProbe(probeCtx)
+		if initErr != nil {
+			if errors.Is(initErr, provider.ErrConfigInvalid) {
+				slog.Warn("enrich plugin init failed due to local configuration error, LLM enrichment disabled", "err", initErr)
+				return &enrichInitFailure{name: svc.Name(), err: initErr}
+			}
+			slog.Warn("enrich plugin initial probe failed, attached behind supervisor", "name", svc.Name(), "state", mgr.State().String(), "err", initErr)
+			return &enrichInitFailure{name: svc.Name(), err: initErr}
+		}
+		stages := svc.EnabledStages()
+		if len(stages) == 0 {
+			slog.Warn("all enrichment stages are disabled, background enrichment will mark memories complete without processing them")
+		}
+		slog.Info("enrich plugin initialized", "url", logURL, "mode", cmp.Or(cfg.EnrichMode, "full"), "stages", stages)
+		return nil
 	}
-	slog.Info("enrich plugin initialized", "url", enrichURL, "mode", cmp.Or(cfg.EnrichMode, "full"), "stages", stages)
-	return svc, nil
+	return svc, probeFn, nil
+}
+
+type serverProviders struct {
+	embedder      activation.Embedder
+	embedPlugin   plugin.EmbedPlugin
+	enrichPlugin  plugin.EnrichPlugin
+	enrichInitErr *enrichInitFailure
+	registry      *plugin.Registry
+}
+
+func initServerProviders(ctx context.Context, cfg plugincfg.PluginConfig, dataDir string, stateStore provider.StateStore) (*serverProviders, error) {
+	registry := plugin.NewRegistry()
+	accounts := registry.AccountCoordinator()
+
+	embedder, embedPlugin, embedProbe, err := buildEmbedderPrepared(ctx, cfg, dataDir, stateStore, accounts)
+	if err != nil {
+		return nil, err
+	}
+
+	enrichPlugin, enrichProbe, enrichInitErr := buildEnricherPrepared(cfg, stateStore, accounts)
+	if enrichInitErr != nil && errors.Is(enrichInitErr.err, provider.ErrConfigInvalid) {
+		if embedPlugin != nil {
+			_ = embedPlugin.Close()
+		}
+		return nil, enrichInitErr.err
+	}
+
+	if embedProbe != nil {
+		if probeErr := embedProbe(ctx); probeErr != nil && errors.Is(probeErr, provider.ErrConfigInvalid) {
+			if embedPlugin != nil {
+				_ = embedPlugin.Close()
+			}
+			if enrichPlugin != nil {
+				_ = enrichPlugin.Close()
+			}
+			return nil, probeErr
+		}
+	}
+
+	if enrichProbe != nil {
+		if probeFailure := enrichProbe(ctx); probeFailure != nil {
+			if errors.Is(probeFailure.err, provider.ErrConfigInvalid) {
+				if embedPlugin != nil {
+					_ = embedPlugin.Close()
+				}
+				if enrichPlugin != nil {
+					_ = enrichPlugin.Close()
+				}
+				return nil, probeFailure.err
+			}
+			enrichInitErr = probeFailure
+		}
+	}
+
+	if embedPlugin != nil {
+		if err := registry.Register(embedPlugin); err != nil {
+			slog.Warn("failed to register embed plugin in registry", "err", err)
+		}
+	}
+	if enrichInitErr != nil {
+		registry.RegisterFailed(enrichInitErr.name, plugin.TierEnrich, enrichInitErr.err)
+	}
+	if enrichPlugin != nil {
+		if err := registry.Register(enrichPlugin); err != nil {
+			slog.Warn("failed to register enrich plugin in registry", "err", err)
+		}
+	}
+
+	return &serverProviders{
+		embedder:      embedder,
+		embedPlugin:   embedPlugin,
+		enrichPlugin:  enrichPlugin,
+		enrichInitErr: enrichInitErr,
+		registry:      registry,
+	}, nil
 }
 
 // enrichFailureName derives a stable plugin name from an enrich URL for the
@@ -1384,10 +1583,20 @@ func runServer() {
 		slog.Warn("failed to load plugin config, using defaults", "err", err)
 	}
 
-	// Build embedder: env vars → saved config → local bundled → noop.
+	providerStateStore := provider.NewPebbleStateStore(db)
+
 	initCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	embedder, embedPlugin, err := buildEmbedder(initCtx, savedPluginCfg, *dataDir)
+	providers, err := initServerProviders(initCtx, savedPluginCfg, *dataDir, providerStateStore)
 	cancel()
+	if err != nil {
+		slog.Error("provider initialization failed", "err", err)
+		os.Exit(1)
+	}
+	embedder := providers.embedder
+	embedPlugin := providers.embedPlugin
+	enrichPlugin := providers.enrichPlugin
+	pluginRegistry := providers.registry
+
 	// Resolve the model identifier for the COG-26 semantic noise-baseline
 	// registry (internal/plugin/embed/baseline.go). embedPlugin's concrete
 	// type (*embedpkg.EmbedService for every built-in provider) exposes it;
@@ -1396,10 +1605,6 @@ func runServer() {
 	embedModelName := ""
 	if m, ok := embedPlugin.(interface{ Model() string }); ok {
 		embedModelName = m.Model()
-	}
-	if err != nil {
-		slog.Error("embedder build failed", "err", err)
-		os.Exit(1)
 	}
 
 	// Determine embedder provider and model for the status endpoint.
@@ -1420,11 +1625,6 @@ func runServer() {
 	if embedPlugin != nil {
 		warnVaultDimMismatches(store, embedPlugin.Dimension())
 	}
-
-	// Build enrich plugin (optional): env vars → saved config.
-	enrichCtx, enrichCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	enrichPlugin, enrichInitErr := buildEnricher(enrichCtx, savedPluginCfg)
-	enrichCancel()
 
 	// Build HNSW registry (multi-vault, lazy-loading)
 	hnswRegistry := hnswpkg.NewRegistry(db)
@@ -1562,6 +1762,8 @@ func runServer() {
 		clusterCogWG.Wait()
 		return nil
 	}
+	var retroProcsMu sync.RWMutex
+	var retroProcs []*plugin.RetroactiveProcessor
 
 	// Wire cluster role change callbacks now that the engine exists.
 	if coordinator != nil {
@@ -1602,6 +1804,12 @@ func runServer() {
 				defer clusterCogWG.Done()
 				_ = conf.Worker.Run(cogCtx)
 			}()
+
+			retroProcsMu.RLock()
+			for _, proc := range retroProcs {
+				proc.Notify()
+			}
+			retroProcsMu.RUnlock()
 		}
 		coordinator.OnBecameLobe = func() {
 			slog.Info("[cluster] node demoted to Lobe — stopping cognitive workers")
@@ -1613,23 +1821,7 @@ func runServer() {
 	// Create wrapper for REST that handles the context
 	restWrapper := rest.NewEngineWrapper(eng, hnswRegistry)
 
-	// Build plugin registry and register active plugins.
-	pluginRegistry := plugin.NewRegistry()
-	if embedPlugin != nil {
-		if err := pluginRegistry.Register(embedPlugin); err != nil {
-			slog.Warn("failed to register embed plugin in registry", "err", err)
-		}
-	}
-	// Surface a configured-but-failed enrich plugin in the registry so the status
-	// endpoint reports the init error instead of the plugin being silently absent
-	// (which the UI reads as "Not configured"). See issue #453.
-	if enrichInitErr != nil {
-		pluginRegistry.RegisterFailed(enrichInitErr.name, plugin.TierEnrich, enrichInitErr.err)
-	}
 	if enrichPlugin != nil {
-		if err := pluginRegistry.Register(enrichPlugin); err != nil {
-			slog.Warn("failed to register enrich plugin in registry", "err", err)
-		}
 		eng.SetEnrichPlugin(enrichPlugin)
 		if timeoutStr := os.Getenv("MUNINN_ENRICH_TIMEOUT"); timeoutStr != "" {
 			if d, err := time.ParseDuration(timeoutStr); err == nil && d > 0 {
@@ -1843,6 +2035,9 @@ func runServer() {
 	var retroProcessor *plugin.RetroactiveProcessor
 	if embedPlugin != nil {
 		retroProcessor = plugin.NewRetroactiveProcessor(pStore, embedPlugin, plugin.DigestEmbed)
+		if coordinator != nil {
+			retroProcessor.SetReplicaProbe(coordinator.IsFollower)
+		}
 		// Re-evaluate push subscriptions once each engram's embedding lands (#512),
 		// so vector-scored matches on freshly-written engrams are not missed.
 		retroProcessor.SetOnEmbed(eng.ReevaluatePushOnEmbed)
@@ -1852,7 +2047,13 @@ func runServer() {
 			retroProcessor.SetOnEmbedded(eng.WriteTwinOnEmbedded)
 			eng.SetWriteTwinFeed(retroProcessor)
 		}
+		retroProcsMu.Lock()
+		retroProcs = append(retroProcs, retroProcessor)
+		retroProcsMu.Unlock()
 		retroProcessor.Start(ctx)
+		if coordinator != nil && coordinator.IsLeader() {
+			retroProcessor.Notify()
+		}
 		slog.Info("retroactive embed processor started")
 	}
 
@@ -1861,7 +2062,16 @@ func runServer() {
 	var enrichProcessor *plugin.RetroactiveProcessor
 	if enrichPlugin != nil {
 		enrichProcessor = plugin.NewRetroactiveProcessor(pStore, enrichPlugin, plugin.DigestEnrich)
+		if coordinator != nil {
+			enrichProcessor.SetReplicaProbe(coordinator.IsFollower)
+		}
+		retroProcsMu.Lock()
+		retroProcs = append(retroProcs, enrichProcessor)
+		retroProcsMu.Unlock()
 		enrichProcessor.Start(ctx)
+		if coordinator != nil && coordinator.IsLeader() {
+			enrichProcessor.Notify()
+		}
 		slog.Info("retroactive enrich processor started")
 	}
 

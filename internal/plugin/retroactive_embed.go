@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"net/http"
+
+	"github.com/scrypster/muninndb/internal/provider"
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
 func (rp *RetroactiveProcessor) embedBatch(ctx context.Context, embedder EmbedPlugin, batch []pendingEngram) batchProgress {
@@ -40,6 +43,19 @@ func (rp *RetroactiveProcessor) embedBatch(ctx context.Context, embedder EmbedPl
 			progress.state = passInvalidated
 			return progress
 		}
+		if provider.IsStateError(err) {
+			var se *provider.StateError
+			if errors.As(err, &se) && se.State == provider.StatePausedOperatorAction {
+				progress.failed = len(live) - progress.completed
+				progress.state = passPaused
+				return progress
+			}
+		}
+		if rp.manager != nil && rp.manager.State() == provider.StatePausedOperatorAction {
+			progress.failed = len(live) - progress.completed
+			progress.state = passPaused
+			return progress
+		}
 		slog.Warn("retroactive processor: embedding batch left pending", "provider", embedder.Name(), "count", len(live), "error", err)
 		progress.failed = len(live) - progress.completed
 		progress.state = passFailed
@@ -51,13 +67,44 @@ func (rp *RetroactiveProcessor) embedTexts(ctx context.Context, embedder EmbedPl
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	var epoch provider.AdmissionEpoch
+	if rp.manager != nil {
+		epoch = rp.manager.AdmissionEpoch()
+	}
+
 	vectors, err := embedder.Embed(ctx, texts)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if provider.IsStateError(err) {
+			return err
+		}
+		if rp.manager != nil {
+			if outcome, alreadyObserved := provider.ObservedBy(err, rp.manager); alreadyObserved {
+				if outcome.Disposition == provider.DispositionOperatorAction ||
+					outcome.Disposition == provider.DispositionRateLimited ||
+					outcome.Disposition == provider.DispositionTransient {
+					rp.clearPending400()
+				}
+				return err
+			}
+		}
 		providerErr, ok := errors.AsType[*ProviderError](err)
-		if !ok || !providerErr.IsPermanentContent() {
+		if !ok {
+			if rp.manager != nil {
+				outcome := rp.manager.ObserveItemError(ctx, epoch, "", err)
+				if outcome.Disposition == provider.DispositionOperatorAction {
+					rp.clearPending400()
+				}
+			}
+			return err
+		}
+		if !providerErr.IsPermanentContent() {
+			if rp.manager != nil {
+				rp.manager.ObserveItemError(ctx, epoch, "", providerErr)
+			}
+			rp.clearPending400()
 			return err
 		}
 		if len(items) > 1 {
@@ -67,21 +114,60 @@ func (rp *RetroactiveProcessor) embedTexts(ctx context.Context, embedder EmbedPl
 			}
 			return rp.embedTexts(ctx, embedder, items[middle:], texts[middle:], progress)
 		}
-		if providerErr.StatusCode == http.StatusBadRequest && progress.completed == 0 && progress.failed == 0 {
-			if err := probeEmbed(ctx, embedder); err != nil {
+
+		item := items[0]
+		id := item.ref.ID
+		inputHash := storage.EnrichmentInputHash(item.eng)
+		if rp.manager != nil {
+			itemKey := rp.recordPending400(item.ref, DigestEmbed, inputHash, item.eng.UpdatedAt, epoch)
+			outcome := rp.manager.ObserveItemError(ctx, epoch, itemKey, providerErr)
+			switch outcome.Disposition {
+			case provider.DispositionOperatorAction:
+				rp.clearPending400()
+				return &provider.StateError{
+					Name:       embedder.Name(),
+					State:      provider.StatePausedOperatorAction,
+					StatusCode: outcome.Classification.StatusCode,
+					Reason:     outcome.Classification.Reason,
+				}
+			case provider.DispositionRateLimited, provider.DispositionTransient:
+				rp.clearPending400()
 				return err
+			case provider.DispositionDefer400:
+				slog.Warn("retroactive processor: embedding 400 deferred pending confirmation", "engram_id", id.String(), "error", err)
+				progress.failed++
+				return nil
+			case provider.DispositionPermanentContent:
+				slog.Warn("retroactive processor: embedding input rejected", "engram_id", id.String(), "error", err)
+				progress.latched += rp.latchConfirmedItems(ctx, outcome.ConfirmedItems, DigestEmbedFailed)
+				progress.failed++
+				return nil
 			}
 		}
-		ref := items[0].ref
-		slog.Warn("retroactive processor: embedding input rejected", "engram_id", ref.ID.String(), "error", err)
-		if flagErr := rp.store.SetDigestFlag(ctx, ref, DigestEmbedFailed); flagErr != nil {
-			slog.Warn("retroactive processor: cannot record rejected input", "engram_id", ref.ID.String(), "error", flagErr)
+
+		slog.Warn("retroactive processor: embedding input rejected", "engram_id", id.String(), "error", err)
+		if fs, ok := rp.store.(StageFailureStore); ok {
+			flagErr := fs.MarkDigestStageFailed(ctx, item.ref, DigestEmbed, inputHash, item.eng.UpdatedAt)
+			if flagErr == nil {
+				progress.latched++
+			} else if !errors.Is(flagErr, storage.ErrNotFound) && !errors.Is(flagErr, ErrEnrichmentSupersededDeleted) && !errors.Is(flagErr, mbp.ErrNotLeader) {
+				slog.Warn("retroactive processor: cannot record rejected input", "engram_id", id.String(), "error", flagErr)
+			}
+		} else if flagErr := rp.store.SetDigestFlag(ctx, item.ref, DigestEmbedFailed); flagErr != nil {
+			slog.Warn("retroactive processor: cannot record rejected input", "engram_id", id.String(), "error", flagErr)
 		} else {
 			progress.latched++
 		}
 		progress.failed++
 		return nil
 	}
+
+	if rp.manager != nil {
+		if confirmed := rp.manager.RecordSuccess(epoch); len(confirmed) > 0 {
+			progress.latched += rp.latchConfirmedItems(ctx, confirmed, DigestEmbedFailed)
+		}
+	}
+
 	dim := embedder.Dimension()
 	if dim <= 0 || len(vectors)%len(items) != 0 || len(vectors)/len(items) != dim {
 		return fmt.Errorf("invalid embedding batch: %d values for %d inputs of dimension %d", len(vectors), len(items), dim)
@@ -92,6 +178,14 @@ func (rp *RetroactiveProcessor) embedTexts(ctx context.Context, embedder EmbedPl
 		}
 		vec := vectors[i*dim : (i+1)*dim]
 		if err := rp.storeEmbedding(ctx, item, vec); err != nil {
+			if errors.Is(err, storage.ErrNotFound) || errors.Is(err, ErrEnrichmentSupersededDeleted) {
+				slog.Debug("retroactive processor: embedding skipped (superseded_deleted)", "engram_id", item.ref.ID.String())
+				continue
+			}
+			if errors.Is(err, mbp.ErrNotLeader) {
+				progress.state = passInvalidated
+				return nil
+			}
 			slog.Warn("retroactive processor: embedding left pending", "engram_id", item.ref.ID.String(), "error", err)
 			progress.failed++
 			continue
@@ -112,6 +206,28 @@ func (rp *RetroactiveProcessor) storeEmbedding(ctx context.Context, item pending
 	if !nonzero {
 		return errors.New("embedding contains only zeros")
 	}
+	inputHash := storage.EnrichmentInputHash(item.eng)
+	if aes, ok := rp.store.(AtomicEmbeddingStore); ok {
+		applied, err := aes.ApplyEmbeddingAtomic(ctx, item.ref, vec, rp.flagBit, inputHash)
+		if err != nil {
+			if applied && errors.Is(err, ErrEmbeddingIndexDeferred) {
+				slog.Warn("retroactive processor: embedding committed durably; HNSW index will reload from storage",
+					"engram_id", item.ref.ID.String(), "error", err)
+			} else {
+				return err
+			}
+		}
+		if !applied {
+			return nil
+		}
+		if rp.onEmbed != nil {
+			rp.onEmbed(item.ref.WS, item.eng, append([]float32(nil), vec...))
+		}
+		if rp.onEmbedded != nil {
+			rp.onEmbedded(item.ref.WS, item.eng, append([]float32(nil), vec...))
+		}
+		return nil
+	}
 	if err := rp.store.UpdateEmbedding(ctx, item.ref, vec); err != nil {
 		return fmt.Errorf("store vector: %w", err)
 	}
@@ -126,6 +242,9 @@ func (rp *RetroactiveProcessor) storeEmbedding(ctx context.Context, item pending
 	}
 	if err := rp.store.AutoLinkByEmbedding(ctx, item.ref, vec); err != nil {
 		slog.Warn("retroactive processor: linking failed", "engram_id", item.ref.ID.String(), "error", err)
+	}
+	if fs, ok := rp.store.(StageFailureStore); ok {
+		return fs.SetDigestFlagIfLive(ctx, item.ref, rp.flagBit, inputHash)
 	}
 	return rp.store.SetDigestFlag(ctx, item.ref, rp.flagBit)
 }

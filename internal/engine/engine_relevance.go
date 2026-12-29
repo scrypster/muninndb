@@ -203,10 +203,10 @@ func applyRelevanceBands(
 // baseline. Shared by applyRelevanceBands and the entity-boost seed rule so the
 // two cannot disagree about whether a response is calibrated.
 func responseBandBasis(cal activation.RelevanceCalibration, semanticDegraded bool) string {
-	basis := activation.FusionBandBasis(cal.FusionMode)
-	if basis == "" && semanticDegraded {
-		basis = activation.BasisSemanticDegraded
+	if semanticDegraded {
+		return activation.BasisSemanticDegraded
 	}
+	basis := activation.FusionBandBasis(cal.FusionMode)
 	if basis == "" && cal.SemanticBaseline <= 0 {
 		// Same arithmetic (identity transform, raw-cosine noise floor ~0.45,
 		// no honest band), two OPPOSITE causes — name the right one. An

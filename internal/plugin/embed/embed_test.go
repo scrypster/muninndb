@@ -77,7 +77,8 @@ func TestEmbedServiceTier(t *testing.T) {
 }
 
 func TestEmbedServiceDimension(t *testing.T) {
-	es := &EmbedService{dim: 1536}
+	es := &EmbedService{}
+	es.runtime.Store(&embedRuntime{dim: 1536})
 	if es.Dimension() != 1536 {
 		t.Errorf("expected dimension 1536, got %d", es.Dimension())
 	}
@@ -219,9 +220,8 @@ func TestEmbedService_Embed_AfterClose(t *testing.T) {
 }
 
 func TestEmbedService_Close_WithProviderError(t *testing.T) {
-	es := &EmbedService{
-		provider: &failingCloseProvider{},
-	}
+	es := &EmbedService{}
+	es.runtime.Store(&embedRuntime{provider: &failingCloseProvider{}})
 
 	err := es.Close()
 	if err == nil {
@@ -317,7 +317,7 @@ func TestEmbedService_OpenAI_Init_Success(t *testing.T) {
 		t.Errorf("expected dimension 3, got %d", es.Dimension())
 	}
 
-	if es.limiter == nil {
+	if rt := es.runtime.Load(); rt == nil || rt.limiter == nil {
 		t.Error("expected non-nil rate limiter for OpenAI")
 	}
 }
@@ -351,7 +351,7 @@ func TestEmbedService_Voyage_Init_Success(t *testing.T) {
 		t.Errorf("expected dimension 3, got %d", es.Dimension())
 	}
 
-	if es.limiter == nil {
+	if rt := es.runtime.Load(); rt == nil || rt.limiter == nil {
 		t.Error("expected non-nil rate limiter for Voyage")
 	}
 }
@@ -374,7 +374,8 @@ func (m *mockHardwareProvider) Close() error              { return nil }
 func (m *mockHardwareProvider) HardwareAccelerated() bool { return m.accelerated }
 
 func TestEmbedService_HardwareAccelerated_Delegates(t *testing.T) {
-	svc := &EmbedService{provider: &mockHardwareProvider{accelerated: true, dims: 2}}
+	svc := &EmbedService{}
+	svc.runtime.Store(&embedRuntime{provider: &mockHardwareProvider{accelerated: true, dims: 2}})
 	if !svc.HardwareAccelerated() {
 		t.Error("expected HardwareAccelerated()=true when inner provider reports GPU")
 	}
@@ -394,8 +395,8 @@ func (s *simpleProvider) MaxBatchSize() int { return 1 }
 func (s *simpleProvider) Close() error      { return nil }
 
 func TestEmbedService_HardwareAccelerated_NotSupported(t *testing.T) {
-	// Use a provider that does NOT implement plugin.HardwareAwarePlugin
-	svc := &EmbedService{provider: &simpleProvider{}}
+	svc := &EmbedService{}
+	svc.runtime.Store(&embedRuntime{provider: &simpleProvider{}})
 	if svc.HardwareAccelerated() {
 		t.Error("expected HardwareAccelerated()=false when provider does not implement HardwareAwarePlugin")
 	}

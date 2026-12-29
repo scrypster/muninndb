@@ -103,8 +103,9 @@ type ClusterCoordinator struct {
 	tokenManager *JoinTokenManager
 	tls          *ClusterTLS
 
-	role   NodeRole
-	roleMu sync.RWMutex
+	role     NodeRole
+	roleMu   sync.RWMutex
+	commitMu sync.RWMutex
 
 	// roleCallbackMu serializes OnBecameCortex and OnBecameLobe invocations
 	// against each other. handlePromotion calls OnBecameCortex synchronously on
@@ -528,9 +529,7 @@ func (c *ClusterCoordinator) runAsCortex(ctx context.Context) error {
 		if found && ldrEpoch >= currentEpoch {
 			slog.Info("cluster: existing cortex found at startup; deferring instead of retaking leadership",
 				"node", c.cfg.NodeID, "cortex", ldrID, "epoch", ldrEpoch)
-			c.roleMu.Lock()
-			c.role = RoleReplica // we're following, not leading — report as a replica
-			c.roleMu.Unlock()
+			c.setNonLeaderRole(RoleReplica)
 			c.election.HandleCortexClaim(mbp.CortexClaim{
 				CortexID: ldrID, CortexAddr: ldrAddr, Epoch: ldrEpoch, FencingToken: ldrEpoch,
 			})
@@ -707,9 +706,7 @@ func (c *ClusterCoordinator) joinWithRetry(ctx context.Context, seeds []string, 
 
 // runAsLobe connects to seed, joins, then blocks while receiving replication.
 func (c *ClusterCoordinator) runAsLobe(ctx context.Context) error {
-	c.roleMu.Lock()
-	c.role = RoleReplica
-	c.roleMu.Unlock()
+	c.setNonLeaderRole(RoleReplica)
 
 	if len(c.cfg.Seeds) == 0 {
 		return errors.New("cluster: lobe requires at least one seed address")
@@ -1011,9 +1008,7 @@ func (c *ClusterCoordinator) sendReplAck(cortexID string, conn net.Conn) {
 
 // runAsSentinel starts MSP only, participates in voting, no data.
 func (c *ClusterCoordinator) runAsSentinel(ctx context.Context) error {
-	c.roleMu.Lock()
-	c.role = RoleSentinel
-	c.roleMu.Unlock()
+	c.setNonLeaderRole(RoleSentinel)
 
 	// Mark the election as sentinel: grants votes but never starts elections.
 	c.election.SetSentinel(true)
@@ -1027,9 +1022,7 @@ func (c *ClusterCoordinator) runAsSentinel(ctx context.Context) error {
 // Cognitive side effects received during Apply are silently discarded — the
 // Observer has no workers and does not forward effects to the Cortex.
 func (c *ClusterCoordinator) runAsObserver(ctx context.Context) error {
-	c.roleMu.Lock()
-	c.role = RoleObserver
-	c.roleMu.Unlock()
+	c.setNonLeaderRole(RoleObserver)
 
 	if len(c.cfg.Seeds) == 0 {
 		return errors.New("cluster: observer requires at least one seed address")
@@ -1940,11 +1933,17 @@ func (c *ClusterCoordinator) pushRoleEvent(ev roleEvent) {
 	}
 }
 
+func (c *ClusterCoordinator) setNonLeaderRole(role NodeRole) {
+	c.commitMu.Lock()
+	c.roleMu.Lock()
+	c.role = role
+	c.roleMu.Unlock()
+	c.commitMu.Unlock()
+}
+
 // handleDemotion is called when this node loses Cortex status.
 func (c *ClusterCoordinator) handleDemotion(cause demotionCause) {
-	c.roleMu.Lock()
-	c.role = RoleReplica
-	c.roleMu.Unlock()
+	c.setNonLeaderRole(RoleReplica)
 	if c.applier != nil {
 		c.applier.stepDown()
 	}

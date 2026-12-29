@@ -3,6 +3,7 @@ package rest
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 
 type restTestEnrichPlugin struct {
 	result *plugin.EnrichmentResult
+	calls  atomic.Int32
 }
 
 func (p *restTestEnrichPlugin) Name() string            { return "rest-test-enrich" }
@@ -22,6 +24,7 @@ func (p *restTestEnrichPlugin) Init(_ context.Context, _ plugin.PluginConfig) er
 }
 func (p *restTestEnrichPlugin) Close() error { return nil }
 func (p *restTestEnrichPlugin) Enrich(_ context.Context, _ *plugin.Engram, _ plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
+	p.calls.Add(1)
 	return p.result, nil
 }
 
@@ -250,5 +253,29 @@ func TestRESTEngineWrapperRetryEnrich_VaultWriteAdmissionBlocksClearResurrection
 	}
 	if got, err := eng.Store().GetEngramUncached(ctx, ws, id); err == nil && got != nil {
 		t.Fatalf("REST RetryEnrich resurrected cleared engram: %+v", got)
+	}
+}
+
+func TestRESTEngineWrapperRetryEnrich_ExpiredActiveRowMakesZeroProviderCalls(t *testing.T) {
+	eng := newRESTEngine(t)
+	ctx := context.Background()
+	vault := "rest-retry-expired"
+	ws := eng.Store().ResolveVaultPrefix(vault)
+	id, err := eng.Store().WriteEngram(ctx, ws, &storage.Engram{
+		State:      storage.StateActive,
+		Concept:    "expired rest row",
+		Content:    "expired private text",
+		ValidUntil: time.Now().Add(-time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("WriteEngram: %v", err)
+	}
+	enricher := &restTestEnrichPlugin{result: &plugin.EnrichmentResult{Summary: "should never run"}}
+	wrapper := &RESTEngineWrapper{engine: eng, enricher: enricher}
+	if resp, err := wrapper.RetryEnrich(ctx, vault, id.String()); !errors.Is(err, plugin.ErrEnrichmentSupersededDeleted) || resp != nil {
+		t.Fatalf("REST RetryEnrich on expired row = (%+v, %v), want ErrEnrichmentSupersededDeleted", resp, err)
+	}
+	if enricher.calls.Load() != 0 {
+		t.Fatalf("REST RetryEnrich made %d provider calls for expired row, want 0", enricher.calls.Load())
 	}
 }

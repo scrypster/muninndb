@@ -53,7 +53,13 @@ func (c *ClusterCoordinator) IsFollower() bool {
 // every append proceeds.
 func LocalAppendFunc(coordinator *ClusterCoordinator, log *ReplicationLog) func(op uint8, key, value []byte) error {
 	return func(op uint8, key, value []byte) error {
-		if coordinator != nil && coordinator.IsFollower() {
+		if coordinator == nil {
+			_, err := log.Append(WALOp(op), key, value)
+			return err
+		}
+		coordinator.commitMu.RLock()
+		defer coordinator.commitMu.RUnlock()
+		if coordinator.IsFollower() {
 			return nil
 		}
 		_, err := log.Append(WALOp(op), key, value)
@@ -63,9 +69,19 @@ func LocalAppendFunc(coordinator *ClusterCoordinator, log *ReplicationLog) func(
 
 func LocalCommitFunc(coordinator *ClusterCoordinator, log *ReplicationLog) func(*pebble.Batch, func() error) error {
 	return func(batch *pebble.Batch, commit func() error) error {
-		if coordinator != nil && coordinator.IsFollower() {
+		if coordinator == nil {
+			return log.CommitBatch(batch, commit)
+		}
+		coordinator.commitMu.RLock()
+		defer coordinator.commitMu.RUnlock()
+		if coordinator.IsFollower() {
 			return mbp.ErrNotLeader
 		}
-		return log.CommitBatch(batch, commit)
+		return log.CommitBatch(batch, func() error {
+			if coordinator.IsFollower() {
+				return mbp.ErrNotLeader
+			}
+			return commit()
+		})
 	}
 }

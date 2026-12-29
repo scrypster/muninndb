@@ -32,7 +32,7 @@ func TestAll_OwnerGroupsPairwiseDisjoint(t *testing.T) {
 		groups[e.Owner][e.Byte] = e.Name
 	}
 	// Pairwise check across every distinct pair of owners.
-	owners := []string{"storage", "auth", "capability", "replication"}
+	owners := []string{"storage", "auth", "capability", "replication", "provider"}
 	for i := 0; i < len(owners); i++ {
 		for j := i + 1; j < len(owners); j++ {
 			a, b := owners[i], owners[j]
@@ -125,6 +125,7 @@ func TestAll_ConstSliceComplete(t *testing.T) {
 		{"UpsertKey", UpsertKey},
 		{"SupersedesRestoreMark", SupersedesRestoreMark},
 		{"EnrichmentStageRev", EnrichmentStageRev},
+		{"DigestFailure", DigestFailure},
 		// Capability (0x40/0x41)
 		{"Capability", Capability},
 		{"CapabilityVaultIdx", CapabilityVaultIdx},
@@ -133,6 +134,7 @@ func TestAll_ConstSliceComplete(t *testing.T) {
 		{"APIKey", APIKey},
 		{"APIKeyVaultIdx", APIKeyVaultIdx},
 		{"VaultConfig", VaultConfig},
+		{"ProviderHealth", ProviderHealth},
 	}
 
 	// Build a set of bytes that appear in All() for the forward direction.
@@ -161,5 +163,14 @@ func TestAll_ConstSliceComplete(t *testing.T) {
 	// Count check — catches accidental duplication in either list.
 	if got, want := len(All()), len(named); got != want {
 		t.Errorf("len(All()) = %d; want %d (named consts)", got, want)
+	}
+}
+
+func TestAll_V1PrefixesBelowV2ReservedRange(t *testing.T) {
+	const v2RangeStart byte = 0x46
+	for _, e := range All() {
+		if e.Byte >= v2RangeStart {
+			t.Errorf("v1 prefix %q uses 0x%02X, overlapping v2 reserved range 0x%02X+", e.Name, e.Byte, v2RangeStart)
+		}
 	}
 }

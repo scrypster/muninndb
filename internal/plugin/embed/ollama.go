@@ -177,7 +177,11 @@ func (p *OllamaProvider) EmbedBatch(ctx context.Context, texts []string) ([]floa
 			return nil, err
 		}
 		if result == nil {
-			result = make([]float32, 0, len(texts)*p.dimension)
+			total, err := CheckedFlatLen(len(texts), p.dimension)
+			if err != nil {
+				return nil, fmt.Errorf("%s embed: %w", p.Name(), err)
+			}
+			result = make([]float32, 0, total)
 		}
 		for _, row := range rows {
 			result = append(result, row...)
@@ -194,6 +198,9 @@ func (p *OllamaProvider) embedRequest(ctx context.Context, texts []string, query
 		defer p.batchLane.release()
 	}
 	timeout := 30*time.Second + time.Duration(len(texts))*10*time.Second
+	if query {
+		timeout = defaultHTTPTimeout
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 

@@ -41,27 +41,41 @@ func seedLargeMemories(t *testing.T, env *matrixEnv, vault string, n int) {
 // largeReplySize asks for the large reply on a connection that reads, until the
 // memories are indexed and the reply has stopped growing, and returns its size.
 // Indexing is not immediate and takes as long as the machine makes it.
-func largeReplySize(t *testing.T, env *matrixEnv, vault string) int {
+func largeReplySize(t *testing.T, env *matrixEnv, vault string, want int) int {
 	t.Helper()
 	probe := dialMBP(t, env.addr, "", vault)
 	defer probe.conn.Close()
 	deadline := time.Now().Add(90 * time.Second)
-	last, same := 0, 0
+	lastSize, lastCount, same := 0, 0, 0
 	for {
 		_ = probe.conn.SetDeadline(time.Now().Add(60 * time.Second))
 		r := probe.send(mbp.TypeActivate, activateLarge(vault))
 		if r.frameType != mbp.TypeActivateResp {
 			t.Fatalf("ACTIVATE answered frame 0x%02X %q", r.frameType, r.message)
 		}
-		if n := len(r.payload); n >= 200<<10 && n == last {
+		raw := r.payload
+		if r.flags&mbp.FlagCompressed != 0 {
+			var err error
+			raw, err = mbp.DecompressPayload(raw)
+			if err != nil {
+				t.Fatalf("decompress ACTIVATE reply: %v", err)
+			}
+		}
+		var resp mbp.ActivateResponse
+		if err := mbp.DecodeMsgpack(raw, &resp); err != nil {
+			t.Fatalf("decode ACTIVATE reply: %v", err)
+		}
+		n := len(r.payload)
+		count := len(resp.Activations)
+		if n >= 200<<10 && count >= want && count == lastCount {
 			if same++; same == 2 {
 				return n
 			}
 		} else {
-			last, same = n, 0
+			lastSize, lastCount, same = n, count, 0
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("fixture: one reply is %d bytes; want several hundred kilobytes, and steady", last)
+			t.Fatalf("fixture: one reply is %d bytes (%d/%d results); want several hundred kilobytes, and steady", lastSize, lastCount, want)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -105,7 +119,7 @@ func TestAConnectionThatDoesNotReadItsRepliesIsBoundedAndThenClosed(t *testing.T
 	}
 	seedLargeMemories(t, env, vault, 60)
 
-	replyBytes := largeReplySize(t, env, vault)
+	replyBytes := largeReplySize(t, env, vault, 60)
 	if n := awaitOpenConnections(env, 0, 5*time.Second); n != 0 {
 		t.Fatalf("fixture: %d connections open before the test", n)
 	}
@@ -190,7 +204,7 @@ func TestASlowReaderIsServedNotClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedLargeMemories(t, env, vault, 60)
-	largeReplySize(t, env, vault)
+	largeReplySize(t, env, vault, 60)
 
 	client := dialMBP(t, env.addr, "", vault)
 	const requests = 48
@@ -399,7 +413,7 @@ func TestARequestThatWaitedIsCheckedAgainstItsSessionAgain(t *testing.T) {
 	}
 	seedLargeMemories(t, env, vault, 60)
 	seedLargeMemories(t, env, open, 60)
-	largeReplySize(t, env, open)
+	largeReplySize(t, env, open, 60)
 
 	token, key, err := env.store.GenerateAPIKey(vault, "waits", auth.ModeObserve, nil)
 	if err != nil {

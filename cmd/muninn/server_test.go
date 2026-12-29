@@ -436,6 +436,11 @@ func TestResolveOpenAIEmbedProviderURL(t *testing.T) {
 			raw:     "ftp://localhost:8080",
 			wantErr: true,
 		},
+		{
+			name:    "malformed_percent_escape_in_base_url_query_rejected",
+			raw:     "openai://model?base_url=https://gateway.invalid/%zz",
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -502,9 +507,34 @@ func TestInjectOpenAIBaseURL(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := injectOpenAIBaseURL(tc.enrichURL, tc.openAIOverride)
+			got, err := injectOpenAIBaseURL(tc.enrichURL, tc.openAIOverride)
+			if err != nil {
+				t.Fatalf("injectOpenAIBaseURL(%q, %q) unexpected error: %v", tc.enrichURL, tc.openAIOverride, err)
+			}
 			if got != tc.want {
 				t.Errorf("injectOpenAIBaseURL(%q, %q)\n  got  %q\n  want %q", tc.enrichURL, tc.openAIOverride, got, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name           string
+		enrichURL      string
+		openAIOverride string
+	}{
+		{
+			name:           "malformed query in enrichURL rejected",
+			enrichURL:      "openai://model?base_url=https://gateway.invalid/%zz",
+			openAIOverride: "https://api.example.com/v1",
+		},
+		{
+			name:           "malformed query in MUNINN_OPENAI_URL rejected",
+			enrichURL:      "openai://gpt-4o-mini",
+			openAIOverride: "openai://model?base_url=https://gateway.invalid/%zz",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := injectOpenAIBaseURL(tc.enrichURL, tc.openAIOverride); err == nil {
+				t.Fatalf("injectOpenAIBaseURL(%q, %q) = %q, want error", tc.enrichURL, tc.openAIOverride, got)
 			}
 		})
 	}

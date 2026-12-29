@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/engine/circuit"
 	"github.com/scrypster/muninndb/internal/plugin"
+	"github.com/scrypster/muninndb/internal/provider"
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
@@ -67,13 +69,28 @@ type EnrichmentApplyRequest struct {
 	Source            string
 }
 
+type replayFailKey struct {
+	ref       plugin.EngramRef
+	stage     plugin.EnrichmentStages
+	inputHash [32]byte
+}
+
+var allReplayStageBits = []plugin.EnrichmentStages{
+	plugin.DigestEntities,
+	plugin.DigestRelationships,
+	plugin.DigestClassified,
+	plugin.DigestSummarized,
+}
+
 type EnrichmentApplyResult struct {
-	ID            storage.ULID
-	AppliedStages []string
-	UpdatedAt     time.Time
-	DigestFlags   uint16
-	InputRev      uint64
-	StageRevs     map[string]uint64
+	ID                   storage.ULID
+	AppliedStages        []string
+	AppliedRelationships int
+	SkippedRelationships int
+	UpdatedAt            time.Time
+	DigestFlags          uint16
+	InputRev             uint64
+	StageRevs            map[string]uint64
 }
 
 // defaultReplayStages are used when no stages param is provided.
@@ -142,6 +159,16 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 		return nil, fmt.Errorf("enrichment pipeline not configured: no enrich plugin available")
 	}
 
+	store := plugin.NewEnrichmentStore(e.store, "replay:enrich")
+	var mgr *provider.Manager
+	if sp, ok := e.enrichPlugin.(plugin.SupervisedPlugin); ok {
+		mgr = sp.ProviderManager()
+	}
+	pending400Keys := make(map[string]replayFailKey)
+	var flushEpoch provider.AdmissionEpoch
+	hasFlushEpoch := false
+	stoppedEarly := false
+	now := time.Now()
 	for i, eng := range engrams {
 		if eng == nil {
 			out.Skipped++
@@ -150,6 +177,10 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 		if ctx.Err() != nil {
 			out.Remaining = countNonNilEngrams(engrams[i:])
 			break
+		}
+		if !eng.ValidUntil.IsZero() && !eng.ValidUntil.After(now) {
+			out.Skipped++
+			continue
 		}
 
 		preFlags, preRevs, flagsErr := e.store.GetDigestState(ctx, ws, eng.ID)
@@ -161,28 +192,55 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 			out.Skipped++
 			continue
 		}
-		if dryRun {
-			out.Processed++
-			continue
-		}
-		preInputRev := enrichmentInputRev(eng)
 
-		// Skip engrams that have failed too many times this session.
+		ref := plugin.EngramRef{WS: ws, ID: eng.ID}
+		inputHash := storage.EnrichmentInputHash(eng)
 		e.replayFailMu.Lock()
-		failCount := e.replayFailCounts[eng.ID]
+		for _, bit := range allReplayStageBits {
+			if pending&bit != 0 && e.replayFailCounts[replayFailKey{ref: ref, stage: bit, inputHash: inputHash}] >= maxReplayFails {
+				pending &^= bit
+			}
+		}
 		e.replayFailMu.Unlock()
-		if failCount >= maxReplayFails {
-			slog.Debug("replay enrichment: skipping persistently failing engram",
-				"id", eng.ID.String(), "fails", failCount)
+		if pending == 0 {
+			slog.Debug("replay enrichment: skipping persistently failing engram stages", "id", eng.ID.String())
 			out.Skipped++
 			continue
 		}
 
-		// Run enrichment for this engram, optionally with a per-engram timeout.
-		enrichCtx := ctx
+		if pending&plugin.DigestEntities == 0 && pending&plugin.DigestRelationships != 0 {
+			if preFlags&uint16(plugin.DigestEntities) == 0 {
+				pending &^= plugin.DigestRelationships
+			}
+		}
+		if pending == 0 {
+			out.Skipped++
+			continue
+		}
+
+		if dryRun {
+			out.Processed++
+			continue
+		}
+
+		enrichCtx, relReady, err := plugin.EnrichContextWithCommittedEntities(ctx, store, ref, pending)
+		if err != nil {
+			return nil, fmt.Errorf("replay enrichment: %w", err)
+		}
+		if !relReady {
+			pending &^= plugin.DigestRelationships
+			if pending == 0 {
+				out.Skipped++
+				continue
+			}
+		}
 		var enrichCancel context.CancelFunc
 		if e.replayEnrichTimeout > 0 {
-			enrichCtx, enrichCancel = context.WithTimeout(ctx, e.replayEnrichTimeout)
+			enrichCtx, enrichCancel = context.WithTimeout(enrichCtx, e.replayEnrichTimeout)
+		}
+		var epoch provider.AdmissionEpoch
+		if mgr != nil {
+			epoch = mgr.AdmissionEpoch()
 		}
 		result, enrichErr := e.enrichPlugin.Enrich(enrichCtx, eng, pending)
 		if enrichCancel != nil {
@@ -190,7 +248,7 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 		}
 		appliedAny := false
 		if result != nil || enrichErr == nil {
-			applied, pErr := e.commitReplayEnrichment(ctx, vault, eng.ID, pending, preInputRev, preRevs, result)
+			applied, pErr := e.commitReplayEnrichment(ctx, vault, eng.ID, pending, inputHash, preRevs, result)
 			if pErr != nil {
 				slog.Warn("replay enrichment: persist failed", "id", eng.ID.String(), "err", errors.Join(pErr, enrichErr))
 				out.Failed++
@@ -198,33 +256,123 @@ func (e *Engine) ReplayEnrichment(ctx context.Context, vault string, stages []st
 			}
 			appliedAny = applied
 		}
+		var completedStages plugin.EnrichmentStages
+		if result != nil {
+			completedStages = result.CompletedStages()
+			if completedStages != 0 {
+				e.clearReplayStageFailures(ref, completedStages, inputHash)
+			}
+		}
 		if enrichErr != nil {
 			if errors.Is(enrichErr, plugin.ErrNothingToEnrich) {
 				slog.Debug("replay enrichment: nothing to enrich, skipping", "id", eng.ID.String())
 				out.Skipped++
 				continue
 			}
-			// Track consecutive failures; skip if threshold reached next time.
-			e.replayFailMu.Lock()
-			e.replayFailCounts[eng.ID]++
-			newCount := e.replayFailCounts[eng.ID]
-			e.replayFailMu.Unlock()
-			slog.Warn("replay enrichment: enrich failed, skipping",
-				"id", eng.ID.String(), "err", enrichErr, "fail_count", newCount)
+			if topErr, cls, ok := provider.SelectHighestPriorityProviderError(enrichErr); ok &&
+				(provider.IsStateError(topErr) || cls.Class == provider.ErrorClassOperatorAction) {
+				clear(pending400Keys)
+				hasFlushEpoch = false
+				slog.Warn("replay enrichment: stopping early due to unavailable provider",
+					"id", eng.ID.String(), "err", enrichErr)
+				out.Remaining = countNonNilEngrams(engrams[i:])
+				stoppedEarly = true
+				break
+			}
+			split := plugin.SplitEnrichmentErrors(enrichErr, pending)
+			if split.SystemicErr != nil || isProviderOutageError(enrichErr) {
+				clear(pending400Keys)
+				hasFlushEpoch = false
+				slog.Warn("replay enrichment: provider error, leaving engram eligible",
+					"id", eng.ID.String(), "err", enrichErr)
+				out.Failed++
+				continue
+			}
+			if split.PermStageMask != 0 {
+				maxCount := e.incrementReplayStageFailures(ref, split.PermStageMask, inputHash)
+				slog.Warn("replay enrichment: enrich failed, skipping",
+					"id", eng.ID.String(), "err", enrichErr, "fail_count", maxCount)
+			}
+			if len(split.HTTP400) > 0 {
+				if hasFlushEpoch && flushEpoch != epoch {
+					clear(pending400Keys)
+					hasFlushEpoch = false
+				}
+				for _, se := range split.HTTP400 {
+					st := se.Stage
+					if st == 0 {
+						st = pending
+					}
+					pending400Keys[plugin.EnrichmentItemKey(ref, uint16(st))] = replayFailKey{
+						ref:       ref,
+						stage:     st,
+						inputHash: inputHash,
+					}
+				}
+				obs := plugin.ObserveEnrichmentHTTP400(ctx, mgr, epoch, ref, split.HTTP400, pending)
+				if mgr == nil && obs.ConfirmedStages != 0 {
+					e.incrementReplayStageFailures(ref, obs.ConfirmedStages, inputHash)
+				} else if len(obs.ConfirmedItems) > 0 {
+					e.incrementReplayConfirmedKeys(obs.ConfirmedItems, pending400Keys)
+				}
+				switch obs.Disposition {
+				case provider.DispositionOperatorAction:
+					clear(pending400Keys)
+					hasFlushEpoch = false
+					slog.Warn("replay enrichment: stopping early due to systemic HTTP 400",
+						"id", eng.ID.String(), "err", obs.Err)
+					out.Remaining = countNonNilEngrams(engrams[i:])
+					stoppedEarly = true
+				case provider.DispositionRateLimited, provider.DispositionTransient:
+					clear(pending400Keys)
+					hasFlushEpoch = false
+					out.Failed++
+				default:
+					if obs.HasDeferred {
+						flushEpoch = obs.DeferredEpoch
+						hasFlushEpoch = true
+					} else if len(pending400Keys) == 0 {
+						hasFlushEpoch = false
+					}
+					out.Failed++
+				}
+				if stoppedEarly {
+					break
+				}
+				continue
+			}
+			if split.PermStageMask == 0 {
+				failedMask := failedStageMaskFromError(enrichErr)
+				if failedMask == 0 {
+					failedMask = pending &^ completedStages
+				}
+				if failedMask == 0 {
+					failedMask = pending
+				}
+				maxCount := e.incrementReplayStageFailures(ref, failedMask, inputHash)
+				slog.Warn("replay enrichment: enrich failed, skipping",
+					"id", eng.ID.String(), "err", enrichErr, "fail_count", maxCount)
+			}
 			out.Failed++
 			continue
 		}
-		e.ResetReplayFailCount(eng.ID)
+		e.clearReplayStageFailures(ref, pending, inputHash)
 		if !appliedAny {
 			out.Skipped++
 			continue
 		}
 		out.Processed++
 	}
+	if !dryRun && !stoppedEarly && ctx.Err() == nil && mgr != nil && len(pending400Keys) > 0 && hasFlushEpoch {
+		flush := mgr.FlushPending400(ctx, flushEpoch)
+		if len(flush.ConfirmedItems) > 0 {
+			e.incrementReplayConfirmedKeys(flush.ConfirmedItems, pending400Keys)
+		}
+	}
 	return out, nil
 }
 
-func (e *Engine) commitReplayEnrichment(ctx context.Context, vault string, id storage.ULID, pending plugin.EnrichmentStages, preInputRev uint64, preRevs storage.DigestStageRevs, result *plugin.EnrichmentResult) (bool, error) {
+func (e *Engine) commitReplayEnrichment(ctx context.Context, vault string, id storage.ULID, pending plugin.EnrichmentStages, inputHash [32]byte, preRevs storage.DigestStageRevs, result *plugin.EnrichmentResult) (bool, error) {
 	if result == nil {
 		return false, fmt.Errorf("enrich returned nil result")
 	}
@@ -250,7 +398,7 @@ func (e *Engine) commitReplayEnrichment(ctx context.Context, vault string, id st
 		}
 		return false, fmt.Errorf("replay enrichment: get engram: %w", err)
 	}
-	if enrichmentInputRev(liveEng) != preInputRev {
+	if storage.EnrichmentInputHash(liveEng) != inputHash {
 		return false, nil
 	}
 
@@ -282,47 +430,90 @@ func (e *Engine) commitReplayEnrichment(ctx context.Context, vault string, id st
 		return false, nil
 	}
 
-	write := storage.ManualEnrichmentWrite{
-		Source:           "replay:enrich",
-		StageFlags:       uint16(applicable),
-		BumpStages:       uint16(applicable),
-		ExplicitEntities: false,
+	ref := plugin.EngramRef{WS: ws, ID: id}
+	opts := plugin.AtomicEnrichmentOptions{RequireLive: true, ExpectedInputHash: inputHash}
+	outcome, err := plugin.PersistEnrichmentLocked(persistCtx, e.store, ref, "replay:enrich", false, applicable, result, opts)
+	if errors.Is(err, plugin.ErrEnrichmentSupersededDeleted) {
+		return false, nil
 	}
-	if applicable&plugin.DigestSummarized != 0 {
-		write.Summary = result.Summary
-		write.KeyPoints = result.KeyPoints
-	}
-	if applicable&plugin.DigestClassified != 0 {
-		write.MemoryType = result.MemoryType
-		write.TypeLabel = result.TypeLabel
-	}
-	if applicable&plugin.DigestEntities != 0 && len(result.Entities) > 0 {
-		write.Entities = make([]storage.EntityRecord, len(result.Entities))
-		for i, entity := range result.Entities {
-			write.Entities[i] = storage.EntityRecord{
-				Name:       entity.Name,
-				Type:       entity.Type,
-				Confidence: entity.Confidence,
-			}
-		}
-	}
-	if applicable&plugin.DigestRelationships != 0 && len(result.Relationships) > 0 {
-		write.Relationships = make([]storage.RelationshipRecord, len(result.Relationships))
-		for i, rel := range result.Relationships {
-			write.Relationships[i] = storage.RelationshipRecord{
-				FromEntity: rel.FromEntity,
-				ToEntity:   rel.ToEntity,
-				RelType:    rel.RelType,
-				Weight:     rel.Weight,
-				Source:     "replay:enrich",
-			}
-		}
-	}
+	return outcome.AppliedStages != 0, err
+}
 
-	if _, _, _, err := e.store.ApplyManualEnrichmentLocked(persistCtx, ws, id, write); err != nil {
-		return false, fmt.Errorf("persist replay enrichment: %w", err)
+func (e *Engine) incrementReplayConfirmedKeys(confirmedItems []string, pending map[string]replayFailKey) {
+	for _, itemKey := range confirmedItems {
+		fk, ok := pending[itemKey]
+		if !ok {
+			continue
+		}
+		delete(pending, itemKey)
+		e.incrementReplayStageFailures(fk.ref, fk.stage, fk.inputHash)
 	}
-	return true, nil
+}
+
+func isProviderOutageError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, circuit.ErrOpen) {
+		return true
+	}
+	if _, cls, ok := provider.SelectHighestPriorityProviderError(err); ok {
+		return cls.Class != provider.ErrorClassPermanentContent && cls.Class != provider.ErrorClassNone
+	}
+	return false
+}
+
+func failedStageMaskFromError(err error) plugin.EnrichmentStages {
+	if err == nil {
+		return 0
+	}
+	var mask plugin.EnrichmentStages
+	var walk func(error)
+	walk = func(cur error) {
+		if cur == nil {
+			return
+		}
+		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
+			for _, sub := range multi.Unwrap() {
+				walk(sub)
+			}
+			return
+		}
+		var stageErr *plugin.StageError
+		if errors.As(cur, &stageErr) && stageErr.Stage != 0 {
+			mask |= stageErr.Stage
+		}
+	}
+	walk(err)
+	return mask
+}
+
+func (e *Engine) incrementReplayStageFailures(ref plugin.EngramRef, mask plugin.EnrichmentStages, inputHash [32]byte) int {
+	e.replayFailMu.Lock()
+	defer e.replayFailMu.Unlock()
+	maxCount := 0
+	for _, bit := range allReplayStageBits {
+		if mask&bit == 0 {
+			continue
+		}
+		k := replayFailKey{ref: ref, stage: bit, inputHash: inputHash}
+		e.replayFailCounts[k]++
+		if e.replayFailCounts[k] > maxCount {
+			maxCount = e.replayFailCounts[k]
+		}
+	}
+	return maxCount
+}
+
+func (e *Engine) clearReplayStageFailures(ref plugin.EngramRef, mask plugin.EnrichmentStages, inputHash [32]byte) {
+	e.replayFailMu.Lock()
+	defer e.replayFailMu.Unlock()
+	for _, bit := range allReplayStageBits {
+		if mask&bit == 0 {
+			continue
+		}
+		delete(e.replayFailCounts, replayFailKey{ref: ref, stage: bit, inputHash: inputHash})
+	}
 }
 
 // GetEnrichmentCandidates returns active engrams missing at least one requested
@@ -379,13 +570,14 @@ func (e *Engine) GetEnrichmentCandidates(ctx context.Context, vault string, stag
 		lastCheckedID := cursor
 		candidatesThisBatch := 0
 		hitLimit := false
+		now := time.Now()
 		for _, id := range ids {
 			if len(candidates) >= limit {
 				hitLimit = true
 				break
 			}
 			eng := engramMap[id]
-			if eng == nil {
+			if eng == nil || (!eng.ValidUntil.IsZero() && !eng.ValidUntil.After(now)) {
 				lastCheckedID = id
 				continue
 			}
@@ -497,8 +689,14 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 	defer unlock()
 
 	eng, err := e.store.GetEngramUncached(ctx, ws, id)
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, plugin.ErrEnrichmentSupersededDeleted
+	}
 	if err != nil {
 		return nil, fmt.Errorf("apply enrichment: get engram: %w", err)
+	}
+	if !storage.EnrichmentTargetLive(eng, time.Now()) {
+		return nil, plugin.ErrEnrichmentSupersededDeleted
 	}
 	_, currentRevs, flagsErr := e.store.GetDigestState(ctx, ws, id)
 	if flagsErr != nil && !errors.Is(flagsErr, pebble.ErrNotFound) {
@@ -528,51 +726,26 @@ func (e *Engine) ApplyEnrichment(ctx context.Context, vault string, req *Enrichm
 		}
 	}
 
-	write := storage.ManualEnrichmentWrite{
-		Summary:          result.Summary,
-		KeyPoints:        result.KeyPoints,
-		MemoryType:       result.MemoryType,
-		TypeLabel:        result.TypeLabel,
-		Source:           req.Source,
-		StageFlags:       uint16(applied),
-		BumpStages:       uint16(applied),
-		ExplicitEntities: true,
+	ref := plugin.EngramRef{WS: ws, ID: id}
+	opts := plugin.AtomicEnrichmentOptions{
+		RequireLive:       true,
+		ExpectedUpdatedAt: req.ExpectedUpdatedAt,
+		ExtraDigestFlags:  uint16(completed &^ produced),
 	}
-	if len(result.Entities) > 0 {
-		write.Entities = make([]storage.EntityRecord, len(result.Entities))
-		for i, entity := range result.Entities {
-			write.Entities[i] = storage.EntityRecord{
-				Name:       entity.Name,
-				Type:       entity.Type,
-				Confidence: entity.Confidence,
-			}
-		}
-	}
-	if len(result.Relationships) > 0 {
-		write.Relationships = make([]storage.RelationshipRecord, len(result.Relationships))
-		for i, rel := range result.Relationships {
-			write.Relationships[i] = storage.RelationshipRecord{
-				FromEntity: rel.FromEntity,
-				ToEntity:   rel.ToEntity,
-				RelType:    rel.RelType,
-				Weight:     rel.Weight,
-				Source:     req.Source,
-			}
-		}
-	}
-
-	updated, flags, revs, err := e.store.ApplyManualEnrichmentLocked(ctx, ws, id, write)
+	outcome, err := plugin.PersistEnrichmentLocked(ctx, e.store, ref, req.Source, true, produced, result, opts)
 	if err != nil {
 		return nil, fmt.Errorf("apply enrichment: %w", err)
 	}
 
 	return &EnrichmentApplyResult{
-		ID:            id,
-		AppliedStages: stageNames(defaultReplayStages, applied),
-		UpdatedAt:     updated.UpdatedAt,
-		DigestFlags:   flags,
-		InputRev:      enrichmentInputRev(updated),
-		StageRevs:     enrichmentStageRevs(revs),
+		ID:                   id,
+		AppliedStages:        stageNames(defaultReplayStages, plugin.EnrichmentStages(outcome.AppliedStages)),
+		AppliedRelationships: outcome.AppliedRelationships,
+		SkippedRelationships: outcome.SkippedRelationships,
+		UpdatedAt:            outcome.UpdatedAt,
+		DigestFlags:          outcome.DigestFlags,
+		InputRev:             enrichmentInputRev(eng),
+		StageRevs:            enrichmentStageRevs(outcome.StageRevs),
 	}, nil
 }
 
@@ -600,28 +773,18 @@ func (e *Engine) RetryEnrichment(ctx context.Context, vault string, id storage.U
 		releaseRead()
 		return fmt.Errorf("get engram: %w", err)
 	}
-	pending, err := plugin.PendingEnrichmentStages(ctx, store, ref, eng)
 	releaseRead()
-	if err != nil {
-		return err
-	}
-	if pending == 0 {
-		return plugin.ErrNothingToEnrich
-	}
-
-	result, enrichErr := enricher.Enrich(ctx, eng, pending)
-	if result == nil && enrichErr != nil {
-		return enrichErr
-	}
-
-	ws, releaseWrite, err := e.vaults.BeginWrite(vault)
-	if err != nil {
-		return errors.Join(enrichErr, err)
-	}
-	defer releaseWrite()
-	ref.WS = ws
-
-	return errors.Join(enrichErr, plugin.PersistEnrichmentResult(ctx, store, ref, pending, result))
+	return plugin.RetryEnrichmentWithCommit(ctx, store, enricher, ref, eng, func(stages plugin.EnrichmentStages, result *plugin.EnrichmentResult, opts plugin.AtomicEnrichmentOptions) error {
+		currentWS, releaseWrite, err := e.vaults.BeginWrite(vault)
+		if err != nil {
+			return err
+		}
+		defer releaseWrite()
+		if currentWS != ref.WS {
+			return plugin.ErrEnrichmentSupersededDeleted
+		}
+		return plugin.PersistEnrichmentResultWithOptions(ctx, store, ref, stages, result, opts)
+	})
 }
 
 func enrichmentInputRev(eng *storage.Engram) uint64 {
@@ -722,6 +885,10 @@ func (e *Engine) SetReplayEnrichTimeout(d time.Duration) {
 // allowing ReplayEnrichment to attempt it again after a manual reset.
 func (e *Engine) ResetReplayFailCount(id storage.ULID) {
 	e.replayFailMu.Lock()
-	delete(e.replayFailCounts, id)
+	for k := range e.replayFailCounts {
+		if k.ref.ID == id {
+			delete(e.replayFailCounts, k)
+		}
+	}
 	e.replayFailMu.Unlock()
 }

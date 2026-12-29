@@ -48,6 +48,9 @@ func ParseProviderURL(raw string) (*ProviderConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("malformed provider URL: %w", err)
 	}
+	if _, err := url.ParseQuery(parsed.RawQuery); err != nil {
+		return nil, fmt.Errorf("malformed provider URL query: %w", err)
+	}
 
 	scheme := ProviderScheme(parsed.Scheme)
 	config := &ProviderConfig{
@@ -155,8 +158,15 @@ func parseOpenAIURL(parsed *url.URL, config *ProviderConfig) (*ProviderConfig, e
 	config.Host = "api.openai.com"
 	config.Port = 443
 	config.BaseURL = "https://api.openai.com"
-	if raw := strings.TrimSpace(parsed.Query().Get("base_url")); raw != "" {
-		baseURL, host, port, err := parseHTTPBaseURL(raw, "openai")
+	params, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("invalid openai query: %w", err)
+	}
+	if values, ok := params["base_url"]; ok {
+		if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
+			return nil, fmt.Errorf("openai base_url must be a single non-empty URL")
+		}
+		baseURL, host, port, err := parseHTTPBaseURL(strings.TrimSpace(values[0]), "openai")
 		if err != nil {
 			return nil, err
 		}

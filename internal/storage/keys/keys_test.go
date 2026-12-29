@@ -59,6 +59,8 @@ func TestKeyPrefixesAreUnique(t *testing.T) {
 		{"EvolveRepairMarkKey", EvolveRepairMarkKey(ws)},
 		{"AssocWeightRepairMarkKey", AssocWeightRepairMarkKey(ws)},
 		{"SupersedesRestoreMarkKey", SupersedesRestoreMarkKey(ws)},
+		{"EnrichmentStageRevKey", EnrichmentStageRevKey(ws, id)},
+		{"DigestFailureKey", DigestFailureKey(ws, id, 0x08)},
 	}
 
 	seen := make(map[byte]string)
@@ -435,6 +437,8 @@ func TestKeyConstructors_UseRegistryBytes(t *testing.T) {
 		{"UpsertKey", UpsertKeyKey(ws, id32)[0], prefix.UpsertKey},
 		{"AssocWeightRepairMark", AssocWeightRepairMarkKey(ws)[0], prefix.AssocWeightRepairMark},
 		{"SupersedesRestoreMark", SupersedesRestoreMarkKey(ws)[0], prefix.SupersedesRestoreMark},
+		{"DigestFailure", DigestFailureKey(ws, id16, 0x08)[0], prefix.DigestFailure},
+		{"DigestFailureEngramPrefix", DigestFailureEngramPrefix(ws, id16)[0], prefix.DigestFailure},
 	}
 	for _, c := range cases {
 		if c.got != c.want {

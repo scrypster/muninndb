@@ -169,6 +169,28 @@ func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, 
 	return ps.commitStagedRepairCarry(ctx, ws, succID, entities, rels, digestFlag, &staged)
 }
 
+func (ps *PebbleStore) scanPendingEvolveEntities(ctx context.Context, ws [8]byte, successor ULID, visit func(string) error) error {
+	edges, err := ps.GetAssociationsFiltered(ctx, ws, []ULID{successor}, 2, map[RelType]struct{}{RelSupersedes: {}})
+	if err != nil {
+		return err
+	}
+	if len(edges[successor]) != 1 {
+		return nil
+	}
+	predecessor := edges[successor][0].TargetID
+	eng, err := ps.GetEngramUncached(ctx, ws, predecessor)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if eng.State != StateSoftDeleted {
+		return nil
+	}
+	return ps.ScanEngramEntities(ctx, ws, predecessor, visit)
+}
+
 type repairEntity struct {
 	name string
 	hash [8]byte

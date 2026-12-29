@@ -27,7 +27,7 @@ func TestRetryableHTTPStatusPolicy(t *testing.T) {
 		{http.StatusUnauthorized, false},
 		{http.StatusForbidden, false},
 		{http.StatusNotFound, false},
-		{http.StatusNotImplemented, false},
+		{http.StatusNotImplemented, true},
 	}
 	for _, tt := range tests {
 		if got := retryableHTTPStatus(tt.status); got != tt.retryable {
@@ -89,5 +89,13 @@ func TestProviderTransportErrorClassification(t *testing.T) {
 	}
 	if errors.As(cancelErr, &providerErr) {
 		t.Fatalf("context cancellation must remain control flow, got ProviderError: %v", cancelErr)
+	}
+
+	timeoutErr := providerTransportError("fake", context.DeadlineExceeded)
+	if !errors.Is(timeoutErr, context.DeadlineExceeded) {
+		t.Fatalf("deadline exceeded cause was not preserved: %v", timeoutErr)
+	}
+	if !errors.As(timeoutErr, &providerErr) || !providerErr.Retryable {
+		t.Fatalf("deadline exceeded must be a retryable ProviderError, got %#v", timeoutErr)
 	}
 }

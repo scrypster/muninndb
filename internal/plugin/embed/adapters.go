@@ -6,6 +6,7 @@ import (
 
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/plugin"
+	"github.com/scrypster/muninndb/internal/provider"
 )
 
 // embedServiceAdapter wraps plugin.EmbedPlugin to satisfy activation.Embedder.
@@ -19,6 +20,13 @@ func (a *embedServiceAdapter) Embed(ctx context.Context, texts []string) ([]floa
 
 func (a *embedServiceAdapter) Tokenize(text string) []string {
 	return strings.Fields(text)
+}
+
+func (a *embedServiceAdapter) ProviderManager() *provider.Manager {
+	if s, ok := a.svc.(interface{ ProviderManager() *provider.Manager }); ok {
+		return s.ProviderManager()
+	}
+	return nil
 }
 
 // NewEmbedServiceAdapter returns an activation.Embedder backed by the given EmbedPlugin.
@@ -58,4 +66,11 @@ func (p *prefixedEmbedPlugin) HardwareAccelerated() bool {
 		return h.HardwareAccelerated()
 	}
 	return false
+}
+
+func (p *prefixedEmbedPlugin) ProviderManager() *provider.Manager {
+	if s, ok := p.EmbedPlugin.(interface{ ProviderManager() *provider.Manager }); ok {
+		return s.ProviderManager()
+	}
+	return nil
 }

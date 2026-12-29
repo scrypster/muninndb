@@ -1096,6 +1096,10 @@ func TestMCPApplyEnrichment_PreservesCaseExactEntityPredicates(t *testing.T) {
 				"id":                  w.ID,
 				"expected_updated_at": engBefore.UpdatedAt.UTC().Format(time.RFC3339Nano),
 				"stages_completed":    []string{"relationships"},
+				"entities": []map[string]any{
+					{"name": "Alice", "type": "person", "confidence": 0.9},
+					{"name": "ServiceA", "type": "service", "confidence": 0.9},
+				},
 				"relationships": []map[string]any{
 					{"from_entity": "Alice", "to_entity": "ServiceA", "relation": "Owns", "weight": 0.9},
 					{"from_entity": "Alice", "to_entity": "ServiceA", "rel_type": "owns", "weight": 0.8},

@@ -42,7 +42,7 @@ func newStageRecordingOllama(t *testing.T) (*stageRecordingOllama, string) {
 		"probe":          "OK",
 		"entities":       `{"entities":[{"name":"Ferngrove","type":"project","confidence":0.9},{"name":"PostgreSQL","type":"database","confidence":0.9}]}`,
 		"relationships":  `{"relationships":[{"from":"Ferngrove","to":"PostgreSQL","type":"uses","weight":0.8}]}`,
-		"classification": `{"memory_type":"decision","type_label":"storage_decision","category":"infrastructure","subcategory":"databases"}`,
+		"classification": `{"memory_type":"decision","type_label":"storage_decision","category":"infrastructure","subcategory":"databases","tags":[]}`,
 		"summary":        `{"summary":"Ferngrove moves its event store to PostgreSQL.","key_points":["event store on PostgreSQL"]}`,
 	}
 	o := &stageRecordingOllama{}
@@ -207,7 +207,7 @@ func TestReplayEnrichmentRunsOnlyMissingStages(t *testing.T) {
 	}{
 		{[]string{"summary"}, []string{"summary"}, plugin.DigestSummarized},
 		{[]string{"entities"}, []string{"entities"}, plugin.DigestEntities},
-		{[]string{"relationships"}, []string{"entities", "relationships"}, plugin.DigestRelationships},
+		{[]string{"relationships"}, []string{"relationships"}, plugin.DigestRelationships},
 		{nil, []string{"classification"}, plugin.DigestClassified},
 		{nil, nil, 0},
 	} {

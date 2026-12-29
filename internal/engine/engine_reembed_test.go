@@ -129,12 +129,18 @@ func TestStartReembedVault_ReplacesInFlightEmbedding(t *testing.T) {
 	resume()
 	waitForJob(t, env.eng, job.ID, 5*time.Second)
 	require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
+	var hitScore float64
 	require.Eventually(t, func() bool {
 		flags, err := env.store.GetDigestFlags(ctx, ws, id)
-		return err == nil && flags&plugin.DigestEmbed != 0
+		if err != nil || flags&plugin.DigestEmbed == 0 {
+			return false
+		}
+		hits, err := env.reg.Search(ctx, ws, twinUnit(20), 1)
+		if err != nil || len(hits) != 1 {
+			return false
+		}
+		hitScore = hits[0].Score
+		return true
 	}, 5*time.Second, 5*time.Millisecond)
-	hits, err := env.reg.Search(ctx, ws, twinUnit(20), 1)
-	require.NoError(t, err)
-	require.Len(t, hits, 1)
-	require.Greater(t, float64(hits[0].Score), 0.9999)
+	require.Greater(t, hitScore, 0.9999)
 }

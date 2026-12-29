@@ -2,35 +2,29 @@ package enrich
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/config"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/plugin/llmstats"
+	"github.com/scrypster/muninndb/internal/provider"
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
-// ErrNothingToEnrich is returned when all pipeline stages are skipped because
-// the engram already has inline data (e.g., Summary set by caller during Write).
-// This is distinct from a real failure where LLM/network errors caused stages to fail.
-// Defined in the plugin package; aliased here for backwards compatibility.
 var ErrNothingToEnrich = plugin.ErrNothingToEnrich
 
-// EnrichmentPipeline orchestrates the LLM calls per engram.
-// In full mode (default) it runs up to 4 calls: entity extraction,
-// relationship extraction, classification, and summarization.
-// In light mode it runs only summarization (1 call).
-// Individual stages can be disabled via per-stage flags in the config.
 type EnrichmentPipeline struct {
 	provider LLMProvider
 	prompts  *Prompts
 	limiter  *TokenBucketLimiter
 	settings atomic.Pointer[pipelineSettings]
-	stats    llmstats.LLMCallStats
+	stats    *llmstats.LLMCallStats
 }
 
 type pipelineSettings struct {
@@ -39,18 +33,24 @@ type pipelineSettings struct {
 	verbose bool
 }
 
-// NewPipeline creates a new enrichment pipeline.
 func NewPipeline(provider LLMProvider, limiter *TokenBucketLimiter) *EnrichmentPipeline {
+	return newPipelineWithStats(provider, limiter, &llmstats.LLMCallStats{})
+}
+
+func newPipelineWithStats(provider LLMProvider, limiter *TokenBucketLimiter, stats *llmstats.LLMCallStats) *EnrichmentPipeline {
+	if stats == nil {
+		stats = &llmstats.LLMCallStats{}
+	}
 	p := &EnrichmentPipeline{
 		provider: provider,
 		prompts:  DefaultPrompts(),
 		limiter:  limiter,
+		stats:    stats,
 	}
 	p.SetConfig(nil)
 	return p
 }
 
-// SetConfig applies server-level enrichment configuration (per-stage flags, mode).
 func (p *EnrichmentPipeline) SetConfig(cfg *config.PluginConfig) {
 	p.settings.Store(resolveSettings(cfg))
 }
@@ -71,14 +71,10 @@ func resolveSettings(cfg *config.PluginConfig) *pipelineSettings {
 	}
 }
 
-// LLMStats returns a point-in-time snapshot of LLM call metrics.
 func (p *EnrichmentPipeline) LLMStats() llmstats.Snapshot {
 	return p.stats.Snapshot()
 }
 
-// recordParseError increments TotalErrors when a provider call succeeded but the
-// structured-output parse failed. It does not touch TotalCalls or TotalLatencyMs
-// since those were already recorded by recordComplete.
 func (p *EnrichmentPipeline) recordParseError(ctx context.Context, callType string, err error) {
 	if err == nil {
 		return
@@ -91,8 +87,6 @@ func (p *EnrichmentPipeline) recordParseError(ctx context.Context, callType stri
 			"call_type", callType,
 			"error", err.Error(),
 		}
-		// Lift the classification out of the message so it can be filtered on
-		// without parsing prose.
 		var pe *ParseError
 		if errors.As(err, &pe) {
 			attrs = append(attrs, "category", string(pe.Category), "response_bytes", pe.Bytes)
@@ -101,7 +95,6 @@ func (p *EnrichmentPipeline) recordParseError(ctx context.Context, callType stri
 	}
 }
 
-// recordComplete updates aggregate stats and emits a verbose log entry when enabled.
 func (p *EnrichmentPipeline) recordComplete(ctx context.Context, callType string, latMs int64, err error) {
 	p.stats.TotalCalls.Add(1)
 	p.stats.TotalLatencyMs.Add(latMs)
@@ -142,28 +135,46 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram, reque
 	result = &plugin.EnrichmentResult{}
 	var stageErrors []error
 	var abort bool
-	fail := func(stage string, err error) {
-		if _, ok := err.(*ParseError); !ok {
-			err = fmt.Errorf("%s: %w", stage, err)
+	fail := func(stageFlag plugin.EnrichmentStages, err error) {
+		stageName := plugin.EnrichmentStageName(stageFlag)
+		maxTokens := 0
+		var budgetErr *requestBudgetError
+		if errors.As(err, &budgetErr) {
+			maxTokens = budgetErr.maxTokens
 		}
-		stageErrors = append(stageErrors, err)
+		stageErr := &plugin.StageError{Stage: stageFlag, MaxTokens: maxTokens, Err: err}
+		stageErrors = append(stageErrors, stageErr)
 		abort = shouldAbortPipeline(err)
 		if !abort {
-			slog.Warn("enrich: stage failed", "id", eng.ID.String(), "stage", stage, "err", err)
+			slog.Warn("enrich: stage failed", "id", eng.ID.String(), "stage", stageName, "err", err)
 		}
 	}
 
 	if stages&(plugin.DigestEntities|plugin.DigestRelationships) != 0 {
-		entities, err := p.extractEntities(ctx, eng)
-		if err != nil {
-			fail("entities", err)
-		} else if stages&plugin.DigestEntities != 0 {
-			result.Entities = entities
+		var entities []plugin.ExtractedEntity
+		var entErr error
+		if stages&plugin.DigestEntities != 0 {
+			entities, entErr = p.extractEntities(ctx, eng)
+			if entErr != nil {
+				fail(plugin.DigestEntities, entErr)
+			} else {
+				result.Entities = entities
+			}
+		} else if committed, ok := plugin.CommittedEntitiesFromContext(ctx); ok {
+			entities = make([]plugin.ExtractedEntity, len(committed))
+			for i, name := range committed {
+				entities[i] = plugin.ExtractedEntity{Name: name}
+			}
+		} else {
+			entities, entErr = p.extractEntities(ctx, eng)
+			if entErr != nil {
+				fail(plugin.DigestEntities, entErr)
+			}
 		}
-		if err == nil && stages&plugin.DigestRelationships != 0 {
+		if entErr == nil && !abort && stages&plugin.DigestRelationships != 0 {
 			rels, err := p.extractRelationships(ctx, eng, entities)
 			if err != nil {
-				fail("relationships", err)
+				fail(plugin.DigestRelationships, err)
 			} else {
 				result.Relationships = rels
 			}
@@ -173,7 +184,7 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram, reque
 	if !abort && stages&plugin.DigestClassified != 0 {
 		memType, typeLabel, category, subcategory, _, err := p.classify(ctx, eng)
 		if err != nil {
-			fail("classification", err)
+			fail(plugin.DigestClassified, err)
 		} else {
 			mt, _ := resolveClassification(memType, typeLabel)
 			result.MemoryType = mt.String()
@@ -187,7 +198,7 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram, reque
 	if !abort && stages&plugin.DigestSummarized != 0 {
 		summary, keyPoints, err := p.summarize(ctx, eng)
 		if err != nil {
-			fail("summary", err)
+			fail(plugin.DigestSummarized, err)
 		} else {
 			result.Summary = summary
 			result.KeyPoints = keyPoints
@@ -201,14 +212,15 @@ func (p *EnrichmentPipeline) Run(ctx context.Context, eng *storage.Engram, reque
 }
 
 func shouldAbortPipeline(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || provider.IsStateError(err) {
 		return true
 	}
-	var providerErr *plugin.ProviderError
-	return errors.As(err, &providerErr)
+	if _, cls, ok := provider.SelectHighestPriorityProviderError(err); ok {
+		return cls.Class != provider.ErrorClassPermanentContent && cls.Class != provider.ErrorClassNone
+	}
+	return false
 }
 
-// memoryTypeNames maps LLM classification output strings to storage.MemoryType values.
 var memoryTypeNames = map[string]storage.MemoryType{
 	"fact":        storage.TypeFact,
 	"decision":    storage.TypeDecision,
@@ -227,9 +239,6 @@ var memoryTypeNames = map[string]storage.MemoryType{
 	"reference":   storage.TypeReference,
 }
 
-// resolveClassification maps the LLM's memory_type and type_label strings to
-// the storage.MemoryType enum and a display string. The display string prefers
-// type_label if present, otherwise falls back to the canonical enum name.
 func resolveClassification(memType, typeLabel string) (storage.MemoryType, string) {
 	mt, ok := memoryTypeNames[memType]
 	if !ok {
@@ -241,92 +250,290 @@ func resolveClassification(memType, typeLabel string) (storage.MemoryType, strin
 	return mt, memType
 }
 
-// extractEntities executes Call 1: entity extraction.
-func (p *EnrichmentPipeline) extractEntities(ctx context.Context, eng *storage.Engram) ([]plugin.ExtractedEntity, error) {
+func (p *EnrichmentPipeline) callLLM(ctx context.Context, callType string, req CompletionRequest) (CompletionResponse, error) {
 	if err := p.limiter.Wait(ctx); err != nil {
-		return nil, err
+		return CompletionResponse{}, err
 	}
-
-	userMsg := fmt.Sprintf("Concept: %s\n\nContent: %s", eng.Concept, eng.Content)
 	start := time.Now()
-	resp, err := p.provider.Complete(ctx, p.prompts.EntitiesSystem, userMsg)
-	p.recordComplete(ctx, "entities", time.Since(start).Milliseconds(), err)
-	if err != nil {
-		return nil, err
+	if sp, ok := p.provider.(StructuredLLMProvider); ok {
+		resp, err := sp.CompleteStructured(ctx, req)
+		p.recordComplete(ctx, callType, time.Since(start).Milliseconds(), err)
+		return resp, err
 	}
-
-	entities, parseErr := ParseEntityResponse(resp)
-	p.recordParseError(ctx, "entities", parseErr)
-	return entities, parseErr
+	if req.ConsumeCall != nil {
+		if err := req.ConsumeCall(); err != nil {
+			return CompletionResponse{}, err
+		}
+	}
+	text, err := p.provider.Complete(ctx, req.System, req.User)
+	p.recordComplete(ctx, callType, time.Since(start).Milliseconds(), err)
+	if err != nil {
+		return CompletionResponse{}, err
+	}
+	return CompletionResponse{Content: text, FinishReason: FinishReasonUnknown}, nil
 }
 
-// extractRelationships executes Call 2: relationship extraction.
+type requestBudgetError struct {
+	maxTokens int
+	err       error
+}
+
+func (e *requestBudgetError) Error() string { return e.err.Error() }
+func (e *requestBudgetError) Unwrap() error { return e.err }
+
+func retryTokenBudget(base int) int {
+	doubled := base * 2
+	if doubled > MaxRetryOutputTokens {
+		return MaxRetryOutputTokens
+	}
+	return doubled
+}
+
+func completeStageWithRetry[T any](
+	ctx context.Context,
+	p *EnrichmentPipeline,
+	callType string,
+	system string,
+	user string,
+	schema *StageSchema,
+	callsUsed *int,
+	parseFn func(string) (T, error),
+) (T, bool, error) {
+	var zero T
+	if *callsUsed >= MaxCallsPerStage {
+		return zero, false, truncatedOutputError(callType, 0)
+	}
+
+	attempt := func(maxTokens int) (T, bool, bool, error) {
+		var zeroVal T
+		beforeCalls := *callsUsed
+		consumed := false
+		consume := func() error {
+			if *callsUsed >= MaxCallsPerStage {
+				return truncatedOutputError(callType, 0)
+			}
+			*callsUsed++
+			consumed = true
+			return nil
+		}
+		resp, err := p.callLLM(ctx, callType, CompletionRequest{
+			System:      system,
+			User:        user,
+			MaxTokens:   maxTokens,
+			Schema:      schema,
+			ConsumeCall: consume,
+		})
+		if !consumed && *callsUsed == beforeCalls {
+			*callsUsed++
+		}
+		if err != nil {
+			if maxTokens > 0 {
+				return zeroVal, false, false, &requestBudgetError{maxTokens: maxTokens, err: err}
+			}
+			return zeroVal, false, false, err
+		}
+		if resp.FinishReason == FinishReasonRefusal {
+			perr := refusalOutputError(callType, len(resp.Content))
+			p.recordParseError(ctx, callType, perr)
+			return zeroVal, false, false, perr
+		}
+		if resp.FinishReason == FinishReasonLength {
+			perr := truncatedOutputError(callType, len(resp.Content))
+			p.recordParseError(ctx, callType, perr)
+			return zeroVal, true, false, perr
+		}
+		parsed, parseErr := parseFn(resp.Content)
+		if parseErr != nil {
+			p.recordParseError(ctx, callType, parseErr)
+			if looksLikeTruncatedJSON(resp.Content) {
+				return zeroVal, true, false, parseErr
+			}
+			return zeroVal, false, false, parseErr
+		}
+		return parsed, false, true, nil
+	}
+
+	val, truncated, ok, err := attempt(schema.MaxTokens)
+	if ok || !truncated {
+		return val, truncated, err
+	}
+	if *callsUsed >= MaxCallsPerStage {
+		return zero, true, err
+	}
+	val2, truncated2, ok2, err2 := attempt(retryTokenBudget(schema.MaxTokens))
+	if ok2 {
+		return val2, false, nil
+	}
+	return zero, truncated2, err2
+}
+
+func (p *EnrichmentPipeline) extractEntities(ctx context.Context, eng *storage.Engram) ([]plugin.ExtractedEntity, error) {
+	callsUsed := 0
+	userMsg := fmt.Sprintf("Concept: %s\n\nContent: %s", eng.Concept, eng.Content)
+	entities, truncated, err := completeStageWithRetry(
+		ctx, p, "entities", p.prompts.EntitiesSystem, userMsg, SchemaEntitiesV1, &callsUsed, ParseEntityResponse,
+	)
+	if err == nil {
+		return entities, nil
+	}
+	if !truncated || len(eng.Content) <= SplitTextThreshold || shouldAbortPipeline(err) {
+		return nil, err
+	}
+
+	remainingCalls := MaxCallsPerStage - callsUsed
+	if remainingCalls < 2 {
+		return nil, err
+	}
+	chunks := splitSentences(eng.Content, max(SplitTextThreshold/2, len(eng.Content)/remainingCalls), remainingCalls)
+	if len(chunks) <= 1 {
+		return nil, err
+	}
+
+	var merged []plugin.ExtractedEntity
+	for _, chunk := range chunks {
+		if callsUsed >= MaxCallsPerStage {
+			return nil, truncatedOutputError("entities", len(eng.Content))
+		}
+		chunkUser := fmt.Sprintf("Concept: %s\n\nContent: %s", eng.Concept, chunk)
+		part, _, chunkErr := completeStageWithRetry(
+			ctx, p, "entities", p.prompts.EntitiesSystem, chunkUser, SchemaEntitiesV1, &callsUsed, ParseEntityResponse,
+		)
+		if chunkErr != nil {
+			return nil, chunkErr
+		}
+		merged = append(merged, part...)
+	}
+	res, err := validateAndDedupeEntitiesStrict(merged)
+	if err != nil {
+		return nil, newParseError("entities", len(eng.Content), err)
+	}
+	return res, nil
+}
+
 func (p *EnrichmentPipeline) extractRelationships(ctx context.Context, eng *storage.Engram, entities []plugin.ExtractedEntity) ([]plugin.ExtractedRelation, error) {
 	if len(entities) == 0 {
 		return []plugin.ExtractedRelation{}, nil
 	}
-	if err := p.limiter.Wait(ctx); err != nil {
-		return nil, err
-	}
 
-	// Build entities JSON for the prompt
-	entitiesJSON := "["
-	for i, e := range entities {
-		if i > 0 {
-			entitiesJSON += ", "
-		}
-		entitiesJSON += fmt.Sprintf(`{"name": %q, "type": %q, "confidence": %.2f}`, e.Name, e.Type, e.Confidence)
+	type entityPromptItem struct {
+		Name       string  `json:"name"`
+		Type       string  `json:"type"`
+		Confidence float32 `json:"confidence"`
 	}
-	entitiesJSON += "]"
+	items := make([]entityPromptItem, len(entities))
+	for i, e := range entities {
+		items[i] = entityPromptItem{Name: e.Name, Type: e.Type, Confidence: e.Confidence}
+	}
+	entitiesBytes, _ := json.Marshal(items)
 
 	userMsg := fmt.Sprintf("Entities: %s\n\nConcept: %s\n\nContent: %s",
-		entitiesJSON, eng.Concept, eng.Content)
-	start := time.Now()
-	resp, err := p.provider.Complete(ctx, p.prompts.RelationshipsSystem, userMsg)
-	p.recordComplete(ctx, "relationships", time.Since(start).Milliseconds(), err)
+		string(entitiesBytes), eng.Concept, eng.Content)
+	callsUsed := 0
+	rels, _, err := completeStageWithRetry(
+		ctx, p, "relationships", p.prompts.RelationshipsSystem, userMsg, SchemaRelationshipsV1, &callsUsed, ParseRelationshipResponse,
+	)
 	if err != nil {
 		return nil, err
 	}
-
-	rels, parseErr := ParseRelationshipResponse(resp)
-	p.recordParseError(ctx, "relationships", parseErr)
-	return rels, parseErr
+	return filterRelationshipsByEntities(rels, entities), nil
 }
 
-// classify executes Call 3: classification.
+type classifyResult struct {
+	memType     string
+	typeLabel   string
+	category    string
+	subcategory string
+	tags        []string
+}
+
 func (p *EnrichmentPipeline) classify(ctx context.Context, eng *storage.Engram) (memType, typeLabel, category, subcategory string, tags []string, err error) {
-	if err := p.limiter.Wait(ctx); err != nil {
-		return "", "", "", "", nil, err
-	}
-
 	userMsg := fmt.Sprintf("Concept: %s\n\nContent: %s", eng.Concept, eng.Content)
-	start := time.Now()
-	resp, err := p.provider.Complete(ctx, p.prompts.ClassifySystem, userMsg)
-	p.recordComplete(ctx, "classification", time.Since(start).Milliseconds(), err)
+	callsUsed := 0
+	res, _, err := completeStageWithRetry(
+		ctx, p, "classification", p.prompts.ClassifySystem, userMsg, SchemaClassifyV1, &callsUsed,
+		func(raw string) (classifyResult, error) {
+			mt, tl, cat, sub, tgs, parseErr := ParseClassificationResponse(raw)
+			if parseErr != nil {
+				return classifyResult{}, parseErr
+			}
+			return classifyResult{
+				memType:     mt,
+				typeLabel:   tl,
+				category:    cat,
+				subcategory: sub,
+				tags:        tgs,
+			}, nil
+		},
+	)
 	if err != nil {
 		return "", "", "", "", nil, err
 	}
-
-	mt, tl, cat, sub, tags, parseErr := ParseClassificationResponse(resp)
-	p.recordParseError(ctx, "classification", parseErr)
-	return mt, tl, cat, sub, tags, parseErr
+	return res.memType, res.typeLabel, res.category, res.subcategory, res.tags, nil
 }
 
-// summarize executes Call 4: summarization.
+type summaryResult struct {
+	summary   string
+	keyPoints []string
+}
+
 func (p *EnrichmentPipeline) summarize(ctx context.Context, eng *storage.Engram) (summary string, keyPoints []string, err error) {
-	if err := p.limiter.Wait(ctx); err != nil {
-		return "", nil, err
+	callsUsed := 0
+	parseSummary := func(raw string) (summaryResult, error) {
+		s, kp, parseErr := ParseSummarizeResponse(raw)
+		if parseErr != nil {
+			return summaryResult{}, parseErr
+		}
+		return summaryResult{summary: s, keyPoints: kp}, nil
 	}
 
 	userMsg := fmt.Sprintf("Concept: %s\n\nContent: %s", eng.Concept, eng.Content)
-	start := time.Now()
-	resp, err := p.provider.Complete(ctx, p.prompts.SummarizeSystem, userMsg)
-	p.recordComplete(ctx, "summary", time.Since(start).Milliseconds(), err)
-	if err != nil {
+	res, truncated, err := completeStageWithRetry(
+		ctx, p, "summary", p.prompts.SummarizeSystem, userMsg, SchemaSummaryV1, &callsUsed, parseSummary,
+	)
+	if err == nil {
+		return res.summary, res.keyPoints, nil
+	}
+	if !truncated || len(eng.Content) <= SplitTextThreshold || shouldAbortPipeline(err) {
 		return "", nil, err
 	}
 
-	summary, keyPoints, parseErr := ParseSummarizeResponse(resp)
-	p.recordParseError(ctx, "summary", parseErr)
-	return summary, keyPoints, parseErr
+	remainingCalls := MaxCallsPerStage - callsUsed
+	if remainingCalls < 2 {
+		return "", nil, err
+	}
+	chunks := splitSentences(eng.Content, max(SplitTextThreshold/2, len(eng.Content)/remainingCalls), remainingCalls)
+	if len(chunks) <= 1 {
+		return "", nil, err
+	}
+
+	var summaries []string
+	var mergedPoints []string
+	seenPoints := make(map[string]struct{})
+	for _, chunk := range chunks {
+		if callsUsed >= MaxCallsPerStage {
+			return "", nil, truncatedOutputError("summary", len(eng.Content))
+		}
+		chunkUser := fmt.Sprintf("Concept: %s\n\nContent: %s", eng.Concept, chunk)
+		part, _, chunkErr := completeStageWithRetry(
+			ctx, p, "summary", p.prompts.SummarizeSystem, chunkUser, SchemaSummaryV1, &callsUsed, parseSummary,
+		)
+		if chunkErr != nil {
+			return "", nil, chunkErr
+		}
+		if part.summary != "" {
+			summaries = append(summaries, part.summary)
+		}
+		for _, kp := range part.keyPoints {
+			if len(mergedPoints) >= MaxKeyPoints {
+				break
+			}
+			if _, dup := seenPoints[kp]; dup {
+				continue
+			}
+			seenPoints[kp] = struct{}{}
+			mergedPoints = append(mergedPoints, kp)
+		}
+	}
+	combined := truncateUTF8(strings.Join(summaries, " "), MaxSummaryBytes)
+	return combined, mergedPoints, nil
 }

@@ -694,14 +694,16 @@ type ApplyEnrichmentRequest struct {
 }
 
 type ApplyEnrichmentResult struct {
-	ID            string                 `json:"id"`
-	Status        string                 `json:"status"`
-	AppliedStages []string               `json:"applied_stages"`
-	UpdatedAt     string                 `json:"updated_at"`
-	DigestFlags   map[string]bool        `json:"digest_flags"`
-	InputRev      ExactUint64            `json:"input_rev,omitempty"`
-	StageRevs     map[string]ExactUint64 `json:"stage_revs,omitempty"`
-	Notes         []string               `json:"notes,omitempty"`
+	ID                   string                 `json:"id"`
+	Status               string                 `json:"status"`
+	AppliedStages        []string               `json:"applied_stages"`
+	UpdatedAt            string                 `json:"updated_at"`
+	DigestFlags          map[string]bool        `json:"digest_flags"`
+	InputRev             ExactUint64            `json:"input_rev,omitempty"`
+	StageRevs            map[string]ExactUint64 `json:"stage_revs,omitempty"`
+	Notes                []string               `json:"notes,omitempty"`
+	AppliedRelationships int                    `json:"applied_relationships,omitempty"`
+	SkippedRelationships int                    `json:"skipped_relationships,omitempty"`
 }
 
 // ── Tree types ────────────────────────────────────────────────────────────────

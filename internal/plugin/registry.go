@@ -5,7 +5,14 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/provider"
 )
+
+type SupervisedPlugin interface {
+	Plugin
+	ProviderManager() *provider.Manager
+}
 
 // Registry is the thread-safe plugin registry. Singleton per engine instance.
 type Registry struct {
@@ -17,6 +24,7 @@ type Registry struct {
 	lastCheck map[string]time.Time  // name -> time of last SetHealthy/SetUnhealthy call
 	lastError map[string]string     // name -> last error message (empty if healthy)
 	failed    map[string]PluginTier // name -> tier of a plugin that failed to init (no live instance)
+	accounts  *provider.AccountCoordinator
 }
 
 // NewRegistry creates an empty plugin registry.
@@ -27,7 +35,15 @@ func NewRegistry() *Registry {
 		lastCheck: make(map[string]time.Time),
 		lastError: make(map[string]string),
 		failed:    make(map[string]PluginTier),
+		accounts:  provider.NewAccountCoordinator(),
 	}
+}
+
+func (r *Registry) AccountCoordinator() *provider.AccountCoordinator {
+	if r == nil {
+		return nil
+	}
+	return r.accounts
 }
 
 // RegisterFailed records a plugin that failed to initialize and therefore has
@@ -104,13 +120,41 @@ func (r *Registry) Register(p Plugin) error {
 		r.enrich = enrich
 	}
 
-	// Register the plugin
 	r.plugins[name] = p
-	r.healthy[name] = true // Start healthy
+	r.healthy[name] = true
 	r.lastCheck[name] = time.Now()
 	r.lastError[name] = ""
-	// A successful registration supersedes any prior recorded init failure.
 	delete(r.failed, name)
+
+	if sp, ok := p.(SupervisedPlugin); ok {
+		if mgr := sp.ProviderManager(); mgr != nil {
+			if r.accounts != nil {
+				mgr.SetAccountCoordinator(r.accounts)
+			}
+			snap := mgr.Status()
+			if snap.State != provider.StateHealthy {
+				r.healthy[name] = false
+				if snap.LastError != "" {
+					r.lastError[name] = fmt.Sprintf("state=%s: %s", snap.State, snap.LastError)
+				} else {
+					r.lastError[name] = fmt.Sprintf("state=%s", snap.State)
+				}
+			}
+			pluginName := name
+			mgr.AddStateListener(func(ev provider.StateChangeEvent) {
+				if ev.To == provider.StateHealthy {
+					r.SetHealthy(pluginName, true)
+					return
+				}
+				r.SetUnhealthy(pluginName, &provider.StateError{
+					Name:       pluginName,
+					State:      ev.To,
+					StatusCode: ev.StatusCode,
+					Reason:     ev.Reason,
+				})
+			})
+		}
+	}
 
 	return nil
 }
