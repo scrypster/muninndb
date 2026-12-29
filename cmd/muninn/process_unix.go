@@ -97,3 +97,7 @@ func isPebbleLockHeld(dataDir string) bool {
 	_ = unix.FcntlFlock(f.Fd(), unix.F_SETLK, &spec)
 	return false
 }
+
+func isAddrInUseErrno(err error) bool {
+	return errors.Is(err, syscall.EADDRINUSE)
+}

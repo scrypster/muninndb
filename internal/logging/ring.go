@@ -21,22 +21,22 @@ type LogEntry struct {
 // When full, new entries overwrite the oldest.
 // onAdd (if non-nil) is called after each Add, outside the mutex.
 type RingBuffer struct {
-	mu      sync.Mutex
-	seq     uint64
-	entries []LogEntry
-	cap     int
-	head    int // index of next write position
-	count   int // number of valid entries (≤ cap)
-	onAdd   func(LogEntry)
+	mu       sync.Mutex
+	seq      uint64
+	entries  []LogEntry
+	cap      int
+	head     int
+	count    int
+	onAdd    func(LogEntry)
+	notifyCh chan struct{}
 }
 
-// NewRingBuffer creates a ring buffer with the given capacity.
-// onAdd is called after every Add, outside the lock. May be nil.
 func NewRingBuffer(cap int, onAdd func(LogEntry)) *RingBuffer {
 	return &RingBuffer{
-		entries: make([]LogEntry, cap),
-		cap:     cap,
-		onAdd:   onAdd,
+		entries:  make([]LogEntry, cap),
+		cap:      cap,
+		onAdd:    onAdd,
+		notifyCh: make(chan struct{}),
 	}
 }
 
@@ -57,6 +57,10 @@ func (rb *RingBuffer) Add(e LogEntry) {
 	rb.head = (rb.head + 1) % rb.cap
 	if rb.count < rb.cap {
 		rb.count++
+	}
+	if rb.notifyCh != nil {
+		close(rb.notifyCh)
+		rb.notifyCh = make(chan struct{})
 	}
 	onAdd := rb.onAdd
 	rb.mu.Unlock()
@@ -94,6 +98,65 @@ func (rb *RingBuffer) Snapshot() []LogEntry {
 		out[i] = rb.entries[(start+i)%rb.cap]
 	}
 	return out
+}
+
+func (rb *RingBuffer) LatestSeq() uint64 {
+	rb.mu.Lock()
+	seq := rb.seq
+	rb.mu.Unlock()
+	return seq
+}
+
+func (rb *RingBuffer) WaitCh() <-chan struct{} {
+	rb.mu.Lock()
+	if rb.notifyCh == nil {
+		rb.notifyCh = make(chan struct{})
+	}
+	ch := rb.notifyCh
+	rb.mu.Unlock()
+	return ch
+}
+
+func (rb *RingBuffer) ReadAfter(afterSeq uint64, max int) ([]LogEntry, uint64, uint64) {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+
+	if rb.count == 0 {
+		if rb.seq > afterSeq {
+			return nil, 0, rb.seq
+		}
+		return nil, 0, afterSeq
+	}
+
+	start := 0
+	if rb.count == rb.cap {
+		start = rb.head
+	}
+	oldestSeq := rb.entries[start].Seq
+	var dropped uint64
+	if oldestSeq > afterSeq+1 {
+		dropped = oldestSeq - (afterSeq + 1)
+	}
+
+	if max <= 0 {
+		max = rb.count
+	}
+	out := make([]LogEntry, 0, min(max, rb.count))
+	for i := 0; i < rb.count && len(out) < max; i++ {
+		entry := rb.entries[(start+i)%rb.cap]
+		if entry.Seq > afterSeq {
+			out = append(out, entry)
+		}
+	}
+	nextSeq := afterSeq
+	if len(out) > 0 {
+		nextSeq = out[len(out)-1].Seq
+	} else if dropped > 0 {
+		nextSeq = oldestSeq - 1
+	} else if rb.seq > nextSeq {
+		nextSeq = rb.seq
+	}
+	return out, dropped, nextSeq
 }
 
 // RingHandler implements slog.Handler, writing to a base handler AND a RingBuffer.

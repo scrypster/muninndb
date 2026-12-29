@@ -38,7 +38,7 @@ func TestInlineEntities_StoredInEntityTable(t *testing.T) {
 	// DigestEntities flag should be set on the engram.
 	id, parseErr := storage.ParseULID(resp.ID)
 	require.NoError(t, parseErr)
-	flags, err := eng.store.GetDigestFlags(ctx, plugin.ULID(id))
+	flags, err := eng.store.GetDigestFlags(ctx, ws, plugin.ULID(id))
 	require.NoError(t, err)
 	require.NotZero(t, flags&plugin.DigestEntities, "DigestEntities flag should be set for caller-provided entities")
 }

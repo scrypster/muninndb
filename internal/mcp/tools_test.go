@@ -140,7 +140,7 @@ func TestNewToolRequiredFields(t *testing.T) {
 		{"muninn_list_deleted", []string{}},
 		{"muninn_retry_enrich", []string{"id"}},
 		{"muninn_get_enrichment_candidates", []string{}},
-		{"muninn_apply_enrichment", []string{"id", "expected_updated_at"}},
+		{"muninn_apply_enrichment", []string{"id"}},
 	}
 
 	for _, tc := range cases {

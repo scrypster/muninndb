@@ -2,14 +2,12 @@ package metrics
 
 import (
 	"context"
+	"net"
 	"net/http"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// Serve starts a standalone HTTP server at addr serving only /metrics.
-// It returns immediately; the server shuts down when ctx is cancelled.
-// No-op when addr is empty.
 func Serve(ctx context.Context, addr string) {
 	if addr == "" {
 		return
@@ -22,4 +20,18 @@ func Serve(ctx context.Context, addr string) {
 		srv.Shutdown(context.Background()) //nolint:errcheck
 	}()
 	go srv.ListenAndServe() //nolint:errcheck
+}
+
+func ServeListener(ctx context.Context, ln net.Listener) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.Handler())
+	srv := &http.Server{Addr: ln.Addr().String(), Handler: mux}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Shutdown(context.Background())
+	}()
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	return srv
 }

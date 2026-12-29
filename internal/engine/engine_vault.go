@@ -7,23 +7,36 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
+type typedSentinelError struct {
+	msg      string
+	notFound bool
+	invalid  bool
+	conflict bool
+}
+
+func (e typedSentinelError) Error() string         { return e.msg }
+func (e typedSentinelError) NotFound() bool        { return e.notFound }
+func (e typedSentinelError) InvalidArgument() bool { return e.invalid }
+func (e typedSentinelError) Conflict() bool        { return e.conflict }
+
 // ErrVaultNotFound is returned when an operation references a vault that does not exist.
 // Use errors.Is to check for this error in callers.
-var ErrVaultNotFound = errors.New("vault not found")
+var ErrVaultNotFound error = typedSentinelError{msg: "vault not found", notFound: true}
 
 // ErrEngramNotFound is returned when an operation references an engram that does not exist.
 // Use errors.Is to check for this error in callers.
-var ErrEngramNotFound = errors.New("engram not found")
+var ErrEngramNotFound error = typedSentinelError{msg: "engram not found", notFound: true}
 
 // ErrInvalidArgument is returned when a caller-supplied scalar is out of the
 // representable range (NaN, Inf, etc.). REST/gRPC handlers map it to 400/INVALID_ARGUMENT.
 // Use errors.Is to check for this error in callers.
-var ErrInvalidArgument = errors.New("invalid argument")
+var ErrInvalidArgument error = typedSentinelError{msg: "invalid argument", invalid: true}
 
 // ErrSelfContradiction is returned when AdjustConfidence is asked to mark an
 // engram as contradicting itself (id == other with hasContra=true). The
@@ -45,7 +58,14 @@ var ErrVaultNameCollision = storage.ErrVaultNameCollision
 // ErrInvalidID is returned when a caller passes an ID that cannot be parsed as
 // a valid ULID. Use errors.Is to check for this error in callers; REST handlers
 // map it to HTTP 400 Bad Request.
-var ErrInvalidID = errors.New("invalid engram id")
+var ErrInvalidID error = typedSentinelError{msg: "invalid engram id", invalid: true}
+
+func (e *Engine) VaultIncarnation(vault string) string {
+	if e == nil || e.store == nil {
+		return ""
+	}
+	return e.store.VaultIncarnation(vault)
+}
 
 // ErrInvalidRequest is returned when a caller passes a field value that is
 // syntactically valid but semantically out of range (e.g. a CreatedAt timestamp
@@ -157,13 +177,25 @@ func (e *Engine) clearVault(ctx context.Context, vaultName string, remove bool) 
 	}
 	defer finish()
 
+	var retiredPrincipals []string
 	if remove {
-		_, err = e.store.DeleteVault(ctx, ws, vaultName, e.authStore.QueueVaultRetirement)
+		var retire storage.VaultRetirement
+		if e.authStore != nil {
+			retire = func(batch *pebble.Batch, name, newName string) error {
+				var rErr error
+				retiredPrincipals, rErr = e.authStore.QueueVaultRetirementCollect(batch, name, newName)
+				return rErr
+			}
+		}
+		_, err = e.store.DeleteVault(ctx, ws, vaultName, retire)
 	} else {
 		_, err = e.store.ClearVault(ctx, ws)
 	}
 	if err != nil {
 		return fmt.Errorf("clear vault %q: %w", vaultName, err)
+	}
+	if remove && e.authStore != nil {
+		e.authStore.NotifyPrincipalsRevoked(retiredPrincipals, "vault_retired")
 	}
 
 	e.evictVault(vaultName, ws)
@@ -378,8 +410,20 @@ func (e *Engine) RenameVault(ctx context.Context, oldName, newName string) error
 	if inUse {
 		return fmt.Errorf("vault %q: %w", newName, ErrVaultNameCollision)
 	}
-	if err := e.store.RenameVaultWithConfig(ws, oldName, newName, e.authStore.QueueVaultRetirement); err != nil {
+	var retiredPrincipals []string
+	var retire storage.VaultRetirement
+	if e.authStore != nil {
+		retire = func(batch *pebble.Batch, name, newName string) error {
+			var rErr error
+			retiredPrincipals, rErr = e.authStore.QueueVaultRetirementCollect(batch, name, newName)
+			return rErr
+		}
+	}
+	if err := e.store.RenameVaultWithConfig(ws, oldName, newName, retire); err != nil {
 		return fmt.Errorf("rename vault storage: %w", err)
+	}
+	if e.authStore != nil {
+		e.authStore.NotifyPrincipalsRevoked(retiredPrincipals, "vault_retired")
 	}
 
 	// Coherence: move counters.

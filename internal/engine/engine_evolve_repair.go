@@ -1,12 +1,14 @@
 package engine
 
 import (
+	"context"
 	"log/slog"
 	"math/rand"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
 
 // evolveRepairVersion is written to the per-vault 0x2B watermark after a clean
@@ -66,6 +68,9 @@ func (e *Engine) runEvolveEntityLinkRepair() {
 	}
 
 	ctx := e.stopCtx
+	if e.evolveRepairBlockedByRole() {
+		return
+	}
 	vaults, err := e.ListVaults(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -75,31 +80,68 @@ func (e *Engine) runEvolveEntityLinkRepair() {
 	}
 
 	for _, vaultName := range vaults {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || e.evolveRepairBlockedByRole() {
 			return
 		}
-		ws := e.store.ResolveVaultPrefix(vaultName)
+		e.repairEvolveVault(ctx, vaultName)
+	}
+}
 
-		mark, err := e.store.GetEvolveRepairMark(ctx, ws)
-		if err != nil {
-			slog.Warn("engine: evolve entity-link repair: read watermark", "vault", vaultName, "err", err)
-			continue
-		}
-		if mark >= evolveRepairVersion {
-			continue
-		}
+func (e *Engine) evolveRepairBlockedByRole() bool {
+	return e.isFollower() || e.refuseNonLeaderWrite() != nil
+}
 
-		repairedEngrams, repairedLinks, clean := e.sweepEvolveRepairVault(vaultName, ws)
-		// Log unconditionally — a zero is a signed claim that the vault was
-		// swept and found whole, not silence. "repaired" counts successors
-		// healed from zero links; successors with any pre-existing link are
-		// assumed intact and skipped (see the limitation note above).
-		slog.Info("engine: evolve entity-link repair swept vault",
-			"vault", vaultName, "repaired", repairedEngrams, "links", repairedLinks, "clean", clean)
-		if clean {
-			if err := e.store.SetEvolveRepairMark(ctx, ws, evolveRepairVersion); err != nil {
-				slog.Warn("engine: evolve entity-link repair: write watermark", "vault", vaultName, "err", err)
-			}
+func (e *Engine) repairEvolveVault(ctx context.Context, vaultName string) {
+	if e.evolveRepairBlockedByRole() {
+		return
+	}
+	ws, release, err := e.vaults.BeginWrite(vaultName)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("engine: evolve entity-link repair: acquire vault write admission", "vault", vaultName, "err", err)
+		}
+		return
+	}
+	defer release()
+
+	_, registered, err := e.store.ResolveVault(vaultName)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("engine: evolve entity-link repair: resolve vault", "vault", vaultName, "err", err)
+		}
+		return
+	}
+	if !registered {
+		return
+	}
+
+	guard, err := e.store.VaultRepairGuard(ws)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("engine: evolve entity-link repair: read vault guard", "vault", vaultName, "err", err)
+		}
+		return
+	}
+
+	mark, err := e.store.GetEvolveRepairMark(ctx, ws)
+	if err != nil {
+		slog.Warn("engine: evolve entity-link repair: read watermark", "vault", vaultName, "err", err)
+		return
+	}
+	if mark >= evolveRepairVersion {
+		return
+	}
+
+	repairedEngrams, repairedLinks, clean := e.sweepEvolveRepairVaultLocked(vaultName, ws)
+	// Log unconditionally — a zero is a signed claim that the vault was
+	// swept and found whole, not silence. "repaired" counts successors
+	// healed from zero links; successors with any pre-existing link are
+	// assumed intact and skipped (see the limitation note above).
+	slog.Info("engine: evolve entity-link repair swept vault",
+		"vault", vaultName, "repaired", repairedEngrams, "links", repairedLinks, "clean", clean)
+	if clean && !e.evolveRepairBlockedByRole() {
+		if _, err := e.store.SetEvolveRepairMarkIfUnchanged(ctx, ws, evolveRepairVersion, guard); err != nil {
+			slog.Warn("engine: evolve entity-link repair: write watermark", "vault", vaultName, "err", err)
 		}
 	}
 }
@@ -119,12 +161,30 @@ func (e *Engine) runEvolveEntityLinkRepair() {
 // when it does, the vault simply repairs further on later boots until the
 // pass converges and the watermark is finally written.
 func (e *Engine) sweepEvolveRepairVault(vaultName string, ws [8]byte) (int, int, bool) {
+	admittedWS, release, err := e.vaults.BeginWrite(vaultName)
+	if err != nil {
+		if e.stopCtx.Err() == nil {
+			slog.Warn("engine: evolve entity-link repair: acquire vault write admission", "vault", vaultName, "err", err)
+		}
+		return 0, 0, false
+	}
+	defer release()
+	if ws == ([8]byte{}) {
+		ws = admittedWS
+	}
+	return e.sweepEvolveRepairVaultLocked(vaultName, ws)
+}
+
+func (e *Engine) sweepEvolveRepairVaultLocked(vaultName string, ws [8]byte) (int, int, bool) {
 	repairedEngrams, repairedLinks := 0, 0
 	converged := false
 	for round := 0; round < 32 && !converged; round++ {
+		if e.stopCtx.Err() != nil || e.evolveRepairBlockedByRole() {
+			return repairedEngrams, repairedLinks, false
+		}
 		n, links, err := e.repairEvolveEntityLinksOnce(ws)
 		if err != nil {
-			if e.stopCtx.Err() == nil {
+			if e.stopCtx.Err() == nil && !e.evolveRepairBlockedByRole() {
 				slog.Warn("engine: evolve entity-link repair failed", "vault", vaultName, "err", err)
 			}
 			return repairedEngrams, repairedLinks, false
@@ -140,8 +200,14 @@ func (e *Engine) sweepEvolveRepairVault(vaultName string, ws [8]byte) (int, int,
 // how many successors it healed and how many entity links it copied.
 func (e *Engine) repairEvolveEntityLinksOnce(ws [8]byte) (int, int, error) {
 	ctx := e.stopCtx
+	if e.evolveRepairBlockedByRole() {
+		return 0, 0, mbp.ErrNotLeader
+	}
 	repaired, copied := 0, 0
 	err := e.store.ScanEngramsByState(ctx, ws, storage.StateSoftDeleted, func(oldID storage.ULID) error {
+		if e.evolveRepairBlockedByRole() {
+			return mbp.ErrNotLeader
+		}
 		var predEntities []string
 		if err := e.store.ScanEngramEntities(ctx, ws, oldID, func(name string) error {
 			predEntities = append(predEntities, name)
@@ -154,7 +220,7 @@ func (e *Engine) repairEvolveEntityLinksOnce(ws [8]byte) (int, int, error) {
 		}
 
 		var predRels []storage.RelationshipRecord
-		if err := e.store.ScanEngramRelationships(ctx, ws, oldID, func(rec storage.RelationshipRecord) error {
+		if err := e.store.ScanEngramRelationshipsStrict(ctx, ws, oldID, func(rec storage.RelationshipRecord) error {
 			predRels = append(predRels, rec)
 			return nil
 		}); err != nil {
@@ -173,7 +239,11 @@ func (e *Engine) repairEvolveEntityLinksOnce(ws [8]byte) (int, int, error) {
 			// Existence, the has-links skip test, the batch write and the
 			// ledger funding all happen under the successor's stripe lock
 			// inside RepairEvolveEntityCarry, atomically per successor.
-			did, err := e.store.RepairEvolveEntityCarry(ctx, ws, succID, predEntities, predRels, plugin.DigestEntities)
+			digestFlags := uint16(plugin.DigestEntities)
+			if hasSubstantiveRelationships(predRels) {
+				digestFlags |= plugin.DigestRelationships
+			}
+			did, err := e.store.RepairEvolveEntityCarry(ctx, ws, succID, predEntities, predRels, digestFlags)
 			if err != nil {
 				return err
 			}
@@ -185,6 +255,15 @@ func (e *Engine) repairEvolveEntityLinksOnce(ws [8]byte) (int, int, error) {
 		return nil
 	})
 	return repaired, copied, err
+}
+
+func hasSubstantiveRelationships(rels []storage.RelationshipRecord) bool {
+	for _, rec := range rels {
+		if rec.RelType != "co_occurs_with" {
+			return true
+		}
+	}
+	return false
 }
 
 // defaultEvolveRepairDelay returns the startup delay for the repair pass:

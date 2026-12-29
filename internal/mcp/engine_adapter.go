@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/plugin"
@@ -221,7 +222,7 @@ func (a *mcpEngineAdapter) Session(ctx context.Context, vault string, req Sessio
 	if req.Before != "" {
 		u, err := storage.ParseULID(req.Before)
 		if err != nil {
-			return nil, fmt.Errorf("'before' must be a memory id (the next_before of a previous page): %w", err)
+			return nil, app.InvalidArgument(fmt.Sprintf("'before' must be a memory id (the next_before of a previous page): %v", err), "before")
 		}
 		before = &u
 	}
@@ -290,7 +291,7 @@ func (a *mcpEngineAdapter) Traverse(ctx context.Context, vault string, req *Trav
 	if maxNodes <= 0 {
 		maxNodes = 50
 	}
-	nodes, edges, err := a.eng.Traverse(ctx, vault, req.StartID, maxHops, maxNodes, req.FollowEntities)
+	nodes, edges, err := a.eng.Traverse(ctx, vault, req.StartID, maxHops, maxNodes, req.FollowEntities, req.RelTypes...)
 	if err != nil {
 		return nil, err
 	}
@@ -394,20 +395,12 @@ func (a *mcpEngineAdapter) RetryEnrich(ctx context.Context, vault, id string) (*
 		return nil, errors.New("no enrich plugin configured")
 	}
 
-	// Parse the engram ID
 	ulid, err := storage.ParseULID(id)
 	if err != nil {
 		return nil, fmt.Errorf("retry enrich: parse id: %w", err)
 	}
 
-	store := a.eng.Store()
-	ref := plugin.EngramRef{WS: store.ResolveVaultPrefix(vault), ID: ulid}
-	eng, err := store.GetEngram(ctx, ref.WS, ref.ID)
-	if err != nil {
-		return nil, fmt.Errorf("retry enrich: get engram: %w", err)
-	}
-
-	if err := plugin.RetryEnrichment(ctx, a.pStore, a.enricher, ref, eng); err != nil {
+	if err := a.eng.RetryEnrichment(ctx, vault, ulid, a.pStore, a.enricher); err != nil {
 		return nil, fmt.Errorf("retry enrich: %w", err)
 	}
 
@@ -508,6 +501,14 @@ func (a *mcpEngineAdapter) ExportGraph(ctx context.Context, vault string, includ
 
 func (a *mcpEngineAdapter) GetEntityTimeline(ctx context.Context, vault, entityName string, limit int) (*engine.EntityTimeline, error) {
 	return a.eng.GetEntityTimeline(ctx, vault, entityName, limit)
+}
+
+func (a *mcpEngineAdapter) GetEntityTimelinePage(ctx context.Context, vault, entityName string, afterCreatedAt time.Time, afterID string, maxCreatedAt time.Time, maxID string, limit int) (*engine.EntityTimeline, error) {
+	return a.eng.GetEntityTimelinePage(ctx, vault, entityName, afterCreatedAt, afterID, maxCreatedAt, maxID, limit)
+}
+
+func (a *mcpEngineAdapter) VaultIncarnation(vault string) string {
+	return a.eng.VaultIncarnation(vault)
 }
 
 func (a *mcpEngineAdapter) GetEntityClusters(ctx context.Context, vault string, minCount, topN int) ([]EntityClusterResult, error) {
@@ -627,6 +628,8 @@ func (a *mcpEngineAdapter) GetEnrichmentCandidates(ctx context.Context, vault st
 				"classification": c.DigestFlags&plugin.DigestClassified != 0,
 				"summary":        c.DigestFlags&plugin.DigestSummarized != 0,
 			},
+			InputRev:  ExactUint64(c.InputRev),
+			StageRevs: exactStageRevs(c.StageRevs),
 		}
 	}
 
@@ -648,13 +651,19 @@ func (a *mcpEngineAdapter) ApplyEnrichment(ctx context.Context, vault string, re
 	if req == nil {
 		return nil, fmt.Errorf("apply enrichment: request is required")
 	}
-	expectedUpdatedAt, err := time.Parse(time.RFC3339Nano, req.ExpectedUpdatedAt)
-	if err != nil {
-		return nil, fmt.Errorf("apply enrichment: parse expected_updated_at: %w", err)
+	var expectedUpdatedAt time.Time
+	if req.ExpectedUpdatedAt != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, req.ExpectedUpdatedAt)
+		if err != nil {
+			return nil, fmt.Errorf("apply enrichment: parse expected_updated_at: %w", err)
+		}
+		expectedUpdatedAt = parsed
 	}
 	engineReq := &engine.EnrichmentApplyRequest{
 		ID:                req.ID,
 		ExpectedUpdatedAt: expectedUpdatedAt,
+		ExpectedInputRev:  req.ExpectedInputRev,
+		ExpectedStageRev:  req.ExpectedStageRev,
 		Summary:           req.Summary,
 		MemoryType:        req.MemoryType,
 		TypeLabel:         req.TypeLabel,
@@ -693,7 +702,20 @@ func (a *mcpEngineAdapter) ApplyEnrichment(ctx context.Context, vault string, re
 			"classification": result.DigestFlags&plugin.DigestClassified != 0,
 			"summary":        result.DigestFlags&plugin.DigestSummarized != 0,
 		},
+		InputRev:  ExactUint64(result.InputRev),
+		StageRevs: exactStageRevs(result.StageRevs),
 	}, nil
+}
+
+func exactStageRevs(in map[string]uint64) map[string]ExactUint64 {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]ExactUint64, len(in))
+	for k, v := range in {
+		out[k] = ExactUint64(v)
+	}
+	return out
 }
 
 func (a *mcpEngineAdapter) RecordFeedback(ctx context.Context, vault, engramID string, useful bool) error {

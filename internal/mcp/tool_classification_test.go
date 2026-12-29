@@ -28,6 +28,8 @@ package mcp
 import (
 	"sort"
 	"testing"
+
+	"github.com/scrypster/muninndb/internal/app"
 )
 
 // toolClass is the security-relevant classification of one MCP tool: the
@@ -258,5 +260,37 @@ func TestToolClassification_UnknownToolIsUnclassified(t *testing.T) {
 	}
 	if isMutatingTool(bogus) || isReadOnlyTool(bogus) || isAdditiveTool(bogus) {
 		t.Errorf("unknown tool %q must be classified as nothing (fail-closed)", bogus)
+	}
+}
+
+func TestToolClassification_MatchesAppOpCatalog(t *testing.T) {
+	cat := app.DefaultCatalog()
+	registered := registeredToolNames()
+	catalogTools := cat.MCPTools()
+	if len(registered) != len(catalogTools) {
+		t.Fatalf("app.OpCatalog MCPTools=%d != registeredToolNames=%d", len(catalogTools), len(registered))
+	}
+	for i, name := range registered {
+		if catalogTools[i] != name {
+			t.Fatalf("tool mismatch at %d: catalog=%q registered=%q", i, catalogTools[i], name)
+		}
+		spec, ok := cat.LookupMCP(name)
+		if !ok {
+			t.Fatalf("catalog missing %q", name)
+		}
+		switch expectedToolClassification[name] {
+		case classRead:
+			if spec.Class != app.ClassRead {
+				t.Errorf("%s: catalog class=%s want read", name, spec.Class)
+			}
+		case classAdditive:
+			if spec.Class != app.ClassAppend {
+				t.Errorf("%s: catalog class=%s want append", name, spec.Class)
+			}
+		case classMutating:
+			if spec.Class != app.ClassMutate {
+				t.Errorf("%s: catalog class=%s want mutate", name, spec.Class)
+			}
+		}
 	}
 }

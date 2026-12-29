@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/storage"
@@ -72,7 +73,7 @@ func declaresInlineSupersedes(req *mbp.WriteRequest) bool {
 		}
 	}
 	for i := range req.Relationships {
-		if req.Relationships[i].Relation == storage.RelSupersedes.Name() {
+		if strings.ToLower(strings.TrimSpace(req.Relationships[i].Relation)) == storage.RelSupersedes.Name() {
 			return true
 		}
 	}

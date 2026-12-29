@@ -54,8 +54,8 @@ func (r *EnrichmentResult) CompletedStages() EnrichmentStages {
 	return completed
 }
 
-func PendingEnrichmentStages(ctx context.Context, store EnrichmentStore, eng *Engram) (EnrichmentStages, error) {
-	flags, err := store.GetDigestFlags(ctx, eng.ID)
+func PendingEnrichmentStages(ctx context.Context, store EnrichmentStore, ref EngramRef, eng *Engram) (EnrichmentStages, error) {
+	flags, err := store.GetDigestFlags(ctx, ref)
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return 0, fmt.Errorf("read enrichment flags: %w", err)
 	}
@@ -63,7 +63,7 @@ func PendingEnrichmentStages(ctx context.Context, store EnrichmentStore, eng *En
 }
 
 func RetryEnrichment(ctx context.Context, store EnrichmentStore, provider EnrichPlugin, ref EngramRef, eng *Engram) error {
-	pending, err := PendingEnrichmentStages(ctx, store, eng)
+	pending, err := PendingEnrichmentStages(ctx, store, ref, eng)
 	if err != nil {
 		return err
 	}

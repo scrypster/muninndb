@@ -18,6 +18,19 @@ func adminUserKey(username string) []byte {
 	return key
 }
 
+var (
+	adminSessionRevocationPrefix = []byte{prefixAdminUser, 0x00}
+	adminSessionRevocationUpper  = []byte{prefixAdminUser, 0x01}
+)
+
+func adminSessionRevocationKey(hash16 []byte) []byte {
+	key := make([]byte, 2+16)
+	key[0] = prefixAdminUser
+	key[1] = 0x00
+	copy(key[2:], hash16)
+	return key
+}
+
 func apiKeyStorageKey(hash16 []byte) []byte {
 	key := make([]byte, 1+16)
 	key[0] = prefixAPIKey

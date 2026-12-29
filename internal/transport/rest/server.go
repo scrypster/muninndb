@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/oklog/ulid/v2"
+	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/audit"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/config"
@@ -30,6 +31,7 @@ import (
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/stream"
 	mbp "github.com/scrypster/muninndb/internal/transport/mbp"
 	"golang.org/x/time/rate"
 )
@@ -126,18 +128,36 @@ type Server struct {
 	dbWritable      atomic.Bool
 	subsystemsReady atomic.Bool
 
-	shutdown  chan struct{}
-	ready     chan struct{} // closed by Serve after wg.Add(1); guards against Shutdown racing wg.Wait
-	wg        sync.WaitGroup
-	shutdownM sync.Mutex
+	shutdown     chan struct{}
+	shutdownDone chan struct{}
+	ready        chan struct{}
+	wg           sync.WaitGroup
+	shutdownM    sync.Mutex
+	bootNonce    string
 
-	// accessLogEnabled gates the per-request "request" INFO line emitted by
-	// loggingMiddleware, independently of --log-level (#851). On by
-	// default; MUNINN_ACCESS_LOG=0 silences it without discarding every
-	// other INFO event in the system, the way raising --log-level to warn
-	// would. Read once at construction, matching the MUNINN_LOCAL_EMBED
-	// on-by-default/opt-out-with-"0" convention already used elsewhere.
+	streams *stream.Registry
+	cursors *app.CursorCodec
+
 	accessLogEnabled bool
+}
+
+func (s *Server) SetStreamRegistry(reg *stream.Registry) {
+	if reg != nil {
+		s.streams = reg
+		if s.authStore != nil {
+			s.authStore.RegisterRevocationHook(s, func(principalKey, reason string) {
+				reg.CancelByPrincipal(principalKey, reason)
+			})
+		}
+	}
+}
+
+func (s *Server) SetReady(ready bool) {
+	s.subsystemsReady.Store(ready)
+}
+
+func (s *Server) SetBootNonce(nonce string) {
+	s.bootNonce = nonce
 }
 
 // EmbedInfo carries static embedder metadata set at server construction time.
@@ -182,16 +202,25 @@ func NewServer(addr string, engine EngineAPI, authStore *auth.Store, sessionSecr
 		tlsConfig:                tlsConfig,
 		startTime:                time.Now(),
 		shutdown:                 make(chan struct{}),
+		shutdownDone:             make(chan struct{}),
 		ready:                    make(chan struct{}),
+		streams:                  stream.NewRegistry(stream.DefaultConfig()),
+		cursors:                  app.NewCursorCodec(sessionSecret, 0, nil),
 		accessLogEnabled:         os.Getenv("MUNINN_ACCESS_LOG") != "0",
 	}
 	// Subsystems are considered ready immediately unless explicitly marked otherwise.
 	s.subsystemsReady.Store(true)
+	if s.authStore != nil {
+		reg := s.streams
+		s.authStore.RegisterRevocationHook(s, func(principalKey, reason string) {
+			reg.CancelByPrincipal(principalKey, reason)
+		})
+	}
 	if len(mcpInfo) > 0 {
 		s.mcpAddr = mcpInfo[0].Addr
 		s.mcpHasToken = mcpInfo[0].HasToken
 	}
-	// Start background DB writability probe (non-blocking, avoids probing on every request).
+	s.probeDBWritabilityOnce()
 	go s.probeDBWritability()
 
 	// Replication routes — cluster auth required when cluster is active.
@@ -228,6 +257,7 @@ func NewServer(addr string, engine EngineAPI, authStore *auth.Store, sessionSecr
 	mux.HandleFunc("GET /api/vaults", s.withVaultAuth(auth.AdminSelectsVault, auth.WriteOnlyGuard(s.handleListVaults)))
 	mux.HandleFunc("GET /api/vaults/stats", s.withAdminMiddleware(s.handleVaultStats()))
 	mux.HandleFunc("GET /api/session", s.withMiddleware(auth.WriteOnlyGuard(s.handleGetSession)))
+	mux.HandleFunc("GET /api/entities/{name}/timeline", s.withMiddleware(auth.WriteOnlyGuard(s.handleEntityTimeline)))
 	mux.HandleFunc("GET /api/activity-counts", s.withMiddleware(auth.WriteOnlyGuard(s.handleGetActivityCounts)))
 	// SSE subscribe — long-lived; bypasses write timeout via ResponseController.
 	mux.HandleFunc("GET /api/subscribe", s.withVaultAuth(auth.VaultStream, auth.WriteOnlyGuard(s.handleSubscribe)))
@@ -404,26 +434,26 @@ func (s *Server) SetVersion(v string) { s.version = v }
 // probeDBWritability runs a periodic background check of data directory writability.
 // It writes and deletes a small sentinel file every 30 seconds rather than on every
 // health request, so load-balancer probes (fired 2-10x/sec) never touch the disk.
-func (s *Server) probeDBWritability() {
-	probe := func() {
-		if s.dataDir == "" {
-			s.dbWritable.Store(true) // no data dir configured; treat as writable
-			return
-		}
-		testFile := s.dataDir + "/.health_probe"
-		err := os.WriteFile(testFile, []byte("1"), 0600)
-		if err == nil {
-			os.Remove(testFile)
-		}
-		s.dbWritable.Store(err == nil)
+func (s *Server) probeDBWritabilityOnce() {
+	if s.dataDir == "" {
+		s.dbWritable.Store(true)
+		return
 	}
-	probe() // run immediately on startup
+	testFile := s.dataDir + "/.health_probe"
+	err := os.WriteFile(testFile, []byte("1"), 0600)
+	if err == nil {
+		os.Remove(testFile)
+	}
+	s.dbWritable.Store(err == nil)
+}
+
+func (s *Server) probeDBWritability() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			probe()
+			s.probeDBWritabilityOnce()
 		case <-s.shutdown:
 			return
 		}
@@ -513,12 +543,15 @@ func (s *Server) applyAndPersistSettings(req clusterSettingsRequest) error {
 	return config.SaveClusterConfig(s.dataDir, cfg)
 }
 
-// Serve starts listening and blocks until context is cancelled or Shutdown is called.
 func (s *Server) Serve(ctx context.Context) error {
 	listener, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", s.addr, err)
 	}
+	return s.ServeListener(ctx, listener)
+}
+
+func (s *Server) ServeListener(ctx context.Context, listener net.Listener) error {
 	if s.tlsConfig != nil {
 		listener = tls.NewListener(listener, s.tlsConfig)
 		slog.Info("rest: TLS enabled", "addr", listener.Addr().String())
@@ -526,7 +559,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	slog.Info("rest: listening", "addr", listener.Addr().String())
 
 	s.wg.Add(1)
-	close(s.ready) // signal that wg.Add(1) has run; Shutdown may now call wg.Wait safely
+	close(s.ready)
 	go func() {
 		defer s.wg.Done()
 		if err := s.server.Serve(listener); err != nil && err != http.ErrServerClosed {
@@ -534,30 +567,39 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 	}()
 
-	// Wait for shutdown signal
 	<-s.shutdown
-
-	// Graceful shutdown
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	s.server.Shutdown(shutdownCtx)
+	<-s.shutdownDone
 	s.wg.Wait()
 
 	return nil
 }
 
-// Shutdown gracefully stops the server.
+func (s *Server) Close() error {
+	s.subsystemsReady.Store(false)
+	if s.streams != nil {
+		s.streams.CancelByKind(stream.KindRESTSubscribe, "shutdown")
+		s.streams.CancelByKind(stream.KindRESTClusterEvents, "shutdown")
+	}
+	return s.server.Close()
+}
+
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.shutdownM.Lock()
 	defer s.shutdownM.Unlock()
 
 	select {
 	case <-s.shutdown:
-		return nil // Already shut down
+		return nil
 	default:
 	}
 
+	s.subsystemsReady.Store(false)
+	if s.streams != nil {
+		s.streams.CancelByKind(stream.KindRESTSubscribe, "shutdown")
+		s.streams.CancelByKind(stream.KindRESTClusterEvents, "shutdown")
+	}
 	close(s.shutdown)
+	defer close(s.shutdownDone)
 
 	// Wait for Serve to have called wg.Add(1) before we call wg.Wait; without this,
 	// a Shutdown that races with Serve startup would see a zero-count wg and return
@@ -568,6 +610,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return ctx.Err()
 	}
 
+	shutErr := s.server.Shutdown(ctx)
+
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()
@@ -576,8 +620,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	select {
 	case <-done:
-		return nil
+		return shutErr
 	case <-ctx.Done():
+		if shutErr != nil {
+			return shutErr
+		}
 		return ctx.Err()
 	}
 }
@@ -612,10 +659,16 @@ func (s *Server) withMiddleware(handler http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) withVaultAuth(route auth.VaultRoute, handler http.HandlerFunc) http.HandlerFunc {
-	if s.authStore == nil {
-		return s.withPublicMiddleware(s.bodySizeMiddleware(handler))
+	wrapped := func(w http.ResponseWriter, r *http.Request) {
+		if auth.ObserveFromContext(r.Context()) {
+			r = r.WithContext(storage.ContextWithNoAccessCacheStamp(r.Context()))
+		}
+		handler(w, r)
 	}
-	return s.withPublicMiddleware(s.bodySizeMiddleware(s.authStore.VaultAuthWithAdminBypass(s.sessionSecret, route, handler)))
+	if s.authStore == nil {
+		return s.withPublicMiddleware(s.bodySizeMiddleware(wrapped))
+	}
+	return s.withPublicMiddleware(s.bodySizeMiddleware(s.authStore.VaultAuthWithAdminBypass(s.sessionSecret, route, wrapped)))
 }
 
 // withAdminMiddleware applies observability + body size limit + admin session auth.
@@ -791,9 +844,28 @@ func (s *Server) helloVault(r *http.Request, named string) (string, int, error) 
 	return vault, 0, nil
 }
 
+func normalizeInlineRelationships(rels []mbp.InlineRelationship) error {
+	for i := range rels {
+		r := &rels[i]
+		res, err := app.ResolveInlineRelationStrings(r.Relation, r.RelType)
+		if err != nil {
+			return err
+		}
+		if res.Found {
+			r.Relation = res.Value
+		}
+		r.RelType = ""
+	}
+	return nil
+}
+
 func (s *Server) handleCreateEngram(w http.ResponseWriter, r *http.Request) {
 	req, err := decodeRequest[WriteRequest](r.Body)
 	if err != nil {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, err.Error())
+		return
+	}
+	if err := normalizeInlineRelationships(req.Relationships); err != nil {
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, err.Error())
 		return
 	}
@@ -836,6 +908,10 @@ func (s *Server) handleBatchCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for i := range body.Engrams {
+		if err := normalizeInlineRelationships(body.Engrams[i].Relationships); err != nil {
+			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, fmt.Sprintf("engrams[%d]: %s", i, err.Error()))
+			return
+		}
 		body.Engrams[i].Vault = vault
 		reqs[i] = &body.Engrams[i]
 	}
@@ -981,6 +1057,11 @@ func (s *Server) handleLink(w http.ResponseWriter, r *http.Request) {
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid request body")
 		return
 	}
+	relType, _, _, relErr := app.ResolveRESTLinkRelation(req.Relation, req.RelType)
+	if relErr != nil {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, relErr.Error())
+		return
+	}
 	vault, resolveErr := resolveHandlerVault(r, req.Vault)
 	if resolveErr != nil {
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, resolveErr.Error())
@@ -990,7 +1071,7 @@ func (s *Server) handleLink(w http.ResponseWriter, r *http.Request) {
 	mbpReq := &mbp.LinkRequest{
 		SourceID: req.SourceID,
 		TargetID: req.TargetID,
-		RelType:  req.RelType,
+		RelType:  relType,
 		Weight:   req.Weight,
 		Vault:    req.Vault,
 	}
@@ -1057,6 +1138,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Version:       ver,
 		UptimeSeconds: int64(time.Since(s.startTime).Seconds()),
 		DBWritable:    s.dbWritable.Load(),
+		PID:           os.Getpid(),
+		BootNonce:     s.bootNonce,
 	})
 }
 
@@ -1115,6 +1198,24 @@ func (s *Server) sendJSON(w http.ResponseWriter, statusCode int, data interface{
 	if err := json.NewEncoder(w).Encode(data); err != nil {
 		slog.Error("rest: failed to encode response", "err", err)
 	}
+}
+
+func (s *Server) sendAppError(r *http.Request, w http.ResponseWriter, err error) {
+	mapped := app.ToREST(err)
+	for k, vals := range mapped.Headers {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	s.sendError(r, w, mapped.HTTPStatus, ErrorCode(mapped.WireCode), mapped.Message)
+}
+
+func restWireBytes(v any) (int, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return 0, err
+	}
+	return len(b) + 1, nil
 }
 
 func (s *Server) sendError(r *http.Request, w http.ResponseWriter, statusCode int, code ErrorCode, message string) {
@@ -1492,29 +1593,388 @@ func (s *Server) handleVaultStats() http.HandlerFunc {
 	}
 }
 
-func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
-	vault := ctxVault(r)
-	sinceStr := r.URL.Query().Get("since")
-	since := time.Now().Add(-24 * time.Hour)
-	if sinceStr != "" {
-		if t, err := time.Parse(time.RFC3339, sinceStr); err == nil {
-			since = t
+type entityTimelinePager interface {
+	GetEntityTimelinePage(ctx context.Context, vault, entityName string, afterCreatedAt time.Time, afterID string, maxCreatedAt time.Time, maxID string, limit int) (*engine.EntityTimeline, error)
+}
+
+type vaultIncarnationProvider interface {
+	VaultIncarnation(vault string) string
+}
+
+func (s *Server) vaultIncarnation(vault string) string {
+	if p, ok := s.engine.(vaultIncarnationProvider); ok {
+		if inc := p.VaultIncarnation(vault); inc != "" {
+			return inc
 		}
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	return "v0:" + vault
+}
+
+func (s *Server) restCursorScopeHash(r *http.Request, vault string) string {
+	mode, _ := r.Context().Value(auth.ContextMode).(string)
+	admin := strconv.FormatBool(auth.AdminSessionFromContext(r.Context()))
+	keyID := ""
+	if k, ok := r.Context().Value(auth.ContextAPIKey).(*auth.APIKey); ok && k != nil {
+		keyID = k.ID
+	}
+	return app.HashCursorField(vault, mode, admin, keyID)
+}
+
+func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	vault := ctxVault(r)
+	q := r.URL.Query()
+	sinceStr := strings.TrimSpace(q.Get("since"))
+	explicitSince := sinceStr != ""
+	since := time.Now().UTC().Add(-24 * time.Hour)
+	if explicitSince {
+		if t, err := time.Parse(time.RFC3339, sinceStr); err == nil {
+			since = t.UTC()
+		}
+	}
+	limit, _ := strconv.Atoi(q.Get("limit"))
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	offset, _ := strconv.Atoi(q.Get("offset"))
 	if offset < 0 {
 		offset = 0
 	}
-	resp, err := s.engine.GetSession(r.Context(), &GetSessionRequest{Vault: vault, Since: since, Limit: limit, Offset: offset})
-	if err != nil {
-		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+	maxBytes, _ := strconv.Atoi(q.Get("max_bytes"))
+	before := q.Get("before")
+	cursorStr := q.Get("cursor")
+	if before != "" && cursorStr != "" {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, app.FormatConflictMessage("cursor", "before"))
 		return
 	}
-	s.sendJSON(w, http.StatusOK, resp)
+	if before != "" {
+		if _, err := storage.ParseULID(before); err != nil {
+			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, fmt.Sprintf("invalid 'before' cursor: %v", err))
+			return
+		}
+	}
+
+	callerScope := s.restCursorScopeHash(r, vault)
+	incarnation := s.vaultIncarnation(vault)
+	filterHash := app.HashCursorField("default")
+	if explicitSince {
+		filterHash = app.HashCursorField("explicit", since.UTC().Format(time.RFC3339Nano))
+	}
+	var highKey string
+	if cursorStr != "" {
+		payload, vErr := s.cursors.Verify(cursorStr, app.CursorExpectation{
+			Vault:       vault,
+			Incarnation: incarnation,
+			Op:          "session",
+			ScopeHash:   callerScope,
+			FilterHash:  filterHash,
+			Dir:         "desc",
+		})
+		if vErr != nil {
+			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, vErr.Error())
+			return
+		}
+		if !explicitSince && payload.Cutoff != "" {
+			parsedCutoff, err := time.Parse(time.RFC3339Nano, payload.Cutoff)
+			if err != nil {
+				s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid session cursor cutoff")
+				return
+			}
+			since = parsedCutoff.UTC()
+		}
+		before = payload.LastKey
+		highKey = payload.HighKey
+	}
+
+	resp, err := s.engine.GetSession(r.Context(), &GetSessionRequest{
+		Vault:  vault,
+		Since:  since,
+		Before: before,
+		Limit:  limit,
+		Offset: offset,
+	})
+	if err != nil {
+		s.sendAppError(r, w, err)
+		return
+	}
+	if afterInc := s.vaultIncarnation(vault); afterInc != incarnation {
+		if cursorStr != "" {
+			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid cursor: vault was cleared or recreated")
+			return
+		}
+		incarnation = afterInc
+		resp, err = s.engine.GetSession(r.Context(), &GetSessionRequest{
+			Vault:  vault,
+			Since:  since,
+			Before: before,
+			Limit:  limit,
+			Offset: offset,
+		})
+		if err != nil {
+			s.sendAppError(r, w, err)
+			return
+		}
+		if s.vaultIncarnation(vault) != incarnation {
+			s.sendError(r, w, http.StatusConflict, ErrInvalidEngram, "vault was cleared during session read; retry")
+			return
+		}
+	}
+	if highKey == "" && len(resp.Entries) > 0 {
+		highKey = resp.Entries[0].ID
+	}
+
+	budget := app.ResolveTransportBudget(maxBytes)
+	page, err := app.EncodePage(app.PageSpec[SessionItem, GetSessionResponse]{
+		Items:        resp.Entries,
+		HasMoreAfter: resp.Truncated || (offset+len(resp.Entries) < resp.Total),
+		MaxBytes:     budget,
+		BuildEnvelope: func(items []SessionItem, nextCursor string, truncated bool) GetSessionResponse {
+			if items == nil {
+				items = []SessionItem{}
+			}
+			out := *resp
+			out.Entries = items
+			out.Truncated = truncated
+			if truncated && len(items) > 0 {
+				out.NextBefore = items[len(items)-1].ID
+				out.NextCursor = nextCursor
+			} else {
+				out.NextBefore = ""
+				out.NextCursor = ""
+			}
+			return out
+		},
+		MakeCursor: func(last SessionItem) (string, error) {
+			return s.cursors.Sign(app.CursorPayload{
+				Vault:       vault,
+				Incarnation: incarnation,
+				Op:          "session",
+				ScopeHash:   callerScope,
+				FilterHash:  filterHash,
+				Dir:         "desc",
+				Cutoff:      since.UTC().Format(time.RFC3339Nano),
+				HighKey:     highKey,
+				LastKey:     last.ID,
+			})
+		},
+		ShrinkRow: func(item SessionItem, previewBytes int) SessionItem {
+			conceptBudget := previewBytes / 2
+			contentBudget := previewBytes - conceptBudget
+			conceptPreview, cutConcept := app.TruncateUTF8Runes(item.Concept, conceptBudget)
+			contentPreview, cutContent := app.TruncateUTF8Runes(item.Content, contentBudget)
+			out := SessionItem{
+				ID:        item.ID,
+				Concept:   conceptPreview,
+				Content:   contentPreview,
+				CreatedAt: item.CreatedAt,
+			}
+			var fields []string
+			if cutConcept {
+				fields = append(fields, "concept")
+			}
+			if cutContent {
+				fields = append(fields, "content")
+			}
+			if len(fields) > 0 {
+				out.TruncatedFields = fields
+				out.Continuation = app.ReadContinuation(item.ID)
+			}
+			return out
+		},
+		MeasureWire: func(env GetSessionResponse) (int, error) {
+			return restWireBytes(env)
+		},
+	})
+	if err != nil {
+		s.sendAppError(r, w, err)
+		return
+	}
+	s.sendJSON(w, http.StatusOK, page.Envelope)
+}
+
+func parseRESTTimelineKey(raw string) (time.Time, string, error) {
+	tsStr, idStr, ok := strings.Cut(raw, ":")
+	nanos, pErr := strconv.ParseInt(tsStr, 10, 64)
+	if !ok || pErr != nil || idStr == "" {
+		return time.Time{}, "", app.InvalidArgument("invalid entity timeline cursor", "cursor")
+	}
+	return time.Unix(0, nanos).UTC(), idStr, nil
+}
+
+func (s *Server) handleEntityTimeline(w http.ResponseWriter, r *http.Request) {
+	entityName := strings.TrimSpace(r.PathValue("name"))
+	if entityName == "" {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "entity name is required")
+		return
+	}
+	pager, ok := s.engine.(entityTimelinePager)
+	if !ok {
+		s.sendError(r, w, http.StatusNotImplemented, ErrInternal, "entity timeline not supported")
+		return
+	}
+
+	vault := ctxVault(r)
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	maxBytes, _ := strconv.Atoi(q.Get("max_bytes"))
+	cursorStr := q.Get("cursor")
+
+	callerScope := s.restCursorScopeHash(r, vault)
+	incarnation := s.vaultIncarnation(vault)
+	filterHash := app.HashCursorField(strings.ToLower(entityName))
+	var afterCreatedAt time.Time
+	var afterID string
+	var maxCreatedAt time.Time
+	var maxID string
+	var highKey string
+	if cursorStr != "" {
+		payload, vErr := s.cursors.Verify(cursorStr, app.CursorExpectation{
+			Vault:       vault,
+			Incarnation: incarnation,
+			Op:          "entity_timeline",
+			ScopeHash:   callerScope,
+			FilterHash:  filterHash,
+			Dir:         "asc",
+		})
+		if vErr != nil {
+			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, vErr.Error())
+			return
+		}
+		var pErr error
+		afterCreatedAt, afterID, pErr = parseRESTTimelineKey(payload.LastKey)
+		if pErr != nil {
+			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, pErr.Error())
+			return
+		}
+		highKey = payload.HighKey
+		if highKey != "" {
+			maxCreatedAt, maxID, pErr = parseRESTTimelineKey(highKey)
+			if pErr != nil {
+				s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, pErr.Error())
+				return
+			}
+		}
+	}
+
+	tl, err := pager.GetEntityTimelinePage(r.Context(), vault, entityName, afterCreatedAt, afterID, maxCreatedAt, maxID, limit)
+	if err != nil {
+		s.sendAppError(r, w, err)
+		return
+	}
+	if afterInc := s.vaultIncarnation(vault); afterInc != incarnation {
+		if cursorStr != "" {
+			s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid cursor: vault was cleared or recreated")
+			return
+		}
+		incarnation = afterInc
+		tl, err = pager.GetEntityTimelinePage(r.Context(), vault, entityName, afterCreatedAt, afterID, maxCreatedAt, maxID, limit)
+		if err != nil {
+			s.sendAppError(r, w, err)
+			return
+		}
+		if s.vaultIncarnation(vault) != incarnation {
+			s.sendError(r, w, http.StatusConflict, ErrInvalidEngram, "vault was cleared during entity timeline read; retry")
+			return
+		}
+	}
+	if tl == nil {
+		tl = &engine.EntityTimeline{
+			Entity:       entityName,
+			Exists:       false,
+			MentionCount: 0,
+			Entries:      []engine.TimelineEntry{},
+			Count:        0,
+		}
+	}
+	if highKey == "" {
+		if tl.HighKey != "" {
+			highKey = tl.HighKey
+		} else if len(tl.Entries) > 0 {
+			last := tl.Entries[len(tl.Entries)-1]
+			highKey = fmt.Sprintf("%d:%s", last.CreatedAt.UTC().UnixNano(), last.EngramID)
+		}
+	}
+
+	budget := app.ResolveTransportBudget(maxBytes)
+	page, err := app.EncodePage(app.PageSpec[engine.TimelineEntry, engine.EntityTimeline]{
+		Items:        tl.Entries,
+		HasMoreAfter: tl.Exists && tl.Truncated,
+		MaxBytes:     budget,
+		BuildEnvelope: func(items []engine.TimelineEntry, nextCursor string, truncated bool) engine.EntityTimeline {
+			if items == nil {
+				items = []engine.TimelineEntry{}
+			}
+			if !tl.Exists {
+				return engine.EntityTimeline{
+					Entity:       entityName,
+					Exists:       false,
+					MentionCount: 0,
+					Entries:      []engine.TimelineEntry{},
+					Count:        0,
+				}
+			}
+			out := *tl
+			out.Entries = items
+			out.Count = len(items)
+			out.Truncated = truncated
+			out.NextCursor = nextCursor
+			return out
+		},
+		MakeCursor: func(last engine.TimelineEntry) (string, error) {
+			return s.cursors.Sign(app.CursorPayload{
+				Vault:       vault,
+				Incarnation: incarnation,
+				Op:          "entity_timeline",
+				ScopeHash:   callerScope,
+				FilterHash:  filterHash,
+				Dir:         "asc",
+				HighKey:     highKey,
+				LastKey:     fmt.Sprintf("%d:%s", last.CreatedAt.UTC().UnixNano(), last.EngramID),
+			})
+		},
+		ShrinkRow: func(item engine.TimelineEntry, previewBytes int) engine.TimelineEntry {
+			conceptBudget := previewBytes / 2
+			summaryBudget := previewBytes - conceptBudget
+			conceptPreview, cutConcept := app.TruncateUTF8Runes(item.Concept, conceptBudget)
+			summaryPreview, cutSummary := app.TruncateUTF8Runes(item.Summary, summaryBudget)
+			out := engine.TimelineEntry{
+				EngramID:  item.EngramID,
+				Concept:   conceptPreview,
+				CreatedAt: item.CreatedAt,
+				Summary:   summaryPreview,
+			}
+			var fields []string
+			if cutConcept {
+				fields = append(fields, "concept")
+			}
+			if cutSummary {
+				fields = append(fields, "summary")
+			}
+			if len(fields) > 0 {
+				out.TruncatedFields = fields
+				out.Continuation = app.ReadContinuation(item.EngramID)
+			}
+			return out
+		},
+		ShrinkEnvelope: func(env engine.EntityTimeline, maxFieldBytes int) engine.EntityTimeline {
+			truncatedName, _ := app.TruncateUTF8Runes(env.Entity, maxFieldBytes)
+			env.Entity = truncatedName
+			return env
+		},
+		MeasureWire: func(env engine.EntityTimeline) (int, error) {
+			return restWireBytes(env)
+		},
+	})
+	if err != nil {
+		s.sendAppError(r, w, err)
+		return
+	}
+	s.sendJSON(w, http.StatusOK, page.Envelope)
 }
 
 // maxTimezoneNameLen bounds the accepted length of the tz query parameter.
@@ -1593,20 +2053,29 @@ func (s *Server) handleEvolve(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		NewContent string `json:"new_content"`
+		Content    string `json:"content"`
 		Reason     string `json:"reason"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid request body")
 		return
 	}
-	if body.NewContent == "" || body.Reason == "" {
+	ncRes, aliasErr := app.ResolveNewContentStrings(body.NewContent, body.Content)
+	if aliasErr != nil {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, aliasErr.Error())
+		return
+	}
+	if !ncRes.Found || body.Reason == "" {
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "'new_content' and 'reason' are required")
 		return
 	}
-	resp, err := s.engine.Evolve(r.Context(), ctxVault(r), id, body.NewContent, body.Reason)
+	resp, err := s.engine.Evolve(r.Context(), ctxVault(r), id, ncRes.Value, body.Reason)
 	if err != nil {
 		s.sendEngramWriteError(r, w, err)
 		return
+	}
+	if len(ncRes.Notes) > 0 {
+		resp.Notes = append(resp.Notes, ncRes.Notes...)
 	}
 	s.sendJSON(w, http.StatusOK, resp)
 }
@@ -1709,6 +2178,26 @@ func (s *Server) handleTraverse(w http.ResponseWriter, r *http.Request) {
 	if body.MaxNodes > 100 {
 		body.MaxNodes = 100
 	}
+	aliasArgs := make(map[string]any, 4)
+	if len(body.Relations) > 0 {
+		aliasArgs["relations"] = body.Relations
+	}
+	if len(body.RelTypes) > 0 {
+		aliasArgs["rel_types"] = body.RelTypes
+	}
+	if body.Relation != "" {
+		aliasArgs["relation"] = body.Relation
+	}
+	if body.RelType != "" {
+		aliasArgs["rel_type"] = body.RelType
+	}
+	relRes, aliasErr := app.ResolveRelationsAlias(aliasArgs)
+	if aliasErr != nil {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, aliasErr.Error())
+		return
+	}
+	body.RelTypes = relRes.Values
+	body.Relations = relRes.Values
 	vault, resolveErr := resolveHandlerVault(r, body.Vault)
 	if resolveErr != nil {
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, resolveErr.Error())
@@ -1718,6 +2207,9 @@ func (s *Server) handleTraverse(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
 		return
+	}
+	if len(relRes.Notes) > 0 {
+		resp.Notes = append(resp.Notes, relRes.Notes...)
 	}
 	s.sendJSON(w, http.StatusOK, resp)
 }
@@ -1896,6 +2388,8 @@ func subscriptionEnded(err error, vault string) string {
 		return ""
 	case errors.Is(err, auth.ErrVaultNoLongerPublic):
 		return fmt.Sprintf("vault %q requires an API key", vault)
+	case errors.Is(err, auth.ErrSessionRevoked), errors.Is(err, auth.ErrSessionExpired), errors.Is(err, auth.ErrSessionInvalid):
+		return err.Error()
 	default:
 		return auth.ErrKeyNoLongerValid.Error()
 	}
@@ -2042,10 +2536,41 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 		s.engine.Unsubscribe(ctx, subID)
 	}()
 
+	streamHandle, regErr := s.streams.Register(r.Context(), stream.StreamMeta{
+		Kind:         stream.KindRESTSubscribe,
+		SessionID:    subID,
+		Vault:        vault,
+		PrincipalKey: auth.PrincipalKeyFromContext(r.Context()),
+		AuthCheck:    stillAuthorized,
+	})
+	if regErr != nil {
+		if errors.Is(regErr, stream.ErrAuthRevoked) {
+			reason := subscriptionEnded(stillAuthorized(), vault)
+			if reason == "" {
+				reason = auth.ErrKeyNoLongerValid.Error()
+			}
+			fmt.Fprintf(w, "event: error\ndata: {\"error\":%q}\n\n", reason)
+		} else {
+			fmt.Fprintf(w, "event: error\ndata: {\"error\":\"server shutting down\"}\n\n")
+		}
+		flusher.Flush()
+		return
+	}
+	defer streamHandle.Close()
+
+	if err := streamHandle.CheckAuth(); err != nil {
+		reason := subscriptionEnded(stillAuthorized(), vault)
+		if reason == "" {
+			reason = auth.ErrKeyNoLongerValid.Error()
+		}
+		fmt.Fprintf(w, "event: error\ndata: {\"error\":%q}\n\n", reason)
+		flusher.Flush()
+		return
+	}
+
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
 
-	// Confirm subscription to client.
 	fmt.Fprintf(w, "event: subscribed\ndata: {\"id\":%q}\n\n", subID)
 	flusher.Flush()
 
@@ -2056,11 +2581,6 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 	ping := time.NewTicker(keepalive)
 	defer ping.Stop()
 
-	// What authorised this stream when it opened is asked again before every
-	// push and on every keepalive, and the stream ends when the answer is no:
-	// a key that was revoked or has expired, or, for a caller with no key, a
-	// vault that is no longer public (SEC-23). Returning ends the subscription
-	// too (the deferred Unsubscribe), so it stops counting against the vault.
 	streamEnded := func() bool {
 		reason := subscriptionEnded(stillAuthorized(), vault)
 		if reason == "" {
@@ -2074,6 +2594,23 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-streamHandle.Context().Done():
+			if errors.Is(context.Cause(streamHandle.Context()), stream.ErrAuthRevoked) {
+				reason := subscriptionEnded(stillAuthorized(), vault)
+				if reason == "" {
+					reason = auth.ErrKeyNoLongerValid.Error()
+				}
+				fmt.Fprintf(w, "event: error\ndata: {\"error\":%q}\n\n", reason)
+				flusher.Flush()
+				return
+			}
+			reason := streamHandle.CloseReason()
+			if reason == "" {
+				reason = "shutdown"
+			}
+			fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q}\n\n", reason)
+			flusher.Flush()
 			return
 		case <-ping.C:
 			if streamEnded() {

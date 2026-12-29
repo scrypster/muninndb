@@ -74,3 +74,7 @@ func (e *NotLeaderError) Error() string {
 
 // Is makes errors.Is(err, ErrNotLeader) true for every NotLeaderError.
 func (e *NotLeaderError) Is(target error) bool { return target == ErrNotLeader }
+
+func (e *NotLeaderError) LeaderInfo() (string, string, string) {
+	return e.Role, e.LeaderID, e.LeaderAddr
+}

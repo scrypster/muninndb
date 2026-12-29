@@ -106,6 +106,7 @@ const (
 	// so the two passes keep separate version sequences: a later bump of
 	// either one's version cannot skip or repeat the other.
 	SupersedesRestoreMark byte = 0x31
+	EnrichmentStageRev    byte = 0x32
 	// Capability (0x40/0x41 — clean since #612)
 	Capability         byte = 0x40
 	CapabilityVaultIdx byte = 0x41
@@ -200,6 +201,7 @@ var registry = []Entry{
 	{Replication, "replication", "Replication", "replication"},
 	{UpsertKey, "storage", "UpsertKey", "vault-scoped-data"},
 	{SupersedesRestoreMark, "storage", "SupersedesRestoreMark", "vault-scoped-data"},
+	{EnrichmentStageRev, "storage", "EnrichmentStageRev", "vault-scoped-data"},
 	{Capability, "capability", "Capability", "capability"},
 	{CapabilityVaultIdx, "capability", "CapabilityVaultIdx", "capability"},
 	{AdminUser, "auth", "AdminUser", "auth"},

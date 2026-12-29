@@ -150,7 +150,7 @@ func benchmarkRetroactivePass(b *testing.B, history int, stage string) {
 		wantFlags = DigestEnrich | DigestSummarized | DigestClassified | DigestEntities | DigestRelationships
 	}
 	for i, id := range ids {
-		flags, err := store.GetDigestFlags(ctx, id)
+		flags, err := store.GetDigestFlags(ctx, ws, id)
 		if err != nil || flags != wantFlags {
 			b.Fatalf("row %d flags=%x: %v", i, flags, err)
 		}
@@ -225,7 +225,7 @@ func benchmarkRetroactiveBacklog(b *testing.B, n int) {
 		if err != nil || got.Summary != fmt.Sprintf("service %d", i) {
 			b.Fatalf("row %d missing summary: %v", i, err)
 		}
-		flags, err := store.GetDigestFlags(ctx, id)
+		flags, err := store.GetDigestFlags(ctx, ws, id)
 		if err != nil || flags != DigestEnrich|DigestClassified|DigestSummarized {
 			b.Fatalf("row %d flags=%x: %v", i, flags, err)
 		}

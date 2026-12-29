@@ -34,14 +34,14 @@ func TestClearEmbedFlagsForVault(t *testing.T) {
 	// Set DigestEmbed (0x02) flag on each.
 	const DigestEmbed uint16 = 0x02
 	for i, id := range ids {
-		if err := store.SetDigestFlag(ctx, id, DigestEmbed); err != nil {
+		if err := store.SetDigestFlag(ctx, ws, id, DigestEmbed); err != nil {
 			t.Fatalf("SetDigestFlag[%d]: %v", i, err)
 		}
 	}
 
 	// Verify flags are set before clearing.
 	for i, id := range ids {
-		flags, err := store.GetDigestFlags(ctx, id)
+		flags, err := store.GetDigestFlags(ctx, ws, id)
 		if err != nil {
 			t.Fatalf("GetDigestFlags[%d] before clear: %v", i, err)
 		}
@@ -63,7 +63,7 @@ func TestClearEmbedFlagsForVault(t *testing.T) {
 
 	// Verify: GetDigestFlags for each engram no longer has bit 0x02 set.
 	for i, id := range ids {
-		flags, err := store.GetDigestFlags(ctx, id)
+		flags, err := store.GetDigestFlags(ctx, ws, id)
 		if err != nil {
 			t.Fatalf("GetDigestFlags[%d] after clear: %v", i, err)
 		}
@@ -217,7 +217,7 @@ func TestClearEmbedFlagsForVault_NoRecord(t *testing.T) {
 	}
 
 	// Confirm no digest record exists before the call.
-	_, err = store.GetDigestFlags(ctx, id)
+	_, err = store.GetDigestFlags(ctx, ws, id)
 	if err == nil {
 		t.Fatal("expected ErrNotFound for digest flags before clear, got nil")
 	}
@@ -232,7 +232,7 @@ func TestClearEmbedFlagsForVault_NoRecord(t *testing.T) {
 	}
 
 	// Zero record must now exist — GetDigestFlags returns (0, nil), not ErrNotFound.
-	flags, err := store.GetDigestFlags(ctx, id)
+	flags, err := store.GetDigestFlags(ctx, ws, id)
 	if err != nil {
 		t.Fatalf("GetDigestFlags after clear: %v (want zero record, not ErrNotFound)", err)
 	}
@@ -266,12 +266,12 @@ func TestClearEmbedFlagsForVault_DigestEmbedFailed(t *testing.T) {
 	}
 
 	const DigestEmbedFailed uint16 = 0x80
-	if err := store.SetDigestFlag(ctx, id, DigestEmbedFailed); err != nil {
+	if err := store.SetDigestFlag(ctx, ws, id, DigestEmbedFailed); err != nil {
 		t.Fatalf("SetDigestFlag(DigestEmbedFailed): %v", err)
 	}
 
 	// Verify flag is set before clearing.
-	flags, err := store.GetDigestFlags(ctx, id)
+	flags, err := store.GetDigestFlags(ctx, ws, id)
 	if err != nil {
 		t.Fatalf("GetDigestFlags before clear: %v", err)
 	}
@@ -288,7 +288,7 @@ func TestClearEmbedFlagsForVault_DigestEmbedFailed(t *testing.T) {
 	}
 
 	// DigestEmbedFailed must be cleared.
-	flags, err = store.GetDigestFlags(ctx, id)
+	flags, err = store.GetDigestFlags(ctx, ws, id)
 	if err != nil {
 		t.Fatalf("GetDigestFlags after clear: %v", err)
 	}

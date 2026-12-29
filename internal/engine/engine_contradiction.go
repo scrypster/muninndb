@@ -270,7 +270,7 @@ func (e *Engine) declaredContradictionsCached(ctx context.Context, ws [8]byte) s
 	// is honest; a silently stale count is the failure this readout exists to
 	// close. When #869's applier-level invalidation callback lands, the gen
 	// should ride it and this bypass can be removed.
-	if e.replicaProbe != nil && e.replicaProbe() {
+	if e.isFollower() {
 		e.declaredScanRuns.Add(1)
 		scan, err := e.store.DeclaredContradictions(ctx, ws, 0)
 		if err != nil {
@@ -304,7 +304,20 @@ func (e *Engine) declaredContradictionsCached(ctx context.Context, ws [8]byte) s
 // follower (replication.ClusterCoordinator.IsFollower has exactly that
 // contract). Call once during server wiring, before traffic; nil means
 // standalone and keeps the cache unconditionally.
-func (e *Engine) SetReplicaProbe(probe func() bool) { e.replicaProbe = probe }
+func (e *Engine) SetReplicaProbe(probe func() bool) {
+	if probe == nil {
+		e.replicaProbe.Store(nil)
+		return
+	}
+	e.replicaProbe.Store(&probe)
+}
+
+func (e *Engine) isFollower() bool {
+	if p := e.replicaProbe.Load(); p != nil && *p != nil {
+		return (*p)()
+	}
+	return false
+}
 
 // DeclaredScanRunsForTest reports how many times the declared-edge scan has
 // actually executed in this process. It exists because the two properties this

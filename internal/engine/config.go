@@ -58,4 +58,7 @@ type EngineConfig struct {
 	// MUNINN_WRITE_RELATED by cmd/muninn. The zero value is writetwin.Off:
 	// no ring, no worker, no lookup, byte-identical responses.
 	WriteTwinMode writetwin.Mode
+
+	ReplicaProbe func() bool
+	WriteGate    WriteGate
 }

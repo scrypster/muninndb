@@ -134,7 +134,7 @@ func AdminSessionMiddleware(secret []byte, next http.HandlerFunc) http.HandlerFu
 func (s *Store) AdminAPIMiddleware(secret []byte, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cookie, err := r.Cookie("muninn_session")
-		if err != nil || !validateSessionToken(cookie.Value, secret) {
+		if err != nil || s.ValidateAdminSession(cookie.Value, secret) != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			w.Write([]byte(`{"error":{"code":"AUTH_FAILED","message":"admin session required"}}`))
@@ -146,6 +146,7 @@ func (s *Store) AdminAPIMiddleware(secret []byte, next http.HandlerFunc) http.Ha
 		}
 		ctx := context.WithValue(r.Context(), ContextVault, vault)
 		ctx = context.WithValue(ctx, ContextAdminSession, true)
+		ctx = context.WithValue(ctx, contextAdminSessionAuth, adminSessionAuth{token: cookie.Value, secret: secret})
 		next(w, r.WithContext(ctx))
 	}
 }
@@ -159,7 +160,7 @@ func (s *Store) VaultAuthWithAdminBypass(secret []byte, route VaultRoute, next h
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Admin session bypass — authenticated Web UI gets full access to any vault.
 		cookie, err := r.Cookie("muninn_session")
-		if err == nil && validateSessionToken(cookie.Value, secret) {
+		if err == nil && s.ValidateAdminSession(cookie.Value, secret) == nil {
 			vault := r.URL.Query().Get("vault")
 			if vault == "" {
 				vault = "default"
@@ -175,12 +176,23 @@ func (s *Store) VaultAuthWithAdminBypass(secret []byte, route VaultRoute, next h
 			ctx := context.WithValue(r.Context(), ContextVault, vault)
 			ctx = context.WithValue(ctx, ContextMode, ModeFull)
 			ctx = context.WithValue(ctx, ContextAdminSession, true)
+			ctx = context.WithValue(ctx, contextAdminSessionAuth, adminSessionAuth{token: cookie.Value, secret: secret})
 			next(w, r.WithContext(ctx))
 			return
 		}
 		// Fall through to standard vault auth (Bearer token or public vault).
 		vaultAuth(w, r)
 	}
+}
+
+func PrincipalKeyFromContext(ctx context.Context) string {
+	if sa, ok := ctx.Value(contextAdminSessionAuth).(adminSessionAuth); ok && sa.token != "" {
+		return AdminSessionPrincipal(sa.token)
+	}
+	if key, ok := ctx.Value(ContextAPIKey).(*APIKey); ok && key != nil {
+		return APIKeyPrincipal(key.StorageHash)
+	}
+	return ""
 }
 
 // AdminSessionFromContext reports whether the request was authenticated by a

@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -21,6 +21,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -45,6 +46,7 @@ import (
 	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/migrate"
+	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/tlsutil"
 	grpcpkg "github.com/scrypster/muninndb/internal/transport/grpc"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
@@ -1203,6 +1205,48 @@ func runServer() {
 		os.Exit(0)
 	}
 
+	// Load cluster config (disabled by default; enabled via muninn.yaml or cluster.yaml).
+	clusterCfg, err := plugincfg.LoadClusterConfig(*dataDir)
+	if err != nil {
+		slog.Error("load cluster config", "err", err)
+		_ = db.Close()
+		os.Exit(1)
+	}
+	if err := clusterCfg.Validate(); err != nil {
+		slog.Error("invalid cluster config", "err", err)
+		_ = db.Close()
+		os.Exit(1)
+	}
+
+	listenerSpecs := []listenerSpec{
+		{name: "mbp", addr: *mbpAddr},
+		{name: "rest", addr: *restAddr},
+		{name: "grpc", addr: *grpcAddr},
+		{name: "mcp", addr: *mcpAddr},
+		{name: "ui", addr: *uiAddr},
+	}
+	if clusterCfg.Enabled && clusterCfg.BindAddr != "" {
+		listenerSpecs = append(listenerSpecs, listenerSpec{name: "cluster", addr: clusterCfg.BindAddr})
+	}
+	if *metricsAddr != "" {
+		listenerSpecs = append(listenerSpecs, listenerSpec{name: "metrics", addr: *metricsAddr})
+	}
+	bound, err := preBindListeners(context.Background(), listenerSpecs, defaultListenerBindRetries, defaultListenerBindDelay, nil)
+	if err != nil {
+		slog.Error("failed to pre-bind server listeners", "err", err)
+		_ = db.Close()
+		os.Exit(1)
+	}
+	defer bound.CloseAll()
+
+	bootNonce := os.Getenv("MUNINN_BOOT_NONCE")
+	setStartupPhase, stopStartupProbes := startMigrationHealthProbes(bound.Peek("mcp"), bound.Peek("rest"), clientTLS, os.Getpid(), bootNonce)
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
+		stopStartupProbes(stopCtx)
+		stopCancel()
+	}()
+
 	if err := replication.CheckAndSetSchemaVersion(db); err != nil {
 		slog.Error("schema version check", "err", err)
 		os.Exit(1)
@@ -1218,17 +1262,7 @@ func runServer() {
 	} else if applied > 0 {
 		slog.Info("migrations applied", "count", applied)
 	}
-
-	// Load cluster config (disabled by default; enabled via muninn.yaml or cluster.yaml).
-	clusterCfg, err := plugincfg.LoadClusterConfig(*dataDir)
-	if err != nil {
-		slog.Error("load cluster config", "err", err)
-		os.Exit(1)
-	}
-	if err := clusterCfg.Validate(); err != nil {
-		slog.Error("invalid cluster config", "err", err)
-		os.Exit(1)
-	}
+	setStartupPhase("initializing", "subsystems")
 
 	// Wire ClusterCoordinator when cluster mode is enabled.
 	var coordinator *replication.ClusterCoordinator
@@ -1451,6 +1485,32 @@ func runServer() {
 		slog.Info(writetwin.StartLogMsg, "mode", writeTwinMode.String())
 	}
 
+	var replicaProbe func() bool
+	var clusterWriteGate engine.WriteGate
+	if coordinator != nil {
+		replicaProbe = coordinator.IsFollower
+		clusterWriteGate = func() error {
+			if coordinator.IsLeader() {
+				return nil
+			}
+			leaderID := coordinator.CortexID()
+			var leaderAddr string
+			if leaderID != "" && leaderID != clusterCfg.NodeID {
+				for _, n := range coordinator.KnownNodes() {
+					if n.NodeID == leaderID {
+						leaderAddr = n.Addr
+						break
+					}
+				}
+			}
+			return &mbp.NotLeaderError{
+				Role:       string(coordinator.Role()),
+				LeaderID:   leaderID,
+				LeaderAddr: leaderAddr,
+			}
+		}
+	}
+
 	// Build engine API - pass the full worker implementations
 	eng := engine.NewEngine(engine.EngineConfig{
 		Store:            store,
@@ -1468,12 +1528,40 @@ func runServer() {
 		// label pipeline's credential/session hashes, so ids survive restarts.
 		QueryIDSecret: sessionSecret,
 		WriteTwinMode: writeTwinMode,
+		ReplicaProbe:  replicaProbe,
+		WriteGate:     clusterWriteGate,
 	})
 
 	eng.SetTransitionWorker(transitionWorkerImpl)
 
 	latTracker := latency.New()
 	eng.SetLatencyTracker(latTracker)
+
+	var clusterCogMu sync.Mutex
+	var clusterCogCancel context.CancelFunc
+	var clusterCogHeb *cognitive.HebbianWorker
+	var clusterCogTransition *cognitive.TransitionWorker
+	var clusterCogWG sync.WaitGroup
+	stopClusterCognitive := func() error {
+		clusterCogMu.Lock()
+		if clusterCogCancel != nil {
+			clusterCogCancel()
+			clusterCogCancel = nil
+		}
+		heb := clusterCogHeb
+		clusterCogHeb = nil
+		trans := clusterCogTransition
+		clusterCogTransition = nil
+		clusterCogMu.Unlock()
+		if heb != nil {
+			heb.Stop()
+		}
+		if trans != nil {
+			trans.Stop()
+		}
+		clusterCogWG.Wait()
+		return nil
+	}
 
 	// Wire cluster role change callbacks now that the engine exists.
 	if coordinator != nil {
@@ -1487,40 +1575,37 @@ func runServer() {
 		contradictStore := cognitive.NewContradictStoreAdapter(store)
 		confidenceStore := cognitive.NewConfidenceStoreAdapter(store)
 
-		var cogCancel context.CancelFunc
-		var cogHeb *cognitive.HebbianWorker
-		var cogTransition *cognitive.TransitionWorker
-
 		coordinator.BeforeBecomingCortex = vaultCountResetAtPromotion(store)
 		coordinator.OnBecameCortex = func(epoch uint64) {
 			slog.Info("[cluster] node promoted to Cortex — starting cognitive workers", "epoch", epoch)
-			cogHeb = cognitive.NewHebbianWorker(hebbianStore)
+			_ = stopClusterCognitive()
+			cogHeb := cognitive.NewHebbianWorker(hebbianStore)
 			contra := cognitive.NewContradictWorker(contradictStore)
 			conf := cognitive.NewConfidenceWorker(confidenceStore)
 			eng.SetCognitiveWorkers(cogHeb, contra.Worker, conf.Worker)
 
-			cogTransition = cognitive.NewTransitionWorker(ctx)
+			cogTransition := cognitive.NewTransitionWorker(ctx)
 			eng.SetTransitionWorker(cogTransition)
 
-			var cogCtx context.Context
-			cogCtx, cogCancel = context.WithCancel(context.Background())
-			go contra.Worker.Run(cogCtx)
-			go conf.Worker.Run(cogCtx)
+			cogCtx, cogCancel := context.WithCancel(context.Background())
+			clusterCogMu.Lock()
+			clusterCogCancel = cogCancel
+			clusterCogHeb = cogHeb
+			clusterCogTransition = cogTransition
+			clusterCogWG.Add(2)
+			clusterCogMu.Unlock()
+			go func() {
+				defer clusterCogWG.Done()
+				_ = contra.Worker.Run(cogCtx)
+			}()
+			go func() {
+				defer clusterCogWG.Done()
+				_ = conf.Worker.Run(cogCtx)
+			}()
 		}
 		coordinator.OnBecameLobe = func() {
 			slog.Info("[cluster] node demoted to Lobe — stopping cognitive workers")
-			if cogCancel != nil {
-				cogCancel()
-				cogCancel = nil
-			}
-			if cogHeb != nil {
-				cogHeb.Stop()
-				cogHeb = nil
-			}
-			if cogTransition != nil {
-				cogTransition.Stop()
-				cogTransition = nil
-			}
+			_ = stopClusterCognitive()
 			eng.ClearCognitiveWorkers()
 		}
 	}
@@ -1569,14 +1654,22 @@ func runServer() {
 		}
 	}
 
+	streamRegistry := stream.NewRegistry(stream.DefaultConfig())
+	authStore.RegisterRevocationHook(streamRegistry, func(principalKey, reason string) {
+		streamRegistry.CancelByPrincipal(principalKey, reason)
+	})
+
 	// Build transport servers
 	mbpServer := mbp.NewServer(*mbpAddr, eng, authStore, clientTLS)
+	mbpServer.SetStreamRegistry(streamRegistry)
 	corsOrigins := parseCORSOrigins(*corsOriginsFlag)
 	enrichInfo := resolveEnrichInfo(savedPluginCfg)
 	restServer := rest.NewServer(*restAddr, restWrapper, authStore, sessionSecret, corsOrigins, embedInfo, enrichInfo, pluginRegistry, *dataDir, clientTLS, rest.MCPInfo{
 		Addr:     *mcpAddr,
 		HasToken: *mcpToken != "",
 	})
+	restServer.SetStreamRegistry(streamRegistry)
+	restServer.SetBootNonce(bootNonce)
 	restServer.SetVersion(muninnVersion())
 
 	auditLogger := buildAuditLogger(*dataDir)
@@ -1597,6 +1690,9 @@ func runServer() {
 	// authenticate on every transport and muninn_create_workflow_vault (opt-in
 	// via MUNINN_AGENT_VAULT_CREATE) can mint workflow capabilities (RFC #597).
 	mcpServer := mcp.New(*mcpAddr, mcpAdapter, *mcpToken, authStore, authStore, clientTLS)
+	mcpServer.SetStreamRegistry(streamRegistry)
+	mcpServer.SetCursorSecret(sessionSecret)
+	mcpServer.SetBootNonce(bootNonce)
 	// muninn_status health folds in the same storage-writability probe that
 	// REST /api/health reports as db_writable.
 	mcpServer.SetStorageWritableProbe(restServer.DBWritable)
@@ -1604,6 +1700,7 @@ func runServer() {
 	// Build gRPC server
 	grpcAdapter := grpcpkg.NewEngineAdapter(eng)
 	grpcServer := grpcpkg.NewServer(*grpcAddr, grpcAdapter, authStore, clientTLS)
+	grpcServer.SetStreamRegistry(streamRegistry)
 
 	// Signal handling. SIGHUP (#850) reopens the log file when --log-file/
 	// MUNINN_LOG_FILE is configured (reopener above) and does not affect
@@ -1635,25 +1732,21 @@ func runServer() {
 		}
 	}()
 
-	// Start Prometheus metrics server (if configured).
-	// Register per-vault engram count collector and start the HTTP listener.
-	if *metricsAddr != "" {
+	var metricsSrv *http.Server
+	if metricsLn := bound.Take("metrics"); metricsLn != nil {
 		prometheus.MustRegister(metrics.NewVaultEngramCollector(store))
-		metrics.Serve(ctx, *metricsAddr)
-		slog.Info("metrics server starting", "addr", *metricsAddr)
+		metricsSrv = metrics.ServeListener(ctx, metricsLn)
+		slog.Info("metrics server starting", "addr", metricsLn.Addr().String())
 	}
 
-	// startCoordinator starts the TCP listener and coordinator.Run goroutines
-	// for the given coordinator. Captures server-lifetime ctx from outer scope.
-	startCoordinator := func(coord *replication.ClusterCoordinator, bindAddr string) {
+	startCoordinator := func(coord *replication.ClusterCoordinator, ln net.Listener) {
 		go func() {
-			ln, err := net.Listen("tcp", bindAddr)
-			if err != nil {
-				log.Printf("[cluster] failed to listen on %s: %v", bindAddr, err)
-				return
-			}
 			defer ln.Close()
-			slog.Info("[cluster] TCP listener started", "addr", bindAddr)
+			go func() {
+				<-ctx.Done()
+				_ = ln.Close()
+			}()
+			slog.Info("[cluster] TCP listener started", "addr", ln.Addr().String())
 			for {
 				conn, err := ln.Accept()
 				if err != nil {
@@ -1676,9 +1769,10 @@ func runServer() {
 		}()
 	}
 
-	// Start cluster coordinator when enabled at startup.
 	if coordinator != nil {
-		startCoordinator(coordinator, clusterCfg.BindAddr)
+		if clusterLn := bound.Take("cluster"); clusterLn != nil {
+			startCoordinator(coordinator, clusterLn)
+		}
 	}
 
 	// Wire coordinator to REST server so admin cluster endpoints work.
@@ -1696,26 +1790,7 @@ func runServer() {
 	// leader hint instead of a generic failure. gRPC and MBP map the engine's
 	// error at their own error boundaries.
 	if coordinator != nil {
-		gate := func() error {
-			if coordinator.IsLeader() {
-				return nil
-			}
-			leaderID := coordinator.CortexID()
-			var leaderAddr string
-			if leaderID != "" && leaderID != clusterCfg.NodeID {
-				for _, n := range coordinator.KnownNodes() {
-					if n.NodeID == leaderID {
-						leaderAddr = n.Addr
-						break
-					}
-				}
-			}
-			return &mbp.NotLeaderError{
-				Role:       string(coordinator.Role()),
-				LeaderID:   leaderID,
-				LeaderAddr: leaderAddr,
-			}
-		}
+		gate := clusterWriteGate
 		eng.SetWriteGate(gate)
 		authStore.SetWriteGate(gate)
 		restServer.SetWriteGate(gate)
@@ -1752,8 +1827,16 @@ func runServer() {
 
 	// Start cognitive workers.
 	// HebbianWorker auto-starts its own goroutine in NewHebbianWorker; do NOT call Run again.
-	go contradictWorkerImpl.Worker.Run(ctx)
-	go confidenceWorkerImpl.Worker.Run(ctx)
+	contradictDone := make(chan struct{})
+	go func() {
+		defer close(contradictDone)
+		_ = contradictWorkerImpl.Worker.Run(ctx)
+	}()
+	confidenceDone := make(chan struct{})
+	go func() {
+		defer close(confidenceDone)
+		_ = confidenceWorkerImpl.Worker.Run(ctx)
+	}()
 
 	// Start retroactive embed processor if a real embedder is configured.
 	// It runs continuously, picking up newly written engrams via Notify() or its poll ticker.
@@ -1806,63 +1889,59 @@ func runServer() {
 	}
 	eng.SetRetroactiveProcessors(activeRetroProcs...)
 
-	// Start servers
-	errCh := make(chan error, 3)
+	probeStopCtx, probeStopCancel := context.WithTimeout(context.Background(), time.Second)
+	stopStartupProbes(probeStopCtx)
+	probeStopCancel()
+
+	errCh := make(chan error, 5)
+	mbpLn := bound.Take("mbp")
+	restLn := bound.Take("rest")
+	grpcLn := bound.Take("grpc")
+	mcpLn := bound.Take("mcp")
+	uiLn := bound.Take("ui")
 
 	go func() {
-		slog.Info("MBP server starting", "addr", *mbpAddr)
-		if err := mbpServer.Serve(ctx); err != nil {
+		slog.Info("MBP server starting", "addr", mbpLn.Addr().String())
+		if err := mbpServer.ServeListener(ctx, mbpLn); err != nil {
 			errCh <- err
 		}
 	}()
 
 	go func() {
-		slog.Info("REST server starting", "addr", *restAddr)
-		if err := restServer.Serve(ctx); err != nil {
+		slog.Info("REST server starting", "addr", restLn.Addr().String())
+		if err := restServer.ServeListener(ctx, restLn); err != nil {
 			errCh <- err
 		}
 	}()
 
 	go func() {
-		slog.Info("gRPC server starting", "addr", *grpcAddr)
-		if err := grpcServer.Serve(ctx); err != nil {
+		slog.Info("gRPC server starting", "addr", grpcLn.Addr().String())
+		if err := grpcServer.ServeListener(ctx, grpcLn); err != nil {
 			slog.Error("gRPC server error", "err", err)
 		}
 	}()
 
 	go func() {
-		slog.Info("mcp listening", "addr", *mcpAddr)
-		if err := mcpServer.Serve(); err != nil && err != http.ErrServerClosed {
+		slog.Info("mcp listening", "addr", mcpLn.Addr().String())
+		if err := mcpServer.ServeListener(mcpLn); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}
 	}()
 
-	// Start UI server
 	uiSrv, err := ui.NewServer(webFS, restWrapper, restServer.Handler(), authStore, sessionSecret, ring, clientTLS, corsOrigins)
 	if err != nil {
 		slog.Error("create ui server", "err", err)
 		os.Exit(1)
 	}
+	uiSrv.SetStreamRegistry(streamRegistry)
 	if auditLogger != nil {
 		uiSrv.SetAuditLogger(auditLogger)
 	}
-	// Wire broadcast callback now that uiSrv is available.
-	ring.SetOnAdd(func(e logging.LogEntry) {
-		data, _ := json.Marshal(map[string]any{
-			"type":  "log_entry",
-			"seq":   e.Seq,
-			"level": e.Level,
-			"time":  e.Time.Format(time.RFC3339),
-			"msg":   e.Msg,
-			"attrs": e.Attrs,
-		})
-		uiSrv.Broadcast(data)
-	})
-	if err := uiSrv.Start(ctx, *uiAddr); err != nil {
+	if err := uiSrv.StartListener(ctx, uiLn); err != nil {
 		slog.Error("start ui server", "err", err)
 		os.Exit(1)
 	}
-	slog.Info("UI server listening", "addr", *uiAddr)
+	slog.Info("UI server listening", "addr", uiLn.Addr().String())
 
 	logUnconfiguredVaults(store.ListVaultNames, authStore.UnconfiguredVaults)
 
@@ -1879,6 +1958,7 @@ func runServer() {
 	slog.Info("MuninnDB started")
 
 	// Start automated backup scheduler if both interval and directory are configured.
+	var backupDone <-chan struct{}
 	if backupIntervalDur > 0 && *backupDir != "" {
 		sched := backup.New(backup.Config{
 			Interval:  backupIntervalDur,
@@ -1886,7 +1966,7 @@ func runServer() {
 			Retain:    *backupRetain,
 			DataDir:   *dataDir,
 		}, eng)
-		sched.Start(ctx)
+		backupDone = sched.Start(ctx)
 		slog.Info("backup scheduler started",
 			"interval", backupIntervalDur,
 			"dir", *backupDir,
@@ -1902,67 +1982,71 @@ func runServer() {
 	}
 
 	slog.Info("shutting down")
-	shutdownDone := make(chan struct{})
-	go func() {
-		defer close(shutdownDone)
-		if retroProcessor != nil {
-			retroProcessor.Stop()
+	transports := []transportShutdown{
+		{name: "mbp", shutdown: mbpServer.Shutdown, forceClose: mbpServer.Close},
+		{name: "rest", shutdown: restServer.Shutdown, forceClose: restServer.Close},
+		{name: "grpc", shutdown: grpcServer.Shutdown, forceClose: func() error { grpcServer.ForceStop(); return nil }},
+		{name: "mcp", shutdown: mcpServer.Shutdown, forceClose: mcpServer.Close},
+		{name: "ui", shutdown: uiSrv.Stop, forceClose: uiSrv.Close},
+	}
+	if metricsSrv != nil {
+		transports = append(transports, transportShutdown{
+			name:       "metrics",
+			shutdown:   metricsSrv.Shutdown,
+			forceClose: metricsSrv.Close,
+		})
+	}
+	var bgWorkers []namedStop
+	if retroProcessor != nil {
+		bgWorkers = append(bgWorkers, namedStop{name: "retro_embed", stop: func() error { retroProcessor.Stop(); return nil }})
+	}
+	if enrichProcessor != nil {
+		bgWorkers = append(bgWorkers, namedStop{name: "retro_enrich", stop: func() error { enrichProcessor.Stop(); return nil }})
+	}
+	if enrichPlugin != nil {
+		if closer, ok := enrichPlugin.(interface{ Close() error }); ok {
+			bgWorkers = append(bgWorkers, namedStop{name: "enrich_plugin", stop: closer.Close})
 		}
-		if enrichProcessor != nil {
-			enrichProcessor.Stop()
+	}
+	if coordinator != nil {
+		bgWorkers = append(bgWorkers, namedStop{name: "cluster_coordinator", stop: coordinator.Stop})
+	}
+	if backupDone != nil {
+		bgWorkers = append(bgWorkers, namedStop{
+			name: "backup_scheduler",
+			stop: func() error {
+				<-backupDone
+				return nil
+			},
+		})
+	}
+	plan := shutdownPlan{
+		markNotReady:      func() { restServer.SetReady(false) },
+		streamRegistry:    streamRegistry,
+		cancelServer:      cancel,
+		transports:        transports,
+		backgroundWorkers: bgWorkers,
+		stopEngine:        eng.Stop,
+		cognitiveWorkers: []namedStop{
+			{name: "hebbian", stop: func() error { hebbianWorkerImpl.Stop(); return nil }},
+			{name: "transition", stop: func() error { transitionWorkerImpl.Stop(); return nil }},
+			{name: "contradict", stop: func() error { <-contradictDone; return nil }},
+			{name: "confidence", stop: func() error { <-confidenceDone; return nil }},
+			{name: "cluster_cognitive", stop: stopClusterCognitive},
+		},
+		closeStore:      store.Close,
+		stopGroupCommit: gc.Stop,
+	}
+	if auditLogger != nil {
+		plan.closeAudit = auditLogger.Close
+	}
+	if err := runGracefulShutdown(plan); err != nil {
+		if errors.Is(err, errShutdownPhase4Timeout) || errors.Is(err, errShutdownIncomplete) {
+			slog.Error("shutdown did not complete cleanly; forcing exit without clean marker", "err", err)
+			os.Exit(1)
 		}
-		if enrichPlugin != nil {
-			if closer, ok := enrichPlugin.(interface{ Close() error }); ok {
-				_ = closer.Close()
-			}
-		}
-		netShutCtx, netShutCancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer netShutCancel()
-		mbpServer.Shutdown(netShutCtx)
-		restServer.Shutdown(netShutCtx)
-		if err := grpcServer.Shutdown(netShutCtx); err != nil {
-			slog.Error("gRPC shutdown error", "err", err)
-		}
-		if err := mcpServer.Shutdown(netShutCtx); err != nil {
-			slog.Error("mcp shutdown error", "err", err)
-		}
-		if err := uiSrv.Stop(netShutCtx); err != nil {
-			slog.Error("ui server shutdown error", "err", err)
-		}
-		if auditLogger != nil {
-			_ = auditLogger.Close()
-		}
-		// Stop cluster coordinator before closing the DB (coordinator holds DB references).
-		if coordinator != nil {
-			if err := coordinator.Stop(); err != nil {
-				slog.Error("[cluster] coordinator stop error", "err", err)
-			}
-		}
-		// Stop cognitive workers: eng.Stop() flushes the coherence counters (final flush) and
-		// stops the autoAssoc worker. HebbianWorker must be stopped AFTER eng.Stop() so any
-		// buffered Hebbian writes enqueued by the engine are not lost.
-		//
-		// contradictWorkerImpl and confidenceWorkerImpl are Worker[T] types started
-		// with `go worker.Run(ctx)`. They exit when ctx is cancelled (signal handler
-		// or errCh path above). No explicit Stop() is needed — the 30s shutdown
-		// timeout below provides the hard deadline if they stall.
-		eng.Stop()
-		hebbianWorkerImpl.Stop()
-		transitionWorkerImpl.Stop()
-		// Close the storage layer (flushes TransitionCache, counter flush,
-		// provenance worker, WAL sync, and then closes Pebble). Must happen
-		// after cognitive workers have stopped writing, but before the
-		// GroupCommitter is torn down.
-		if err := store.Close(); err != nil {
-			slog.Error("store close error", "err", err)
-		}
-		gc.Stop()
-	}()
-	select {
-	case <-shutdownDone:
+		slog.Error("shutdown completed with errors", "err", err)
+	} else {
 		slog.Info("shutdown complete")
-	case <-time.After(30 * time.Second):
-		slog.Error("shutdown timed out after 30s; forcing exit")
-		os.Exit(1)
 	}
 }

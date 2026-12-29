@@ -27,7 +27,7 @@ func (ps *PebbleStore) commitBatch(b *pebble.Batch, opts *pebble.WriteOptions) e
 	if f, ok := commitResultForTest.Load(ps); ok {
 		err = f.(func(error) error)(err)
 	}
-	ps.invalidateCommittedRepr(b.Repr(), false)
+	ps.invalidateCommittedRepr(b.Repr())
 	// Then the retired set (retired.go), which re-derives each touched
 	// engram's entry from the record as stored — read straight from Pebble,
 	// never through a cache — so it runs after the invalidation and, like it,
@@ -49,8 +49,48 @@ var commitResultForTest sync.Map // *PebbleStore -> func(error) error
 // It also marks this process's vault counts as not certifiable (STO-30): the
 // records in repr were written without moving any count.
 func (ps *PebbleStore) InvalidateCommittedRepr(repr []byte) {
+	ps.InvalidateCommittedCaches(repr)
+	ps.InvalidateCommittedCounts(repr)
+}
+
+func (ps *PebbleStore) InvalidateCommittedCaches(repr []byte) {
 	ps.countKeysUntrusted.Store(true)
-	ps.invalidateCommittedRepr(repr, true)
+	ps.invalidateCommittedRepr(repr)
+}
+
+func (ps *PebbleStore) InvalidateCommittedCounts(repr []byte) {
+	ps.countKeysUntrusted.Store(true)
+	if len(repr) == 0 {
+		return
+	}
+	r, _ := pebble.ReadBatch(repr)
+	for {
+		kind, k, v, ok, err := r.Next()
+		if err != nil {
+			ps.dropAllCounters()
+			return
+		}
+		if !ok {
+			return
+		}
+		switch kind {
+		case pebble.InternalKeyKindRangeDelete:
+			if bytes.Compare(k, []byte{prefix.Meta}) < 0 && (len(v) == 0 || bytes.Compare(v, []byte{prefix.Engram}) > 0) {
+				if ws, scoped := vaultOfRange(k, v); scoped {
+					ps.dropCounter(ws)
+				} else {
+					ps.dropAllCounters()
+				}
+			}
+		case pebble.InternalKeyKindLogData,
+			pebble.InternalKeyKindRangeKeySet, pebble.InternalKeyKindRangeKeyUnset,
+			pebble.InternalKeyKindRangeKeyDelete:
+		default:
+			if len(k) >= 25 && k[0] == prefix.Engram {
+				ps.dropCounter([8]byte(k[1:9]))
+			}
+		}
+	}
 }
 
 // InvalidateAllCaches drops every read-through cache after bumping every
@@ -80,7 +120,7 @@ func (ps *PebbleStore) invalidateAllCaches() {
 	ps.revAssocCache.Purge()
 }
 
-func (ps *PebbleStore) invalidateCommittedRepr(repr []byte, replicated bool) {
+func (ps *PebbleStore) invalidateCommittedRepr(repr []byte) {
 	if len(repr) == 0 {
 		return
 	}
@@ -88,9 +128,6 @@ func (ps *PebbleStore) invalidateCommittedRepr(repr []byte, replicated bool) {
 	for {
 		kind, k, v, ok, err := r.Next()
 		if err != nil {
-			if replicated {
-				ps.dropAllCounters()
-			}
 			ps.invalidateAllCaches()
 			return
 		}
@@ -99,22 +136,12 @@ func (ps *PebbleStore) invalidateCommittedRepr(repr []byte, replicated bool) {
 		}
 		switch kind {
 		case pebble.InternalKeyKindRangeDelete:
-			if replicated && bytes.Compare(k, []byte{prefix.Meta}) < 0 && (len(v) == 0 || bytes.Compare(v, []byte{prefix.Engram}) > 0) {
-				if ws, scoped := vaultOfRange(k, v); scoped {
-					ps.dropCounter(ws)
-				} else {
-					ps.dropAllCounters()
-				}
-			}
 			ps.invalidateRange(k, v)
 		case pebble.InternalKeyKindLogData,
 			pebble.InternalKeyKindRangeKeySet, pebble.InternalKeyKindRangeKeyUnset,
 			pebble.InternalKeyKindRangeKeyDelete:
 			// No point key, and no cache is derived from range keys.
 		default:
-			if replicated && len(k) >= 25 && k[0] == prefix.Engram {
-				ps.dropCounter([8]byte(k[1:9]))
-			}
 			ps.invalidateKey(k)
 		}
 	}

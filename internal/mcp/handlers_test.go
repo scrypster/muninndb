@@ -2159,7 +2159,7 @@ func TestHandleEntityTimeline_HappyPath(t *testing.T) {
 	require.Equal(t, float64(3), inner["mention_count"])
 	require.Equal(t, float64(2), inner["count"])
 
-	entries, ok := inner["timeline"].([]any)
+	entries, ok := inner["entries"].([]any)
 	require.True(t, ok)
 	require.Len(t, entries, 2)
 }

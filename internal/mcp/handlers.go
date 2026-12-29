@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/activation"
@@ -194,7 +195,11 @@ func (s *MCPServer) handleRemember(ctx context.Context, w http.ResponseWriter, i
 		req.Trust = t
 	}
 	enrich := parseEnrichmentArgs(args, req, s.entityTypeResolver(ctx, vault))
-	content = req.Content // [[markup]] may have rewritten the stored text
+	if enrich.conflictErr != nil {
+		sendArgError(w, id, argRejectConflictingAlias, enrich.conflictErr.Error())
+		return
+	}
+	content = req.Content
 	if emb, errMsg := parseEmbeddingArg(args); errMsg != "" {
 		sendError(w, id, -32602, errMsg)
 		return
@@ -244,6 +249,7 @@ func (s *MCPServer) handleRemember(ctx context.Context, w http.ResponseWriter, i
 		result.Hint = joinHints(result.Hint, "Tip: memories work best when each one captures a single concept. For future writes, consider using muninn_remember_batch to store multiple focused memories at once.")
 	}
 	result.Hint = joinHints(result.Hint, enrich.hint())
+	result.Notes = append(result.Notes, enrich.aliasNotes...)
 	// An unrecognised `type` is still accepted and stored — but never silently.
 	// Tell the writer it was downgraded to "fact" while they still have the
 	// context to correct it (principle #1, degrade-loudly form).
@@ -333,6 +339,10 @@ func (s *MCPServer) handleRememberBatch(ctx context.Context, w http.ResponseWrit
 			req.Trust = t
 		}
 		rep := parseEnrichmentArgs(m, req, resolve)
+		if rep.conflictErr != nil {
+			sendArgError(w, id, argRejectConflictingAlias, fmt.Sprintf("memories[%d]: %s", i, rep.conflictErr.Error()))
+			return
+		}
 		if emb, errMsg := parseEmbeddingArg(m); errMsg != "" {
 			sendError(w, id, -32602, fmt.Sprintf("invalid params: memories[%d].%s", i, strings.TrimPrefix(errMsg, "invalid params: ")))
 			return
@@ -773,7 +783,7 @@ func (s *MCPServer) handleRead(ctx context.Context, w http.ResponseWriter, id js
 
 	resp, err := s.engine.Read(ctx, &mbp.ReadRequest{ID: engramID, Vault: vault, ReadOnly: readOnly})
 	if err != nil {
-		sendError(w, id, -32000, "tool error: "+err.Error())
+		sendMappedError(w, id, err)
 		return
 	}
 	sendResult(w, id, textContent(mustJSON(readResponseToMemory(resp))))
@@ -836,17 +846,17 @@ func (s *MCPServer) handleForget(ctx context.Context, w http.ResponseWriter, id 
 func (s *MCPServer) handleLink(ctx context.Context, w http.ResponseWriter, id json.RawMessage, vault string, args map[string]any) {
 	srcID, ok1 := args["source_id"].(string)
 	dstID, ok2 := args["target_id"].(string)
-	rel, ok3 := args["relation"].(string)
-	if !ok1 || !ok2 || !ok3 {
+	relRes, aliasErr := app.ResolveRelationAlias(args)
+	if aliasErr != nil {
+		sendArgError(w, id, argRejectConflictingAlias, aliasErr.Error())
+		return
+	}
+	if !ok1 || !ok2 || !relRes.Found {
 		sendError(w, id, -32602, "invalid params: 'source_id', 'target_id', 'relation' are required")
 		return
 	}
+	rel := relRes.Value
 	if srcID == dstID {
-		// A memory cannot supersede, support, or contradict ITSELF. Accepting a
-		// self-link created an edge that annotated the memory as conflicting
-		// with itself (observed live by an evaluator), poisoning the one channel
-		// — declared edges — the system treats as ground truth. This is a caller
-		// error, not a declaration; reject it loudly.
 		sendError(w, id, -32602, "invalid params: source_id and target_id are the same memory — a memory cannot be linked to itself")
 		return
 	}
@@ -859,11 +869,18 @@ func (s *MCPServer) handleLink(ctx context.Context, w http.ResponseWriter, id js
 		Vault:    vault,
 	})
 	if err != nil {
-		sendError(w, id, -32000, "tool error: "+err.Error())
+		sendMappedError(w, id, err)
 		return
 	}
-	if !known {
-		sendResult(w, id, textContent(mustJSON(map[string]any{"ok": true, "hint": unknownRelationHint([]string{rel})})))
+	if !known || len(relRes.Notes) > 0 {
+		out := map[string]any{"ok": true}
+		if !known {
+			out["hint"] = unknownRelationHint([]string{rel})
+		}
+		if len(relRes.Notes) > 0 {
+			out["notes"] = relRes.Notes
+		}
+		sendResult(w, id, textContent(mustJSON(out)))
 		return
 	}
 	sendResult(w, id, textContent(`{"ok":true}`))
@@ -969,25 +986,14 @@ func (s *MCPServer) handleEvolve(ctx context.Context, w http.ResponseWriter, id 
 		return
 	}
 	engramID, ok1 := args["id"].(string)
-	newContent, ok2 := args["new_content"].(string)
 	reason, ok3 := args["reason"].(string)
-	// `content` is accepted as an alias for `new_content`: it is the field name
-	// muninn_remember uses, and sending it here was the single largest cause of
-	// failed evolves in measured agent traffic (33 of 43 failures in 30 days).
-	// Accepted only when new_content is absent, and always said in the
-	// response; if BOTH are given and differ there is no safe choice, so refuse.
-	var notes []string
-	if alias, hasAlias := args["content"].(string); hasAlias && alias != "" {
-		switch {
-		case !ok2 || newContent == "":
-			newContent, ok2 = alias, true
-			notes = append(notes, "accepted `content` as `new_content` (muninn_evolve's field is `new_content`)")
-		case alias != newContent:
-			sendArgError(w, id, argRejectConflictingAlias,
-				"invalid params: 'new_content' and 'content' were both given and differ — muninn_evolve takes the replacement text in 'new_content' only; send one of them")
-			return
-		}
+	ncRes, aliasErr := app.ResolveNewContentAlias(args)
+	if aliasErr != nil {
+		sendArgError(w, id, argRejectConflictingAlias, aliasErr.Error())
+		return
 	}
+	newContent, ok2 := ncRes.Value, ncRes.Found
+	notes := ncRes.Notes
 	if !ok1 || !ok2 || !ok3 || engramID == "" || newContent == "" || reason == "" {
 		var missing []string
 		if !ok1 || engramID == "" {
@@ -1174,6 +1180,11 @@ func (s *MCPServer) handleSession(ctx context.Context, w http.ResponseWriter, id
 		sendError(w, id, -32602, "invalid params: 'limit' must be an integer >= 1")
 		return
 	}
+	maxBytes, okMaxBytes, errMaxBytes := intArg(args, "max_bytes")
+	if errMaxBytes != "" || (okMaxBytes && maxBytes < 1) {
+		sendError(w, id, -32602, "invalid params: 'max_bytes' must be an integer >= 1")
+		return
+	}
 	before, _ := args["before"].(string)
 	if raw, present := args["before"]; present && raw != nil {
 		if _, isStr := raw.(string); !isStr {
@@ -1181,12 +1192,169 @@ func (s *MCPServer) handleSession(ctx context.Context, w http.ResponseWriter, id
 			return
 		}
 	}
-	result, err := s.engine.Session(ctx, vault, SessionRequest{Since: since, Before: before, Offset: offset, Limit: limit})
-	if err != nil {
-		sendError(w, id, -32000, "tool error: "+err.Error())
+	cursorStr, _ := args["cursor"].(string)
+	if raw, present := args["cursor"]; present && raw != nil {
+		if _, isStr := raw.(string); !isStr {
+			sendError(w, id, -32602, "invalid params: 'cursor' must be a string")
+			return
+		}
+	}
+	if before != "" && cursorStr != "" {
+		sendArgError(w, id, argRejectConflictingAlias, app.FormatConflictMessage("cursor", "before"))
 		return
 	}
-	sendResult(w, id, textContent(mustJSON(result)))
+	if before != "" {
+		if _, err := storage.ParseULID(before); err != nil {
+			sendError(w, id, -32602, "invalid params: 'before' must be a memory id (the next_before of a previous page)")
+			return
+		}
+	}
+
+	callerScope := s.cursorScopeHash(ctx, vault)
+	incarnation := s.vaultIncarnation(vault)
+	filterHash := app.HashCursorField(since.UTC().Format(time.RFC3339Nano))
+	var highKey string
+	if cursorStr != "" {
+		payload, vErr := s.cursors.Verify(cursorStr, app.CursorExpectation{
+			Vault:       vault,
+			Incarnation: incarnation,
+			Op:          "session",
+			ScopeHash:   callerScope,
+			FilterHash:  filterHash,
+			Dir:         "desc",
+		})
+		if vErr != nil {
+			sendError(w, id, -32602, vErr.Error())
+			return
+		}
+		before = payload.LastKey
+		highKey = payload.HighKey
+	}
+
+	result, err := s.engine.Session(ctx, vault, SessionRequest{Since: since, Before: before, Offset: offset, Limit: limit})
+	if err != nil {
+		sendMappedError(w, id, err)
+		return
+	}
+	if afterInc := s.vaultIncarnation(vault); afterInc != incarnation {
+		if cursorStr != "" {
+			sendError(w, id, -32602, "invalid cursor: vault was cleared or recreated")
+			return
+		}
+		incarnation = afterInc
+		result, err = s.engine.Session(ctx, vault, SessionRequest{Since: since, Before: before, Offset: offset, Limit: limit})
+		if err != nil {
+			sendMappedError(w, id, err)
+			return
+		}
+		if s.vaultIncarnation(vault) != incarnation {
+			sendError(w, id, app.MCPCodeConflict, "vault was cleared during session read; retry")
+			return
+		}
+	}
+	if highKey == "" && len(result.Writes) > 0 {
+		highKey = result.Writes[0].ID
+	}
+
+	budget := app.ResolveMCPBudget(maxBytes)
+	page, err := app.EncodePage(app.PageSpec[SessionEntry, SessionSummary]{
+		Items:        result.Writes,
+		HasMoreAfter: result.Truncated,
+		MaxBytes:     budget,
+		BuildEnvelope: func(items []SessionEntry, nextCursor string, truncated bool) SessionSummary {
+			if items == nil {
+				items = []SessionEntry{}
+			}
+			out := *result
+			out.Writes = items
+			out.Returned = len(items)
+			out.Truncated = truncated
+			if truncated && len(items) > 0 {
+				out.NextBefore = items[len(items)-1].ID
+				out.NextCursor = nextCursor
+			} else {
+				out.NextBefore = ""
+				out.NextCursor = ""
+			}
+			return out
+		},
+		MakeCursor: func(last SessionEntry) (string, error) {
+			return s.cursors.Sign(app.CursorPayload{
+				Vault:       vault,
+				Incarnation: incarnation,
+				Op:          "session",
+				ScopeHash:   callerScope,
+				FilterHash:  filterHash,
+				Dir:         "desc",
+				Cutoff:      since.UTC().Format(time.RFC3339Nano),
+				HighKey:     highKey,
+				LastKey:     last.ID,
+			})
+		},
+		ShrinkRow: func(item SessionEntry, previewBytes int) SessionEntry {
+			preview, cut := app.TruncateUTF8Runes(item.Concept, previewBytes)
+			out := SessionEntry{
+				ID:        item.ID,
+				Concept:   preview,
+				CreatedAt: item.CreatedAt,
+			}
+			if cut {
+				out.TruncatedFields = []string{"concept"}
+				out.Continuation = app.ReadContinuation(item.ID)
+			}
+			return out
+		},
+		MeasureWire: func(env SessionSummary) (int, error) {
+			return mcpWireBytes(id, env)
+		},
+	})
+	if err != nil {
+		sendMappedError(w, id, err)
+		return
+	}
+	sendResult(w, id, textContent(mustJSON(page.Envelope)))
+}
+
+type vaultIncarnationProvider interface {
+	VaultIncarnation(vault string) string
+}
+
+func (s *MCPServer) vaultIncarnation(vault string) string {
+	if p, ok := s.engine.(vaultIncarnationProvider); ok {
+		if inc := p.VaultIncarnation(vault); inc != "" {
+			return inc
+		}
+	}
+	return "v0:" + vault
+}
+
+func sendMappedError(w http.ResponseWriter, id json.RawMessage, err error) {
+	code, msg := app.ToMCP(err)
+	if code == app.MCPCodeInternal {
+		msg = "tool error: " + msg
+	}
+	sendError(w, id, code, msg)
+}
+
+func (s *MCPServer) cursorScopeHash(ctx context.Context, vault string) string {
+	a := authFromContext(ctx)
+	return app.HashCursorField(vault, a.Vault, a.Mode, a.Token)
+}
+
+func mcpWireBytes(id json.RawMessage, inner any) (int, error) {
+	innerBytes, err := json.Marshal(inner)
+	if err != nil {
+		return 0, err
+	}
+	wireBytes, err := json.Marshal(JSONRPCResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result:  textContent(string(innerBytes)),
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(wireBytes) + 1, nil
 }
 
 // intArg reads an optional integer argument. JSON numbers and numeric
@@ -1292,26 +1460,26 @@ func (s *MCPServer) handleTraverse(ctx context.Context, w http.ResponseWriter, i
 	if maxNodes > 100 {
 		maxNodes = 100
 	}
-	var relTypes []string
-	if arr, ok := args["rel_types"].([]any); ok {
-		for _, v := range arr {
-			if s, ok := v.(string); ok {
-				relTypes = append(relTypes, s)
-			}
-		}
+	relRes, aliasErr := app.ResolveRelationsAlias(args)
+	if aliasErr != nil {
+		sendArgError(w, id, argRejectConflictingAlias, aliasErr.Error())
+		return
 	}
 	followEntities, _ := args["follow_entities"].(bool)
 	req := &TraverseRequest{
 		StartID:        startID,
 		MaxHops:        maxHops,
 		MaxNodes:       maxNodes,
-		RelTypes:       relTypes,
+		RelTypes:       relRes.Values,
 		FollowEntities: followEntities,
 	}
 	result, err := s.engine.Traverse(ctx, vault, req)
 	if err != nil {
 		sendError(w, id, -32000, "tool error: "+err.Error())
 		return
+	}
+	if len(relRes.Notes) > 0 {
+		result.Notes = append(result.Notes, relRes.Notes...)
 	}
 	sendResult(w, id, textContent(mustJSON(result)))
 }
@@ -2087,9 +2255,11 @@ type enrichmentReport struct {
 	malformed           int      // items that carried no usable name at all
 	unresolvedNames     []string // caller-supplied names with no known type -> "other"
 	coercedTypes        []string // caller-supplied types outside the 14 -> "other"
-	markup              int      // entities lifted out of [[...]] in the content
-	renamedKeys         []string // near-miss item keys accepted, e.g. entity_name -> name
-	unknownArgs         []string // near-miss top-level parameters that were ignored
+	markup              int
+	renamedKeys         []string
+	unknownArgs         []string
+	aliasNotes          []string
+	conflictErr         error
 }
 
 // nearMissArgs maps parameter names that evaluators actually sent to the ones
@@ -2159,6 +2329,7 @@ func (r enrichmentReport) hint() string {
 			"Ignored unknown parameter(s) %s — did you mean %s?",
 			joinCapped(r.unknownArgs, 5), joinCapped(r.unknownArgSuggestions(), 5)))
 	}
+	parts = append(parts, r.aliasNotes...)
 	return strings.Join(parts, " ")
 }
 
@@ -2264,7 +2435,15 @@ func parseEnrichmentArgs(args map[string]any, req *mbp.WriteRequest, lookup enti
 		for _, item := range rels {
 			fields, _ := item.(map[string]any)
 			targetID, _ := fields["target_id"].(string)
-			relation, _ := fields["relation"].(string)
+			relRes, aliasErr := app.ResolveRelationAlias(fields)
+			if aliasErr != nil {
+				rep.conflictErr = aliasErr
+				return rep
+			}
+			relation := relRes.Value
+			if len(relRes.Notes) > 0 {
+				rep.aliasNotes = append(rep.aliasNotes, relRes.Notes...)
+			}
 			if targetID == "" || relation == "" {
 				rep.incompleteRelations++
 				continue
@@ -2554,6 +2733,44 @@ func (s *MCPServer) handleGetEnrichmentCandidates(ctx context.Context, w http.Re
 	sendResult(w, id, textContent(mustJSON(result)))
 }
 
+func uint64Arg(args map[string]any, key string) (*uint64, bool, string) {
+	raw, present := args[key]
+	if !present || raw == nil {
+		return nil, false, ""
+	}
+	switch v := raw.(type) {
+	case json.Number:
+		u, err := strconv.ParseUint(strings.TrimSpace(v.String()), 10, 64)
+		if err != nil {
+			return nil, false, key + " must be a non-negative integer"
+		}
+		return &u, true, ""
+	case string:
+		u, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return nil, false, key + " must be a non-negative integer"
+		}
+		return &u, true, ""
+	case uint64:
+		u := v
+		return &u, true, ""
+	case int64:
+		if v < 0 {
+			return nil, false, key + " must be a non-negative integer"
+		}
+		u := uint64(v)
+		return &u, true, ""
+	case float64:
+		if v < 0 || v > float64(uint64(1)<<53) || v != float64(uint64(v)) {
+			return nil, false, key + " must be a non-negative integer"
+		}
+		u := uint64(v)
+		return &u, true, ""
+	default:
+		return nil, false, key + " must be a non-negative integer"
+	}
+}
+
 func (s *MCPServer) handleApplyEnrichment(ctx context.Context, w http.ResponseWriter, id json.RawMessage, vault string, args map[string]any) {
 	if vault == "" {
 		sendError(w, id, -32602, "invalid params: 'vault' is required")
@@ -2564,8 +2781,22 @@ func (s *MCPServer) handleApplyEnrichment(ctx context.Context, w http.ResponseWr
 		sendError(w, id, -32602, "invalid params: 'id' is required")
 		return
 	}
-	expectedUpdatedAt, ok := args["expected_updated_at"].(string)
-	if !ok || expectedUpdatedAt == "" {
+	expectedUpdatedAt, _ := args["expected_updated_at"].(string)
+	expectedInputRev, hasInputRev, errInputRev := uint64Arg(args, "expected_input_rev")
+	if errInputRev != "" {
+		sendError(w, id, -32602, "invalid params: "+errInputRev)
+		return
+	}
+	expectedStageRev, hasStageRev, errStageRev := uint64Arg(args, "expected_stage_rev")
+	if errStageRev != "" {
+		sendError(w, id, -32602, "invalid params: "+errStageRev)
+		return
+	}
+	if hasInputRev != hasStageRev {
+		sendError(w, id, -32602, "invalid params: 'expected_input_rev' and 'expected_stage_rev' must be provided together")
+		return
+	}
+	if expectedUpdatedAt == "" && !hasInputRev {
 		sendError(w, id, -32602, "invalid params: 'expected_updated_at' is required")
 		return
 	}
@@ -2578,6 +2809,8 @@ func (s *MCPServer) handleApplyEnrichment(ctx context.Context, w http.ResponseWr
 	req := &ApplyEnrichmentRequest{
 		ID:                engramID,
 		ExpectedUpdatedAt: expectedUpdatedAt,
+		ExpectedInputRev:  expectedInputRev,
+		ExpectedStageRev:  expectedStageRev,
 		Summary:           stringArg(args, "summary"),
 		MemoryType:        stringArg(args, "memory_type"),
 		TypeLabel:         stringArg(args, "type_label"),
@@ -2598,8 +2831,6 @@ func (s *MCPServer) handleApplyEnrichment(ctx context.Context, w http.ResponseWr
 				sendError(w, id, -32602, fmt.Sprintf("invalid params: entities[%d] requires non-empty 'name' and 'type'", i))
 				return
 			}
-			// Normalise + coerce unknown types to "other" so apply_enrichment
-			// matches muninn_remember instead of storing the type verbatim (#501).
 			etype = normalizeEntityType(etype)
 			entity := ApplyEnrichmentEntity{Name: name, Type: etype}
 			if v, ok := m["confidence"].(float64); ok {
@@ -2608,6 +2839,7 @@ func (s *MCPServer) handleApplyEnrichment(ctx context.Context, w http.ResponseWr
 			req.Entities = append(req.Entities, entity)
 		}
 	}
+	var aliasNotes []string
 	if relsAny, ok := args["relationships"].([]any); ok {
 		req.Relationships = make([]ApplyEnrichmentRelationship, 0, len(relsAny))
 		for i, raw := range relsAny {
@@ -2618,10 +2850,18 @@ func (s *MCPServer) handleApplyEnrichment(ctx context.Context, w http.ResponseWr
 			}
 			fromEntity, _ := m["from_entity"].(string)
 			toEntity, _ := m["to_entity"].(string)
-			relType, _ := m["rel_type"].(string)
-			if fromEntity == "" || toEntity == "" || relType == "" {
-				sendError(w, id, -32602, fmt.Sprintf("invalid params: relationships[%d] requires non-empty 'from_entity', 'to_entity', and 'rel_type'", i))
+			relRes, aliasErr := app.ResolveEntityPredicateAlias(m)
+			if aliasErr != nil {
+				sendArgError(w, id, argRejectConflictingAlias, fmt.Sprintf("relationships[%d]: %s", i, aliasErr.Error()))
 				return
+			}
+			relType := relRes.Value
+			if fromEntity == "" || toEntity == "" || relType == "" {
+				sendError(w, id, -32602, fmt.Sprintf("invalid params: relationships[%d] requires non-empty 'from_entity', 'to_entity', and 'relation'", i))
+				return
+			}
+			if len(relRes.Notes) > 0 {
+				aliasNotes = append(aliasNotes, relRes.Notes...)
 			}
 			rel := ApplyEnrichmentRelationship{FromEntity: fromEntity, ToEntity: toEntity, RelType: relType}
 			if v, ok := m["weight"].(float64); ok {
@@ -2639,6 +2879,9 @@ func (s *MCPServer) handleApplyEnrichment(ctx context.Context, w http.ResponseWr
 		}
 		sendError(w, id, -32000, "tool error: "+err.Error())
 		return
+	}
+	if len(aliasNotes) > 0 {
+		result.Notes = append(result.Notes, aliasNotes...)
 	}
 	sendResult(w, id, textContent(mustJSON(result)))
 }
@@ -3046,6 +3289,22 @@ func (s *MCPServer) handleEntities(ctx context.Context, w http.ResponseWriter, i
 	sendResult(w, id, textContent(mustJSON(map[string]any{"entities": summaries, "count": len(summaries)})))
 }
 
+type entityTimelinePager interface {
+	GetEntityTimelinePage(ctx context.Context, vault, entityName string, afterCreatedAt time.Time, afterID string, maxCreatedAt time.Time, maxID string, limit int) (*engine.EntityTimeline, error)
+}
+
+func parseTimelineCursorKey(lastKey string) (time.Time, string, error) {
+	tsStr, engramID, ok := strings.Cut(lastKey, ":")
+	if !ok || tsStr == "" || engramID == "" {
+		return time.Time{}, "", app.InvalidArgument("invalid entity timeline cursor key", "cursor")
+	}
+	nanos, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return time.Time{}, "", app.InvalidArgument("invalid entity timeline cursor timestamp", "cursor")
+	}
+	return time.Unix(0, nanos).UTC(), engramID, nil
+}
+
 func (s *MCPServer) handleEntityTimeline(ctx context.Context, w http.ResponseWriter, id json.RawMessage, vault string, args map[string]any) {
 	entityName, ok := args["entity_name"].(string)
 	if !ok || entityName == "" {
@@ -3062,12 +3321,201 @@ func (s *MCPServer) handleEntityTimeline(ctx context.Context, w http.ResponseWri
 	if limit > 50 {
 		limit = 50
 	}
-	timeline, err := s.engine.GetEntityTimeline(ctx, vault, entityName, limit)
-	if err != nil {
-		sendError(w, id, -32000, "tool error: "+err.Error())
+	maxBytes, okMaxBytes, errMaxBytes := intArg(args, "max_bytes")
+	if errMaxBytes != "" || (okMaxBytes && maxBytes < 1) {
+		sendError(w, id, -32602, "invalid params: 'max_bytes' must be an integer >= 1")
 		return
 	}
-	sendResult(w, id, textContent(mustJSON(timeline)))
+	cursorStr, _ := args["cursor"].(string)
+	if raw, present := args["cursor"]; present && raw != nil {
+		if _, isStr := raw.(string); !isStr {
+			sendError(w, id, -32602, "invalid params: 'cursor' must be a string")
+			return
+		}
+	}
+
+	callerScope := s.cursorScopeHash(ctx, vault)
+	incarnation := s.vaultIncarnation(vault)
+	filterHash := app.HashCursorField(strings.ToLower(strings.TrimSpace(entityName)))
+	var afterCreatedAt time.Time
+	var afterID string
+	var maxCreatedAt time.Time
+	var maxID string
+	var highKey string
+	if cursorStr != "" {
+		payload, vErr := s.cursors.Verify(cursorStr, app.CursorExpectation{
+			Vault:       vault,
+			Incarnation: incarnation,
+			Op:          "entity_timeline",
+			ScopeHash:   callerScope,
+			FilterHash:  filterHash,
+			Dir:         "asc",
+		})
+		if vErr != nil {
+			sendError(w, id, -32602, vErr.Error())
+			return
+		}
+		var pErr error
+		afterCreatedAt, afterID, pErr = parseTimelineCursorKey(payload.LastKey)
+		if pErr != nil {
+			sendError(w, id, -32602, pErr.Error())
+			return
+		}
+		highKey = payload.HighKey
+		if highKey != "" {
+			maxCreatedAt, maxID, pErr = parseTimelineCursorKey(highKey)
+			if pErr != nil {
+				sendError(w, id, -32602, pErr.Error())
+				return
+			}
+		}
+	}
+
+	readTimeline := func() (*engine.EntityTimeline, error) {
+		if pager, ok := s.engine.(entityTimelinePager); ok {
+			return pager.GetEntityTimelinePage(ctx, vault, entityName, afterCreatedAt, afterID, maxCreatedAt, maxID, limit)
+		}
+		tl, tlErr := s.engine.GetEntityTimeline(ctx, vault, entityName, limit)
+		if tlErr == nil && tl != nil {
+			if !maxCreatedAt.IsZero() || maxID != "" {
+				bounded := make([]engine.TimelineEntry, 0, len(tl.Entries))
+				for _, e := range tl.Entries {
+					if e.CreatedAt.Before(maxCreatedAt) || (e.CreatedAt.Equal(maxCreatedAt) && e.EngramID <= maxID) {
+						bounded = append(bounded, e)
+					}
+				}
+				tl.Entries = bounded
+			}
+			if !afterCreatedAt.IsZero() || afterID != "" {
+				filtered := make([]engine.TimelineEntry, 0, len(tl.Entries))
+				for _, e := range tl.Entries {
+					if e.CreatedAt.After(afterCreatedAt) || (e.CreatedAt.Equal(afterCreatedAt) && e.EngramID > afterID) {
+						filtered = append(filtered, e)
+					}
+				}
+				tl.Entries = filtered
+				tl.Count = len(filtered)
+			}
+		}
+		return tl, tlErr
+	}
+	timeline, err := readTimeline()
+	if err != nil {
+		sendMappedError(w, id, err)
+		return
+	}
+	if afterInc := s.vaultIncarnation(vault); afterInc != incarnation {
+		if cursorStr != "" {
+			sendError(w, id, -32602, "invalid cursor: vault was cleared or recreated")
+			return
+		}
+		incarnation = afterInc
+		timeline, err = readTimeline()
+		if err != nil {
+			sendMappedError(w, id, err)
+			return
+		}
+		if s.vaultIncarnation(vault) != incarnation {
+			sendError(w, id, app.MCPCodeConflict, "vault was cleared during entity timeline read; retry")
+			return
+		}
+	}
+	if timeline == nil {
+		timeline = &engine.EntityTimeline{
+			Entity:       entityName,
+			Exists:       false,
+			MentionCount: 0,
+			Entries:      []engine.TimelineEntry{},
+			Count:        0,
+		}
+	}
+	if !timeline.Exists && (len(timeline.Entries) > 0 || timeline.MentionCount > 0 || !timeline.FirstSeen.IsZero()) {
+		timeline.Exists = true
+	}
+	if highKey == "" {
+		if timeline.HighKey != "" {
+			highKey = timeline.HighKey
+		} else if len(timeline.Entries) > 0 {
+			last := timeline.Entries[len(timeline.Entries)-1]
+			highKey = fmt.Sprintf("%d:%s", last.CreatedAt.UTC().UnixNano(), last.EngramID)
+		}
+	}
+
+	budget := app.ResolveMCPBudget(maxBytes)
+	page, err := app.EncodePage(app.PageSpec[engine.TimelineEntry, engine.EntityTimeline]{
+		Items:        timeline.Entries,
+		HasMoreAfter: timeline.Exists && timeline.Truncated,
+		MaxBytes:     budget,
+		BuildEnvelope: func(items []engine.TimelineEntry, nextCursor string, truncated bool) engine.EntityTimeline {
+			if items == nil {
+				items = []engine.TimelineEntry{}
+			}
+			if !timeline.Exists {
+				return engine.EntityTimeline{
+					Entity:       entityName,
+					Exists:       false,
+					MentionCount: 0,
+					Entries:      []engine.TimelineEntry{},
+					Count:        0,
+				}
+			}
+			out := *timeline
+			out.Entries = items
+			out.Count = len(items)
+			out.Truncated = truncated
+			out.NextCursor = nextCursor
+			return out
+		},
+		MakeCursor: func(last engine.TimelineEntry) (string, error) {
+			return s.cursors.Sign(app.CursorPayload{
+				Vault:       vault,
+				Incarnation: incarnation,
+				Op:          "entity_timeline",
+				ScopeHash:   callerScope,
+				FilterHash:  filterHash,
+				Dir:         "asc",
+				HighKey:     highKey,
+				LastKey:     fmt.Sprintf("%d:%s", last.CreatedAt.UTC().UnixNano(), last.EngramID),
+			})
+		},
+		ShrinkRow: func(item engine.TimelineEntry, previewBytes int) engine.TimelineEntry {
+			conceptBudget := previewBytes / 2
+			summaryBudget := previewBytes - conceptBudget
+			conceptPreview, cutConcept := app.TruncateUTF8Runes(item.Concept, conceptBudget)
+			summaryPreview, cutSummary := app.TruncateUTF8Runes(item.Summary, summaryBudget)
+			out := engine.TimelineEntry{
+				EngramID:  item.EngramID,
+				Concept:   conceptPreview,
+				CreatedAt: item.CreatedAt,
+				Summary:   summaryPreview,
+			}
+			var fields []string
+			if cutConcept {
+				fields = append(fields, "concept")
+			}
+			if cutSummary {
+				fields = append(fields, "summary")
+			}
+			if len(fields) > 0 {
+				out.TruncatedFields = fields
+				out.Continuation = app.ReadContinuation(item.EngramID)
+			}
+			return out
+		},
+		ShrinkEnvelope: func(env engine.EntityTimeline, maxFieldBytes int) engine.EntityTimeline {
+			truncatedName, _ := app.TruncateUTF8Runes(env.Entity, maxFieldBytes)
+			env.Entity = truncatedName
+			return env
+		},
+		MeasureWire: func(env engine.EntityTimeline) (int, error) {
+			return mcpWireBytes(id, env)
+		},
+	})
+	if err != nil {
+		sendMappedError(w, id, err)
+		return
+	}
+	sendResult(w, id, textContent(mustJSON(page.Envelope)))
 }
 
 // buildAnnotations constructs a MemoryAnnotations from engine annotation data

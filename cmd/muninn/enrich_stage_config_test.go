@@ -216,7 +216,7 @@ func TestReplayEnrichmentRunsOnlyMissingStages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		flags, err := store.GetDigestFlags(ctx, id)
+		flags, err := store.GetDigestFlags(ctx, ws, id)
 		if err != nil {
 			t.Fatal(err)
 		}

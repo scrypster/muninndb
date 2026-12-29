@@ -84,13 +84,13 @@ var appendReadOnly = map[string]bool{
 	"ContradictionDebt":       true,
 	"GetEngram":               true,
 	"GetEnrichmentCandidates": true, "GetEnrichmentMode": true, "GetEntityAggregate": true,
-	"GetEntityClusters": true, "GetEntityTimeline": true, "GetNoveltyDrops": true,
+	"GetEntityClusters": true, "GetEntityTimeline": true, "GetEntityTimelinePage": true, "GetNoveltyDrops": true,
 	"GetProcessorStats": true, "GetProvenance": true, "GetVaultEmbedDim": true, "GetVaultJob": true,
 	"Hello": true, "ListDeleted": true, "ListEngrams": true, "ListEntities": true, "ListVaults": true,
 	"Read": true, "RecallTree": true, "ReevaluatePushOnEmbed": true, "ResolveVaultPlasticity": true,
 	"VaultPlasticityConfig": true,
 	"Session":               true, "SessionPaged": true, "SessionPagedBefore": true, "Stat": true, "Subscribe": true, "SubscribeWithDeliver": true,
-	"Traverse": true, "Unsubscribe": true, "VaultNameExists": true, "WhereLeftOff": true, "WorkerStats": true,
+	"Traverse": true, "Unsubscribe": true, "VaultIncarnation": true, "VaultNameExists": true, "WhereLeftOff": true, "WorkerStats": true,
 	// EmbedHealth is two atomic loads of recall-observed embed outcomes.
 	"EmbedHealth": true,
 	// NoticesFor* are read/query surfaces with ONE recorded residual write: on
@@ -176,6 +176,7 @@ func guardedOps(eng *Engine, ap context.Context) map[string]func() error {
 		"MergeEntity":          func() error { _, e := eng.MergeEntity(ap, v, "a", "b", false); return e },
 		"ReplayEnrichment":     func() error { _, e := eng.ReplayEnrichment(ap, v, nil, 10, false); return e },
 		"ApplyEnrichment":      func() error { _, e := eng.ApplyEnrichment(ap, v, &EnrichmentApplyRequest{}); return e },
+		"RetryEnrichment":      func() error { return eng.RetryEnrichment(ap, v, z, nil, nil) },
 		"Evolve":               func() error { _, e := eng.Evolve(ap, v, id, "new", "r", nil, ""); return e },
 		"EvolveAt":             func() error { _, e := eng.EvolveAt(ap, v, id, "new", "r", nil, "", nil, nil, time.Time{}); return e },
 		"Forget":               func() error { _, e := eng.Forget(ap, &mbp.ForgetRequest{Vault: v, ID: id}); return e },

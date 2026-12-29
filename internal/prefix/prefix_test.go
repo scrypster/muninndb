@@ -124,6 +124,7 @@ func TestAll_ConstSliceComplete(t *testing.T) {
 		{"Replication", Replication},
 		{"UpsertKey", UpsertKey},
 		{"SupersedesRestoreMark", SupersedesRestoreMark},
+		{"EnrichmentStageRev", EnrichmentStageRev},
 		// Capability (0x40/0x41)
 		{"Capability", Capability},
 		{"CapabilityVaultIdx", CapabilityVaultIdx},

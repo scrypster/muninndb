@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
 )
@@ -143,7 +144,7 @@ func TestRetryEnrichDoesNotMarkFailedGraphStageComplete(t *testing.T) {
 	if result, err := adapter.RetryEnrich(ctx, "target", id.String()); err == nil || !strings.Contains(err.Error(), "relationship rejected") || result != nil {
 		t.Errorf("failed relationship reported as persisted: result=%+v, error=%v", result, err)
 	}
-	flags, err := store.GetDigestFlags(ctx, id)
+	flags, err := store.GetDigestFlags(ctx, ws, id)
 	if err != nil || flags != plugin.DigestEntities|plugin.DigestSummarized {
 		t.Errorf("stage flags=%#x, want only summary and entities, err=%v", flags, err)
 	}
@@ -151,7 +152,7 @@ func TestRetryEnrichDoesNotMarkFailedGraphStageComplete(t *testing.T) {
 	if _, err := adapter.RetryEnrich(ctx, "target", id.String()); err != nil {
 		t.Fatal(err)
 	}
-	flags, err = store.GetDigestFlags(ctx, id)
+	flags, err = store.GetDigestFlags(ctx, ws, id)
 	if err != nil || flags != plugin.DigestEntities|plugin.DigestSummarized|plugin.DigestRelationships {
 		t.Errorf("stage flags after retry=%#x, err=%v", flags, err)
 	}
@@ -202,7 +203,7 @@ func TestRetryEnrich_PersistsInRequestedVault(t *testing.T) {
 			t.Fatalf("vault %x: got %+v, want summary %q: %v", ws, got, want, err)
 		}
 	}
-	flags, err := store.GetDigestFlags(ctx, id)
+	flags, err := store.GetDigestFlags(ctx, target, id)
 	if err != nil || flags != plugin.DigestEntities|plugin.DigestRelationships|plugin.DigestSummarized {
 		t.Fatalf("digest flags=%x: %v", flags, err)
 	}
@@ -229,6 +230,81 @@ func TestRetryEnrich_PersistsInRequestedVault(t *testing.T) {
 	}
 	if links != 2 || pairs != 1 || relationships != 1 {
 		t.Fatalf("target has %d links, %d co-occurrences and %d relationships", links, pairs, relationships)
+	}
+}
+
+type entityOnlyMCPEnricher struct{}
+
+func (entityOnlyMCPEnricher) Name() string                                    { return "entity-only-mcp" }
+func (entityOnlyMCPEnricher) Tier() plugin.PluginTier                         { return plugin.TierEnrich }
+func (entityOnlyMCPEnricher) Init(context.Context, plugin.PluginConfig) error { return nil }
+func (entityOnlyMCPEnricher) Close() error                                    { return nil }
+func (entityOnlyMCPEnricher) Enrich(_ context.Context, _ *plugin.Engram, _ plugin.EnrichmentStages) (*plugin.EnrichmentResult, error) {
+	return &plugin.EnrichmentResult{
+		Entities: []plugin.ExtractedEntity{{Name: "MCPRetryGuard", Type: "service", Confidence: 0.9}},
+	}, nil
+}
+
+func TestRetryEnrich_VaultWriteAdmissionBlocksClearResurrection(t *testing.T) {
+	eng, _, cleanup := newRealEngineAdapter(t)
+	defer cleanup()
+	ctx := t.Context()
+	store := eng.Store()
+	const vault = "mcp-retry-clear"
+	ws := store.ResolveVaultPrefix(vault)
+	if err := store.WriteVaultName(ws, vault); err != nil {
+		t.Fatal(err)
+	}
+	id, err := store.WriteEngram(ctx, ws, &storage.Engram{Concept: "guard", Content: "body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, hookID storage.ULID) {
+		if op == "ApplyManualEnrichment:afterRead" && hookID == id {
+			close(paused)
+			<-resume
+		}
+	})
+
+	adapter := NewEngineAdapter(eng, entityOnlyMCPEnricher{}, plugin.NewStoreAdapter(store, nil))
+	done := make(chan error, 1)
+	go func() {
+		_, rErr := adapter.RetryEnrich(ctx, vault, id.String())
+		done <- rErr
+	}()
+
+	select {
+	case <-paused:
+	case <-time.After(2 * time.Second):
+		restore()
+		close(resume)
+		t.Fatal("MCP RetryEnrich did not reach ApplyManualEnrichment:afterRead")
+	}
+
+	if err := eng.ClearVault(ctx, vault); !errors.Is(err, auth.ErrVaultBusy) {
+		close(resume)
+		restore()
+		t.Fatalf("ClearVault during MCP RetryEnrich = %v, want auth.ErrVaultBusy", err)
+	}
+
+	close(resume)
+	if err := <-done; err != nil {
+		restore()
+		t.Fatalf("MCP RetryEnrich after resume: %v", err)
+	}
+	restore()
+
+	if err := eng.ClearVault(ctx, vault); err != nil {
+		t.Fatalf("ClearVault after MCP RetryEnrich: %v", err)
+	}
+	if _, err := adapter.RetryEnrich(ctx, vault, id.String()); err == nil {
+		t.Fatal("MCP RetryEnrich succeeded on cleared engram")
+	}
+	if got, err := store.GetEngramUncached(ctx, ws, id); err == nil && got != nil {
+		t.Fatalf("MCP RetryEnrich resurrected cleared engram: %+v", got)
 	}
 }
 

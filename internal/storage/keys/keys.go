@@ -285,6 +285,14 @@ func VaultMetaKey(ws [8]byte) []byte {
 	return key
 }
 
+func VaultIncarnationKey(ws [8]byte) []byte {
+	key := make([]byte, 1+8+1)
+	key[0] = prefix.VaultMeta
+	copy(key[1:9], ws[:])
+	key[9] = 0x01
+	return key
+}
+
 // VaultNameIndexKey constructs the forward vault-name index key (0x0F prefix).
 // Keyed by the SipHash of the vault name so that any name resolves to its
 // actual workspace prefix, even if the name is a legacy placeholder.
@@ -333,6 +341,14 @@ func DigestFlagsKey(id [16]byte) []byte {
 	key := make([]byte, 1+16)
 	key[0] = prefix.DigestFlags
 	copy(key[1:17], id[:])
+	return key
+}
+
+func EnrichmentStageRevKey(ws [8]byte, id [16]byte) []byte {
+	key := make([]byte, 1+8+16)
+	key[0] = prefix.EnrichmentStageRev
+	copy(key[1:9], ws[:])
+	copy(key[9:25], id[:])
 	return key
 }
 

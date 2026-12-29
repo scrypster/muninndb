@@ -21,9 +21,9 @@ var ErrVaultNoLongerPublic = errors.New("vault requires an API key")
 //
 //   - Opened with an API key: the key must still validate (APIKeyStillValid).
 //   - Opened with no key: vault must still be public.
-//   - Opened under a verified admin session: nil. A session token is stateless
-//     and carries its own expiry; nothing can revoke one, and this does not
-//     end a stream when the token's lifetime runs out.
+//   - Opened under a verified admin session: validates the session token's
+//     signature, 24-hour expiry, and revocation status whenever the middleware
+//     attached the session token to ctx.
 //
 // The answer is read from the store every time, for the reason given at
 // APIKeyStillValid: it is the only thing every path that changes a key or a
@@ -31,6 +31,9 @@ var ErrVaultNoLongerPublic = errors.New("vault requires an API key")
 // included. BenchmarkStreamStillAuthorized measures the read.
 func (s *Store) StreamStillAuthorized(ctx context.Context, vault string) error {
 	if AdminSessionFromContext(ctx) {
+		if sa, ok := ctx.Value(contextAdminSessionAuth).(adminSessionAuth); ok && sa.token != "" {
+			return s.ValidateAdminSession(sa.token, sa.secret)
+		}
 		return nil
 	}
 	if key, ok := ctx.Value(ContextAPIKey).(*APIKey); ok && key != nil {

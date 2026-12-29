@@ -133,61 +133,76 @@ func (s *Store) ReclaimWorkflowVault(registry WorkflowVaultRegistry, name string
 
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	if err := s.QueueVaultRetirement(batch, name, ""); err != nil {
+	principals, err := s.QueueVaultRetirementCollect(batch, name, "")
+	if err != nil {
 		return false, err
 	}
-	return registry.DeleteVaultIfEmpty(name, batch, beginClear)
+	reclaimed, err := registry.DeleteVaultIfEmpty(name, batch, beginClear)
+	if err == nil && reclaimed {
+		s.NotifyPrincipalsRevoked(principals, "vault_retired")
+	}
+	return reclaimed, err
 }
 
 func (s *Store) QueueVaultRetirement(batch *pebble.Batch, name, newName string) error {
+	_, err := s.QueueVaultRetirementCollect(batch, name, newName)
+	return err
+}
+
+func (s *Store) QueueVaultRetirementCollect(batch *pebble.Batch, name, newName string) ([]string, error) {
 	if s == nil {
-		return nil
+		return nil, nil
 	}
 	if err := s.refuseNonLeaderWrite(); err != nil {
-		return err
+		return nil, err
 	}
 	if newName != "" {
 		record, found, err := s.lookupVaultRecord(name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if found {
 			if err := queueVaultConfig(batch, newName, record.VaultConfig); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
 	if err := batch.Delete(vaultConfigKey(name), nil); err != nil {
-		return err
+		return nil, err
 	}
 	prefix := capabilityVaultIdxPrefix(name)
 	iter, err := s.db.NewIter(nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer iter.Close()
+	var revokedPrincipals []string
 	for valid := iter.SeekGE(prefix); valid && bytes.HasPrefix(iter.Key(), prefix); valid = iter.Next() {
 		hash := iter.Value()
 		if len(hash) != 16 || !bytes.Equal(iter.Key(), capabilityVaultIdxKey(name, hash[:8])) {
-			return fmt.Errorf("invalid capability index for %q", name)
+			return nil, fmt.Errorf("invalid capability index for %q", name)
 		}
 		key := capabilityStorageKey(hash)
 		data, closer, err := s.db.Get(key)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		var cap Capability
 		err = json.Unmarshal(data, &cap)
 		closer.Close()
 		if err != nil || cap.Vault != name || !bytes.Equal(cap.StorageHash, hash) {
-			return fmt.Errorf("invalid capability record for %q", name)
+			return nil, fmt.Errorf("invalid capability record for %q", name)
 		}
 		if err := batch.Delete(key, nil); err != nil {
-			return err
+			return nil, err
 		}
 		if err := batch.Delete(iter.Key(), nil); err != nil {
-			return err
+			return nil, err
 		}
+		revokedPrincipals = append(revokedPrincipals, CapabilityPrincipal(cap.StorageHash))
 	}
-	return iter.Error()
+	if err := iter.Error(); err != nil {
+		return nil, err
+	}
+	return revokedPrincipals, nil
 }

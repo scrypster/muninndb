@@ -221,7 +221,7 @@ func TestEngineClearVault_BlockedRetroactiveProcessorHonorsCancellationAndRecove
 
 	deadline := time.After(2 * time.Second)
 	for {
-		flags, err := eng.store.GetDigestFlags(ctx, postClearID)
+		flags, err := eng.store.GetDigestFlags(ctx, ws, postClearID)
 		if err == nil && flags&plugin.DigestEnrich != 0 {
 			break
 		}

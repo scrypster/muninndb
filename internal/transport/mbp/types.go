@@ -58,10 +58,10 @@ type InlineEntity struct {
 	Type string `msgpack:"type" json:"type"`
 }
 
-// InlineRelationship is a caller-provided relationship for inline enrichment.
 type InlineRelationship struct {
 	TargetID string  `msgpack:"target_id" json:"target_id"`
 	Relation string  `msgpack:"relation" json:"relation"`
+	RelType  string  `msgpack:"rel_type,omitempty" json:"rel_type,omitempty"`
 	Weight   float32 `msgpack:"weight" json:"weight"`
 }
 

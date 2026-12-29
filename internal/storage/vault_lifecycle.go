@@ -85,6 +85,9 @@ func (ps *PebbleStore) clearVault(ctx context.Context, ws [8]byte, batch *pebble
 	if err := ps.deleteVaultEntityReverseIndex(batch, ws); err != nil {
 		return 0, fmt.Errorf("clear vault: delete entity reverse index: %w", err)
 	}
+	if err := batch.Set(keys.VaultIncarnationKey(ws), []byte(NewULID().String()), nil); err != nil {
+		return 0, fmt.Errorf("clear vault: rotate incarnation: %w", err)
+	}
 	if h := ps.clearBeforeRangeDeleteForTest; h != nil {
 		h()
 	}

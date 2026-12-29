@@ -16,9 +16,9 @@ import (
 
 // digestFlags reads the digest flags for id. An engram with no flag key yet
 // reads as 0, as the retroactive processor treats it.
-func digestFlags(t *testing.T, eng *Engine, id storage.ULID) uint16 {
+func digestFlags(t *testing.T, eng *Engine, ws [8]byte, id storage.ULID) uint16 {
 	t.Helper()
-	flags, err := eng.store.GetDigestFlags(context.Background(), plugin.ULID(id))
+	flags, err := eng.store.GetDigestFlags(context.Background(), ws, plugin.ULID(id))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return 0
 	}
@@ -48,7 +48,7 @@ func TestEvolve_InheritedTypeFlagsClassification(t *testing.T) {
 	succ, err := eng.store.GetEngram(ctx, ws, newID)
 	require.NoError(t, err)
 	require.Equal(t, "decision", succ.TypeLabel, "precondition: the successor inherits the type")
-	require.NotZero(t, digestFlags(t, eng, newID)&plugin.DigestClassified,
+	require.NotZero(t, digestFlags(t, eng, ws, newID)&plugin.DigestClassified,
 		"an inherited type is a completed classification stage")
 }
 
@@ -84,7 +84,7 @@ func TestEvolve_CarriedRelationshipsFlagRelationships(t *testing.T) {
 		}
 	}
 	require.True(t, carriedCaches, "precondition: the caller's relationship is carried")
-	require.NotZero(t, digestFlags(t, eng, newID)&plugin.DigestRelationships,
+	require.NotZero(t, digestFlags(t, eng, ws, newID)&plugin.DigestRelationships,
 		"carried relationship records are a completed relationships stage")
 }
 
@@ -116,7 +116,7 @@ func TestEvolve_CoOccurrenceAloneFlagsNoRelationships(t *testing.T) {
 	for _, rec := range recs {
 		require.Equal(t, "co_occurs_with", rec.RelType, "precondition: only co-occurrence is carried")
 	}
-	require.Zero(t, digestFlags(t, eng, newID)&plugin.DigestRelationships,
+	require.Zero(t, digestFlags(t, eng, ws, newID)&plugin.DigestRelationships,
 		"co-occurrence alone completes no relationships stage")
 }
 
@@ -147,7 +147,8 @@ func TestEvolve_InlineEntitiesLeaveRelationshipsStage(t *testing.T) {
 		[]mbp.InlineEntity{{Name: "Bob", Type: "person"}}, nil, time.Time{})
 	require.NoError(t, err)
 
-	flags := digestFlags(t, eng, newID)
+	ws := eng.store.ResolveVaultPrefix("test")
+	flags := digestFlags(t, eng, ws, newID)
 	require.Zero(t, flags&plugin.DigestRelationships,
 		"replaced entities leave the relationships stage for enrichment")
 	require.NotZero(t, flags&plugin.DigestClassified, "the inherited type still flags classification")
@@ -175,7 +176,7 @@ func TestEvolve_UntypedWithoutRelationshipsFlagsNothing(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, succ.TypeLabel, "precondition: the successor has no type")
 	require.Empty(t, engramRelationships(t, eng, ws, newID), "precondition: nothing is carried")
-	flags := digestFlags(t, eng, newID)
+	flags := digestFlags(t, eng, ws, newID)
 	require.Zero(t, flags&plugin.DigestClassified, "no type means no classification flag")
 	require.Zero(t, flags&plugin.DigestRelationships, "no relationships means no relationships flag")
 }

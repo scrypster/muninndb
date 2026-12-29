@@ -40,3 +40,52 @@ func TestApplier_CommitHooks(t *testing.T) {
 		t.Fatalf("onReset called %d times after a resnapshot rebase, want 1", resets)
 	}
 }
+
+type recordingGuard struct {
+	events *[]string
+}
+
+func (g recordingGuard) Lock()   { *g.events = append(*g.events, "lock") }
+func (g recordingGuard) Unlock() { *g.events = append(*g.events, "unlock") }
+
+func TestApplier_PostCommitHookRunsAfterApplyGuardUnlock(t *testing.T) {
+	db, err := pebble.Open("applier-post-commit", &pebble.Options{FS: vfs.NewMem()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	a := NewApplier(db)
+	var events []string
+	var postReprs int
+	a.SetApplyGuard(recordingGuard{events: &events})
+	a.SetCommitHooks(func(r []byte) {
+		if len(r) == 0 {
+			t.Error("onCommitted received empty repr")
+		}
+		events = append(events, "committed")
+	}, nil)
+	a.SetPostCommitHook(func(r []byte) {
+		if len(r) == 0 {
+			t.Error("onAfterCommitted received empty repr")
+		}
+		postReprs++
+		events = append(events, "afterCommitted")
+	})
+
+	if err := a.Apply(ReplicationEntry{Seq: 1, Op: OpSet, Key: []byte("k1"), Value: []byte("v1")}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"lock", "committed", "unlock", "afterCommitted"}
+	if len(events) != len(want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("events = %v, want %v", events, want)
+		}
+	}
+	if postReprs != 1 {
+		t.Fatalf("postReprs = %d, want 1", postReprs)
+	}
+}

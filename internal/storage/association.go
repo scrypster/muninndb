@@ -173,6 +173,10 @@ func (ps *PebbleStore) writeAssociationUnguarded(ctx context.Context, wsPrefix [
 // sorted forward seeks — O(1) iterator open + N seeks instead of N iterator opens.
 // Seeks are strictly forward (IDs sorted ascending) so Pebble never seeks backward.
 func (ps *PebbleStore) GetAssociations(ctx context.Context, wsPrefix [8]byte, ids []ULID, maxPerNode int) (map[ULID][]Association, error) {
+	return ps.GetAssociationsFiltered(ctx, wsPrefix, ids, maxPerNode, nil)
+}
+
+func (ps *PebbleStore) GetAssociationsFiltered(ctx context.Context, wsPrefix [8]byte, ids []ULID, maxPerNode int, allowedRels map[RelType]struct{}) (map[ULID][]Association, error) {
 	result := make(map[ULID][]Association, len(ids))
 
 	// Phase 1: serve all cache-warm IDs without touching Pebble.
@@ -182,18 +186,33 @@ func (ps *PebbleStore) GetAssociations(ctx context.Context, wsPrefix [8]byte, id
 	for _, id := range ids {
 		ck := assocCacheKey(wsPrefix, id)
 		if entry, ok := ps.assocCache.Get(ck); ok {
-			// Determine slice length
-			n := len(entry.assocs)
-			// A truncated entry can only answer a caller asking for no more
-			// than it holds; otherwise re-scan rather than silently under-serve
-			// (#820). Same rule as revAssocCache's hit path.
-			if !entry.truncated || maxPerNode > 0 && maxPerNode <= n {
-				if maxPerNode > 0 && n > maxPerNode {
-					n = maxPerNode
+			if allowedRels == nil {
+				n := len(entry.assocs)
+				// A truncated entry can only answer a caller asking for no more
+				// than it holds; otherwise re-scan rather than silently under-serve
+				// (#820). Same rule as revAssocCache's hit path.
+				if !entry.truncated || maxPerNode > 0 && maxPerNode <= n {
+					if maxPerNode > 0 && n > maxPerNode {
+						n = maxPerNode
+					}
+					result[id] = append([]Association(nil), entry.assocs[:n]...)
+					continue
 				}
-				// Return a copy of the slice
-				result[id] = append([]Association(nil), entry.assocs[:n]...)
-				continue
+			} else {
+				var filtered []Association
+				for _, a := range entry.assocs {
+					if _, match := allowedRels[a.RelType]; !match {
+						continue
+					}
+					filtered = append(filtered, a)
+					if maxPerNode > 0 && len(filtered) >= maxPerNode {
+						break
+					}
+				}
+				if !entry.truncated || (maxPerNode > 0 && len(filtered) >= maxPerNode) {
+					result[id] = filtered
+					continue
+				}
 			}
 		}
 		uncached = append(uncached, id)
@@ -233,20 +252,25 @@ func (ps *PebbleStore) GetAssociations(ctx context.Context, wsPrefix [8]byte, id
 			if len(k) < 25 || !bytes.Equal(k[:25], prefix) {
 				break
 			}
-			if maxPerNode > 0 && len(assocs) >= maxPerNode {
-				truncated = true
-				break
-			}
 			// Key layout: 0x03 | ws(8) | srcID(16) | weightComplement(4) | dstID(16) = 45 bytes
 			if len(k) < 45 {
 				continue
+			}
+			relType, confidence, createdAt, lastActivated, peakWeight, coActivationCount, restoredAt := decodeAssocValue(iter.Value())
+			if allowedRels != nil {
+				if _, match := allowedRels[relType]; !match {
+					continue
+				}
+			}
+			if maxPerNode > 0 && len(assocs) >= maxPerNode {
+				truncated = true
+				break
 			}
 			var targetID ULID
 			copy(targetID[:], k[29:45])
 			var wc [4]byte
 			copy(wc[:], k[25:29])
 			weight := keys.WeightFromComplement(wc)
-			relType, confidence, createdAt, lastActivated, peakWeight, coActivationCount, restoredAt := decodeAssocValue(iter.Value())
 			assocs = append(assocs, Association{
 				TargetID:          targetID,
 				Weight:            weight,
@@ -280,7 +304,9 @@ func (ps *PebbleStore) GetAssociations(ctx context.Context, wsPrefix [8]byte, id
 			return nil, fmt.Errorf("assoc scan: %w", err)
 		}
 
-		ps.fillAssoc(wsPrefix, id, &assocCacheEntry{assocs: assocs, truncated: truncated}, tok)
+		if allowedRels == nil {
+			ps.fillAssoc(wsPrefix, id, &assocCacheEntry{assocs: assocs, truncated: truncated}, tok)
+		}
 		// COPY (#820). `assocs` is now the cache entry's backing array; the hit
 		// path above copies for the same reason, and this function's own doc
 		// comment promises it. Returning `assocs` published a live view of the

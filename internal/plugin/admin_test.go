@@ -53,13 +53,13 @@ func (m *mockPluginStore) ScanPending(context.Context, storage.PendingRange) Eng
 	return m.scanResult
 }
 
-func (m *mockPluginStore) SetDigestFlag(_ context.Context, _ ULID, flag uint16) error {
+func (m *mockPluginStore) SetDigestFlag(_ context.Context, _ EngramRef, flag uint16) error {
 	m.setFlagCalls++
 	m.setFlags = append(m.setFlags, flag)
 	return m.setFlagErr
 }
 
-func (m *mockPluginStore) GetDigestFlags(_ context.Context, _ ULID) (uint16, error) {
+func (m *mockPluginStore) GetDigestFlags(_ context.Context, _ EngramRef) (uint16, error) {
 	return m.getFlagsResult, m.getFlagsErr
 }
 
@@ -77,7 +77,7 @@ func (m *mockPluginStore) StoreEntities(ctx context.Context, ref EngramRef, enti
 		return m.entitiesErr
 	}
 	m.entities = append(m.entities, entities...)
-	return m.SetDigestFlag(ctx, ref.ID, DigestEntities)
+	return m.SetDigestFlag(ctx, ref, DigestEntities)
 }
 
 func (m *mockPluginStore) UpsertRelationship(_ context.Context, _ EngramRef, _ ExtractedRelation) error {

@@ -319,6 +319,16 @@ func (m *MockEngine) GetGuide(ctx context.Context, vault string) (string, error)
 	return "MuninnDB Guide for vault \"default\"\n\nThis vault has 100 memories.", nil
 }
 
+func (m *MockEngine) GetEntityTimelinePage(_ context.Context, _ string, entityName string, _ time.Time, _ string, _ time.Time, _ string, _ int) (*engine.EntityTimeline, error) {
+	return &engine.EntityTimeline{
+		Entity:       entityName,
+		Exists:       false,
+		MentionCount: 0,
+		Entries:      []engine.TimelineEntry{},
+		Count:        0,
+	}, nil
+}
+
 func (m *MockEngine) StartReembedVault(ctx context.Context, vaultName, modelName string) (*vaultjob.Job, error) {
 	return &vaultjob.Job{ID: "mock-reembed-job", Operation: "reembed", Source: vaultName, Target: vaultName}, nil
 }

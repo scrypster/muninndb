@@ -53,12 +53,13 @@ func (ps *PebbleStore) applyArchive(ctx context.Context, ws [8]byte, archive *va
 		return nil, err
 	}
 	plan := vaultCopy{
-		target:  ws,
-		merge:   true,
-		skipped: make(map[ULID]bool),
-		width:   archive.width,
-		model:   []byte(archive.manifest.EmbedderModel),
-		resetAt: resetAt,
+		target:      ws,
+		merge:       true,
+		fromArchive: true,
+		skipped:     make(map[ULID]bool),
+		width:       archive.width,
+		model:       []byte(archive.manifest.EmbedderModel),
+		resetAt:     resetAt,
 	}
 	src := archiveRecords{
 		ctx:     ctx,

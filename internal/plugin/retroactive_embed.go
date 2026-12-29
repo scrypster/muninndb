@@ -72,10 +72,10 @@ func (rp *RetroactiveProcessor) embedTexts(ctx context.Context, embedder EmbedPl
 				return err
 			}
 		}
-		id := items[0].ref.ID
-		slog.Warn("retroactive processor: embedding input rejected", "engram_id", id.String(), "error", err)
-		if flagErr := rp.store.SetDigestFlag(ctx, id, DigestEmbedFailed); flagErr != nil {
-			slog.Warn("retroactive processor: cannot record rejected input", "engram_id", id.String(), "error", flagErr)
+		ref := items[0].ref
+		slog.Warn("retroactive processor: embedding input rejected", "engram_id", ref.ID.String(), "error", err)
+		if flagErr := rp.store.SetDigestFlag(ctx, ref, DigestEmbedFailed); flagErr != nil {
+			slog.Warn("retroactive processor: cannot record rejected input", "engram_id", ref.ID.String(), "error", flagErr)
 		} else {
 			progress.latched++
 		}
@@ -127,5 +127,5 @@ func (rp *RetroactiveProcessor) storeEmbedding(ctx context.Context, item pending
 	if err := rp.store.AutoLinkByEmbedding(ctx, item.ref, vec); err != nil {
 		slog.Warn("retroactive processor: linking failed", "engram_id", item.ref.ID.String(), "error", err)
 	}
-	return rp.store.SetDigestFlag(ctx, item.ref.ID, rp.flagBit)
+	return rp.store.SetDigestFlag(ctx, item.ref, rp.flagBit)
 }

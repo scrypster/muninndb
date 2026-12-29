@@ -278,12 +278,14 @@ func (s *Store) DeleteUnregisteredVault(name string) (bool, error) {
 	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	if err := s.QueueVaultRetirement(batch, name, ""); err != nil {
+	principals, err := s.QueueVaultRetirementCollect(batch, name, "")
+	if err != nil {
 		return false, err
 	}
 	if err := s.commit(batch); err != nil {
 		return false, err
 	}
+	s.NotifyPrincipalsRevoked(principals, "vault_retired")
 	return true, nil
 }
 

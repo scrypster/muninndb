@@ -54,5 +54,11 @@ const (
 	// ContextAdminSession is set (to true) only by the two middlewares that
 	// have verified an admin session cookie. Read it with
 	// AdminSessionFromContext.
-	ContextAdminSession contextKey = "auth_admin_session"
+	ContextAdminSession     contextKey = "auth_admin_session"
+	contextAdminSessionAuth contextKey = "auth_admin_session_auth"
 )
+
+type adminSessionAuth struct {
+	token  string
+	secret []byte
+}

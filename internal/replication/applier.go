@@ -48,9 +48,10 @@ type Applier struct {
 	// applier writes behind its back. onCommitted receives the repr of every
 	// batch the applier commits; onReset is called when a snapshot has
 	// replaced local state wholesale (ResetTo). Both nil unless wired.
-	applyGuard  sync.Locker
-	onCommitted func(repr []byte)
-	onReset     func()
+	applyGuard       sync.Locker
+	onCommitted      func(repr []byte)
+	onAfterCommitted func(repr []byte)
+	onReset          func()
 }
 
 func (a *Applier) SetApplyGuard(guard sync.Locker) {
@@ -66,6 +67,12 @@ func (a *Applier) SetCommitHooks(onCommitted func(repr []byte), onReset func()) 
 	defer a.mu.Unlock()
 	a.onCommitted = onCommitted
 	a.onReset = onReset
+}
+
+func (a *Applier) SetPostCommitHook(onAfterCommitted func(repr []byte)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.onAfterCommitted = onAfterCommitted
 }
 
 // NewApplier creates a new Applier for a Pebble database.
@@ -154,21 +161,28 @@ func (a *Applier) applyEntry(entry ReplicationEntry, sum uint32) (err error) {
 		}
 	}
 
-	if a.applyGuard != nil {
-		a.applyGuard.Lock()
-		defer a.applyGuard.Unlock()
-	}
-	// Use NoSync per entry — Pebble's WAL provides crash-safety without an fsync
-	// on every write. Syncing every entry would serialize on disk I/O, making
-	// replication throughput proportional to fsync latency (~1 IOPS per entry).
-	err = batch.Commit(pebble.NoSync)
-	if err == nil {
-		a.lastApplied, a.lastSum, a.hasSum = entry.Seq, sum, true
-		a.halt = nil
-		a.appliedSince++
-	}
-	if a.onCommitted != nil {
-		a.onCommitted(batch.Repr())
+	var repr []byte
+	func() {
+		if a.applyGuard != nil {
+			a.applyGuard.Lock()
+			defer a.applyGuard.Unlock()
+		}
+		// Use NoSync per entry — Pebble's WAL provides crash-safety without an fsync
+		// on every write. Syncing every entry would serialize on disk I/O, making
+		// replication throughput proportional to fsync latency (~1 IOPS per entry).
+		err = batch.Commit(pebble.NoSync)
+		if err == nil {
+			a.lastApplied, a.lastSum, a.hasSum = entry.Seq, sum, true
+			a.halt = nil
+			a.appliedSince++
+		}
+		repr = batch.Repr()
+		if a.onCommitted != nil {
+			a.onCommitted(repr)
+		}
+	}()
+	if a.onAfterCommitted != nil {
+		a.onAfterCommitted(repr)
 	}
 	if err != nil {
 		return err
@@ -374,8 +388,15 @@ func (a *Applier) storeSnapshotPosition(position *snapshotPosition) error {
 	if err := batch.Delete(replHaltKey(), nil); err != nil {
 		return err
 	}
-	if err := position.commit(batch); err != nil {
-		return fmt.Errorf("applier: persist snapshot position %d: %w", seq, err)
+	if a.applyGuard != nil {
+		a.applyGuard.Lock()
+	}
+	commitErr := position.commit(batch)
+	if a.applyGuard != nil {
+		a.applyGuard.Unlock()
+	}
+	if commitErr != nil {
+		return fmt.Errorf("applier: persist snapshot position %d: %w", seq, commitErr)
 	}
 	a.snapshotPending = position == nil
 	a.lastApplied, a.lastSum, a.hasSum = seq, 0, false

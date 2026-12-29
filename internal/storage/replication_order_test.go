@@ -196,26 +196,27 @@ func TestReplication_DigestStages(t *testing.T) {
 	sink := new(replSink)
 	ps.repLogAppend = sink.append
 	ctx := t.Context()
-	id := writeRMWFixture(t, ps, ps.VaultPrefix("park"), "cairn")
+	ws := ps.VaultPrefix("park")
+	id := writeRMWFixture(t, ps, ws, "cairn")
 	il := interleaver{ps: ps}
 	defer il.hook(t, "SetDigestFlag:committed", id, func() {
-		if err := ps.SetDigestFlag(ctx, id, digestSummarizedFlag); err != nil {
+		if err := ps.SetDigestFlag(ctx, ws, id, digestSummarizedFlag); err != nil {
 			t.Error(err)
 		}
 	})()
-	if err := ps.SetDigestFlag(ctx, id, digestClassifiedFlag); err != nil {
+	if err := ps.SetDigestFlag(ctx, ws, id, digestClassifiedFlag); err != nil {
 		t.Fatal(err)
 	}
 	il.wait(t)
 	before := sink.len()
-	if err := ps.SetDigestFlag(ctx, id, digestSummarizedFlag); err != nil {
+	if err := ps.SetDigestFlag(ctx, ws, id, digestSummarizedFlag); err != nil {
 		t.Fatal(err)
 	}
 	if sink.len() != before {
 		t.Fatal("retransmitted an unchanged digest")
 	}
 	follower := newFreshStore(t, sink.applyToFollower(t))
-	flags, err := follower.GetDigestFlags(ctx, id)
+	flags, err := follower.GetDigestFlags(ctx, ws, id)
 	if err != nil || flags != digestClassifiedFlag|digestSummarizedFlag {
 		t.Fatalf("replayed digest = %#x, want both stages, err=%v", flags, err)
 	}

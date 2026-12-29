@@ -23,6 +23,7 @@ const StatusNotCortex = http.StatusMisdirectedRequest
 // retry without parsing prose. Both are omitted when no Cortex is known (mid-
 // election); the body still says so.
 const (
+	HeaderCortex     = "X-Muninn-Cortex"
 	HeaderCortexID   = "X-Muninn-Cortex-Id"
 	HeaderCortexAddr = "X-Muninn-Cortex-Addr"
 )
@@ -65,6 +66,9 @@ func (s *Server) sendNotCortex(r *http.Request, w http.ResponseWriter, err error
 		}
 		if nle.LeaderAddr != "" {
 			w.Header().Set(HeaderCortexAddr, nle.LeaderAddr)
+			w.Header().Set(HeaderCortex, nle.LeaderAddr)
+		} else if nle.LeaderID != "" {
+			w.Header().Set(HeaderCortex, nle.LeaderID)
 		}
 	}
 	s.sendError(r, w, StatusNotCortex, mbp.ErrNotCortex, err.Error())

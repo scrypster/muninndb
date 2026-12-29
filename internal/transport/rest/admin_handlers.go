@@ -308,7 +308,7 @@ func (s *Server) handleChangeAdminPassword(authStore *auth.Store) http.HandlerFu
 			return
 		}
 		if err := authStore.ChangeAdminPassword(req.Username, req.NewPassword); err != nil {
-			s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
+			s.sendAppError(r, w, err)
 			return
 		}
 		s.sendJSON(w, http.StatusOK, map[string]string{"status": "ok"})

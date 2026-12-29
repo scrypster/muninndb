@@ -25,12 +25,11 @@ type ActivateRequest = mbp.ActivateRequest
 type ActivateResponse = mbp.ActivateResponse
 type ActivationItem = mbp.ActivationItem
 
-// LinkRequest is the REST-specific link request with proper JSON tags.
-// The mbp.LinkRequest only has msgpack tags which don't decode from JSON.
 type LinkRequest struct {
 	SourceID string  `json:"source_id"`
 	TargetID string  `json:"target_id"`
-	RelType  uint16  `json:"rel_type"`
+	Relation string  `json:"relation,omitempty"`
+	RelType  any     `json:"rel_type,omitempty"`
 	Weight   float32 `json:"weight,omitempty"`
 	Vault    string  `json:"vault,omitempty"`
 }
@@ -225,28 +224,31 @@ type BatchGetEngramLinksResponse struct {
 	Links map[string][]AssociationItem `json:"links"`
 }
 
-// GetSessionRequest requests recent writes.
 type GetSessionRequest struct {
 	Vault  string    `json:"vault"`
 	Since  time.Time `json:"since"`
+	Before string    `json:"before,omitempty"`
 	Limit  int       `json:"limit"`
 	Offset int       `json:"offset"`
 }
 
-// SessionItem is a single session timeline entry.
 type SessionItem struct {
-	ID        string `json:"id"`
-	Concept   string `json:"concept"`
-	Content   string `json:"content"`
-	CreatedAt int64  `json:"created_at"`
+	ID              string   `json:"id"`
+	Concept         string   `json:"concept"`
+	Content         string   `json:"content"`
+	CreatedAt       int64    `json:"created_at"`
+	TruncatedFields []string `json:"truncated_fields,omitempty"`
+	Continuation    string   `json:"continuation,omitempty"`
 }
 
-// GetSessionResponse returns session timeline entries.
 type GetSessionResponse struct {
-	Entries []SessionItem `json:"entries"`
-	Total   int           `json:"total"`
-	Offset  int           `json:"offset"`
-	Limit   int           `json:"limit"`
+	Entries    []SessionItem `json:"entries"`
+	Total      int           `json:"total"`
+	Offset     int           `json:"offset"`
+	Limit      int           `json:"limit"`
+	Truncated  bool          `json:"truncated,omitempty"`
+	NextBefore string        `json:"next_before,omitempty"`
+	NextCursor string        `json:"next_cursor,omitempty"`
 }
 
 // ActivityCountsRequest requests daily activity counts for a vault.
@@ -270,9 +272,9 @@ type ActivityCountsResponse struct {
 	Counts []ActivityCountItem `json:"counts"`
 }
 
-// EvolveResponse is returned by the evolve endpoint.
 type EvolveResponse struct {
-	ID string `json:"id"`
+	ID    string   `json:"id"`
+	Notes []string `json:"notes,omitempty"`
 }
 
 // ConsolidateRequest is the body for POST /api/consolidate.
@@ -312,13 +314,15 @@ type RestoreResponse struct {
 	State    string `json:"state"`
 }
 
-// TraverseRequest is the body for POST /api/traverse.
 type TraverseRequest struct {
 	Vault          string   `json:"vault"`
 	StartID        string   `json:"start_id"`
 	MaxHops        int      `json:"max_hops,omitempty"`
 	MaxNodes       int      `json:"max_nodes,omitempty"`
+	Relations      []string `json:"relations,omitempty"`
 	RelTypes       []string `json:"rel_types,omitempty"`
+	Relation       string   `json:"relation,omitempty"`
+	RelType        string   `json:"rel_type,omitempty"`
 	FollowEntities bool     `json:"follow_entities,omitempty"`
 }
 
@@ -338,12 +342,12 @@ type TraversalEdge struct {
 	Weight  float32 `json:"weight"`
 }
 
-// TraverseResponse is returned by the traverse endpoint.
 type TraverseResponse struct {
 	Nodes          []TraversalNode `json:"nodes"`
 	Edges          []TraversalEdge `json:"edges"`
 	TotalReachable int             `json:"total_reachable"`
 	QueryMs        float64         `json:"query_ms"`
+	Notes          []string        `json:"notes,omitempty"`
 }
 
 // ExplainRequest is the body for POST /api/explain.
@@ -486,6 +490,8 @@ type HealthResponse struct {
 	Version       string `json:"version"`
 	UptimeSeconds int64  `json:"uptime_seconds"`
 	DBWritable    bool   `json:"db_writable"`
+	PID           int    `json:"pid,omitempty"`
+	BootNonce     string `json:"boot_nonce,omitempty"`
 }
 
 // ReadyResponse is returned by the ready check endpoint.

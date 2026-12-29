@@ -216,5 +216,9 @@ func (s *Store) RevokeAPIKey(vault, keyID string) error {
 	if err := batch.Delete(idxKey, nil); err != nil {
 		return err
 	}
-	return s.commit(batch)
+	if err := s.commit(batch); err != nil {
+		return err
+	}
+	s.notifyPrincipalRevoked(APIKeyPrincipal(hash), "api_key_revoked")
+	return nil
 }

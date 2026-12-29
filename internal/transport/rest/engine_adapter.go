@@ -6,6 +6,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/cognitive"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
@@ -173,7 +174,15 @@ func (w *RESTEngineWrapper) GetSession(ctx context.Context, req *GetSessionReque
 	if offset < 0 {
 		offset = 0
 	}
-	res, err := w.engine.SessionPaged(ctx, req.Vault, req.Since, offset, limit)
+	var before *storage.ULID
+	if req.Before != "" {
+		u, err := storage.ParseULID(req.Before)
+		if err != nil {
+			return nil, app.InvalidArgument(fmt.Sprintf("invalid 'before' cursor: %v", err), "before")
+		}
+		before = &u
+	}
+	res, err := w.engine.SessionPagedBefore(ctx, req.Vault, req.Since, before, offset, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -185,12 +194,27 @@ func (w *RESTEngineWrapper) GetSession(ctx context.Context, req *GetSessionReque
 			CreatedAt: wr.At.Unix(),
 		})
 	}
+	truncated := offset+len(entries) < res.Total
+	nextBefore := ""
+	if truncated && len(entries) > 0 {
+		nextBefore = entries[len(entries)-1].ID
+	}
 	return &GetSessionResponse{
-		Entries: entries,
-		Total:   res.Total,
-		Offset:  offset,
-		Limit:   limit,
+		Entries:    entries,
+		Total:      res.Total,
+		Offset:     offset,
+		Limit:      limit,
+		Truncated:  truncated,
+		NextBefore: nextBefore,
 	}, nil
+}
+
+func (w *RESTEngineWrapper) GetEntityTimelinePage(ctx context.Context, vault, entityName string, afterCreatedAt time.Time, afterID string, maxCreatedAt time.Time, maxID string, limit int) (*engine.EntityTimeline, error) {
+	return w.engine.GetEntityTimelinePage(ctx, vault, entityName, afterCreatedAt, afterID, maxCreatedAt, maxID, limit)
+}
+
+func (w *RESTEngineWrapper) VaultIncarnation(vault string) string {
+	return w.engine.VaultIncarnation(vault)
 }
 
 func (w *RESTEngineWrapper) GetActivityCounts(ctx context.Context, req *ActivityCountsRequest) (*ActivityCountsResponse, error) {
@@ -351,7 +375,11 @@ func (w *RESTEngineWrapper) Restore(ctx context.Context, vault, engramID string)
 
 func (w *RESTEngineWrapper) Traverse(ctx context.Context, vault string, req *TraverseRequest) (*TraverseResponse, error) {
 	start := time.Now()
-	nodes, edges, err := w.engine.Traverse(ctx, vault, req.StartID, req.MaxHops, req.MaxNodes, req.FollowEntities)
+	rels := req.RelTypes
+	if len(rels) == 0 {
+		rels = req.Relations
+	}
+	nodes, edges, err := w.engine.Traverse(ctx, vault, req.StartID, req.MaxHops, req.MaxNodes, req.FollowEntities, rels...)
 	if err != nil {
 		return nil, err
 	}
@@ -369,9 +397,10 @@ func (w *RESTEngineWrapper) Traverse(ctx context.Context, vault string, req *Tra
 	restEdges := make([]TraversalEdge, len(edges))
 	for i, e := range edges {
 		restEdges[i] = TraversalEdge{
-			FromID: e.From.String(),
-			ToID:   e.To.String(),
-			Weight: e.Weight,
+			FromID:  e.From.String(),
+			ToID:    e.To.String(),
+			RelType: e.RelType.Name(),
+			Weight:  e.Weight,
 		}
 	}
 	return &TraverseResponse{
@@ -452,14 +481,8 @@ func (w *RESTEngineWrapper) RetryEnrich(ctx context.Context, vault, engramID str
 	if err != nil {
 		return nil, fmt.Errorf("invalid engram id: %w", err)
 	}
-	store := w.engine.Store()
-	ref := plugin.EngramRef{WS: store.ResolveVaultPrefix(vault), ID: ulid}
-	eng, err := store.GetEngram(ctx, ref.WS, ref.ID)
-	if err != nil {
-		return nil, fmt.Errorf("get engram: %w", err)
-	}
-	pStore := plugin.NewStoreAdapter(store, w.hnswReg)
-	if err := plugin.RetryEnrichment(ctx, pStore, w.enricher, ref, eng); err != nil {
+	pStore := plugin.NewStoreAdapter(w.engine.Store(), w.hnswReg)
+	if err := w.engine.RetryEnrichment(ctx, vault, ulid, pStore, w.enricher); err != nil {
 		return nil, err
 	}
 	return &RetryEnrichResponse{

@@ -43,10 +43,10 @@ type PluginStore interface {
 
 type EnrichmentStore interface {
 	// SetDigestFlag sets a digest flag bit on an engram's metadata.
-	SetDigestFlag(ctx context.Context, id ULID, flag uint16) error
+	SetDigestFlag(ctx context.Context, ref EngramRef, flag uint16) error
 
 	// GetDigestFlags returns the current digest flags for an engram.
-	GetDigestFlags(ctx context.Context, id ULID) (uint16, error)
+	GetDigestFlags(ctx context.Context, ref EngramRef) (uint16, error)
 
 	// UpdateDigest updates digest fields (summary, key_points, memory_type,
 	// type_label/topic classification) on an existing engram. Called by enrich.

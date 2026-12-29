@@ -28,7 +28,13 @@ type WriteGate func() error
 
 // SetWriteGate installs the cluster single-writer gate. cmd/muninn wires it to
 // the ClusterCoordinator when, and only when, cluster mode is enabled.
-func (e *Engine) SetWriteGate(g WriteGate) { e.writeGate = g }
+func (e *Engine) SetWriteGate(g WriteGate) {
+	if g == nil {
+		e.writeGate.Store(nil)
+		return
+	}
+	e.writeGate.Store(&g)
+}
 
 // refuseNonLeaderWrite is the single chokepoint for the cluster single-writer
 // guarantee at the engine layer. EVERY engine method that originates state —
@@ -42,11 +48,11 @@ func (e *Engine) SetWriteGate(g WriteGate) { e.writeGate = g }
 // enforced is "a CLIENT-ORIGINATED write may only happen on the Cortex", and
 // storage cannot tell a client write from the applier replaying the leader's.
 func (e *Engine) refuseNonLeaderWrite() error {
-	g := e.writeGate
-	if g == nil {
+	gp := e.writeGate.Load()
+	if gp == nil || *gp == nil {
 		return nil
 	}
-	return g()
+	return (*gp)()
 }
 
 // refuseWrite is the combined gate for methods that modify or delete existing

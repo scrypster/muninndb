@@ -54,6 +54,7 @@ func TestWriteOnlyMode_ReadHandlersBlocked(t *testing.T) {
 		{"BatchGetEngramLinks", "POST", s.handleBatchGetEngramLinks},
 		{"ListVaults", "GET", s.handleListVaults},
 		{"GetSession", "GET", s.handleGetSession},
+		{"EntityTimeline", "GET", s.handleEntityTimeline},
 		{"Subscribe", "GET", s.handleSubscribe},
 		{"Traverse", "POST", s.handleTraverse},
 		{"Explain", "POST", s.handleExplain},

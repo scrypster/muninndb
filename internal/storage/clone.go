@@ -36,6 +36,7 @@ type vaultCopy struct {
 	resetAt        time.Time
 	source, target [8]byte
 	merge          bool
+	fromArchive    bool
 	skipped        map[ULID]bool
 	width          int
 	model          []byte
@@ -217,6 +218,11 @@ func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan cop
 		if err := putCopiedRecord(batch, plan.target, key, raw, last); err != nil {
 			return err
 		}
+		if !plan.fromArchive {
+			if err := ps.seedCopiedDigestState(ctx, batch, plan.source, plan.target, id); err != nil {
+				return err
+			}
+		}
 		if len(vector) > 0 {
 			if err := batch.Set(keys.EmbeddingKey(plan.target, id), vector, nil); err != nil {
 				return err
@@ -376,7 +382,7 @@ func skipCopiedIndex(skipped map[ULID]bool, key, value []byte) bool {
 		return false
 	}
 	switch key[0] {
-	case prefix.Meta, prefix.Embedding, prefix.Provenance, prefix.HNSWNode, prefix.AssocFwd, prefix.AssocWeightIndex, prefix.Ordinal:
+	case prefix.Meta, prefix.Embedding, prefix.Provenance, prefix.HNSWNode, prefix.AssocFwd, prefix.AssocWeightIndex, prefix.Ordinal, prefix.EnrichmentStageRev:
 		return skipped[ULID(key[9:])]
 	case prefix.AssocRev, prefix.RelevanceBucket, prefix.CreatorIndex, prefix.TagIndex, prefix.StateIndex, prefix.RawTagRange, prefix.Contradiction, prefix.FTSPosting, prefix.Trigram, prefix.LastAccess:
 		return skipped[ULID(key[len(key)-16:])]

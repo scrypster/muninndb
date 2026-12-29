@@ -386,6 +386,7 @@ func TestKeyConstructors_UseRegistryBytes(t *testing.T) {
 		{"VaultNameIndex", VaultNameIndexKey("")[0], prefix.VaultNameIndex},
 		{"RelevanceBucket", RelevanceBucketKey(ws, 0, id16)[0], prefix.RelevanceBucket},
 		{"DigestFlags", DigestFlagsKey(id16)[0], prefix.DigestFlags},
+		{"EnrichmentStageRev", EnrichmentStageRevKey(ws, id16)[0], prefix.EnrichmentStageRev},
 		{"Coherence", CoherenceKey(u8)[0], prefix.Coherence},
 		{"VaultWeights", VaultWeightsKey(ws)[0], prefix.VaultWeights},
 		{"AssocWeightIndex", AssocWeightIndexKey(ws, id16, id16)[0], prefix.AssocWeightIndex},

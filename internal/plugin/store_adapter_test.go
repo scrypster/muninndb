@@ -92,7 +92,7 @@ func TestStoreAdapter_Methods(t *testing.T) {
 	if eng.TypeLabel != "database_task" {
 		t.Errorf("engram TypeLabel = %q, want %q", eng.TypeLabel, "database_task")
 	}
-	flags, err := store.GetDigestFlags(ctx, id)
+	flags, err := store.GetDigestFlags(ctx, ws, id)
 	if err != nil {
 		t.Fatalf("GetDigestFlags: %v", err)
 	}

@@ -113,6 +113,7 @@ type PebbleStore struct {
 	// casLocks serialises the read-compare-write of CompareAndSet per engram,
 	// closing the lifecycle-state TOCTOU and backing the ownership lease.
 	casLocks     stripedMutex
+	applierMu    sync.Mutex
 	contentLocks keylock.Set[string]
 	// assocGuardLocks makes the STO-15 RelType-collision check and the write
 	// that follows it one step, per (vault, src, dst) pair. Without it two
@@ -405,6 +406,28 @@ func NewPebbleStore(db *pebble.DB, cfg PebbleStoreConfig) *PebbleStore {
 // CacheLen returns the number of entries in the L1 cache.
 func (ps *PebbleStore) CacheLen() int {
 	return ps.cache.Len()
+}
+
+type storeApplyGuard struct {
+	applier sync.Locker
+	flush   sync.Locker
+}
+
+func (g storeApplyGuard) Lock() {
+	g.applier.Lock()
+	g.flush.Lock()
+}
+
+func (g storeApplyGuard) Unlock() {
+	g.flush.Unlock()
+	g.applier.Unlock()
+}
+
+func (ps *PebbleStore) ApplyGuard() sync.Locker {
+	return storeApplyGuard{
+		applier: &ps.applierMu,
+		flush:   ps.transCache.FlushGuard(),
+	}
 }
 
 // SetWAL sets the MOL and GroupCommitter for the PebbleStore.

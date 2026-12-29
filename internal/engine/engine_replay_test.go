@@ -125,13 +125,14 @@ func TestReplayEnrichment_SkipsAlreadyEnriched(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseULID: %v", err)
 	}
+	ws := eng.store.ResolveVaultPrefix("default")
 	for _, flag := range []uint16{
 		plugin.DigestEntities,
 		plugin.DigestRelationships,
 		plugin.DigestClassified,
 		plugin.DigestSummarized,
 	} {
-		if err := eng.store.SetDigestFlag(ctx, id, flag); err != nil {
+		if err := eng.store.SetDigestFlag(ctx, ws, id, flag); err != nil {
 			t.Fatalf("SetDigestFlag(0x%02x): %v", flag, err)
 		}
 	}
@@ -250,7 +251,8 @@ func TestGetEnrichmentCandidates_ReturnsOnlyMissingStages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseULID(needs): %v", err)
 	}
-	if err := eng.store.SetDigestFlag(ctx, needsID, plugin.DigestEntities); err != nil {
+	ws := eng.store.ResolveVaultPrefix(vault)
+	if err := eng.store.SetDigestFlag(ctx, ws, needsID, plugin.DigestEntities); err != nil {
 		t.Fatalf("SetDigestFlag(needs entities): %v", err)
 	}
 
@@ -272,7 +274,7 @@ func TestGetEnrichmentCandidates_ReturnsOnlyMissingStages(t *testing.T) {
 		plugin.DigestClassified,
 		plugin.DigestSummarized,
 	} {
-		if err := eng.store.SetDigestFlag(ctx, doneID, flag); err != nil {
+		if err := eng.store.SetDigestFlag(ctx, ws, doneID, flag); err != nil {
 			t.Fatalf("SetDigestFlag(done 0x%02x): %v", flag, err)
 		}
 	}
@@ -330,7 +332,8 @@ func TestGetEnrichmentCandidates_InlineEnrichedNotCandidate(t *testing.T) {
 		t.Fatalf("ParseULID: %v", err)
 	}
 
-	flags, err := eng.store.GetDigestFlags(ctx, plugin.ULID(id))
+	ws := eng.store.ResolveVaultPrefix(vault)
+	flags, err := eng.store.GetDigestFlags(ctx, ws, plugin.ULID(id))
 	if err != nil {
 		t.Fatalf("GetDigestFlags: %v", err)
 	}
@@ -392,7 +395,8 @@ func TestRememberBatch_InlineEnrichedSetsFlags(t *testing.T) {
 		t.Fatalf("ParseULID: %v", err)
 	}
 
-	flags, err := eng.store.GetDigestFlags(ctx, plugin.ULID(id))
+	ws := eng.store.ResolveVaultPrefix(vault)
+	flags, err := eng.store.GetDigestFlags(ctx, ws, plugin.ULID(id))
 	if err != nil {
 		t.Fatalf("GetDigestFlags: %v", err)
 	}
@@ -435,10 +439,11 @@ func TestGetEnrichmentCandidates_CursorPaginates(t *testing.T) {
 		}
 		ids[i] = id
 	}
+	ws := eng.store.ResolveVaultPrefix(vault)
 	allFlags := []uint16{plugin.DigestEntities, plugin.DigestRelationships, plugin.DigestClassified, plugin.DigestSummarized}
 	for i := 0; i < 4; i++ {
 		for _, flag := range allFlags {
-			if err := eng.store.SetDigestFlag(ctx, ids[i], flag); err != nil {
+			if err := eng.store.SetDigestFlag(ctx, ws, ids[i], flag); err != nil {
 				t.Fatalf("SetDigestFlag(%d, 0x%02x): %v", i, flag, err)
 			}
 		}
@@ -518,12 +523,13 @@ func TestGetEnrichmentCandidates_SkipsEnrichedAtStart(t *testing.T) {
 		}
 		ids[i] = id
 	}
+	ws := eng.store.ResolveVaultPrefix(vault)
 	allFlags := []uint16{plugin.DigestEntities, plugin.DigestRelationships, plugin.DigestClassified, plugin.DigestSummarized}
 	for _, flag := range allFlags {
-		if err := eng.store.SetDigestFlag(ctx, ids[0], flag); err != nil {
+		if err := eng.store.SetDigestFlag(ctx, ws, ids[0], flag); err != nil {
 			t.Fatalf("SetDigestFlag(0): %v", err)
 		}
-		if err := eng.store.SetDigestFlag(ctx, ids[1], flag); err != nil {
+		if err := eng.store.SetDigestFlag(ctx, ws, ids[1], flag); err != nil {
 			t.Fatalf("SetDigestFlag(1): %v", err)
 		}
 	}
@@ -727,7 +733,7 @@ func TestApplyEnrichment_PersistsExplicitOutput(t *testing.T) {
 		t.Fatalf("MemoryType: got %q, want %q", updated.MemoryType.String(), "reference")
 	}
 
-	flags, err := eng.store.GetDigestFlags(ctx, id)
+	flags, err := eng.store.GetDigestFlags(ctx, ws, id)
 	if err != nil {
 		t.Fatalf("GetDigestFlags: %v", err)
 	}
@@ -780,9 +786,11 @@ func TestApplyEnrichment_ExplicitStagesAndRepeatedLinks(t *testing.T) {
 	}
 	req.StagesCompleted = []string{"summary", "entities", "summary"}
 	empty, err := eng.ApplyEnrichment(ctx, vault, req)
-	if err != nil || empty.DigestFlags != plugin.DigestEntities|plugin.DigestSummarized || !slices.Equal(empty.AppliedStages, []string{"entities", "summary"}) {
+	if err != nil || empty.DigestFlags != plugin.DigestEntities|plugin.DigestSummarized || !slices.Equal(empty.AppliedStages, []string{"entities", "summary"}) || !empty.UpdatedAt.After(before.UpdatedAt) {
 		t.Fatalf("explicit empty completion = %+v, err=%v", empty, err)
 	}
+	prevUpdatedAt := empty.UpdatedAt
+	req.ExpectedUpdatedAt = prevUpdatedAt
 	req.StagesCompleted = nil
 	req.Entities = []EnrichmentApplyEntity{{Name: "app"}, {Name: "database", Type: "tool"}}
 	for _, tc := range []struct{ source, entityType, wantSource string }{
@@ -792,9 +800,11 @@ func TestApplyEnrichment_ExplicitStagesAndRepeatedLinks(t *testing.T) {
 		req.Source = tc.source
 		req.Entities[0].Type = tc.entityType
 		applied, err := eng.ApplyEnrichment(ctx, vault, req)
-		if err != nil || !slices.Equal(applied.AppliedStages, []string{"entities"}) || !applied.UpdatedAt.Equal(before.UpdatedAt) {
+		if err != nil || !slices.Equal(applied.AppliedStages, []string{"entities"}) || !applied.UpdatedAt.After(prevUpdatedAt) {
 			t.Fatalf("graph update = %+v, err=%v", applied, err)
 		}
+		prevUpdatedAt = applied.UpdatedAt
+		req.ExpectedUpdatedAt = prevUpdatedAt
 		record, err := eng.store.GetEntityRecord(ctx, ws, "app")
 		if err != nil || record == nil || record.Type != tc.entityType || record.Source != tc.wantSource || record.MentionCount != 1 {
 			t.Fatalf("updated entity = %+v, err=%v", record, err)
@@ -1046,10 +1056,11 @@ func TestGetEnrichmentCandidates_AdaptiveBatch(t *testing.T) {
 		}
 		ids[i] = id
 	}
+	ws := eng.store.ResolveVaultPrefix(vault)
 	allFlags := []uint16{plugin.DigestEntities, plugin.DigestRelationships, plugin.DigestClassified, plugin.DigestSummarized}
 	for i := 0; i < enrichedCount; i++ {
 		for _, flag := range allFlags {
-			if err := eng.store.SetDigestFlag(ctx, ids[i], flag); err != nil {
+			if err := eng.store.SetDigestFlag(ctx, ws, ids[i], flag); err != nil {
 				t.Fatalf("SetDigestFlag(%d): %v", i, err)
 			}
 		}

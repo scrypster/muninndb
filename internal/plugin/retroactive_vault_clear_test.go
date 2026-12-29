@@ -299,7 +299,7 @@ func TestRetroactiveProcessor_VaultClearDoesNotWaitForAnotherVaultCall(t *testin
 	if err != nil {
 		t.Fatalf("WriteEngram(clear): %v", err)
 	}
-	if err := store.SetDigestFlag(ctx, clearID, DigestEnrich); err != nil {
+	if err := store.SetDigestFlag(ctx, clearWS, clearID, DigestEnrich); err != nil {
 		t.Fatalf("SetDigestFlag(clear): %v", err)
 	}
 

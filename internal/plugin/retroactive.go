@@ -562,7 +562,7 @@ func (rp *RetroactiveProcessor) enrichOne(ctx context.Context, item pendingEngra
 
 	err := rp.processEnrichEngram(ctx, item.ref, item.eng)
 	if err == nil || errors.Is(err, ErrNothingToEnrich) {
-		err = rp.store.SetDigestFlag(ctx, item.ref.ID, rp.flagBit)
+		err = rp.store.SetDigestFlag(ctx, item.ref, rp.flagBit)
 		if err == nil {
 			return batchProgress{completed: 1}
 		}
@@ -571,7 +571,7 @@ func (rp *RetroactiveProcessor) enrichOne(ctx context.Context, item pendingEngra
 	slog.Warn("retroactive processor: enrichment failed", "plugin", rp.plugin.Name(), "engram_id", item.ref.ID.String(), "error", err)
 	progress := batchProgress{failed: 1}
 	if errors.Is(err, errLLMFailed) {
-		if flagErr := rp.store.SetDigestFlag(ctx, item.ref.ID, DigestEnrichFailed); flagErr != nil {
+		if flagErr := rp.store.SetDigestFlag(ctx, item.ref, DigestEnrichFailed); flagErr != nil {
 			slog.Warn("retroactive processor: cannot record failed enrichment", "engram_id", item.ref.ID.String(), "error", flagErr)
 		} else {
 			progress.latched = 1
@@ -584,7 +584,7 @@ func (rp *RetroactiveProcessor) enrichOne(ctx context.Context, item pendingEngra
 
 func (rp *RetroactiveProcessor) processEnrichEngram(ctx context.Context, ref EngramRef, eng *Engram) error {
 	if enrich, ok := rp.plugin.(EnrichPlugin); ok {
-		stages, err := PendingEnrichmentStages(ctx, rp.store, eng)
+		stages, err := PendingEnrichmentStages(ctx, rp.store, ref, eng)
 		if err != nil || stages == 0 {
 			return err
 		}

@@ -105,7 +105,7 @@ func TestRetroactivePendingRowsDoNotStarveLaterVaults(t *testing.T) {
 	}
 	rp.processBatch(ctx)
 	registry.WaitPersisted()
-	flags, err := store.GetDigestFlags(ctx, last)
+	flags, err := store.GetDigestFlags(ctx, later, last)
 	if err != nil || flags != DigestEmbed || registry.VaultVectors(later) != 1 {
 		t.Fatalf("later vault: flags=%x err=%v stats=%+v", flags, err, rp.Stats())
 	}
@@ -147,10 +147,13 @@ func TestRetroactiveGrowthDuringSweep(t *testing.T) {
 			t.Fatalf("pass after insert %d attempted %d rows", i, calls)
 		}
 	}
-	for _, id := range append(tail, follower) {
-		if flags, err := store.GetDigestFlags(ctx, id); err != nil || flags != DigestEnrich {
+	for _, id := range tail {
+		if flags, err := store.GetDigestFlags(ctx, first, id); err != nil || flags != DigestEnrich {
 			t.Errorf("original row %s after four passes: flags=%x err=%v", id, flags, err)
 		}
+	}
+	if flags, err := store.GetDigestFlags(ctx, last, follower); err != nil || flags != DigestEnrich {
+		t.Errorf("original row %s after four passes: flags=%x err=%v", follower, flags, err)
 	}
 	for range 3 {
 		rp.processBatch(ctx)

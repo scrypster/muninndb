@@ -151,7 +151,7 @@ func TestWriteEntityRelationshipsRespectInlineMode(t *testing.T) {
 					assert.Equal(t, "fires", got[0].RelType)
 					assert.Equal(t, float32(0.8), got[0].Weight)
 				}
-				assert.Equal(t, tc.wantFlags, digestFlags(t, e, id)&(plugin.DigestRelationships|plugin.DigestEnrich))
+				assert.Equal(t, tc.wantFlags, digestFlags(t, e, ws, id)&(plugin.DigestRelationships|plugin.DigestEnrich))
 			}
 		})
 	}
@@ -173,16 +173,17 @@ func TestCallerOnlySkipsEnrichmentForEachCallerStage(t *testing.T) {
 		req.Vault = vault
 		req.Concept = "firing"
 	}
+	ws := e.store.ResolveVaultPrefix(vault)
 	batch, errs := e.WriteBatch(t.Context(), reqs)
 	e.WaitWriteTimeIdle()
 	id, err := storage.ParseULID(target.ID)
 	require.NoError(t, err)
-	require.Zero(t, digestFlags(t, e, id)&plugin.DigestEnrich)
+	require.Zero(t, digestFlags(t, e, ws, id)&plugin.DigestEnrich)
 	for i, resp := range batch {
 		require.NoError(t, errs[i])
 		id, err := storage.ParseULID(resp.ID)
 		require.NoError(t, err)
-		assert.NotZero(t, digestFlags(t, e, id)&plugin.DigestEnrich, reqs[i].Content)
+		assert.NotZero(t, digestFlags(t, e, ws, id)&plugin.DigestEnrich, reqs[i].Content)
 	}
 }
 
@@ -203,7 +204,7 @@ func TestWritePartialEntityFailureKeepsStagePending(t *testing.T) {
 	id, err := storage.ParseULID(resp.ID)
 	require.NoError(t, err)
 	require.Equal(t, []string{"kiln"}, engramEntities(t, e, ws, id))
-	flags := digestFlags(t, e, id)
+	flags := digestFlags(t, e, ws, id)
 	require.NotZero(t, flags&plugin.DigestSummarized)
 	require.Zero(t, flags&(plugin.DigestEntities|plugin.DigestEnrich))
 }

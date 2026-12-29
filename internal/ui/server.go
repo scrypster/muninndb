@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -17,10 +19,18 @@ import (
 	"github.com/scrypster/muninndb/internal/audit"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/logging"
+	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/transport/rest"
 )
 
-// Server is the web UI HTTP server.
+type logRing interface {
+	Snapshot() []logging.LogEntry
+	Clear()
+	LatestSeq() uint64
+	WaitCh() <-chan struct{}
+	ReadAfter(afterSeq uint64, max int) ([]logging.LogEntry, uint64, uint64)
+}
+
 type Server struct {
 	engine        rest.EngineAPI
 	webFS         fs.FS
@@ -31,11 +41,24 @@ type Server struct {
 	server        *http.Server
 	authStore     *auth.Store
 	sessionSecret []byte
-	ring          *logging.RingBuffer
-	tlsConfig     *tls.Config // nil = plain TCP
+	ring          logRing
+	tlsConfig     *tls.Config
 	corsOrigins   []string
 	ln            net.Listener
 	auditLog      *audit.Logger
+	streams       *stream.Registry
+	sseHeartbeat  time.Duration
+}
+
+func (s *Server) SetStreamRegistry(reg *stream.Registry) {
+	if reg != nil {
+		s.streams = reg
+		if s.authStore != nil {
+			s.authStore.RegisterRevocationHook(s, func(principalKey, reason string) {
+				reg.CancelByPrincipal(principalKey, reason)
+			})
+		}
+	}
 }
 
 // SetAuditLogger wires an audit logger into the UI server.
@@ -103,15 +126,22 @@ func NewServer(webFS fs.FS, engine rest.EngineAPI, apiHandler http.Handler, auth
 		hub:           newHub(),
 		authStore:     authStore,
 		sessionSecret: sessionSecret,
-		ring:          ring,
 		tlsConfig:     tlsConfig,
 		corsOrigins:   corsOrigins,
+		streams:       stream.NewRegistry(stream.DefaultConfig()),
+	}
+	if ring != nil {
+		s.ring = ring
+	}
+	if s.authStore != nil {
+		reg := s.streams
+		s.authStore.RegisterRevocationHook(s, func(principalKey, reason string) {
+			reg.CancelByPrincipal(principalKey, reason)
+		})
 	}
 
 	mux := http.NewServeMux()
 	mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
-	// Login/logout are handled by the UI server itself (cookie sessions).
-	// These must be registered before the /api/ catch-all so they take precedence.
 	mux.HandleFunc("POST /api/auth/login", s.handleAdminLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.handleAdminLogout)
 	authCheckHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -151,21 +181,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
-// Start begins listening on addr and starts the broadcaster goroutine. Non-blocking.
 func (s *Server) Start(ctx context.Context, addr string) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
-	s.ln = ln // store raw listener for Addr(); TLS wrapper (if any) shares the same addr
+	return s.StartListener(ctx, ln)
+}
+
+func (s *Server) StartListener(ctx context.Context, ln net.Listener) error {
+	s.ln = ln
 	s.server.Addr = ln.Addr().String()
+	serveLn := ln
 	if s.tlsConfig != nil {
-		ln = tls.NewListener(ln, s.tlsConfig)
-		slog.Info("ui: TLS enabled", "addr", ln.Addr().String())
+		serveLn = tls.NewListener(ln, s.tlsConfig)
+		slog.Info("ui: TLS enabled", "addr", serveLn.Addr().String())
 	}
 
 	go func() {
-		if err := s.server.Serve(ln); err != nil && err != http.ErrServerClosed {
+		if err := s.server.Serve(serveLn); err != nil && err != http.ErrServerClosed {
 			slog.Error("ui server error", "err", err)
 		}
 	}()
@@ -175,8 +209,6 @@ func (s *Server) Start(ctx context.Context, addr string) error {
 	return nil
 }
 
-// Addr returns the server's resolved listening address after Start has been called.
-// Safe to call from the same goroutine as Start; no concurrent access is expected.
 func (s *Server) Addr() string {
 	if s.ln != nil {
 		return s.ln.Addr().String()
@@ -184,9 +216,18 @@ func (s *Server) Addr() string {
 	return s.server.Addr
 }
 
-// Stop gracefully shuts down the UI server.
 func (s *Server) Stop(ctx context.Context) error {
+	if s.streams != nil {
+		s.streams.CancelByKind(stream.KindUIEvents, "shutdown")
+	}
 	return s.server.Shutdown(ctx)
+}
+
+func (s *Server) Close() error {
+	if s.streams != nil {
+		s.streams.CancelByKind(stream.KindUIEvents, "shutdown")
+	}
+	return s.server.Close()
 }
 
 // Broadcast sends data to all connected SSE clients. Used for log tail wiring.
@@ -270,32 +311,191 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var principalKey string
+	var authCheck func() error
+	if cookie, err := r.Cookie("muninn_session"); err == nil && cookie.Value != "" {
+		principalKey = auth.AdminSessionPrincipal(cookie.Value)
+		if s.authStore != nil && len(s.sessionSecret) > 0 {
+			tok := cookie.Value
+			authCheck = func() error {
+				err := s.authStore.ValidateAdminSession(tok, s.sessionSecret)
+				if errors.Is(err, auth.ErrSessionLoggedOut) {
+					return stream.AuthRevokedWithReason("logout", err)
+				}
+				return err
+			}
+		}
+	}
+
+	handle, err := s.streams.Register(r.Context(), stream.StreamMeta{
+		Kind:         stream.KindUIEvents,
+		PrincipalKey: principalKey,
+		AuthCheck:    authCheck,
+	})
+	if err != nil {
+		if errors.Is(err, stream.ErrAuthRevoked) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	defer handle.Close()
+
+	if err := handle.CheckAuth(); err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
 	ch := s.hub.subscribe()
 	defer s.hub.unsubscribe(ch)
+
+	var logCursor uint64
+	if s.ring != nil {
+		logCursor = s.ring.LatestSeq()
+		if rawAfter := r.URL.Query().Get("after_seq"); rawAfter != "" {
+			if parsed, pErr := strconv.ParseUint(rawAfter, 10, 64); pErr == nil {
+				logCursor = parsed
+			}
+		}
+	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no") // disable nginx buffering
+	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	// Keep connection alive with 20s heartbeat comment.
-	ticker := time.NewTicker(20 * time.Second)
+	emitStopReason := func(err error) {
+		reason := handle.CloseReason()
+		if reason == "" {
+			var revTyped *stream.AuthRevokedError
+			if errors.As(err, &revTyped) && revTyped.Reason != "" {
+				reason = revTyped.Reason
+			} else if errors.As(context.Cause(handle.Context()), &revTyped) && revTyped.Reason != "" {
+				reason = revTyped.Reason
+			} else if errors.Is(err, stream.ErrAuthRevoked) || errors.Is(context.Cause(handle.Context()), stream.ErrAuthRevoked) {
+				reason = "auth_revoked"
+			} else {
+				reason = "closed"
+			}
+		}
+		_, _ = fmt.Fprintf(w, "event: shutdown\ndata: {\"reason\":%q}\n\n", reason)
+		flusher.Flush()
+	}
+
+	drainRing := func() bool {
+		if s.ring == nil {
+			return true
+		}
+		for {
+			select {
+			case <-handle.Context().Done():
+				emitStopReason(context.Cause(handle.Context()))
+				return false
+			default:
+			}
+			entries, dropped, nextSeq := s.ring.ReadAfter(logCursor, 64)
+			if dropped == 0 && len(entries) == 0 {
+				if nextSeq > logCursor {
+					logCursor = nextSeq
+				}
+				return true
+			}
+			if dropped > 0 {
+				if err := handle.CheckAuth(); err != nil {
+					emitStopReason(err)
+					return false
+				}
+				_, _ = fmt.Fprintf(w, "event: gap\ndata: {\"event\":\"gap\",\"dropped\":%d}\n\n", dropped)
+				flusher.Flush()
+			}
+			for _, e := range entries {
+				if err := handle.CheckAuth(); err != nil {
+					emitStopReason(err)
+					return false
+				}
+				payload, mErr := json.Marshal(map[string]any{
+					"type":  "log_entry",
+					"seq":   e.Seq,
+					"level": e.Level,
+					"time":  e.Time.Format(time.RFC3339),
+					"msg":   e.Msg,
+					"attrs": e.Attrs,
+				})
+				if mErr != nil {
+					continue
+				}
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+				flusher.Flush()
+				if e.Seq > logCursor {
+					logCursor = e.Seq
+				}
+			}
+			if nextSeq > logCursor {
+				logCursor = nextSeq
+			}
+			if len(entries) < 64 {
+				return true
+			}
+		}
+	}
+
+	if !drainRing() {
+		return
+	}
+
+	heartbeat := 20 * time.Second
+	if s.sseHeartbeat > 0 {
+		heartbeat = s.sseHeartbeat
+	}
+	ticker := time.NewTicker(heartbeat)
 	defer ticker.Stop()
 
 	for {
 		select {
+		case <-handle.Context().Done():
+			emitStopReason(context.Cause(handle.Context()))
+			return
+		default:
+		}
+
+		var ringWait <-chan struct{}
+		if s.ring != nil {
+			ringWait = s.ring.WaitCh()
+			if s.ring.LatestSeq() > logCursor {
+				if !drainRing() {
+					return
+				}
+				continue
+			}
+		}
+
+		select {
+		case <-ringWait:
+			if !drainRing() {
+				return
+			}
 		case data, open := <-ch:
 			if !open {
+				return
+			}
+			if err := handle.CheckAuth(); err != nil {
+				emitStopReason(err)
 				return
 			}
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
 			flusher.Flush()
 		case <-ticker.C:
+			if err := handle.CheckAuth(); err != nil {
+				emitStopReason(err)
+				return
+			}
 			_, _ = fmt.Fprintf(w, ": heartbeat\n\n")
 			flusher.Flush()
-		case <-r.Context().Done():
+		case <-handle.Context().Done():
+			emitStopReason(context.Cause(handle.Context()))
 			return
 		}
 	}
@@ -359,6 +559,38 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie("muninn_session"); err == nil && cookie.Value != "" {
+		if s.authStore != nil && len(s.sessionSecret) > 0 {
+			principalKey, ok, revErr := s.authStore.RevokeAdminSession(cookie.Value, s.sessionSecret)
+			if revErr != nil {
+				if principalKey != "" && s.streams != nil {
+					s.streams.CancelByPrincipal(principalKey, "logout")
+				}
+				if s.auditLog != nil {
+					s.auditLog.Log(audit.AuditEvent{
+						Timestamp: time.Now().UTC(),
+						EventID:   ulid.Make().String(),
+						ActorType: "admin",
+						ActorID:   "admin",
+						Action:    "auth.logout",
+						Result:    "error",
+						ClientIP:  r.RemoteAddr,
+					})
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "failed to persist logout"})
+				return
+			}
+			if ok && s.streams != nil {
+				s.streams.CancelByPrincipal(principalKey, "logout")
+			}
+		} else if len(s.sessionSecret) > 0 {
+			if _, err := auth.ParseSessionToken(cookie.Value, s.sessionSecret); err == nil && s.streams != nil {
+				s.streams.CancelByPrincipal(auth.AdminSessionPrincipal(cookie.Value), "logout")
+			}
+		}
+	}
 	if s.auditLog != nil {
 		s.auditLog.Log(audit.AuditEvent{
 			Timestamp: time.Now().UTC(),

@@ -166,13 +166,13 @@ func (s *flagAwareStore) ScanPending(context.Context, storage.PendingRange) Engr
 	return &mockIterator{engrams: page}
 }
 
-func (s *flagAwareStore) SetDigestFlag(_ context.Context, id ULID, flag uint16) error {
-	s.flags[id] |= flag
+func (s *flagAwareStore) SetDigestFlag(_ context.Context, ref EngramRef, flag uint16) error {
+	s.flags[ref.ID] |= flag
 	return nil
 }
 
-func (s *flagAwareStore) GetDigestFlags(_ context.Context, id ULID) (uint16, error) {
-	return s.flags[id], nil
+func (s *flagAwareStore) GetDigestFlags(_ context.Context, ref EngramRef) (uint16, error) {
+	return s.flags[ref.ID], nil
 }
 
 func TestRetroactiveProcessor_ContentFourxxLatchesAndFollowersDrain(t *testing.T) {

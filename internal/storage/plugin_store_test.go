@@ -35,7 +35,7 @@ func TestPendingEngramsExcludesCompleted(t *testing.T) {
 
 	// Flag only the first engram.
 	const flag = uint16(0x01)
-	if err := store.SetDigestFlag(ctx, ids[0], flag); err != nil {
+	if err := store.SetDigestFlag(ctx, ws, ids[0], flag); err != nil {
 		t.Fatalf("SetDigestFlag: %v", err)
 	}
 
@@ -70,7 +70,7 @@ func TestCountWithFlag(t *testing.T) {
 
 	// Flag only the second engram.
 	const flag = uint16(0x01)
-	if err := store.SetDigestFlag(ctx, ids[1], flag); err != nil {
+	if err := store.SetDigestFlag(ctx, ws, ids[1], flag); err != nil {
 		t.Fatalf("SetDigestFlag: %v", err)
 	}
 
@@ -115,11 +115,11 @@ func TestCountEmbeddedInVault(t *testing.T) {
 
 	// Flag 2 of vault A's 5 engrams, and 1 of vault B's 3.
 	for _, id := range idsA[:2] {
-		if err := store.SetDigestFlag(ctx, id, flag); err != nil {
+		if err := store.SetDigestFlag(ctx, wsA, id, flag); err != nil {
 			t.Fatalf("SetDigestFlag A: %v", err)
 		}
 	}
-	if err := store.SetDigestFlag(ctx, idsB[0], flag); err != nil {
+	if err := store.SetDigestFlag(ctx, wsB, idsB[0], flag); err != nil {
 		t.Fatalf("SetDigestFlag B: %v", err)
 	}
 
@@ -345,11 +345,11 @@ func TestClassificationCompletionPreservesConcurrentSummary(t *testing.T) {
 			t.Errorf("save summary: %v", err)
 		}
 	})()
-	if err := ps.SetDigestFlag(t.Context(), id, digestClassifiedFlag); err != nil {
+	if err := ps.SetDigestFlag(t.Context(), ws, id, digestClassifiedFlag); err != nil {
 		t.Fatal(err)
 	}
 	il.wait(t)
-	got, err := ps.GetDigestFlags(t.Context(), id)
+	got, err := ps.GetDigestFlags(t.Context(), ws, id)
 	if err != nil || got != digestClassifiedFlag|digestSummarizedFlag {
 		t.Errorf("completed stages = %#x, want classification and summary, err=%v", got, err)
 	}
@@ -406,7 +406,7 @@ func TestCountEmbeddedInVault_ReadFailureAndRetry(t *testing.T) {
 	ws := store.VaultPrefix("cove")
 	id := NewULID()
 	const embedded = 0x02
-	require.NoError(t, store.SetDigestFlag(ctx, id, embedded))
+	require.NoError(t, store.SetDigestFlag(ctx, ws, id, embedded))
 	require.NoError(t, store.db.Flush())
 	seedEndpoints(t, store, ws, id)
 

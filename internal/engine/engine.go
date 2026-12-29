@@ -220,8 +220,8 @@ type Engine struct {
 	// coordinator forwards cognitive side effects to the Cortex on Lobe nodes.
 	// nil on standalone / Cortex nodes (workers handle effects locally).
 	coordinator   CognitiveForwarder
-	writeGate     WriteGate // nil outside cluster mode; see single_writer.go (#596)
-	coordinatorID string    // this node's ID, used as OriginNodeID in CognitiveSideEffect
+	writeGate     atomic.Pointer[WriteGate] // nil outside cluster mode; see single_writer.go (#596)
+	coordinatorID string                    // this node's ID, used as OriginNodeID in CognitiveSideEffect
 
 	// onWrite is an optional callback invoked after every successful Write.
 	// Used to notify background processors (e.g. embed retroactive worker) of new data.
@@ -295,7 +295,7 @@ type Engine struct {
 	// declares. nil (standalone) and false (leader / RoleUnknown) keep the
 	// cache; the asymmetry matches replication.LocalAppendFunc's fail-open
 	// reasoning. Set once at server wiring, before any traffic.
-	replicaProbe func() bool
+	replicaProbe atomic.Pointer[func() bool]
 
 	// mergeMu serialises concurrent MergeEntity calls that touch the same entities.
 	// Uses a dedicated stripe array separate from the storage-layer entity locks to
@@ -556,6 +556,12 @@ func NewEngine(cfg EngineConfig) *Engine {
 		jobManager:       vaultjob.NewManager(),
 		replayFailCounts: make(map[storage.ULID]int),
 		qidKey:           auth.NewQueryIDKey(cfg.QueryIDSecret),
+	}
+	if cfg.ReplicaProbe != nil {
+		e.SetReplicaProbe(cfg.ReplicaProbe)
+	}
+	if cfg.WriteGate != nil {
+		e.SetWriteGate(cfg.WriteGate)
 	}
 	if cfg.WriteTwinMode != writetwin.Off {
 		e.twin = newWriteTwin(cfg.WriteTwinMode)
@@ -1635,21 +1641,30 @@ func (e *Engine) Read(ctx context.Context, req *mbp.ReadRequest) (*mbp.ReadRespo
 
 	// Collect entities linked to this engram (0x20 forward index).
 	var entities []mbp.InlineEntity
-	_ = e.store.ScanEngramEntities(ctx, wsPrefix, id, func(name string) error {
+	if err := e.store.ScanEngramEntities(ctx, wsPrefix, id, func(name string) error {
 		rec, err := e.store.GetEntityRecord(ctx, wsPrefix, name)
-		if err != nil || rec == nil {
+		if err != nil {
+			if errors.Is(err, storage.ErrCorruptEntityRecord) {
+				entities = append(entities, mbp.InlineEntity{Name: name})
+				return nil
+			}
+			return err
+		}
+		if rec == nil {
 			entities = append(entities, mbp.InlineEntity{Name: name})
 			return nil
 		}
 		entities = append(entities, mbp.InlineEntity{Name: rec.Name, Type: rec.Type})
 		return nil
-	})
+	}); err != nil {
+		return nil, fmt.Errorf("read engram entities: %w", err)
+	}
 
 	// Collect entity-to-entity relationships sourced from this engram (0x21 prefix).
 	// co_occurs_with records are engine-generated side effects (not caller-provided) and
 	// are excluded — use muninn_entity to explore co-occurrence data.
 	var entityRels []mbp.InlineEntityRelationship
-	_ = e.store.ScanEngramRelationships(ctx, wsPrefix, id, func(r storage.RelationshipRecord) error {
+	if err := e.store.ScanEngramRelationships(ctx, wsPrefix, id, func(r storage.RelationshipRecord) error {
 		if r.RelType == "co_occurs_with" {
 			return nil
 		}
@@ -1660,7 +1675,9 @@ func (e *Engine) Read(ctx context.Context, req *mbp.ReadRequest) (*mbp.ReadRespo
 			Weight:     r.Weight,
 		})
 		return nil
-	})
+	}); err != nil {
+		return nil, fmt.Errorf("read engram relationships: %w", err)
+	}
 
 	d := time.Since(readStart)
 	if e.latencyTracker != nil {
@@ -3618,7 +3635,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		}); err != nil {
 			return nil, fmt.Errorf("evolve: scan predecessor entities: %w", err)
 		}
-		if err := e.store.ScanEngramRelationships(ctx, wsPrefix, oldULID, func(rec storage.RelationshipRecord) error {
+		if err := e.store.ScanEngramRelationshipsStrict(ctx, wsPrefix, oldULID, func(rec storage.RelationshipRecord) error {
 			carriedRels = append(carriedRels, rec)
 			return nil
 		}); err != nil {
@@ -3781,14 +3798,11 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 	if newEng.TypeLabel != "" {
 		stageFlags |= plugin.DigestClassified
 	}
-	for _, rec := range carriedRels {
-		if rec.RelType != "co_occurs_with" {
-			stageFlags |= plugin.DigestRelationships
-			break
-		}
+	if hasSubstantiveRelationships(carriedRels) {
+		stageFlags |= plugin.DigestRelationships
 	}
 	if stageFlags != 0 {
-		if err := e.store.SetDigestFlag(ctx, newULID, stageFlags); err != nil {
+		if err := e.store.SetDigestFlag(ctx, wsPrefix, newULID, stageFlags); err != nil {
 			slog.Warn("engine: evolve: failed to set carried stage flags", "id", newULID.String(), "flags", stageFlags, "err", err)
 		}
 	}
@@ -3805,7 +3819,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		if err := e.hnswRegistry.Insert(ctx, wsPrefix, [16]byte(newULID), embedding); err != nil {
 			slog.Warn("engine: evolve: client embedding not inserted into HNSW; engram left for the retroactive processor", "id", newULID.String(), "err", err)
 		} else {
-			if err := e.store.SetDigestFlag(ctx, newULID, plugin.DigestEmbed); err != nil {
+			if err := e.store.SetDigestFlag(ctx, wsPrefix, newULID, plugin.DigestEmbed); err != nil {
 				slog.Warn("engine: evolve: failed to set DigestEmbed flag", "id", newULID.String(), "err", err)
 			}
 		}

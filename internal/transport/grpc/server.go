@@ -14,6 +14,7 @@ import (
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/storage"
+	streampkg "github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	pb "github.com/scrypster/muninndb/proto/gen/go/muninn/v1"
 	"google.golang.org/grpc"
@@ -55,6 +56,18 @@ type Server struct {
 	// streamRecheck overrides subscribeRecheckInterval when positive. Tests
 	// set it so they do not wait thirty seconds for an idle stream's check.
 	streamRecheck time.Duration
+	streams       *streampkg.Registry
+}
+
+func (s *Server) SetStreamRegistry(reg *streampkg.Registry) {
+	if reg != nil {
+		s.streams = reg
+		if s.authStore != nil {
+			s.authStore.RegisterRevocationHook(s, func(principalKey, reason string) {
+				reg.CancelByPrincipal(principalKey, reason)
+			})
+		}
+	}
 }
 
 // notCortexUnaryInterceptor turns a write refused by the cluster single-writer
@@ -177,6 +190,13 @@ func NewServer(addr string, engine EngineAPI, authStore *auth.Store, tlsConfig *
 		engine:    engine,
 		authStore: authStore,
 		tlsConfig: tlsConfig,
+		streams:   streampkg.NewRegistry(streampkg.DefaultConfig()),
+	}
+	if authStore != nil {
+		reg := server.streams
+		authStore.RegisterRevocationHook(server, func(principalKey, reason string) {
+			reg.CancelByPrincipal(principalKey, reason)
+		})
 	}
 
 	opts := []grpc.ServerOption{
@@ -309,24 +329,32 @@ func (s *Server) authStreamInterceptor(srv any, ss grpc.ServerStream, _ *grpc.St
 	return handler(srv, &wrappedStream{ss, ctx})
 }
 
-// Serve starts listening and blocks until context is cancelled or Shutdown is called.
 func (s *Server) Serve(ctx context.Context) error {
 	listener, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", s.addr, err)
 	}
+	return s.ServeListener(ctx, listener)
+}
+
+func (s *Server) ServeListener(ctx context.Context, listener net.Listener) error {
 	slog.Info("grpc: listening", "addr", listener.Addr().String())
 	defer listener.Close()
 
 	go s.gs.Serve(listener)
 
 	<-ctx.Done()
+	if s.streams != nil {
+		s.streams.CancelByKind(streampkg.KindGRPCSubscribe, "shutdown")
+	}
 	s.gs.GracefulStop()
 	return nil
 }
 
-// Shutdown gracefully stops the server.
 func (s *Server) Shutdown(ctx context.Context) error {
+	if s.streams != nil {
+		s.streams.CancelByKind(streampkg.KindGRPCSubscribe, "shutdown")
+	}
 	done := make(chan struct{})
 	go func() {
 		s.gs.GracefulStop()
@@ -340,6 +368,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.gs.Stop()
 		return ctx.Err()
 	}
+}
+
+func (s *Server) ForceStop() {
+	if s.streams != nil {
+		s.streams.CancelByKind(streampkg.KindGRPCSubscribe, "shutdown")
+	}
+	s.gs.Stop()
 }
 
 // RPC Handlers
@@ -684,17 +719,39 @@ func (s *Server) Subscribe(stream pb.MuninnDB_SubscribeServer) error {
 		return s.engine.SubscribeWithDeliver(ctx, req, deliver)
 	})
 	if err != nil {
-		// A full vault or a full server is the caller's to act on, not a server
-		// fault to log at ERROR for every refused stream.
 		if errors.Is(err, trigger.ErrVaultSubscriptionLimitReached) || errors.Is(err, trigger.ErrGlobalSubscriptionLimitReached) {
 			return status.Error(codes.ResourceExhausted, "subscription limit reached")
 		}
 		slog.Error("subscribe failed", "error", err)
 		return err
 	}
-	defer s.engine.Unsubscribe(ctx, subID)
+	defer s.engine.Unsubscribe(context.Background(), subID)
 
-	// Confirm subscription to the client.
+	streamHandle, regErr := s.streams.Register(ctx, streampkg.StreamMeta{
+		Kind:         streampkg.KindGRPCSubscribe,
+		SessionID:    subID,
+		Vault:        vault,
+		PrincipalKey: auth.PrincipalKeyFromContext(ctx),
+		AuthCheck:    stillAuthorized,
+	})
+	if regErr != nil {
+		if errors.Is(regErr, streampkg.ErrAuthRevoked) {
+			if err := subscriptionEnded(stillAuthorized(), vault); err != nil {
+				return err
+			}
+			return status.Error(codes.Unauthenticated, auth.ErrKeyNoLongerValid.Error())
+		}
+		return status.Error(codes.Unavailable, "server shutting down")
+	}
+	defer streamHandle.Close()
+
+	if err := streamHandle.CheckAuth(); err != nil {
+		if endErr := subscriptionEnded(stillAuthorized(), vault); endErr != nil {
+			return endErr
+		}
+		return status.Error(codes.Unauthenticated, auth.ErrKeyNoLongerValid.Error())
+	}
+
 	if err := stream.Send(&pb.ActivationPush{
 		SubscriptionId: subID,
 		Trigger:        "subscription_created",
@@ -703,12 +760,6 @@ func (s *Server) Subscribe(stream pb.MuninnDB_SubscribeServer) error {
 		return err
 	}
 
-	// What authorised this stream when it opened is asked again before every
-	// push, and every subscribeRecheckInterval while there is nothing to push.
-	// The stream ends when the answer is no: a key that was revoked or has
-	// expired, or, for a caller with no key, a vault that is no longer public
-	// (SEC-23). Returning ends the subscription too (the deferred Unsubscribe),
-	// so it stops counting against the vault.
 	interval := subscribeRecheckInterval
 	if s.streamRecheck > 0 {
 		interval = s.streamRecheck
@@ -719,6 +770,23 @@ func (s *Server) Subscribe(stream pb.MuninnDB_SubscribeServer) error {
 	for {
 		select {
 		case <-ctx.Done():
+			return nil
+		case <-streamHandle.Context().Done():
+			if errors.Is(context.Cause(streamHandle.Context()), streampkg.ErrAuthRevoked) {
+				if err := subscriptionEnded(stillAuthorized(), vault); err != nil {
+					return err
+				}
+				return status.Error(codes.Unauthenticated, auth.ErrKeyNoLongerValid.Error())
+			}
+			reason := streamHandle.CloseReason()
+			if reason == "" {
+				reason = "shutdown"
+			}
+			_ = stream.Send(&pb.ActivationPush{
+				SubscriptionId: subID,
+				Trigger:        reason,
+				At:             time.Now().UnixNano(),
+			})
 			return nil
 		case <-recheck.C:
 			if err := subscriptionEnded(stillAuthorized(), vault); err != nil {

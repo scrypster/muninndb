@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 
@@ -131,7 +132,19 @@ func queueVaultName(batch *pebble.Batch, ws [8]byte, name string) error {
 	if err := batch.Set(keys.VaultMetaKey(ws), []byte(name), nil); err != nil {
 		return err
 	}
+	if err := batch.Set(keys.VaultIncarnationKey(ws), []byte(NewULID().String()), nil); err != nil {
+		return err
+	}
 	return batch.Set(keys.VaultNameIndexKey(name), ws[:], nil)
+}
+
+func (ps *PebbleStore) VaultIncarnation(name string) string {
+	ws := ps.ResolveVaultPrefix(name)
+	data, err := Get(ps.db, keys.VaultIncarnationKey(ws))
+	if err == nil && len(data) > 0 {
+		return string(data)
+	}
+	return "v0:" + hex.EncodeToString(ws[:])
 }
 
 func (ps *PebbleStore) commitVaultBatch(batch *pebble.Batch) error {

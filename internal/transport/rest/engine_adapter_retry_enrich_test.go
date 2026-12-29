@@ -2,8 +2,11 @@ package rest
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
+	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/plugin"
 	"github.com/scrypster/muninndb/internal/storage"
 )
@@ -76,7 +79,7 @@ func TestRESTEngineWrapperRetryEnrich_PersistsDigestAndGraphData(t *testing.T) {
 		t.Fatalf("TypeLabel = %q", got.TypeLabel)
 	}
 
-	flags, err := eng.Store().GetDigestFlags(ctx, ulid)
+	flags, err := eng.Store().GetDigestFlags(ctx, ws, ulid)
 	if err != nil {
 		t.Fatalf("GetDigestFlags: %v", err)
 	}
@@ -174,5 +177,78 @@ func TestRESTEngineWrapperRetryEnrich_NilResultReturnsError(t *testing.T) {
 	wrapper := &RESTEngineWrapper{engine: eng, enricher: &restTestEnrichPlugin{}}
 	if _, err := wrapper.RetryEnrich(ctx, vault, writeResp.ID); err == nil {
 		t.Fatal("expected RetryEnrich to reject nil enrichment result")
+	}
+}
+
+func TestRESTEngineWrapperRetryEnrich_VaultWriteAdmissionBlocksClearResurrection(t *testing.T) {
+	eng := newRESTEngine(t)
+	ctx := context.Background()
+	const vault = "rest-retry-clear"
+	writeResp, err := eng.Write(ctx, &WriteRequest{
+		Vault:   vault,
+		Concept: "rest-retry-clear-guard",
+		Content: "entity-only REST retry must hold vault write admission",
+	})
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	ws := eng.Store().ResolveVaultPrefix(vault)
+	id, err := storage.ParseULID(writeResp.ID)
+	if err != nil {
+		t.Fatalf("ParseULID: %v", err)
+	}
+
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	restore := storage.SetRMWHookForTesting(func(op string, _ [8]byte, hookID storage.ULID) {
+		if op == "ApplyManualEnrichment:afterRead" && hookID == id {
+			close(paused)
+			<-resume
+		}
+	})
+
+	wrapper := &RESTEngineWrapper{
+		engine: eng,
+		enricher: &restTestEnrichPlugin{
+			result: &plugin.EnrichmentResult{
+				Entities: []plugin.ExtractedEntity{{Name: "RESTRetryGuard", Type: "service", Confidence: 0.9}},
+			},
+		},
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, rErr := wrapper.RetryEnrich(ctx, vault, writeResp.ID)
+		done <- rErr
+	}()
+
+	select {
+	case <-paused:
+	case <-time.After(2 * time.Second):
+		restore()
+		close(resume)
+		t.Fatal("REST RetryEnrich did not reach ApplyManualEnrichment:afterRead")
+	}
+
+	if err := eng.ClearVault(ctx, vault); !errors.Is(err, auth.ErrVaultBusy) {
+		close(resume)
+		restore()
+		t.Fatalf("ClearVault during REST RetryEnrich = %v, want auth.ErrVaultBusy", err)
+	}
+
+	close(resume)
+	if err := <-done; err != nil {
+		restore()
+		t.Fatalf("REST RetryEnrich after resume: %v", err)
+	}
+	restore()
+
+	if err := eng.ClearVault(ctx, vault); err != nil {
+		t.Fatalf("ClearVault after REST RetryEnrich: %v", err)
+	}
+	if _, err := wrapper.RetryEnrich(ctx, vault, writeResp.ID); err == nil {
+		t.Fatal("REST RetryEnrich succeeded on cleared engram")
+	}
+	if got, err := eng.Store().GetEngramUncached(ctx, ws, id); err == nil && got != nil {
+		t.Fatalf("REST RetryEnrich resurrected cleared engram: %+v", got)
 	}
 }

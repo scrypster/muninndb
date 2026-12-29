@@ -188,6 +188,8 @@ func (ps *PebbleStore) writeEntityRecord(ctx context.Context, dst pebble.Writer,
 	return dst.Set(key, val, pebble.NoSync)
 }
 
+var ErrCorruptEntityRecord = errors.New("corrupt entity record")
+
 // GetEntityRecord reads a vault's entity record by name. Returns nil, nil if
 // the vault has no record for that name — including when another vault does.
 func (ps *PebbleStore) GetEntityRecord(ctx context.Context, ws [8]byte, name string) (*EntityRecord, error) {
@@ -206,7 +208,7 @@ func (ps *PebbleStore) GetEntityRecord(ctx context.Context, ws [8]byte, name str
 	}
 	var record EntityRecord
 	if err := msgpack.Unmarshal(val, &record); err != nil {
-		return nil, fmt.Errorf("decode entity record: %w", err)
+		return nil, fmt.Errorf("%w: decode entity record: %w", ErrCorruptEntityRecord, err)
 	}
 	return &record, nil
 }
@@ -365,6 +367,9 @@ func (ps *PebbleStore) ScanEntityEngrams(ctx context.Context, entityName string,
 // Uses the EntityEngramLinkPrefix (0x20|ws|engramID) as the scan prefix;
 // the value stored at each key is the raw entity name string.
 func (ps *PebbleStore) ScanEngramEntities(ctx context.Context, ws [8]byte, engramID ULID, fn func(entityName string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	prefix := keys.EntityEngramLinkPrefix(ws, [16]byte(engramID))
 	upperBound := make([]byte, len(prefix))
 	copy(upperBound, prefix)
@@ -375,23 +380,41 @@ func (ps *PebbleStore) ScanEngramEntities(ctx context.Context, ws [8]byte, engra
 		}
 	}
 
-	iter, err := ps.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: upperBound})
+	rawIter, err := ps.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: upperBound})
 	if err != nil {
 		return fmt.Errorf("scan engram entities: iter: %w", err)
 	}
-	defer iter.Close()
+	iter := ps.scanIter(prefix, rawIter)
 
+	var firstErr error
 	for valid := iter.First(); valid; valid = iter.Next() {
-		val := iter.Value()
+		if err := ctx.Err(); err != nil {
+			firstErr = err
+			break
+		}
+		val, err := iter.ValueAndErr()
+		if err != nil {
+			firstErr = fmt.Errorf("scan engram entities: value: %w", err)
+			break
+		}
 		entityName := string(val)
 		if entityName == "" {
 			continue
 		}
 		if err := fn(entityName); err != nil {
-			return err
+			firstErr = err
+			break
 		}
 	}
-	return nil
+	iterErr := iter.Error()
+	closeErr := iter.Close()
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := errors.Join(iterErr, closeErr); err != nil {
+		return fmt.Errorf("scan engram entities: iter: %w", err)
+	}
+	return ctx.Err()
 }
 
 // coOccurrenceRecord is the msgpack value stored at each 0x24 co-occurrence key.
@@ -531,21 +554,56 @@ func (ps *PebbleStore) ScanRelationships(ctx context.Context, ws [8]byte, fn fun
 // lookups because it uses the per-engram prefix (0x21|ws|engramID) rather than a full
 // vault scan.
 func (ps *PebbleStore) ScanEngramRelationships(ctx context.Context, ws [8]byte, engramID ULID, fn func(record RelationshipRecord) error) error {
-	relIter, err := PrefixIterator(ps.db, keys.RelationshipEngramPrefix(ws, [16]byte(engramID)))
+	return ps.scanEngramRelationships(ctx, ws, engramID, false, fn)
+}
+
+func (ps *PebbleStore) ScanEngramRelationshipsStrict(ctx context.Context, ws [8]byte, engramID ULID, fn func(record RelationshipRecord) error) error {
+	return ps.scanEngramRelationships(ctx, ws, engramID, true, fn)
+}
+
+func (ps *PebbleStore) scanEngramRelationships(ctx context.Context, ws [8]byte, engramID ULID, strictDecode bool, fn func(record RelationshipRecord) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	prefix := keys.RelationshipEngramPrefix(ws, [16]byte(engramID))
+	rawIter, err := PrefixIterator(ps.db, prefix)
 	if err != nil {
 		return fmt.Errorf("scan engram relationships: iter: %w", err)
 	}
-	defer relIter.Close()
+	relIter := ps.scanIter(prefix, rawIter)
+	var firstErr error
 	for valid := relIter.First(); valid; valid = relIter.Next() {
+		if err := ctx.Err(); err != nil {
+			firstErr = err
+			break
+		}
+		val, err := relIter.ValueAndErr()
+		if err != nil {
+			firstErr = fmt.Errorf("scan engram relationships: value: %w", err)
+			break
+		}
 		var rec RelationshipRecord
-		if err := msgpack.Unmarshal(relIter.Value(), &rec); err != nil {
+		if err := msgpack.Unmarshal(val, &rec); err != nil {
+			if strictDecode {
+				firstErr = fmt.Errorf("scan engram relationships: decode: %w", err)
+				break
+			}
 			continue
 		}
 		if err := fn(rec); err != nil {
-			return err
+			firstErr = err
+			break
 		}
 	}
-	return nil
+	iterErr := relIter.Error()
+	closeErr := relIter.Close()
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := errors.Join(iterErr, closeErr); err != nil {
+		return fmt.Errorf("scan engram relationships: iter: %w", err)
+	}
+	return ctx.Err()
 }
 
 // ScanEntityRelationships returns all relationship records where entityName appears
@@ -730,7 +788,11 @@ func (ps *PebbleStore) UpsertRelationshipRecord(ctx context.Context, ws [8]byte,
 }
 
 func (ps *PebbleStore) writeRelationshipRecord(batch *pebble.Batch, ws [8]byte, engramID [16]byte, record RelationshipRecord) error {
-	record.UpdatedAt = ps.now().UnixNano()
+	return ps.writeRelationshipRecordAt(batch, ws, engramID, record, ps.now().UnixNano())
+}
+
+func (ps *PebbleStore) writeRelationshipRecordAt(batch *pebble.Batch, ws [8]byte, engramID [16]byte, record RelationshipRecord, updatedAtNs int64) error {
+	record.UpdatedAt = updatedAtNs
 	val, err := msgpack.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("relationship record marshal: %w", err)
@@ -776,24 +838,24 @@ const (
 func (ps *PebbleStore) UpdateDigest(ctx context.Context, ws [8]byte, id ULID, summary string, keyPoints []string, memoryType string, typeLabel string) error {
 	unlock := ps.LockEngram(id)
 	defer unlock()
+	return ps.UpdateDigestLocked(ctx, ws, id, summary, keyPoints, memoryType, typeLabel)
+}
 
-	// A private, committed copy: GetEngramUncached decodes straight from
-	// Pebble and shares nothing with the L1 cache (STO-20), so no Clone.
-	// WithoutCancel: GetEngramUncached checks ctx and the GetEngram it
-	// replaced did not — a digest computed before the caller's ctx was
-	// cancelled is still written (TestReplayEnrichment_ContextCancellation).
-	eng, err := ps.GetEngramUncached(context.WithoutCancel(ctx), ws, id)
+func (ps *PebbleStore) UpdateDigestLocked(ctx context.Context, ws [8]byte, id ULID, summary string, keyPoints []string, memoryType string, typeLabel string) error {
+	rawBytes, err := ps.readEngramBytes(ws, id)
 	if err != nil {
 		return fmt.Errorf("UpdateDigest: get engram: %w", err)
 	}
+	erfEng, err := erf.Decode(rawBytes)
+	if err != nil {
+		return fmt.Errorf("UpdateDigest: decode engram: %w", err)
+	}
+	eng := fromERFEngram(erfEng)
 
-	// Only overwrite fields that were provided (non-empty).
 	if summary != "" {
 		eng.Summary = summary
 	}
 	if len(keyPoints) > 0 {
-		// Copy rather than alias: the caller still owns keyPoints, and this
-		// slice becomes a field of the record re-cached below.
 		eng.KeyPoints = append([]string(nil), keyPoints...)
 	}
 	if memoryType != "" {
@@ -804,9 +866,13 @@ func (ps *PebbleStore) UpdateDigest(ctx context.Context, ws [8]byte, id ULID, su
 	if typeLabel != "" {
 		eng.TypeLabel = typeLabel
 	}
-	eng.UpdatedAt = time.Now()
+	now := time.Now()
+	if !now.After(eng.UpdatedAt) {
+		now = eng.UpdatedAt.Add(time.Nanosecond)
+	}
+	eng.UpdatedAt = now
 
-	erfBytes, err := encodeRecordV2(eng)
+	erfBytes, err := encodeRecordPreservingInline(eng, rawBytes)
 	if err != nil {
 		return fmt.Errorf("UpdateDigest: encode engram: %w", err)
 	}
@@ -824,20 +890,25 @@ func (ps *PebbleStore) UpdateDigest(ctx context.Context, ws [8]byte, id ULID, su
 	}
 	batch.Set(metaKey, metaSlice, nil)
 
-	flags, flagsErr := ps.getDigestFlagsRaw([16]byte(id))
+	flags, revs, flagsErr := ps.getDigestStateRaw(ws, [16]byte(id))
 	if flagsErr != nil {
 		if !errors.Is(flagsErr, pebble.ErrNotFound) {
 			return fmt.Errorf("UpdateDigest: read digest flags: %w", flagsErr)
 		}
 		flags = 0
+		revs = DigestStageRevs{}
 	}
 	if summary != "" || len(keyPoints) > 0 {
 		flags |= digestSummarizedFlag
+		revs.Summary++
 	}
 	if memoryType != "" || typeLabel != "" {
 		flags |= digestClassifiedFlag
+		revs.Classification++
 	}
-	batch.Set(keys.DigestFlagsKey([16]byte(id)), encodeDigestFlags(flags), nil)
+	if err := ps.writeVaultDigestState(batch, ws, [16]byte(id), flags, revs); err != nil {
+		return fmt.Errorf("UpdateDigest: write digest state: %w", err)
+	}
 
 	testRMWPoint("UpdateDigest", ws, id)
 

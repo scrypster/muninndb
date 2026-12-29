@@ -281,12 +281,12 @@ func TestDeleteVault_0x11OrphansNotDeleted(t *testing.T) {
 	ws := store.VaultPrefix("orphan-test")
 
 	id, _ := store.WriteEngram(ctx, ws, &Engram{Concept: "x", Content: "y", Confidence: 1.0, Stability: 30})
-	store.SetDigestFlag(ctx, id, 0x01)
+	store.SetDigestFlag(ctx, ws, id, 0x01)
 	store.ClearVault(ctx, ws)
 	store.DeleteVaultNameOnly(ctx, "orphan-test", ws)
 
 	// 0x11 DigestFlag for this ULID must still exist (global, not vault-scoped)
-	flags, err := store.GetDigestFlags(ctx, id)
+	flags, err := store.GetDigestFlags(ctx, ws, id)
 	if err != nil {
 		t.Fatalf("expected digest flag to survive vault deletion: %v", err)
 	}

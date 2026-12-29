@@ -72,20 +72,38 @@ type absenceVsFailureCase struct {
 // requires every pointGet-routed reader to appear here.
 var absenceVsFailureCases = []absenceVsFailureCase{
 	{
-		method:         "SetDigestFlag",
+		method:         "SetDigestFlagLocked",
 		routesPointGet: true,
-		faultPrefix:    prefix.DigestFlags,
+		faultPrefix:    prefix.EnrichmentStageRev,
 		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {
-			if err := s.SetDigestFlag(t.Context(), src, digestClassifiedFlag); err != nil {
+			if err := s.SetDigestFlag(t.Context(), ws, src, digestClassifiedFlag); err != nil {
 				t.Fatal(err)
 			}
-			return keys.DigestFlagsKey(src)
+			return keys.EnrichmentStageRevKey(ws, src)
 		},
 		absent: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
-			return s.SetDigestFlag(context.Background(), dst, digestSummarizedFlag)
+			return s.SetDigestFlag(context.Background(), ws, dst, digestSummarizedFlag)
 		},
 		call: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
-			return s.SetDigestFlag(context.Background(), src, digestSummarizedFlag)
+			return s.SetDigestFlag(context.Background(), ws, src, digestSummarizedFlag)
+		},
+	},
+	{
+		method:         "getDigestStateRaw",
+		routesPointGet: true,
+		faultPrefix:    prefix.EnrichmentStageRev,
+		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {
+			seedEndpoints(t, s, ws, src, dst)
+			if err := s.UpdateDigest(t.Context(), ws, src, "initial summary", nil, "", ""); err != nil {
+				t.Fatal(err)
+			}
+			return keys.EnrichmentStageRevKey(ws, src)
+		},
+		absent: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			return s.UpdateDigest(context.Background(), ws, dst, "absent digest summary", nil, "", "")
+		},
+		call: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			return s.UpdateDigest(context.Background(), ws, src, "updated summary", nil, "", "")
 		},
 	},
 	{

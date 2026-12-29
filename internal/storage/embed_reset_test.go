@@ -27,7 +27,7 @@ func TestClearEmbedFlagsForVault_CancellationAndRetry(t *testing.T) {
 	ids, errs := ps.WriteEngramBatch(ctx, items)
 	for i, err := range errs {
 		require.NoError(t, err)
-		require.NoError(t, ps.SetDigestFlag(ctx, ids[i], embedded))
+		require.NoError(t, ps.SetDigestFlag(ctx, ws, ids[i], embedded))
 	}
 
 	canceled, stop := context.WithCancel(ctx)
@@ -51,7 +51,7 @@ func TestClearEmbedFlagsForVault_CancellationAndRetry(t *testing.T) {
 	require.Less(t, n, int64(len(ids)))
 	var cleared int64
 	for _, id := range ids {
-		flags, err := ps.GetDigestFlags(ctx, id)
+		flags, err := ps.GetDigestFlags(ctx, ws, id)
 		require.NoError(t, err)
 		got, err := ps.GetEmbedding(ctx, ws, id)
 		require.NoError(t, err)
@@ -83,11 +83,11 @@ func TestClearEmbedFlagsForVault_ConcurrentEditsSurvive(t *testing.T) {
 	id := writeRMWFixture(t, ps, ws, "pass")
 	require.NoError(t, ps.UpdateEmbedding(ctx, ws, id, []float32{1, 2, 3}))
 	const embedded, summarized = 0x02, 0x40
-	require.NoError(t, ps.SetDigestFlag(ctx, id, embedded))
+	require.NoError(t, ps.SetDigestFlag(ctx, ws, id, embedded))
 	il := interleaver{ps: ps}
 	var flagErr, forgetErr error
 	defer il.hook(t, "ClearEmbedFlagsForVault", id, func() {
-		flagErr = ps.SetDigestFlag(ctx, id, summarized)
+		flagErr = ps.SetDigestFlag(ctx, ws, id, summarized)
 		forgetErr = ps.SoftDelete(ctx, ws, id)
 	})()
 	n, err := ps.ClearEmbedFlagsForVault(ctx, ws)
@@ -96,7 +96,7 @@ func TestClearEmbedFlagsForVault_ConcurrentEditsSurvive(t *testing.T) {
 	require.NoError(t, flagErr)
 	require.NoError(t, forgetErr)
 	require.Equal(t, int64(1), n)
-	flags, err := ps.GetDigestFlags(ctx, id)
+	flags, err := ps.GetDigestFlags(ctx, ws, id)
 	require.NoError(t, err)
 	require.Equal(t, uint16(summarized), flags)
 	assertLifecycle(t, ps, ws, id, StateSoftDeleted)
@@ -154,10 +154,10 @@ func TestEmbeddingReset_ReplicasAndCaches(t *testing.T) {
 		eng, err := store.GetEngram(ctx, ws, id)
 		require.NoError(t, err)
 		require.Equal(t, EmbedNone, eng.EmbedDim)
-		flags, err := store.GetDigestFlags(ctx, id)
+		flags, err := store.GetDigestFlags(ctx, ws, id)
 		require.NoError(t, err)
 		require.Equal(t, uint16(0x140), flags)
-		_, err = store.GetDigestFlags(ctx, orphan)
+		_, err = store.GetDigestFlags(ctx, ws, orphan)
 		require.ErrorIs(t, err, pebble.ErrNotFound)
 		dim, err := store.VaultEmbedDimOnDisk(ws)
 		require.NoError(t, err)
@@ -188,7 +188,7 @@ func TestClearEmbedFlagsForVault_InlineEmbeddingWithoutEmbedFlag(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, ps.db.Set(keys.EngramKey(ws, id), raw, pebble.NoSync))
 	require.NoError(t, ps.db.Set(keys.MetaKey(ws, id), erf.MetaKeySlice(raw), pebble.NoSync))
-	require.NoError(t, ps.SetDigestFlag(ctx, id, 0x40))
+	require.NoError(t, ps.db.Set(keys.DigestFlagsKey(id), encodeDigestFlags(0x40), pebble.NoSync))
 	eng, err := ps.GetEngram(ctx, ws, id)
 	require.NoError(t, err)
 	require.Len(t, eng.Embedding, 384)
@@ -219,4 +219,35 @@ func TestClearEmbedFlagsForVault_ScanError(t *testing.T) {
 	require.ErrorIs(t, err, errInjectedScan)
 	_, err = ps.ClearEmbedFlagsForVault(ctx, ws)
 	require.ErrorIs(t, err, errInjectedScan)
+}
+
+func TestScopedDigestState_MasksNonEnrichmentBitsOnReadAndWrite(t *testing.T) {
+	ps := memStore(t)
+	ctx := t.Context()
+	ws := ps.VaultPrefix("mask-embed")
+	id := writeRMWFixture(t, ps, ws, "trail")
+
+	corrupt := make([]byte, digestStateEncodedLen)
+	corrupt[0] = byte(digestSummarizedFlag | 0x02)
+	require.NoError(t, ps.db.Set(keys.EnrichmentStageRevKey(ws, id), corrupt, pebble.NoSync))
+	require.NoError(t, ps.db.Set(keys.DigestFlagsKey(id), encodeDigestFlags(0), pebble.NoSync))
+
+	flags, revs, err := ps.GetDigestState(ctx, ws, id)
+	require.NoError(t, err)
+	require.Zero(t, flags&0x02, "0x32 read must mask out non-enrichment DigestEmbed bit")
+	require.Equal(t, digestSummarizedFlag, flags)
+	require.Equal(t, uint64(1), revs.Summary)
+
+	require.NoError(t, ps.UpdateDigest(ctx, ws, id, "rewritten summary", nil, "", ""))
+	flags, revs, err = ps.GetDigestState(ctx, ws, id)
+	require.NoError(t, err)
+	require.Zero(t, flags&0x02)
+	require.Equal(t, digestSummarizedFlag, flags)
+	require.Equal(t, uint64(2), revs.Summary)
+
+	rawScoped, closer, err := ps.db.Get(keys.EnrichmentStageRevKey(ws, id))
+	require.NoError(t, err)
+	scopedBits := decodeDigestFlags(rawScoped)
+	_ = closer.Close()
+	require.Zero(t, scopedBits&^digestVaultScopedMask, "0x32 write must mask out all non-enrichment bits")
 }

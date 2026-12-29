@@ -48,7 +48,7 @@ func TestStartReembedVault_Success(t *testing.T) {
 		require.NoError(t, err)
 		ids[i], err = storage.ParseULID(resp.ID)
 		require.NoError(t, err)
-		require.NoError(t, eng.store.SetDigestFlag(ctx, ids[i], plugin.DigestEmbed))
+		require.NoError(t, eng.store.SetDigestFlag(ctx, ws, ids[i], plugin.DigestEmbed))
 	}
 	require.NoError(t, eng.store.SetEmbedModel(ws, "original"))
 
@@ -71,7 +71,7 @@ func TestStartReembedVault_Success(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, model)
 	for _, id := range ids {
-		flags, err := eng.store.GetDigestFlags(ctx, id)
+		flags, err := eng.store.GetDigestFlags(ctx, ws, id)
 		require.NoError(t, err)
 		require.Zero(t, flags&plugin.DigestEmbed)
 	}
@@ -130,7 +130,7 @@ func TestStartReembedVault_ReplacesInFlightEmbedding(t *testing.T) {
 	waitForJob(t, env.eng, job.ID, 5*time.Second)
 	require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
 	require.Eventually(t, func() bool {
-		flags, err := env.store.GetDigestFlags(ctx, id)
+		flags, err := env.store.GetDigestFlags(ctx, ws, id)
 		return err == nil && flags&plugin.DigestEmbed != 0
 	}, 5*time.Second, 5*time.Millisecond)
 	hits, err := env.reg.Search(ctx, ws, twinUnit(20), 1)

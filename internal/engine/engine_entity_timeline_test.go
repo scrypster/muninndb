@@ -110,13 +110,15 @@ func TestGetEntityTimeline_EntityNotFound(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Try to get timeline for non-existent entity
 	timeline, err := eng.GetEntityTimeline(ctx, "default", "NonExistentEntity", 10)
-	if err == nil {
-		t.Errorf("Expected error for non-existent entity, got nil")
+	if err != nil {
+		t.Fatalf("expected nil error for non-existent entity, got %v", err)
 	}
-	if timeline != nil {
-		t.Errorf("Expected nil timeline for non-existent entity, got %v", timeline)
+	if timeline == nil {
+		t.Fatal("expected non-nil timeline for non-existent entity")
+	}
+	if timeline.Exists || timeline.MentionCount != 0 || timeline.Count != 0 || len(timeline.Entries) != 0 {
+		t.Errorf("expected empty non-existent timeline, got %+v", timeline)
 	}
 }
 

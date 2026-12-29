@@ -89,7 +89,7 @@ func TestEvolve_CarriesEntityLinks(t *testing.T) {
 	require.True(t, found, "successor must appear in the entity reverse index")
 
 	// DigestEntities must be set so enrichment does not re-extract over the carry.
-	flags, err := eng.store.GetDigestFlags(ctx, plugin.ULID(newID))
+	flags, err := eng.store.GetDigestFlags(ctx, ws, plugin.ULID(newID))
 	require.NoError(t, err)
 	require.NotZero(t, flags&plugin.DigestEntities)
 }
@@ -229,7 +229,7 @@ func TestEvolve_InlineEntitiesReplaceCarry(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, rec)
 
-	flags, err := eng.store.GetDigestFlags(ctx, plugin.ULID(newID))
+	flags, err := eng.store.GetDigestFlags(ctx, ws, plugin.ULID(newID))
 	require.NoError(t, err)
 	require.NotZero(t, flags&plugin.DigestEntities)
 }

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -57,3 +58,7 @@ func daemonExtraSetup(cmd *exec.Cmd) {
 
 // isPebbleLockHeld is not implemented on Windows; always returns false.
 func isPebbleLockHeld(_ string) bool { return false }
+
+func isAddrInUseErrno(err error) bool {
+	return errors.Is(err, syscall.Errno(10048))
+}

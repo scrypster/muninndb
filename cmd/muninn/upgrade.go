@@ -23,6 +23,8 @@ import (
 
 const githubReleaseAPI = "https://api.github.com/repos/scrypster/muninndb/releases/latest"
 
+const upgradeDaemonStopTimeout = 35 * time.Second
+
 // releaseInfo is the part of the GitHub release payload the upgrade flow reads.
 // Body is the release notes markdown, which is where an upgrade note lives.
 type releaseInfo struct {
@@ -375,7 +377,7 @@ func runUpgrade(args []string) {
 		if daemonWasRunning {
 			fmt.Printf("  %-28s", "Stopping daemon...")
 			pidPath := filepath.Join(defaultDataDir(), "muninn.pid")
-			if !stopDaemonForUpgrade(pidPath, 15*time.Second) {
+			if !stopDaemonForUpgrade(pidPath, upgradeDaemonStopTimeout) {
 				fmt.Println(" ✗")
 				fmt.Fprintln(os.Stderr, "the daemon is still running and could not be stopped.")
 				fmt.Fprintln(os.Stderr, "If it was started with elevated privileges, stop it the same way")
@@ -937,7 +939,7 @@ func selfUpdate(latest string) error {
 
 	pidPath := filepath.Join(defaultDataDir(), "muninn.pid")
 	if err := upgradeStep("Stopping daemon...", func() error {
-		stopped, stopErr := stopDaemonInstances(pidPath, 15*time.Second)
+		stopped, stopErr := stopDaemonInstances(pidPath, upgradeDaemonStopTimeout)
 		if stopErr != nil {
 			return stopErr
 		}

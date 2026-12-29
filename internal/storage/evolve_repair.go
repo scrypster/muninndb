@@ -1,14 +1,52 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/vmihailenco/msgpack/v5"
 )
+
+type VaultRepairGuard struct {
+	Owner       string
+	Incarnation string
+}
+
+func (ps *PebbleStore) VaultRepairGuard(ws [8]byte) (VaultRepairGuard, error) {
+	ownerBytes, err := Get(ps.db, keys.VaultMetaKey(ws))
+	if err != nil {
+		return VaultRepairGuard{}, fmt.Errorf("vault repair guard: meta: %w", err)
+	}
+	incBytes, err := Get(ps.db, keys.VaultIncarnationKey(ws))
+	if err != nil {
+		return VaultRepairGuard{}, fmt.Errorf("vault repair guard: incarnation: %w", err)
+	}
+	return VaultRepairGuard{
+		Owner:       string(ownerBytes),
+		Incarnation: string(incBytes),
+	}, nil
+}
+
+func (ps *PebbleStore) commitRepairBatch(batch *pebble.Batch, opts *pebble.WriteOptions) error {
+	commit := func() error {
+		return ps.commitBatch(batch, opts)
+	}
+	if ps.repLogCommit != nil {
+		return ps.repLogCommit(batch, commit)
+	}
+	if err := commit(); err != nil {
+		return err
+	}
+	ps.replicateBatch(batch)
+	return nil
+}
 
 // GetEvolveRepairMark reads the per-vault evolve entity-link repair watermark
 // (0x2B). Returns 0 if the vault has never completed a clean repair pass.
@@ -34,10 +72,41 @@ func (ps *PebbleStore) GetEvolveRepairMark(ctx context.Context, ws [8]byte) (uin
 // completed cleanly over the vault, so later boots can skip the full
 // soft-deleted scan.
 func (ps *PebbleStore) SetEvolveRepairMark(ctx context.Context, ws [8]byte, version uint8) error {
+	ps.applierMu.Lock()
+	defer ps.applierMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return ps.db.Set(keys.EvolveRepairMarkKey(ws), []byte{version}, pebble.NoSync)
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	if err := batch.Set(keys.EvolveRepairMarkKey(ws), []byte{version}, nil); err != nil {
+		return err
+	}
+	return ps.commitRepairBatch(batch, pebble.NoSync)
+}
+
+func (ps *PebbleStore) SetEvolveRepairMarkIfUnchanged(ctx context.Context, ws [8]byte, version uint8, expected VaultRepairGuard) (bool, error) {
+	ps.applierMu.Lock()
+	defer ps.applierMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	cur, err := ps.VaultRepairGuard(ws)
+	if err != nil {
+		return false, err
+	}
+	if cur != expected {
+		return false, nil
+	}
+	batch := ps.db.NewBatch()
+	defer batch.Close()
+	if err := batch.Set(keys.EvolveRepairMarkKey(ws), []byte{version}, nil); err != nil {
+		return false, err
+	}
+	if err := ps.commitRepairBatch(batch, pebble.NoSync); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // DeleteEvolveRepairMark removes the 0x2B watermark for ws, so the next boot's
@@ -61,121 +130,387 @@ func (ps *PebbleStore) DeleteEvolveRepairMark(ctx context.Context, ws [8]byte) e
 
 // RepairEvolveEntityCarry atomically writes the full carried entity set for a
 // supersede-successor stripped by the pre-fix Evolve path (#622): all 0x20/0x23
-// link keys, all 0x21/0x26 relationship keys, and the digest flag, in ONE
-// Pebble batch. A successor is repaired completely or not at all — a kill
-// mid-repair can never strand a partial link set that the "has any link"
-// skip test would then treat as intact forever.
+// link keys, all 0x21/0x26 relationship keys, the 0x1F entity mention counts,
+// the 0x24 co-occurrence counts, and the digest flag, in ONE Pebble batch. A
+// successor is repaired completely or not at all — a kill mid-repair can never
+// strand a partial link set that the "has any link" skip test would then treat
+// as intact forever.
 //
-// The per-engram stripe lock (casLocks.For(succID)) is held across the
-// existence re-check and the batch commit. Writers that respect casLocks
-// (DeleteEngram, CompareAndSet) cannot interleave, so a repair write can't land
-// after a concurrent hard delete and leave keys pointing at a deleted engram.
+// Lock order: applierMu -> casLocks.For(succID) -> entityLocks (sorted stripes)
+// -> coOccurrenceLocks (sorted stripes) -> repLogCommit. Initial staging runs
+// unlocked so repair never acquires applierMu while holding a writer stripe;
+// commitStagedRepairCarry then takes applierMu before the stripes, re-validates
+// the live vault guard, 0x01 record, links, relationships and digest state,
+// stages the 0x1F/0x24 ledger updates, and commits atomically. When cluster
+// replication is configured, commits route through repLogCommit /
+// replicateBatch so the leader's repair — including 0x1F and 0x24 ledger counts
+// — replicates atomically in causal order and replays idempotently.
 //
-// The batch is deliberately NOT replicated: every node running this build does
-// its own startup pass, so the backfill is reconstructed locally rather than
-// shipped. This does not rest on followers already holding the data via the
-// incremental log. pebbleStoreBatch.Commit() does not replicate, so Evolve's own
-// entity-link writes don't reach followers that way either (tracked separately,
-// #596 class). Replicating the repair would double-apply on followers that also
-// run it.
-//
-// Post-commit, the mention-count and co-occurrence ledgers are funded for the
-// carried links, mirroring Evolve's carry (and DeleteEngram's post-commit
-// decrements): a crash between commit and funding leaves counts slightly low
-// with the links intact.
-//
-// Returns false if the successor no longer exists or already has links (both
-// re-checked under the lock) — nothing was written.
+// Returns false if the successor no longer exists, the vault changed, or the
+// successor already has links (all re-checked under lock) — nothing was written.
 func (ps *PebbleStore) RepairEvolveEntityCarry(ctx context.Context, ws [8]byte, succID ULID, entityNames []string, rels []RelationshipRecord, digestFlag uint16) (bool, error) {
-	if len(entityNames) == 0 {
+	entities := dedupeRepairEntities(entityNames)
+	if len(entities) == 0 {
 		return false, nil
 	}
+
+	staged, ok, err := ps.stageRepairEvolveCarry(ctx, ws, succID, entities, rels, digestFlag)
+	if err != nil || !ok {
+		return false, err
+	}
+	defer func() {
+		if staged.batch != nil {
+			staged.batch.Close()
+		}
+	}()
+
+	testRMWPoint("RepairEvolveEntityCarry:beforeCommit", ws, succID)
+
+	return ps.commitStagedRepairCarry(ctx, ws, succID, entities, rels, digestFlag, &staged)
+}
+
+type repairEntity struct {
+	name string
+	hash [8]byte
+}
+
+type repairCoOccurrencePair struct {
+	key    []byte
+	canonA string
+	canonB string
+}
+
+func dedupeRepairEntities(entityNames []string) []repairEntity {
+	if len(entityNames) == 0 {
+		return nil
+	}
+	seen := make(map[[8]byte]struct{}, len(entityNames))
+	out := make([]repairEntity, 0, len(entityNames))
+	for _, name := range entityNames {
+		if name == "" {
+			continue
+		}
+		hash := keys.EntityNameHash(name)
+		if _, dup := seen[hash]; dup {
+			continue
+		}
+		seen[hash] = struct{}{}
+		out = append(out, repairEntity{name: name, hash: hash})
+	}
+	return out
+}
+
+type stagedRepairCarry struct {
+	batch         *pebble.Batch
+	guard         VaultRepairGuard
+	origRawBytes  []byte
+	rawFlags      uint16
+	revs          DigestStageRevs
+	writeRels     bool
+	nextUpdatedAt time.Time
+}
+
+func (ps *PebbleStore) stageRepairEvolveCarry(ctx context.Context, ws [8]byte, succID ULID, entities []repairEntity, rels []RelationshipRecord, digestFlag uint16) (stagedRepairCarry, bool, error) {
+	guard, err := ps.VaultRepairGuard(ws)
+	if err != nil {
+		return stagedRepairCarry{}, false, fmt.Errorf("repair evolve carry: vault guard: %w", err)
+	}
+
+	rawBytes, err := ps.readEngramBytes(ws, succID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return stagedRepairCarry{}, false, nil
+		}
+		return stagedRepairCarry{}, false, fmt.Errorf("repair evolve carry: re-read successor: %w", err)
+	}
+	origRawBytes := append([]byte(nil), rawBytes...)
+	curEng, err := erf.Decode(rawBytes)
+	if err != nil {
+		return stagedRepairCarry{}, false, fmt.Errorf("repair evolve carry: decode successor: %w", err)
+	}
+	hasLinks, err := ps.hasAnyKeyWithPrefix(ctx, keys.EntityEngramLinkPrefix(ws, [16]byte(succID)))
+	if err != nil {
+		return stagedRepairCarry{}, false, fmt.Errorf("repair evolve carry: re-check links: %w", err)
+	}
+	if hasLinks {
+		return stagedRepairCarry{}, false, nil
+	}
+
+	raw, revs, err := ps.getDigestStateRaw(ws, [16]byte(succID))
+	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+		return stagedRepairCarry{}, false, fmt.Errorf("repair evolve carry: read digest flags: %w", err)
+	}
+	if raw&digestEntitiesFlag != 0 || revs.Entities > 0 {
+		return stagedRepairCarry{}, false, nil
+	}
+
+	writeRels := len(rels) > 0 && raw&digestRelationshipsFlag == 0 && revs.Relationships == 0
+	if writeRels {
+		hasExistingRels, err := ps.hasAnyKeyWithPrefix(ctx, keys.RelationshipEngramPrefix(ws, [16]byte(succID)))
+		if err != nil {
+			return stagedRepairCarry{}, false, fmt.Errorf("repair evolve carry: re-check relationships: %w", err)
+		}
+		if hasExistingRels {
+			writeRels = false
+		}
+	}
+
+	batch, nextUpdatedAt, err := ps.buildRepairCarryBatch(ws, succID, curEng, rawBytes, entities, rels, digestFlag, raw, revs, writeRels)
+	if err != nil {
+		return stagedRepairCarry{}, false, err
+	}
+	return stagedRepairCarry{
+		batch:         batch,
+		guard:         guard,
+		origRawBytes:  origRawBytes,
+		rawFlags:      raw,
+		revs:          revs,
+		writeRels:     writeRels,
+		nextUpdatedAt: nextUpdatedAt,
+	}, true, nil
+}
+
+func (ps *PebbleStore) buildRepairCarryBatch(ws [8]byte, succID ULID, curEng *erf.Engram, rawBytes []byte, entities []repairEntity, rels []RelationshipRecord, digestFlag uint16, raw uint16, revs DigestStageRevs, writeRels bool) (*pebble.Batch, time.Time, error) {
+	nextUpdatedAt := deterministicRepairUpdatedAt(curEng)
+	if err := erf.PatchUpdatedAt(rawBytes, nextUpdatedAt); err != nil {
+		return nil, time.Time{}, fmt.Errorf("repair evolve carry: patch updated_at: %w", err)
+	}
+
+	batch := ps.db.NewBatch()
+	if err := batch.Set(keys.EngramKey(ws, succID), rawBytes, nil); err != nil {
+		batch.Close()
+		return nil, time.Time{}, fmt.Errorf("repair evolve carry: set engram: %w", err)
+	}
+	if err := batch.Set(keys.MetaKey(ws, succID), erf.MetaKeySlice(rawBytes), nil); err != nil {
+		batch.Close()
+		return nil, time.Time{}, fmt.Errorf("repair evolve carry: set meta: %w", err)
+	}
+	for _, ent := range entities {
+		if err := writeEntityEngramLink(batch, ws, succID, ent.name); err != nil {
+			batch.Close()
+			return nil, time.Time{}, err
+		}
+	}
+	if writeRels {
+		relUpdatedAt := nextUpdatedAt.UnixNano()
+		for _, rec := range rels {
+			if err := ps.writeRelationshipRecordAt(batch, ws, [16]byte(succID), rec, relUpdatedAt); err != nil {
+				batch.Close()
+				return nil, time.Time{}, err
+			}
+		}
+	}
+	nextFlags := raw | (digestFlag & digestEntitiesFlag) | digestEntitiesFlag
+	revs.Entities++
+	if writeRels {
+		if digestFlag&digestRelationshipsFlag != 0 && hasSubstantiveRelationship(rels) {
+			nextFlags |= digestRelationshipsFlag
+		}
+		revs.Relationships++
+	}
+	if err := ps.writeVaultDigestState(batch, ws, [16]byte(succID), nextFlags, revs); err != nil {
+		batch.Close()
+		return nil, time.Time{}, fmt.Errorf("repair evolve carry: set digest flag: %w", err)
+	}
+	return batch, nextUpdatedAt, nil
+}
+
+func (ps *PebbleStore) appendRepairLedgerUpdates(ctx context.Context, batch *pebble.Batch, ws [8]byte, succID ULID, entities []repairEntity, coPairs []repairCoOccurrencePair, nextUpdatedAt time.Time) error {
+	updatedAtNs := nextUpdatedAt.UnixNano()
+	for _, ent := range entities {
+		existing, err := ps.GetEntityRecord(ctx, ws, ent.name)
+		if err != nil {
+			if errors.Is(err, ErrCorruptEntityRecord) {
+				slog.Warn("storage: repair evolve carry: skipping corrupt entity record", "entity", ent.name, "engram", succID.String(), "err", err)
+				continue
+			}
+			return fmt.Errorf("repair evolve carry: read entity %q: %w", ent.name, err)
+		}
+		if existing == nil {
+			continue
+		}
+		existing.MentionCount++
+		if existing.UpdatedAt < updatedAtNs {
+			existing.UpdatedAt = updatedAtNs
+		}
+		val, err := msgpack.Marshal(existing)
+		if err != nil {
+			return fmt.Errorf("repair evolve carry: marshal entity %q: %w", ent.name, err)
+		}
+		if err := batch.Set(keys.EntityKey(ws, ent.hash), val, nil); err != nil {
+			return fmt.Errorf("repair evolve carry: set entity %q: %w", ent.name, err)
+		}
+	}
+
+	for _, pair := range coPairs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		existing, err := Get(ps.db, pair.key)
+		if err != nil {
+			return fmt.Errorf("repair evolve carry: read co-occurrence: %w", err)
+		}
+		var rec coOccurrenceRecord
+		if existing != nil {
+			if err := msgpack.Unmarshal(existing, &rec); err != nil {
+				slog.Warn("storage: repair evolve carry: skipping corrupt co-occurrence record", "a", pair.canonA, "b", pair.canonB, "engram", succID.String(), "err", err)
+				continue
+			}
+		} else {
+			rec.NameA = pair.canonA
+			rec.NameB = pair.canonB
+		}
+		rec.Count++
+		val, err := msgpack.Marshal(rec)
+		if err != nil {
+			return fmt.Errorf("repair evolve carry: marshal co-occurrence: %w", err)
+		}
+		if err := batch.Set(pair.key, val, nil); err != nil {
+			return fmt.Errorf("repair evolve carry: set co-occurrence: %w", err)
+		}
+	}
+	return nil
+}
+
+func (ps *PebbleStore) commitStagedRepairCarry(ctx context.Context, ws [8]byte, succID ULID, entities []repairEntity, rels []RelationshipRecord, digestFlag uint16, staged *stagedRepairCarry) (bool, error) {
+	var entityStripes, pairStripes stripeSet
+	for _, ent := range entities {
+		entityStripes.add(keys.EntityKey(ws, ent.hash))
+	}
+	const maxCoOccurrenceEntities = 50
+	coEntities := entities
+	if len(coEntities) > maxCoOccurrenceEntities {
+		coEntities = coEntities[:maxCoOccurrenceEntities]
+	}
+	coPairs := make([]repairCoOccurrencePair, 0, len(coEntities)*(len(coEntities)-1)/2)
+	for i := 0; i < len(coEntities); i++ {
+		for j := i + 1; j < len(coEntities); j++ {
+			key, canonA, canonB := coOccurrenceKey(ws, coEntities[i].name, coEntities[j].name)
+			pairStripes.add(key)
+			coPairs = append(coPairs, repairCoOccurrencePair{
+				key:    key,
+				canonA: canonA,
+				canonB: canonB,
+			})
+		}
+	}
+
+	ps.applierMu.Lock()
+	defer ps.applierMu.Unlock()
 
 	mu := ps.casLocks.For(succID[:])
 	mu.Lock()
 	defer mu.Unlock()
 
-	// Re-check under the lock: the successor may have been hard-deleted since
-	// the scan that selected it, or (defensively) acquired links.
-	eng, err := ps.GetEngram(ctx, ws, succID)
-	if err != nil {
-		return false, fmt.Errorf("repair evolve carry: re-read successor: %w", err)
+	unlockEntities := entityStripes.lock(&ps.entityLocks)
+	defer unlockEntities()
+	unlockPairs := pairStripes.lock(&ps.coOccurrenceLocks)
+	defer unlockPairs()
+
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
-	if eng == nil {
+	curGuard, err := ps.VaultRepairGuard(ws)
+	if err != nil {
+		return false, fmt.Errorf("repair evolve carry: re-check vault guard: %w", err)
+	}
+	if curGuard != staged.guard {
 		return false, nil
 	}
-	hasLinks := false
-	if err := ps.ScanEngramEntities(ctx, ws, succID, func(string) error {
-		hasLinks = true
-		return errStopRepairScan
-	}); err != nil && !errors.Is(err, errStopRepairScan) {
+
+	afterRaw, err := ps.readEngramBytes(ws, succID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("repair evolve carry: re-read successor: %w", err)
+	}
+	hasLinks, err := ps.hasAnyKeyWithPrefix(ctx, keys.EntityEngramLinkPrefix(ws, [16]byte(succID)))
+	if err != nil {
 		return false, fmt.Errorf("repair evolve carry: re-check links: %w", err)
 	}
 	if hasLinks {
 		return false, nil
 	}
 
-	raw, err := ps.getDigestFlagsRaw([16]byte(succID))
+	afterFlags, afterRevs, err := ps.getDigestStateRaw(ws, [16]byte(succID))
 	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
 		return false, fmt.Errorf("repair evolve carry: read digest flags: %w", err)
 	}
-	if raw&digestFlag != 0 {
+	if afterFlags&digestEntitiesFlag != 0 || afterRevs.Entities > 0 {
 		return false, nil
 	}
 
-	batch := ps.NewBatch()
-	defer batch.Discard()
-	pb, ok := batch.(*pebbleStoreBatch)
-	if !ok {
-		return false, fmt.Errorf("repair evolve carry: unexpected batch type %T", batch)
-	}
-	for _, name := range entityNames {
-		if err := pb.WriteEntityEngramLink(ctx, ws, succID, name); err != nil {
-			return false, err
+	afterWriteRels := len(rels) > 0 && afterFlags&digestRelationshipsFlag == 0 && afterRevs.Relationships == 0
+	if afterWriteRels {
+		hasExistingRels, err := ps.hasAnyKeyWithPrefix(ctx, keys.RelationshipEngramPrefix(ws, [16]byte(succID)))
+		if err != nil {
+			return false, fmt.Errorf("repair evolve carry: re-check relationships: %w", err)
 		}
-	}
-	for _, rec := range rels {
-		if err := pb.WriteRelationshipRecord(ctx, ws, succID, rec); err != nil {
-			return false, err
+		if hasExistingRels {
+			afterWriteRels = false
 		}
-	}
-	// Digest flag rides the same batch so a healed successor is always marked
-	// against re-extraction. The RMW uses raw read under the stripe lock above.
-	if err := pb.batch.Set(keys.DigestFlagsKey([16]byte(succID)), encodeDigestFlags(raw|digestFlag), nil); err != nil {
-		return false, fmt.Errorf("repair evolve carry: set digest flag: %w", err)
-	}
-	if err := batch.Commit(); err != nil {
-		return false, fmt.Errorf("repair evolve carry: commit: %w", err)
 	}
 
-	// Fund the ledgers for the carried links (see Evolve's carry for the full
-	// accounting argument; DeleteEngram will decrement these when the repaired
-	// successor is eventually deleted). Funding failures warn and continue,
-	// matching Evolve's own funding: once the links are committed the repair
-	// cannot be retried (the has-links skip fires on the next boot), so
-	// aborting the round would cost the rest of the sweep without ever
-	// recovering these counts — counts are best-effort across crashes on both
-	// sides of the ledger.
-	for _, name := range entityNames {
-		if err := ps.IncrementEntityMentionCount(ctx, ws, name); err != nil {
-			slog.Warn("storage: repair evolve carry: failed to fund mention count", "entity", name, "engram", succID.String(), "err", err)
+	if !bytes.Equal(afterRaw, staged.origRawBytes) || afterFlags != staged.rawFlags || afterRevs != staged.revs || afterWriteRels != staged.writeRels {
+		curEng, err := erf.Decode(afterRaw)
+		if err != nil {
+			return false, fmt.Errorf("repair evolve carry: decode successor: %w", err)
 		}
-	}
-	// Cap mirrors DeleteEngram's maxCoOccurrenceEntities.
-	const maxCoOccurrenceEntities = 50
-	coNames := entityNames
-	if len(coNames) > maxCoOccurrenceEntities {
-		coNames = coNames[:maxCoOccurrenceEntities]
-	}
-	for i := 0; i < len(coNames); i++ {
-		for j := i + 1; j < len(coNames); j++ {
-			if err := ps.IncrementEntityCoOccurrence(ctx, ws, coNames[i], coNames[j]); err != nil {
-				slog.Warn("storage: repair evolve carry: failed to fund co-occurrence", "a", coNames[i], "b", coNames[j], "engram", succID.String(), "err", err)
-			}
+		rebuilt, nextUpdatedAt, err := ps.buildRepairCarryBatch(ws, succID, curEng, afterRaw, entities, rels, digestFlag, afterFlags, afterRevs, afterWriteRels)
+		if err != nil {
+			return false, err
 		}
+		staged.batch.Close()
+		staged.batch = rebuilt
+		staged.nextUpdatedAt = nextUpdatedAt
+	}
+
+	if err := ps.appendRepairLedgerUpdates(ctx, staged.batch, ws, succID, entities, coPairs, staged.nextUpdatedAt); err != nil {
+		return false, err
+	}
+
+	testRMWPoint("RepairEvolveEntityCarry:beforeCommitLocked", ws, succID)
+
+	if err := ps.commitRepairBatch(staged.batch, pebble.NoSync); err != nil {
+		return false, fmt.Errorf("repair evolve carry: commit: %w", err)
 	}
 	return true, nil
 }
 
-// errStopRepairScan ends the has-any-link scan early without signalling error.
-var errStopRepairScan = errors.New("stop repair scan")
+func (ps *PebbleStore) hasAnyKeyWithPrefix(ctx context.Context, pfx []byte) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	rawIter, err := PrefixIterator(ps.db, pfx)
+	if err != nil {
+		return false, err
+	}
+	iter := ps.scanIter(pfx, rawIter)
+	found := iter.First()
+	iterErr := iter.Error()
+	closeErr := iter.Close()
+	if err := errors.Join(iterErr, closeErr); err != nil {
+		return false, err
+	}
+	return found, nil
+}
+
+func deterministicRepairUpdatedAt(eng *erf.Engram) time.Time {
+	if !eng.UpdatedAt.IsZero() {
+		return eng.UpdatedAt.Add(time.Nanosecond)
+	}
+	if !eng.CreatedAt.IsZero() {
+		return eng.CreatedAt.Add(time.Nanosecond)
+	}
+	return time.Unix(0, 1).UTC()
+}
+
+func hasSubstantiveRelationship(rels []RelationshipRecord) bool {
+	for _, rec := range rels {
+		if rec.RelType != "co_occurs_with" {
+			return true
+		}
+	}
+	return false
+}

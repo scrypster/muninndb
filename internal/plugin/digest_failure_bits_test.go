@@ -29,7 +29,7 @@ func TestEmbedFailureDoesNotBlockEnrichScan(t *testing.T) {
 
 	// Simulate the embed processor's permanent-failure path: mark ONLY the
 	// embed failure, as retroactive.go's flushMicroBatch does today.
-	if err := store.SetDigestFlag(ctx, eng.ID, DigestEmbedFailed); err != nil {
+	if err := store.SetDigestFlag(ctx, EngramRef{ID: eng.ID}, DigestEmbedFailed); err != nil {
 		t.Fatalf("SetDigestFlag(DigestEmbedFailed): %v", err)
 	}
 

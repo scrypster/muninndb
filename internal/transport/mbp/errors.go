@@ -25,6 +25,7 @@ const (
 	// client can retry there (#596). REST maps this to 421 Misdirected Request
 	// and sets X-Muninn-Cortex; gRPC maps it to FailedPrecondition.
 	ErrNotCortex        ErrorCode = 4015
+	ErrCASConflict      ErrorCode = 4016
 	ErrStorageError     ErrorCode = 5001
 	ErrIndexError       ErrorCode = 5002
 	ErrEnrichmentError  ErrorCode = 5003
@@ -75,6 +76,8 @@ func ErrorCodeMessage(code ErrorCode) string {
 		return "invalid cluster request"
 	case ErrNotCortex:
 		return "not the cluster Cortex; writes are accepted only on the Cortex"
+	case ErrCASConflict:
+		return "compare-and-set conflict"
 	case ErrStorageError:
 		return "storage error"
 	case ErrIndexError:

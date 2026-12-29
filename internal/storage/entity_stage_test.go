@@ -30,7 +30,7 @@ func TestEntityStageFailureAndRetry(t *testing.T) {
 	if err := store.ApplyEntityStage(ctx, ws, id, stage); err == nil {
 		t.Fatal("accepted an unreadable pair")
 	}
-	for _, key := range [][]byte{keys.DigestFlagsKey(id), keys.EntityKey(ws, a), keys.EntityEngramLinkKey(ws, id, b), keys.EntityReverseIndexKey(a, ws, id)} {
+	for _, key := range [][]byte{keys.DigestFlagsKey(id), keys.EnrichmentStageRevKey(ws, id), keys.EntityKey(ws, a), keys.EntityEngramLinkKey(ws, id, b), keys.EntityReverseIndexKey(a, ws, id)} {
 		if value, err := Get(store.db, key); err != nil || value != nil {
 			t.Fatalf("partial write at %x: %x, err=%v", key, value, err)
 		}
@@ -100,7 +100,7 @@ func TestEntityStageConcurrentReplay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.SetDigestFlag(ctx, id, 0x102); err != nil {
+		if err := store.SetDigestFlag(ctx, ws, id, 0x102); err != nil {
 			t.Fatal(err)
 		}
 		ids = append(ids, id)
@@ -131,9 +131,13 @@ func TestEntityStageConcurrentReplay(t *testing.T) {
 	follower := newFreshStore(t, sink.applyToFollower(t))
 	checkEntityStageCounts(t, follower, ws, len(ids))
 	for _, id := range ids {
-		flags, err := follower.GetDigestFlags(ctx, id)
-		if err != nil || flags != 0x102|DigestEntitiesFlag {
-			t.Fatalf("replicated flags=%#x, err=%v", flags, err)
+		leaderFlags, err := store.GetDigestFlags(ctx, ws, id)
+		if err != nil || leaderFlags != 0x102|DigestEntitiesFlag {
+			t.Fatalf("leader flags=%#x, want %#x, err=%v", leaderFlags, 0x102|DigestEntitiesFlag, err)
+		}
+		flags, err := follower.GetDigestFlags(ctx, ws, id)
+		if err != nil || flags != legacyDigestEnrichFailed|DigestEntitiesFlag {
+			t.Fatalf("replicated flags=%#x, want %#x, err=%v", flags, legacyDigestEnrichFailed|DigestEntitiesFlag, err)
 		}
 		var names []string
 		if err := follower.ScanEngramEntities(ctx, ws, id, func(name string) error { names = append(names, name); return nil }); err != nil || len(names) != 2 {
