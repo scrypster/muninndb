@@ -9,6 +9,7 @@ import (
 	"github.com/cockroachdb/pebble"
 
 	"github.com/scrypster/muninndb/internal/prefix"
+	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/storage/migrate"
 )
@@ -49,9 +50,16 @@ type Applier struct {
 	// batch the applier commits; onReset is called when a snapshot has
 	// replaced local state wholesale (ResetTo). Both nil unless wired.
 	applyGuard       sync.Locker
+	beginBatch       func([]byte) func()
 	onCommitted      func(repr []byte)
 	onAfterCommitted func(repr []byte)
 	onReset          func()
+}
+
+func (a *Applier) SetBatchGuard(begin func([]byte) func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.beginBatch = begin
 }
 
 func (a *Applier) SetApplyGuard(guard sync.Locker) {
@@ -161,6 +169,11 @@ func (a *Applier) applyEntry(entry ReplicationEntry, sum uint32) (err error) {
 		}
 	}
 
+	if a.beginBatch != nil {
+		if release := a.beginBatch(batch.Repr()); release != nil {
+			defer release()
+		}
+	}
 	var repr []byte
 	func() {
 		if a.applyGuard != nil {
@@ -236,6 +249,10 @@ func (a *Applier) prepareBatch(repr []byte) (*pebble.Batch, error) {
 		if !ok {
 			b := a.db.NewBatch()
 			if err := b.Apply(&source, nil); err != nil {
+				b.Close()
+				return nil, err
+			}
+			if err := storage.ExpandSpacePublication(a.db, b); err != nil {
 				b.Close()
 				return nil, err
 			}

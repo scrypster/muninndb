@@ -716,6 +716,9 @@ components:
               rrf_fusion,
               weighted_sum_fusion,
               no_model_baseline,
+              calibration_pending,
+              calibration_unavailable,
+              calibration_disabled,
               semantic_floor_disabled,
               semantic_degraded,
               no_content_channel,
@@ -725,13 +728,12 @@ components:
           description: >-
             Set only for filter_match and uncalibrated, and names WHY. rrf /
             weighted_sum: those fusion modes do not gate on absolute_score and
-            have no comparable calibration. no_model_baseline: COG-26 gave this
-            embed model the identity transform, so semantic similarity is raw
-            cosine whose noise floor is ~0.45 — every band would be wrong.
-            semantic_floor_disabled: the same identity transform, but because
-            the vault's operator explicitly set semantic_floor: 0 (the
-            documented way to disable the floor) — a choice, not a missing
-            calibration.
+            have no comparable calibration. Without a measured floor the
+            engine uses raw cosine. calibration_pending means a measurement
+            is pending, calibration_unavailable means estimation failed and
+            calibration_disabled means automatic calibration is off.
+            no_model_baseline means there is no registered floor.
+            semantic_floor_disabled means the operator set semantic_floor to zero.
             semantic_degraded: the semantic weight was redistributed onto the
             lexical channel and the ceiling shifted. not_scored: the row was
             injected by a post-pipeline phase (entity-boost spread activation,
@@ -2119,6 +2121,57 @@ components:
         engrams_reindexed:
           type: integer
           format: int64
+
+    EmbeddingSpace:
+      type: object
+      properties:
+        id: { type: string, pattern: "^[0-9a-f]{64}$" }
+        provider: { type: string }
+        endpoint_id: { type: string }
+        model: { type: string }
+        revision: { type: string }
+        raw_dim: { type: integer, minimum: 1, maximum: 65535 }
+        normalized: { type: boolean }
+        pooling: { type: string }
+        query_prefix: { type: string }
+        passage_prefix: { type: string }
+        truncation: { type: string }
+        metric: { type: string }
+        quantization: { type: string }
+        chunking_version: { type: string }
+
+    VaultSpaceStatus:
+      type: object
+      required:
+        [
+          vault,
+          active,
+          total,
+          completed,
+          rollback_eligible,
+          legacy_unattributed,
+          calibration,
+          calibration_basis,
+        ]
+      properties:
+        vault: { type: string }
+        active:
+          type: object
+          nullable: true
+          allOf:
+            - $ref: "#/components/schemas/EmbeddingSpace"
+        shadow:
+          $ref: "#/components/schemas/EmbeddingSpace"
+        previous:
+          $ref: "#/components/schemas/EmbeddingSpace"
+        total: { type: integer }
+        completed: { type: integer }
+        rollback_eligible: { type: boolean }
+        rollback_until: { type: string, format: date-time }
+        legacy_unattributed: { type: boolean }
+        calibration:
+          { type: string, enum: [pending, ready, disabled, unavailable] }
+        calibration_basis: { type: string }
 
     ReembedVaultRequest:
       type: object
@@ -4238,10 +4291,76 @@ paths:
         "500":
           $ref: "#/components/responses/InternalServerError"
 
+  /api/admin/vaults/{name}/space:
+    get:
+      tags: [admin-vaults]
+      summary: "Inspect embedding spaces, calibration and rollback eligibility."
+      operationId: vaultSpaceStatus
+      security:
+        - AdminSession: []
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[a-z0-9_-]{1,64}$"
+      responses:
+        "200":
+          description: "Current embedding space status."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VaultSpaceStatus"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/admin/vaults/{name}/space/rollback:
+    post:
+      tags: [admin-vaults]
+      summary: "Restore the previous embedding space during the grace period."
+      operationId: rollbackVaultSpace
+      security:
+        - AdminSession: []
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[a-z0-9_-]{1,64}$"
+      responses:
+        "200":
+          description: "Current embedding space status."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VaultSpaceStatus"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "421":
+          $ref: "#/components/responses/NotCortex"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
   /api/admin/vaults/{name}/reembed:
     post:
       tags: [admin-vaults]
-      summary: "Clear stale embeddings and re-embed all engrams with the current model (async)."
+      summary: "Rebuild embeddings in a shadow space with the configured model (async)."
       security:
         - AdminSession: []
       parameters:

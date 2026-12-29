@@ -3,6 +3,7 @@ package main
 import (
 	"log/slog"
 
+	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
 )
@@ -16,7 +17,10 @@ import (
 // cache. Either hook also marks the store's vault counts uncertifiable for the
 // rest of the process, so its clean Close writes no clean-shutdown marker and
 // the next start recounts (STO-30).
-func wireApplierToStore(applier *replication.Applier, store *storage.PebbleStore) {
+func wireApplierToStore(applier *replication.Applier, store *storage.PebbleStore, eng *engine.Engine) {
+	if eng != nil {
+		applier.SetBatchGuard(eng.BeginReplicatedSpaces)
+	}
 	applier.SetApplyGuard(store.ApplyGuard())
 	applier.SetCommitHooks(
 		func(repr []byte) {
@@ -26,6 +30,9 @@ func wireApplierToStore(applier *replication.Applier, store *storage.PebbleStore
 		func() {
 			store.InvalidateAllCaches()
 			store.ResetAllRetired()
+			if eng != nil {
+				eng.ResetReplicatedSpaces()
+			}
 		},
 	)
 	applier.SetPostCommitHook(store.InvalidateCommittedCounts)

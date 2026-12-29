@@ -9,6 +9,8 @@ import (
 
 	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/v2/spaces"
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 // absenceVsFailureCase describes one PebbleStore entry point that must tell a
@@ -124,6 +126,37 @@ var absenceVsFailureCases = []absenceVsFailureCase{
 		},
 	},
 	{
+		method:         "prepareSpaceCopy",
+		routesPointGet: true,
+		faultPrefix:    prefix.EmbedModel,
+		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {
+			spec := spaces.SpaceSpec{Provider: "test", EndpointID: "test", Model: "orchard", Dim: 2, Revision: "1", Pooling: "cls", Truncation: "256", Normalization: "l2", Quantization: "float32"}
+			id, err := spec.ID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := msgpack.Marshal(ActiveManifest(spaces.Space{ID: id, Dim: 2}, spec, id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := s.VaultPrefix("populated")
+			for _, vault := range [][8]byte{ws, target} {
+				if err := s.db.Set(keys.SpaceManifestKey(vault), raw, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return keys.SpaceManifestKey(target)
+		},
+		absent: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			_, err := s.MergeVaultData(context.Background(), ws, s.VaultPrefix("empty"), nil)
+			return err
+		},
+		call: func(s *PebbleStore, ws [8]byte, src, dst ULID) error {
+			_, err := s.MergeVaultData(context.Background(), ws, s.VaultPrefix("populated"), nil)
+			return err
+		},
+	},
+	{
 		method:         "prepareCopiedRecord",
 		routesPointGet: true,
 		faultPrefix:    prefix.Engram,
@@ -164,7 +197,7 @@ var absenceVsFailureCases = []absenceVsFailureCase{
 		},
 	},
 	{
-		method:         "ApplyEmbeddingAtomic",
+		method:         "applyEmbeddingAtomic",
 		routesPointGet: true,
 		faultPrefix:    prefix.Engram,
 		seed: func(t *testing.T, s *PebbleStore, ws [8]byte, src, dst ULID) []byte {

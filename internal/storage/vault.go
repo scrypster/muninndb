@@ -242,6 +242,10 @@ func (ps *PebbleStore) RenameVaultWithConfig(ws [8]byte, oldName, newName string
 			return err
 		}
 	}
+	calibration := append(keys.EmbedModelKey(ws), 'c')
+	if err := batch.DeleteRange(calibration, keys.PrefixUpperBound(calibration), nil); err != nil {
+		return err
+	}
 	if err := queueVaultName(batch, ws, newName); err != nil {
 		return err
 	}

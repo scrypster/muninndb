@@ -29,6 +29,8 @@ type vaultArchive struct {
 	file     *os.File
 	width    int
 	sections map[byte]archiveSection
+	active   []byte
+	callers  map[ULID]bool
 }
 
 func (a *vaultArchive) close() {
@@ -168,12 +170,23 @@ func (a *vaultArchive) validate(ctx context.Context, ws [8]byte, opts ImportOpts
 	var decoder erf.ScanDecoder
 	var previous ULID
 	a.sections = make(map[byte]archiveSection)
+	a.callers = make(map[ULID]bool)
 	r := archiveSection{data: a.data, size: a.size}.reader(ws)
 	var offset int64
 	err := r.scan(ctx, func(key, value []byte) error {
 		p := key[0]
 		if !slices.Contains(vaultScopedExportPrefixes, p) {
 			return fmt.Errorf("unexpected vault prefix 0x%02x", p)
+		}
+		if p == prefix.EmbedModel {
+			switch {
+			case len(key) == 26 && key[9] == 'a' && len(value) == 1 && value[0] == 1:
+				a.callers[ULID(key[10:])] = true
+			case len(key) == 10 && key[9] == 's' && a.active == nil:
+				a.active = bytes.Clone(value)
+			default:
+				return fmt.Errorf("invalid archive embedding metadata")
+			}
 		}
 		section, seen := a.sections[p]
 		if !seen {

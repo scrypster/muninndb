@@ -484,6 +484,14 @@ func (ps *PebbleStore) SetDigestFlagIfLive(ctx context.Context, ws [8]byte, id U
 }
 
 func (ps *PebbleStore) ApplyEmbeddingAtomic(ctx context.Context, ws [8]byte, id ULID, vec []float32, flag uint16, expectedInputHash [32]byte, autoLinks []EmbeddingAutoLink) (bool, error) {
+	return ps.applyEmbeddingAtomic(ctx, ws, id, vec, flag, expectedInputHash, autoLinks, nil)
+}
+
+func (ps *PebbleStore) RepairSpaceEmbedding(ctx context.Context, ws [8]byte, id ULID, vec []float32, hash [32]byte, searchable func(*Engram) bool) (bool, error) {
+	return ps.applyEmbeddingAtomic(ctx, ws, id, vec, 0, hash, nil, searchable)
+}
+
+func (ps *PebbleStore) applyEmbeddingAtomic(ctx context.Context, ws [8]byte, id ULID, vec []float32, flag uint16, expectedInputHash [32]byte, autoLinks []EmbeddingAutoLink, repair func(*Engram) bool) (bool, error) {
 	if len(vec) == 0 {
 		return false, errors.New("apply embedding: empty vector")
 	}
@@ -525,7 +533,11 @@ func (ps *PebbleStore) ApplyEmbeddingAtomic(ctx context.Context, ws [8]byte, id 
 		}
 		return false, fmt.Errorf("ApplyEmbeddingAtomic: get engram: %w", err)
 	}
-	if eng.State == StateSoftDeleted || eng.State == StateArchived {
+	if repair != nil {
+		if !repair(eng) || len(eng.Embedding) > 0 {
+			return false, ErrSupersededDeleted
+		}
+	} else if eng.State == StateSoftDeleted || eng.State == StateArchived {
 		return false, ErrSupersededDeleted
 	}
 	if expectedInputHash != ([32]byte{}) && EnrichmentInputHash(eng) != expectedInputHash {

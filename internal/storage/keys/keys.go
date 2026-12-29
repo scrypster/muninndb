@@ -1231,3 +1231,15 @@ func DigestFailureEngramPrefix(ws [8]byte, id [16]byte) []byte {
 	copy(key[9:25], id[:])
 	return key
 }
+
+func CallerEmbeddingKey(ws [8]byte, id [16]byte) []byte {
+	return append(append(EmbedModelKey(ws), 'a'), id[:]...)
+}
+
+func SpaceVectorPrefix(ws [8]byte, id [32]byte) []byte {
+	return append(append(EmbedModelKey(ws), 'v'), id[:]...)
+}
+
+func SpaceManifestKey(ws [8]byte) []byte {
+	return append(EmbedModelKey(ws), 's')
+}

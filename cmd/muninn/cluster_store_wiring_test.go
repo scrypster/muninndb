@@ -68,7 +68,7 @@ func TestWireApplierToStore_FollowerCountsAreNotCertified(t *testing.T) {
 	b.Close()
 
 	applier := replication.NewApplier(db)
-	wireApplierToStore(applier, store)
+	wireApplierToStore(applier, store, nil)
 	if err := applier.Apply(replication.ReplicationEntry{Seq: 1, Op: replication.OpBatch, Value: repr}); err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestWireApplierToStore_SerializesEvolveRepairWithReplicatedDelete(t *testin
 		delBatch.Close()
 
 		applier := replication.NewApplier(db)
-		wireApplierToStore(applier, store)
+		wireApplierToStore(applier, store, nil)
 		return store, applier, ws, id, repr
 	}
 
@@ -481,7 +481,7 @@ func TestWireApplierToStore_NoDeadlockAcrossRepairDeleteAndApplier(t *testing.T)
 		del3.Close()
 
 		applier := replication.NewApplier(db)
-		wireApplierToStore(applier, store)
+		wireApplierToStore(applier, store, nil)
 
 		return &fixture{
 			store:       store,
@@ -793,7 +793,7 @@ func TestWireApplierToStore_NoDeadlockAcrossRepairDeleteAndApplier(t *testing.T)
 		delBatch.Close()
 
 		applier := replication.NewApplier(db)
-		wireApplierToStore(applier, store)
+		wireApplierToStore(applier, store, nil)
 
 		deleteEntered := make(chan struct{})
 		resumeDelete := make(chan struct{})

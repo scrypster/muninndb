@@ -44,7 +44,9 @@ type Engram struct {
 	Stability      float32 // decay resistance (days)
 	AccessCount    uint32
 	State          LifecycleState
-	DedupMode      DedupMode `json:"-" msgpack:"-"`
+	DedupMode      DedupMode     `json:"-" msgpack:"-"`
+	InitialSpace   *InitialSpace `json:"-" msgpack:"-"`
+	CallerVector   bool          `json:"-" msgpack:"-"`
 	EmbedDim       EmbedDimension
 	Concept        string // required, max 512 bytes
 	CreatedBy      string // max 64 bytes

@@ -50,7 +50,7 @@ func (e *Engine) WriteBatch(ctx context.Context, reqs []*mbp.WriteRequest) ([]*m
 		ws, ok := workspaces[req.Vault]
 		if !ok {
 			var release func()
-			ws, release, err = e.vaults.BeginWrite(req.Vault)
+			ws, release, err = e.beginSpaceWrite(req.Vault)
 			if err != nil {
 				b.errs[i] = err
 				continue

@@ -139,4 +139,7 @@ func (e *Engine) runImport(job *vaultjob.Job, wsTarget [8]byte, vaultName string
 
 	metrics.ImportJobsTotal.WithLabelValues("completed").Inc()
 	e.jobManager.Complete(job)
+	if e.semantic != nil {
+		e.semantic.wake(job.Target)
+	}
 }

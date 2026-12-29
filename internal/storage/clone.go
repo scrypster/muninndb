@@ -40,6 +40,9 @@ type vaultCopy struct {
 	skipped        map[ULID]bool
 	width          int
 	model          []byte
+	active         []byte
+	sourceReader   pebble.Reader
+	archiveCallers map[ULID]bool
 }
 
 func (ps *PebbleStore) CloneVaultData(ctx context.Context, source, target [8]byte, onCopy func(int64)) (int64, error) {
@@ -75,6 +78,14 @@ func (ps *PebbleStore) copyVault(ctx context.Context, plan vaultCopy, onCopy fun
 	if err := ps.checkCopyTarget(plan.target, plan.width, string(plan.model)); err != nil {
 		return 0, err
 	}
+	raw, err := getFromReader(snap, keys.SpaceManifestKey(plan.source))
+	if err != nil {
+		return 0, err
+	}
+	if err := ps.prepareSpaceCopy(&plan, raw); err != nil {
+		return 0, err
+	}
+	plan.sourceReader = snap
 	defer ps.resetRetired(plan.target)
 	defer func() {
 		if err := ps.resetVaultCount(plan.target); err != nil {
@@ -161,12 +172,17 @@ func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan cop
 	batch := ps.db.NewBatch()
 	defer batch.Close()
 	var copied ExportResult
+	if plan.active != nil {
+		if err := batch.Set(keys.SpaceManifestKey(plan.target), plan.active, nil); err != nil {
+			return copied, err
+		}
+	}
 	var pending int64
 	var decoder erf.ScanDecoder
 	var record []byte
 	var pendingWidth int
 	flush := func() error {
-		if pending == 0 {
+		if batch.Empty() {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -227,6 +243,9 @@ func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan cop
 			if err := batch.Set(keys.EmbeddingKey(plan.target, id), vector, nil); err != nil {
 				return err
 			}
+			if err := plan.copyVectorMetadata(batch, id, vector); err != nil {
+				return err
+			}
 			pendingWidth = plan.width
 		}
 		pending++
@@ -240,6 +259,39 @@ func (ps *PebbleStore) copyRecords(ctx context.Context, plan vaultCopy, scan cop
 	}
 	err = flush()
 	return copied, err
+}
+
+func (plan vaultCopy) copyVectorMetadata(batch *pebble.Batch, id ULID, quantized []byte) error {
+	caller := plan.archiveCallers[id]
+	var raw []byte
+	if plan.sourceReader != nil {
+		marker, err := getFromReader(plan.sourceReader, keys.CallerEmbeddingKey(plan.source, id))
+		if err != nil {
+			return err
+		}
+		caller = marker != nil
+		if caller || plan.active != nil {
+			raw, err = getFromReader(plan.sourceReader, keys.HNSWNodeKey(plan.source, id, 0xff))
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if caller {
+		if err := batch.Set(keys.CallerEmbeddingKey(plan.target, id), []byte{1}, nil); err != nil {
+			return err
+		}
+	}
+	if !caller && plan.active == nil {
+		return nil
+	}
+	if raw == nil {
+		raw = encodeHNSWVector(erf.DecodeQuantizedEmbedding(quantized))
+	}
+	if len(raw) != 4*plan.width {
+		return fmt.Errorf("invalid source vector width for %s", id)
+	}
+	return batch.Set(keys.HNSWNodeKey(plan.target, id, 0xff), raw, nil)
 }
 
 func (ps *PebbleStore) prepareCopiedRecord(plan vaultCopy, key, raw []byte, meta *erf.EngramMeta) (time.Time, bool, error) {

@@ -131,6 +131,7 @@ const (
 // band phase reads these rather than re-resolving weights and hoping the two
 // agree (principle #6).
 type RelevanceCalibration struct {
+	UncalibratedBasis string
 	// ContentCeiling is w_sem + w_fts from the RESOLVED weights Run actually
 	// used — the structural maximum an honest ContentMatch can reach.
 	ContentCeiling float64

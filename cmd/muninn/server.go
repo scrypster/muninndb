@@ -1538,9 +1538,6 @@ func runServer() {
 		storeCfg.RepLogCommit = replication.LocalCommitFunc(coordinator, repLog)
 	}
 	store := storage.NewPebbleStore(db, storeCfg)
-	if applier != nil {
-		wireApplierToStore(applier, store)
-	}
 
 	// Run startup migrations before the engine is built.
 	runStartupMigrations(context.Background(), store)
@@ -1568,16 +1565,6 @@ func runServer() {
 	enrichPlugin := providers.enrichPlugin
 	pluginRegistry := providers.registry
 
-	// Resolve the model identifier for the COG-26 semantic noise-baseline
-	// registry (internal/plugin/embed/baseline.go). embedPlugin's concrete
-	// type (*embedpkg.EmbedService for every built-in provider) exposes it;
-	// an unrecognized plugin type leaves this empty, which resolveSemanticBaseline
-	// treats as "unknown model" — identity transform + WARN, never a guess.
-	embedModelName := ""
-	if m, ok := embedPlugin.(interface{ Model() string }); ok {
-		embedModelName = m.Model()
-	}
-
 	// Determine embedder provider and model for the status endpoint.
 	embedInfo := resolveEmbedInfo(savedPluginCfg)
 	// Wire hardware acceleration flag once at startup (captured before first request).
@@ -1588,13 +1575,14 @@ func runServer() {
 		}
 	}
 
-	// Warn loudly when the active embedder's dimension differs from a vault's
-	// existing vectors: per-operation guards will refuse mismatched embeddings
-	// rather than silently splitting the vault (issue #582). Advisory only —
-	// a mismatched vault keeps serving FTS recall (#578 contract), and one
-	// legacy vault must not prevent the server from starting for the others.
-	if embedPlugin != nil {
-		warnVaultDimMismatches(store, embedPlugin.Dimension())
+	spaceConfig, err := serverSpaceConfig(db, savedPluginCfg, embedInfo, embedPlugin)
+	if err != nil {
+		slog.Error("invalid embedding space", "error", err)
+		os.Exit(1)
+	}
+	if spaceConfig != nil {
+		embedInfo.Provider = spaceConfig.Spec.Provider
+		embedInfo.Model = spaceConfig.Spec.Model
 	}
 
 	// Build HNSW registry (multi-vault, lazy-loading)
@@ -1684,6 +1672,7 @@ func runServer() {
 
 	// Build engine API - pass the full worker implementations
 	eng := engine.NewEngine(engine.EngineConfig{
+		Spaces:           spaceConfig,
 		Store:            store,
 		AuthStore:        authStore,
 		FTSIndex:         ftsIndex,
@@ -1694,7 +1683,7 @@ func runServer() {
 		ConfidenceWorker: confidenceWorkerImpl.Worker,
 		Embedder:         embedder,
 		HNSWRegistry:     hnswRegistry,
-		EmbedModelName:   embedModelName,
+		EmbedModelName:   embedInfo.Model,
 		// The persisted auth secret keys read-only query ids (ro2./ro1.) and the
 		// label pipeline's credential/session hashes, so ids survive restarts.
 		QueryIDSecret: sessionSecret,
@@ -1703,6 +1692,9 @@ func runServer() {
 		WriteGate:     clusterWriteGate,
 	})
 
+	if applier != nil {
+		wireApplierToStore(applier, store, eng)
+	}
 	eng.SetTransitionWorker(transitionWorkerImpl)
 
 	latTracker := latency.New()
@@ -2002,7 +1994,7 @@ func runServer() {
 	// It runs continuously, picking up newly written engrams via Notify() or its poll ticker.
 	var retroProcessor *plugin.RetroactiveProcessor
 	if embedPlugin != nil {
-		retroProcessor = plugin.NewRetroactiveProcessor(pStore, embedPlugin, plugin.DigestEmbed)
+		retroProcessor = plugin.NewRetroactiveProcessor(engine.SpaceEmbeddingStore(eng, pStore), embedPlugin, plugin.DigestEmbed)
 		if coordinator != nil {
 			retroProcessor.SetReplicaProbe(coordinator.IsFollower)
 		}

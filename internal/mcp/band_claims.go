@@ -18,9 +18,6 @@ import (
 // every vault's agents read (principle #11).
 
 // bandGoverningSentence precedes every full list of band claims.
-// The noise floor is the EMBEDDING MODEL's (a per-model lookup, operator-
-// overridable via semantic_floor), and the band edges are fixed ratios of the
-// default gate and the content ceiling: nothing here is measured per vault.
 const bandGoverningSentence = "The band reports how much evidence a memory has against your query, measured against " +
 	"the noise floor of the embedding model in use (operator-overridable), with fixed band edges. It does not report whether " +
 	"the memory answers your question; nothing in MuninnDB computes that."

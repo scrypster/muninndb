@@ -322,3 +322,46 @@ func TestRing_TotalCapAcrossVaults(t *testing.T) {
 		t.Fatalf("the most recent vault lost entries to the global cap: %d", r.Len(last))
 	}
 }
+
+func TestEstimatedTwinGuardUsesOnlyLaterWrites(t *testing.T) {
+	for _, tc := range []struct {
+		matches int
+		status  string
+	}{{25, GuardOK}, {26, GuardTooHomogeneous}} {
+		holdout := rank1(500-tc.matches, 0.62, tc.matches, 0.95)
+		scores := append(holdout, rank1(490, 0.72, 10, 0.99)...)
+		threshold, status, share := Estimate(scores)
+		if !threshold.OK || threshold.Source != "estimated" || threshold.Value != math.Nextafter(0.7249, 1) || status != tc.status || share != float64(tc.matches)/500 {
+			t.Fatalf("matches=%d threshold=%+v guard=%s share=%v", tc.matches, threshold, status, share)
+		}
+		if short, _, _ := Estimate(scores[:999]); short.OK {
+			t.Fatal("estimated from fewer than 500 training writes")
+		}
+	}
+}
+
+func TestEstimateNoEarlierNeighbor(t *testing.T) {
+	for _, n := range []int{1000, 1200} {
+		scores := make([]float64, n)
+		for i := range scores {
+			scores[i] = 0.6
+		}
+		for i := range 100 {
+			scores[i] = math.NaN()
+		}
+		hits := 0
+		if n == 1200 {
+			hits = 26
+			for i := range 10 {
+				scores[600+i] = 0.98
+			}
+		}
+		for i := range hits {
+			scores[100+i] = 0.98
+		}
+		thr, status, share := Estimate(scores)
+		if !thr.OK || status != GuardOK || share != float64(hits)/float64(n/2) {
+			t.Errorf("%d writes: threshold %+v status %s share %v", n, thr, status, share)
+		}
+	}
+}

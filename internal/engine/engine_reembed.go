@@ -30,6 +30,9 @@ func (e *Engine) StartReembedVault(ctx context.Context, vaultName, modelName str
 	if !e.store.VaultNameExists(vaultName) {
 		return nil, fmt.Errorf("vault %q: %w", vaultName, ErrVaultNotFound)
 	}
+	if e.semantic != nil && modelName != "" && modelName != e.semantic.cfg.Spec.Model {
+		return nil, fmt.Errorf("%w: requested model differs from configured embedder", ErrInvalidArgument)
+	}
 	unlock, err := e.lockVaultForJob(vaultName)
 	if err != nil {
 		return nil, err
@@ -60,6 +63,15 @@ func (e *Engine) runReembed(job *vaultjob.Job, ws [8]byte, unlock func()) {
 		}
 	}()
 
+	if e.semantic != nil {
+		defer unlock()
+		if err := e.semantic.reconcile(e.stopCtx, job.Source, ws, job); err != nil {
+			e.jobManager.Fail(job, err)
+			return
+		}
+		e.jobManager.Complete(job)
+		return
+	}
 	if err := e.resetEmbeddings(e.stopCtx, job, ws, unlock); err != nil {
 		e.jobManager.Fail(job, err)
 		return

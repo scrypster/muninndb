@@ -116,9 +116,6 @@ type EngineAPI interface {
 	// vaultName so the next boot re-scans instead of trusting a prior clean
 	// pass. Node-local: neither repair pass is leader-gated or replicated.
 	ResetRepairWatermark(ctx context.Context, vaultName string, which engine.RepairWatermarkKind) error
-	// StartReembedVault clears stale embeddings and digest flags for the named vault,
-	// allowing the RetroactiveProcessor to re-embed everything with the current model.
-	// Returns a Job immediately (202 pattern).
 	StartReembedVault(ctx context.Context, vaultName, modelName string) (*vaultjob.Job, error)
 	// CountEmbedded returns the number of engrams with the DigestEmbed flag set.
 	// vault == "" counts across the whole store; a non-empty vault scopes the
@@ -519,4 +516,9 @@ type EntityGraphEdge struct {
 	To      string  `json:"to"`
 	RelType string  `json:"rel_type"`
 	Weight  float32 `json:"weight"`
+}
+
+type vaultSpaceAdmin interface {
+	VaultSpaceStatus(context.Context, string) (engine.SpaceStatus, error)
+	RollbackVaultSpace(context.Context, string) (engine.SpaceStatus, error)
 }

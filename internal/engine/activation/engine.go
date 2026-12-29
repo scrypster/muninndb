@@ -347,6 +347,8 @@ type EngramFilter interface {
 
 // ActivateRequest is the internal activation request form.
 type ActivateRequest struct {
+	SemanticUnavailable string
+
 	VaultID          uint32
 	VaultPrefix      [8]byte // if set, used directly instead of VaultID
 	Context          []string
@@ -1188,6 +1190,12 @@ func (e *ActivationEngine) phase1And2(ctx context.Context, req *ActivateRequest,
 		p1.tokens = e.embedder.Tokenize(p1.queryStr)
 	}
 
+	if req.SemanticUnavailable != "" {
+		p1.semanticDegraded = true
+		p1.semanticDegradedReason = req.SemanticUnavailable
+		sets, err := e.phase2(ctx, req, p1, ws)
+		return p1, sets, err
+	}
 	if len(req.Embedding) > 0 {
 		p1.embedding = req.Embedding
 		sets, err := e.phase2(ctx, req, p1, ws)

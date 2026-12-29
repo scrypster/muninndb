@@ -248,3 +248,25 @@ func TestAdminRequestsAfterDefaultRename(t *testing.T) {
 	require.Equal(t, http.StatusOK, status, string(body))
 	require.Contains(t, string(body), "cargo at pier nine")
 }
+
+func TestVaultSpaceRequiresAdminSession(t *testing.T) {
+	env := newScopeEnv(t)
+	key, _, err := env.store.GenerateAPIKey(env.pinned, "reader", auth.ModeFull, nil)
+	require.NoError(t, err)
+	path := "/api/admin/vaults/" + env.pinned + "/space"
+	for _, bearer := range []string{"", key, "cap_invalid"} {
+		code, _ := env.get(t, path, bearer, false)
+		assert.Equal(t, http.StatusUnauthorized, code)
+		code, _ = env.post(t, path+"/rollback", "", bearer, false)
+		assert.Equal(t, http.StatusUnauthorized, code)
+	}
+	code, body := env.get(t, path, "", true)
+	require.Equal(t, http.StatusOK, code, string(body))
+	assert.Contains(t, string(body), `"rollback_eligible":false`)
+	code, _ = env.post(t, path+"/rollback", "", "", true)
+	assert.Equal(t, http.StatusConflict, code)
+	code, _ = env.get(t, "/api/admin/vaults/missing/space", "", true)
+	assert.Equal(t, http.StatusNotFound, code)
+	code, _ = env.get(t, "/api/admin/vaults/BAD/space", "", true)
+	assert.Equal(t, http.StatusBadRequest, code)
+}

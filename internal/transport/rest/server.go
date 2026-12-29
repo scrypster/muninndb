@@ -307,6 +307,8 @@ func NewServer(addr string, engine EngineAPI, authStore *auth.Store, sessionSecr
 	mux.HandleFunc("POST /api/admin/vaults/{name}/reindex-fts", s.withAdminMiddleware(s.withCortexWrite(s.handleReindexFTSVault)))
 	mux.HandleFunc("POST /api/admin/vaults/{name}/reindex-hnsw", s.withAdminVault(s.withCortexWrite(s.handleRebuildVectorIndex)))
 	mux.HandleFunc("POST /api/admin/vaults/{name}/repair-watermark/reset", s.withAdminMiddleware(s.handleResetRepairWatermark))
+	mux.HandleFunc("GET /api/admin/vaults/{name}/space", s.withAdminMiddleware(s.handleVaultSpace))
+	mux.HandleFunc("POST /api/admin/vaults/{name}/space/rollback", s.withAdminMiddleware(s.withCortexWrite(s.handleVaultSpace)))
 	mux.HandleFunc("POST /api/admin/vaults/{name}/reembed", s.withAdminMiddleware(s.withCortexWrite(s.handleReembedVault)))
 	mux.HandleFunc("POST /api/admin/vaults/{name}/rename", s.withAdminMiddleware(s.withCortexWrite(s.handleRenameVault)))
 	mux.HandleFunc("POST /api/admin/backup", s.withAdminMiddleware(s.handleBackup))

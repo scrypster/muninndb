@@ -20,6 +20,7 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/plugin"
+	"github.com/scrypster/muninndb/internal/v2/spaces"
 )
 
 // These handlers are mounted at /api/admin/ and require admin session auth.
@@ -365,7 +366,9 @@ func (s *Server) sendVaultError(r *http.Request, w http.ResponseWriter, err erro
 	switch {
 	case errors.Is(err, engine.ErrVaultNotFound):
 		s.sendError(r, w, http.StatusNotFound, ErrVaultNotFound, err.Error())
-	case isVaultConflict(err):
+	case errors.Is(err, engine.ErrInvalidArgument):
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, err.Error())
+	case errors.Is(err, spaces.ErrNoRollback), errors.Is(err, spaces.ErrNotReady), errors.Is(err, spaces.ErrTransition), errors.Is(err, spaces.ErrFrozen), isVaultConflict(err):
 		s.sendError(r, w, http.StatusConflict, ErrVaultForbidden, err.Error())
 	default:
 		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
@@ -1195,11 +1198,32 @@ func (s *Server) handleResetRepairWatermark(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-// handleReembedVault clears stale embeddings for a vault so the RetroactiveProcessor
-// re-embeds everything with the current model.
-// POST /api/admin/vaults/{name}/reembed
-// Body (optional): {"model": "bge-small-en-v1.5"}
-// Response 202: {"job_id": "..."}
+func (s *Server) handleVaultSpace(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if !auth.IsValidVaultName(name) {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidEngram, "invalid vault name")
+		return
+	}
+	admin, ok := s.engine.(vaultSpaceAdmin)
+	if !ok {
+		s.sendError(r, w, http.StatusNotImplemented, ErrInternal, "embedding spaces not supported")
+		return
+	}
+	op := admin.VaultSpaceStatus
+	if r.Method == http.MethodPost {
+		op = admin.RollbackVaultSpace
+	}
+	status, err := op(r.Context(), name)
+	if err != nil {
+		s.sendVaultError(r, w, err)
+		return
+	}
+	if r.Method == http.MethodPost {
+		s.EmitAudit(r, "vault.space.rollback", "vault", name, "ok", nil)
+	}
+	s.sendJSON(w, http.StatusOK, status)
+}
+
 func (s *Server) handleReembedVault(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if name == "" {

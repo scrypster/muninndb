@@ -40,6 +40,7 @@ import (
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/types"
+	"github.com/scrypster/muninndb/internal/v2/spaces"
 	"github.com/scrypster/muninndb/internal/writetwin"
 )
 
@@ -60,6 +61,7 @@ type CognitiveForwarder interface {
 
 // Engine is the cognitive database engine implementing mbp.EngineAPI.
 type Engine struct {
+	semantic  *semanticEngine
 	store     *storage.PebbleStore
 	authStore *auth.Store // nil = use Plasticity defaults (e.g. in tests)
 	fts       *fts.Index
@@ -556,6 +558,13 @@ func NewEngine(cfg EngineConfig) *Engine {
 	if cfg.WriteGate != nil {
 		e.SetWriteGate(cfg.WriteGate)
 	}
+	if cfg.Spaces != nil {
+		s, err := newSemanticEngine(e, *cfg.Spaces)
+		if err != nil {
+			panic(fmt.Errorf("invalid embedding space configuration: %w", err))
+		}
+		e.semantic = s
+	}
 	if cfg.QueryEmbedTimeout > 0 && cfg.ActivationEngine != nil {
 		cfg.ActivationEngine.SetQueryEmbedTimeout(cfg.QueryEmbedTimeout)
 	}
@@ -653,6 +662,9 @@ func NewEngine(cfg EngineConfig) *Engine {
 	e.assocWeightRepairExited = make(chan struct{})
 	// engine:spawn-ok — tracked by assocWeightRepairExited channel, drained in Stop()
 	go e.runLegacyFullWeightAssocRepair()
+	if e.semantic != nil {
+		e.spawnJob(e.semantic.run)
+	}
 
 	return e
 }
@@ -1122,18 +1134,20 @@ func (e *Engine) GetVaultEmbedDim(_ context.Context, vault string) int {
 	return e.hnswRegistry.VaultEmbedDim(ws)
 }
 
-// validateClientEmbeddingDim refuses a caller-supplied embedding whose
-// dimension differs from the vault's established dimension (issue #582),
-// BEFORE anything is persisted — the MCP layer already enforces this with
-// -32602; checking here extends the same contract to every other transport
-// (MBP, gRPC, SDKs, embedded library). The dimension peek never loads a
-// graph: cached index first, one Pebble seek otherwise.
-func (e *Engine) validateClientEmbeddingDim(wsPrefix [8]byte, vec []float32) error {
-	if len(vec) == 0 || e.hnswRegistry == nil {
-		return nil
+func (e *Engine) validateClientEmbeddingDim(ctx context.Context, ws [8]byte, vec []float32) (*storage.InitialSpace, error) {
+	if len(vec) > 0 {
+		if err := spaces.ValidateVector(len(vec), vec); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+		}
 	}
-	err := e.store.CheckEmbeddingDim(wsPrefix, e.hnswRegistry.CachedVaultDim(wsPrefix), len(vec))
-	return clientEmbeddingError(err)
+	if e.semantic != nil {
+		return e.semantic.initialSpace(ctx, ws, len(vec))
+	}
+	if len(vec) == 0 || e.hnswRegistry == nil {
+		return nil, nil
+	}
+	err := e.store.CheckEmbeddingDim(ws, e.hnswRegistry.CachedVaultDim(ws), len(vec))
+	return nil, clientEmbeddingError(err)
 }
 
 func clientEmbeddingError(err error) error {
@@ -1149,7 +1163,7 @@ func (e *Engine) UpdateTags(ctx context.Context, vault string, id storage.ULID, 
 	if err := e.refuseWrite(ctx); err != nil {
 		return err
 	}
-	wsPrefix, release, err := e.vaults.BeginWrite(vault)
+	wsPrefix, release, err := e.beginSpaceWrite(vault)
 	if err != nil {
 		return err
 	}
@@ -1186,7 +1200,7 @@ func (e *Engine) MergeDuplicates(ctx context.Context, vault string, ws [8]byte, 
 	if err := e.refuseWrite(ctx); err != nil {
 		return 0, err
 	}
-	current, release, err := e.vaults.BeginWrite(vault)
+	current, release, err := e.beginSpaceWrite(vault)
 	if err != nil {
 		return 0, err
 	}
@@ -1385,7 +1399,7 @@ func (e *Engine) writeWithPreflight(ctx context.Context, req *mbp.WriteRequest, 
 		}
 	}
 	writeStart := time.Now()
-	wsPrefix, release, err := e.vaults.BeginWrite(req.Vault)
+	wsPrefix, release, err := e.beginSpaceWrite(req.Vault)
 	if err != nil {
 		return nil, err
 	}
@@ -1484,7 +1498,7 @@ func (e *Engine) writeUpsert(ctx context.Context, wsPrefix [8]byte, req *mbp.Wri
 	if req.IdempotentID == "" {
 		return nil, fmt.Errorf("%w: upsert_mode requires a non-empty idempotent_id", ErrInvalidRequest)
 	}
-	if err := e.validateClientEmbeddingDim(wsPrefix, req.Embedding); err != nil {
+	if _, err := e.validateClientEmbeddingDim(ctx, wsPrefix, req.Embedding); err != nil {
 		return nil, err
 	}
 	// COG-38 / SEC-15: the append gate, here as well as in Write, because
@@ -1748,6 +1762,11 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 	}
 	defer release()
 
+	if e.semantic != nil {
+		gate := &e.semantic.vault(wsPrefix).gate
+		gate.RLock()
+		defer gate.RUnlock()
+	}
 	// Pin a Pebble snapshot so all read phases see a consistent point-in-time view.
 	ctx, snap := e.store.NewSnapshotContext(ctx)
 	defer snap.Close()
@@ -1853,8 +1872,8 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 	// Scoring plan (hops, recall-mode preset, weights, COG-26 floor, COG-6
 	// threshold coerce, preset application) is resolved in ONE pure function
 	// so the recall-mode census can see exactly what reaches the scorer.
-	actReq.Weights, actReq.Threshold, actReq.HopDepth = resolveScoringPlan(req, &resolved,
-		e.resolveSemanticBaseline(req.Vault, wsPrefix, resolved), semanticFloorExplicitlyDisabled(resolved))
+	baseline, calibrationBasis := e.recallFloor(req.Vault, wsPrefix, resolved, actReq)
+	actReq.Weights, actReq.Threshold, actReq.HopDepth = resolveScoringPlan(req, &resolved, baseline, semanticFloorExplicitlyDisabled(resolved))
 	e.warnInertACTRDecay(req.Vault, vaultPlasticity, resolved, actReq.Weights, req.Weights)
 
 	// Convert filters if provided
@@ -1914,6 +1933,7 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 		metrics.RecallErrorsTotal.WithLabelValues(req.Vault, reason).Inc()
 		return nil, fmt.Errorf("activation: %w", err)
 	}
+	result.Calibration.UncalibratedBasis = calibrationBasis
 	metrics.EngineActivationsTotal.Inc()
 	// #606: recall-health signal for the silent embed->BM25 fallback (#578,
 	// hardened for reachability by #658). result.SemanticDegraded already
@@ -2875,7 +2895,7 @@ func (e *Engine) Forget(ctx context.Context, req *mbp.ForgetRequest) (*mbp.Forge
 	if err := e.refuseWrite(ctx); err != nil {
 		return nil, err
 	}
-	wsPrefix, release, err := e.vaults.BeginWrite(req.Vault)
+	wsPrefix, release, err := e.beginSpaceWrite(req.Vault)
 	if err != nil {
 		return nil, err
 	}
@@ -3225,7 +3245,7 @@ func (e *Engine) Restore(ctx context.Context, vault, id string) (*storage.Engram
 	if err := e.refuseWrite(ctx); err != nil {
 		return nil, err
 	}
-	ws, release, err := e.vaults.BeginWrite(vault)
+	ws, release, err := e.beginSpaceWrite(vault)
 	if err != nil {
 		return nil, err
 	}
@@ -3483,7 +3503,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 	if err := e.refuseWrite(ctx); err != nil {
 		return nil, err
 	}
-	wsPrefix, release, err := e.vaults.BeginWrite(vault)
+	wsPrefix, release, err := e.beginSpaceWrite(vault)
 	if err != nil {
 		return nil, err
 	}
@@ -3491,7 +3511,8 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 
 	// Refuse a mismatched caller-supplied embedding before anything is
 	// persisted (issue #582).
-	if err := e.validateClientEmbeddingDim(wsPrefix, embedding); err != nil {
+	initial, err := e.validateClientEmbeddingDim(ctx, wsPrefix, embedding)
+	if err != nil {
 		return nil, err
 	}
 
@@ -3603,23 +3624,25 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		newConfidence = *confOverride
 	}
 	newEng := &storage.Engram{
-		DedupMode:  dedupMode(upsertKeyHash != nil),
-		ID:         newULID,
-		Concept:    concept,
-		Content:    newContent,
-		Tags:       oldEng.Tags,
-		MemoryType: oldEng.MemoryType,
-		TypeLabel:  oldEng.TypeLabel,
-		Importance: newImportance,
-		Confidence: newConfidence, // 1.0 or the caller's value; never the predecessor's (#872, #901)
-		Stability:  30.0,
-		State:      storage.StateActive,
-		CreatedAt:  now,
-		UpdatedAt:  now,
-		LastAccess: now,
-		Embedding:  embedding,
-		Trust:      newTrust,
-		ValidFrom:  effectiveAt,
+		DedupMode:    dedupMode(upsertKeyHash != nil),
+		ID:           newULID,
+		Concept:      concept,
+		Content:      newContent,
+		Tags:         oldEng.Tags,
+		MemoryType:   oldEng.MemoryType,
+		TypeLabel:    oldEng.TypeLabel,
+		Importance:   newImportance,
+		Confidence:   newConfidence, // 1.0 or the caller's value; never the predecessor's (#872, #901)
+		Stability:    30.0,
+		State:        storage.StateActive,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+		LastAccess:   now,
+		Embedding:    embedding,
+		InitialSpace: initial,
+		CallerVector: e.semantic != nil && len(embedding) > 0,
+		Trust:        newTrust,
+		ValidFrom:    effectiveAt,
 	}
 
 	// Carry the predecessor's entity links and relationship records forward
@@ -3889,7 +3912,7 @@ func (e *Engine) Consolidate(ctx context.Context, vault string, ids []string, me
 	if len(ids) > 50 {
 		return nil, fmt.Errorf("consolidate: too many ids (max 50, got %d)", len(ids))
 	}
-	wsPrefix, release, err := e.vaults.BeginWrite(vault)
+	wsPrefix, release, err := e.beginSpaceWrite(vault)
 	if err != nil {
 		return nil, err
 	}
@@ -4296,7 +4319,7 @@ func (e *Engine) pruneVaultAt(ctx context.Context, vaultName string, now time.Ti
 	opCtx, stop := e.vaultOpContext(ctx)
 	defer stop()
 
-	ws, release, err := e.vaults.BeginWrite(vaultName)
+	ws, release, err := e.beginSpaceWrite(vaultName)
 	if err != nil {
 		return 0, err
 	}

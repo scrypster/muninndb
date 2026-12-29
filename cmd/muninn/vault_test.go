@@ -684,3 +684,48 @@ func TestRunVaultPlasticity_InvalidValue(t *testing.T) {
 		t.Errorf("expected invalid-value error, got: %q", out)
 	}
 }
+
+func TestVaultSpaceCommands(t *testing.T) {
+	for _, tc := range []struct {
+		args                  []string
+		input, method, suffix string
+		status                int
+		failure               string
+	}{
+		{[]string{"status", "library"}, "", "GET", "", 200, ""},
+		{[]string{"rollback", "library", "--yes"}, "", "POST", "/rollback", 200, ""},
+		{[]string{"rollback", "library"}, "library\n", "POST", "/rollback", 409, "grace expired"},
+		{[]string{"rollback", "library"}, "different\n", "", "", 0, "cancelled"},
+		{[]string{"status", "library", "--yes"}, "", "", "", 0, "Usage"},
+		{[]string{"rollback", "../other", "--yes"}, "", "", "", 0, "Usage"},
+		{[]string{"rollback", "library", "--force"}, "", "", "", 0, "Usage"},
+		{[]string{"list"}, "", "", "", 0, "Usage"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			cleanup := withMockVaultServer(t, func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, tc.method, r.Method)
+				assert.Equal(t, "/api/admin/vaults/library/space"+tc.suffix, r.URL.RequestURI())
+				cookie, err := r.Cookie("muninn_session")
+				if assert.NoError(t, err) {
+					assert.Equal(t, "test-session", cookie.Value)
+				}
+				if tc.status == 409 {
+					w.WriteHeader(409)
+					io.WriteString(w, `{"error":{"message":"grace expired"}}`)
+					return
+				}
+				io.WriteString(w, `{"vault":"library","active":{"model":"custom"},"rollback_eligible":true}`)
+			})
+			defer cleanup()
+			vaultCookieHost = hostOf(vaultAdminBase)
+			var err error
+			out := captureStdout(func() { err = runVaultSpace(tc.args, strings.NewReader(tc.input)) })
+			if tc.failure != "" {
+				assert.ErrorContains(t, err, tc.failure)
+				return
+			}
+			assert.NoError(t, err)
+			assert.JSONEq(t, `{"vault":"library","active":{"model":"custom"},"rollback_eligible":true}`, out)
+		})
+	}
+}

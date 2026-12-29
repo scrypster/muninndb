@@ -123,6 +123,9 @@ func (e *Engine) runVaultCopy(ctx context.Context, job *vaultjob.Job, source, ta
 		return
 	}
 	e.jobManager.Complete(job)
+	if e.semantic != nil {
+		e.semantic.wake(job.Target)
+	}
 }
 
 func (e *Engine) copyVault(ctx context.Context, job *vaultjob.Job, source, target [8]byte, deleteSource bool) error {

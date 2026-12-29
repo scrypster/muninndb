@@ -207,7 +207,7 @@ type Memory struct {
 	// "allocate an annotations object at all" predicate has already silently
 	// dropped a field once (#764). A top-level field cannot be dropped by it.
 	RelevanceBand string `json:"relevance_band,omitempty"`
-	// RelevanceBandBasis names WHY, for filter_match and uncalibrated only.
+	// RelevanceBandBasis includes calibration_pending, calibration_unavailable and calibration_disabled for uncalibrated rows.
 	RelevanceBandBasis string    `json:"relevance_band_basis,omitempty"`
 	Confidence         float32   `json:"confidence"`
 	Why                string    `json:"why,omitempty"`

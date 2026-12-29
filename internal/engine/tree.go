@@ -132,7 +132,7 @@ func (e *Engine) RememberTree(ctx context.Context, req *RememberTreeRequest) (*R
 	if err := validateTreeNode(req.Root, 0); err != nil {
 		return nil, fmt.Errorf("RememberTree: %w", err)
 	}
-	ws, release, err := e.vaults.BeginWrite(req.Vault)
+	ws, release, err := e.beginSpaceWrite(req.Vault)
 	if err != nil {
 		return nil, err
 	}
@@ -157,6 +157,11 @@ func (e *Engine) RememberTree(ctx context.Context, req *RememberTreeRequest) (*R
 			}
 		}
 		engrams[i] = eng
+	}
+
+	engrams[0].InitialSpace, err = e.validateClientEmbeddingDim(ctx, ws, nil)
+	if err != nil {
+		return nil, err
 	}
 
 	// Phase 1: write all engram records in a single atomic Pebble batch.
@@ -249,7 +254,7 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 	if input == nil {
 		return nil, fmt.Errorf("add child: input must not be nil")
 	}
-	ws, release, err := e.vaults.BeginWrite(vault)
+	ws, release, err := e.beginSpaceWrite(vault)
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +266,8 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 
 	// Refuse a mismatched caller-supplied embedding before anything is
 	// persisted (issue #582).
-	if err := e.validateClientEmbeddingDim(ws, input.Embedding); err != nil {
+	initial, err := e.validateClientEmbeddingDim(ctx, ws, input.Embedding)
+	if err != nil {
 		return nil, err
 	}
 
@@ -280,12 +286,14 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 
 	// Build the child engram struct directly (same pattern as RememberTree).
 	child := &storage.Engram{
-		DedupMode: storage.DedupIndependent,
-		Concept:   input.Concept,
-		Content:   input.Content,
-		Tags:      slices.Clone(input.Tags),
-		Embedding: slices.Clone(input.Embedding),
-		Trust:     storage.TrustInferred, // all new MCP writes default to inferred
+		DedupMode:    storage.DedupIndependent,
+		Concept:      input.Concept,
+		Content:      input.Content,
+		Tags:         slices.Clone(input.Tags),
+		Embedding:    slices.Clone(input.Embedding),
+		InitialSpace: initial,
+		CallerVector: e.semantic != nil && len(input.Embedding) > 0,
+		Trust:        storage.TrustInferred, // all new MCP writes default to inferred
 	}
 	if input.Type != "" {
 		if mt, ok := storage.ParseMemoryType(input.Type); ok {

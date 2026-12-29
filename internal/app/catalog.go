@@ -60,6 +60,8 @@ func newDefaultCatalog() *OpCatalog {
 		{Name: "hello", Class: ClassControl, Scope: ScopeVault},
 		{Name: "subscribe", Class: ClassRead, Scope: ScopeVault},
 		{Name: "unsubscribe", Class: ClassRead, Scope: ScopeVault},
+		{Name: "vault_space_status", Class: ClassAdmin, Scope: ScopeAdmin},
+		{Name: "vault_space_rollback", Class: ClassAdmin, Scope: ScopeAdmin, LeaderRequired: true},
 		{Name: "change_admin_password", Class: ClassAdmin, Scope: ScopeAdmin, LeaderRequired: true},
 
 		{Name: "contradictions", MCPTool: "muninn_contradictions", Class: ClassRead, Scope: ScopeVault},

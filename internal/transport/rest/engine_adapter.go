@@ -586,3 +586,11 @@ func (w *RESTEngineWrapper) GetBatchEngramLinks(ctx context.Context, req *BatchG
 	}
 	return &BatchGetEngramLinksResponse{Links: result}, nil
 }
+
+func (w *RESTEngineWrapper) VaultSpaceStatus(ctx context.Context, name string) (engine.SpaceStatus, error) {
+	return w.engine.VaultSpaceStatus(ctx, name)
+}
+
+func (w *RESTEngineWrapper) RollbackVaultSpace(ctx context.Context, name string) (engine.SpaceStatus, error) {
+	return w.engine.RollbackVaultSpace(ctx, name)
+}

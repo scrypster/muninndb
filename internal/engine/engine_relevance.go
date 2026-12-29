@@ -215,6 +215,8 @@ func responseBandBasis(cal activation.RelevanceCalibration, semanticDegraded boo
 		// of #773, finding 3).
 		if cal.BaselineExplicitlyDisabled {
 			basis = activation.BasisSemanticFloorDisabled
+		} else if cal.UncalibratedBasis != "" {
+			basis = cal.UncalibratedBasis
 		} else {
 			basis = activation.BasisNoModelBaseline
 		}

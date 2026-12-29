@@ -91,7 +91,7 @@ func (l *ReplicationLog) appendWith(batch *pebble.Batch, entry ReplicationEntry,
 	if err != nil {
 		return 0, err
 	}
-	if !batch.Empty() && len(data) > mbp.MaxPayloadSize {
+	if len(data) > mbp.MaxPayloadSize {
 		return 0, fmt.Errorf("replication entry is %d bytes, exceeds the %d byte frame limit", len(data), mbp.MaxPayloadSize)
 	}
 	if err := batch.Set(replicationEntryKey(entry.Seq), data, nil); err != nil {

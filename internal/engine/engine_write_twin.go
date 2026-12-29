@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -522,13 +523,16 @@ func (e *Engine) twinThreshold(vault string, ws [8]byte) writetwin.Threshold {
 	if model == "" {
 		model = e.embedModelName
 	}
+	if e.semantic != nil && !e.semantic.cfg.Bundled {
+		model = ""
+	}
 	return writetwin.ResolveThreshold(resolved.WriteTwinThresholdOverride, model, embedpkg.WriteTwinHint)
 }
 
 // twinGuardStatus evaluates the vault's homogeneity guard against t, kicking
 // an asynchronous (re)computation when there is none or it is over an hour
 // old. "calibrating" means no measurement exists yet in this process.
-func (e *Engine) twinGuardStatus(ws [8]byte, thr float64) (status string, share float64) {
+func (e *Engine) twinGuardStatus(ws [8]byte, thr writetwin.Threshold) (writetwin.Threshold, string, float64) {
 	t := e.twin
 	t.mu.Lock()
 	g := t.guards[ws]
@@ -579,13 +583,17 @@ func (e *Engine) twinGuardStatus(ws [8]byte, thr float64) (status string, share 
 		}()
 	}
 	if !computed {
-		return twinCalibrating, 0
+		return thr, twinCalibrating, 0
 	}
-	return writetwin.GuardVerdictMin(rank1, thr, t.guardMinSample)
+	if !thr.OK {
+		return writetwin.Estimate(rank1)
+	}
+	status, share := writetwin.GuardVerdictMin(rank1[:min(len(rank1), writetwin.GuardMaxSample)], thr.Value, t.guardMinSample)
+	return thr, status, share
 }
 
 // computeTwinGuard samples the vault's most recent vectored, non-successor
-// active engrams (up to GuardMaxSample) and returns each one's nearest
+// active engrams (up to twice GuardMaxSample) and returns each one's nearest
 // EARLIER neighbour cosine via HNSW (NaN when none of its 11 nearest is
 // earlier — an approximation that can only under-count would-flags for a
 // sample whose top neighbours are all newer). Read-only.
@@ -612,7 +620,7 @@ func (e *Engine) computeTwinGuard(ctx context.Context, ws [8]byte) []float64 {
 	}
 	var out []float64
 	const chunk = 200
-	for end := len(ids); end > 0 && len(out) < writetwin.GuardMaxSample; end -= chunk {
+	for end := len(ids); end > 0 && len(out) < 2*writetwin.GuardMaxSample; end -= chunk {
 		start := end - chunk
 		if start < 0 {
 			start = 0
@@ -626,7 +634,7 @@ func (e *Engine) computeTwinGuard(ctx context.Context, ws [8]byte) []float64 {
 		if err != nil {
 			return out
 		}
-		for i := len(part) - 1; i >= 0 && len(out) < writetwin.GuardMaxSample; i-- {
+		for i := len(part) - 1; i >= 0 && len(out) < 2*writetwin.GuardMaxSample; i-- {
 			if ctx.Err() != nil {
 				return out
 			}
@@ -767,13 +775,13 @@ func (e *Engine) processTwinJob(job twinJob) {
 	start := t.now()
 	ctx := storage.ContextWithNoAccessCacheStamp(context.Background())
 	vault := e.twinVaultName(job.ws, job.meta.vault)
-	thr := e.twinThreshold(vault, job.ws)
+	thr, guard, _ := e.twinGuardStatus(job.ws, e.twinThreshold(vault, job.ws))
 	if !thr.OK {
 		metrics.WriteTwinCheckedTotal.WithLabelValues("retro", "unavailable").Inc()
-		metrics.WriteTwinUnavailableTotal.WithLabelValues(twinNoModelHint).Inc()
+		metrics.WriteTwinUnavailableTotal.WithLabelValues(cmp.Or(guard, twinNoModelHint)).Inc()
 		return
 	}
-	guard, _ := e.twinGuardStatus(job.ws, thr.Value)
+
 	newID := storage.ULID(job.entry.ID)
 	named := map[storage.ULID]bool{}
 	flagged := false
@@ -929,9 +937,9 @@ func (e *Engine) WriteTwinInline(ctx context.Context, vault, newID string, rende
 		return r
 	}
 
-	thr := e.twinThreshold(vault, ws)
+	thr, guard, _ := e.twinGuardStatus(ws, e.twinThreshold(vault, ws))
 	if !thr.OK {
-		return unavailable(twinNoModelHint, nil)
+		return unavailable(cmp.Or(guard, twinNoModelHint), nil)
 	}
 	base := &WriteTwinResult{Threshold: thr.Value, ThresholdSource: thr.Source}
 	t.mu.Lock()
@@ -940,7 +948,7 @@ func (e *Engine) WriteTwinInline(ctx context.Context, vault, newID string, rende
 	if feed == nil {
 		return unavailable(twinNoEmbedder, base)
 	}
-	guard, _ := e.twinGuardStatus(ws, thr.Value)
+
 	if guard != writetwin.GuardOK {
 		// No wait: nothing could be shown. The shadow worker still logs this
 		// write from the embed hook (no waiter registered → it owns it).

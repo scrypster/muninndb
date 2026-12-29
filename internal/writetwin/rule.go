@@ -14,6 +14,8 @@ package writetwin
 import (
 	"math"
 	"strings"
+
+	"github.com/scrypster/muninndb/internal/v2/calibration"
 )
 
 // Mode is the process-wide switch, read once at startup from
@@ -241,4 +243,17 @@ func WilsonLower(k, n int) float64 {
 	center := (p + z*z/(2*nf)) / den
 	half := z * math.Sqrt(p*(1-p)/nf+z*z/(4*nf*nf)) / den
 	return center - half
+}
+
+func Estimate(newestFirst []float64) (Threshold, string, float64) {
+	writes := make([]calibration.OrdinaryWrite, 0, len(newestFirst))
+	for i := len(newestFirst) - 1; i >= 0; i-- {
+		score := newestFirst[i]
+		if math.IsNaN(score) {
+			score = -1
+		}
+		writes = append(writes, calibration.OrdinaryWrite{Sequence: uint64(len(writes) + 1), EarlierNeighborMax: score})
+	}
+	estimate := calibration.ResolveTwin(calibration.Profile{}, nil, writes)
+	return Threshold{Value: estimate.Value, Source: estimate.Source, OK: estimate.Source == "estimated"}, estimate.GuardStatus, estimate.Share
 }

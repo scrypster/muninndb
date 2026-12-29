@@ -15,6 +15,7 @@ import (
 	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/types"
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 // vaultScopedExportPrefixes lists every prefix scoped by a vault workspace
@@ -29,7 +30,7 @@ var vaultScopedExportPrefixes = []byte{
 	prefix.CreatorIndex, prefix.RelevanceBucket, prefix.Coherence, prefix.VaultWeights,
 	prefix.AssocWeightIndex, prefix.VaultCount, prefix.Provenance, prefix.BucketMigration,
 	prefix.Embedding, prefix.Episode, prefix.FTSVersion, prefix.Ordinal, prefix.ContentHash, prefix.RawTagRange,
-	prefix.UpsertKey,
+	prefix.UpsertKey, prefix.EmbedModel,
 }
 
 // ExportVaultData streams all vault-scoped keys to w as a gzip'd tar archive.
@@ -52,6 +53,28 @@ func (ps *PebbleStore) ExportVaultData(
 	defer snap.Close()
 	scan := func(visit func(key, value []byte) error) error {
 		for _, p := range vaultScopedExportPrefixes {
+			if p == prefix.EmbedModel {
+				if err := ps.scanVaultPrefix(ctx, snap, ws, p, func(key, value []byte) error {
+					if len(key) == 26 && key[9] == 'a' {
+						return visit(key, value)
+					}
+					if len(key) != 10 || key[9] != 's' {
+						return nil
+					}
+					m, err := portableManifest(value, opts.EmbedderModel, opts.Dimension)
+					if err != nil || m == nil {
+						return err
+					}
+					data, err := msgpack.Marshal(m)
+					if err != nil {
+						return err
+					}
+					return visit(key, data)
+				}); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := ps.scanVaultPrefix(ctx, snap, ws, p, visit); err != nil {
 				return fmt.Errorf("export prefix 0x%02x: %w", p, err)
 			}

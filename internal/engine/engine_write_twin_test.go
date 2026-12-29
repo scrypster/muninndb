@@ -459,7 +459,7 @@ func TestWriteTwin_HomogeneousVaultGoesShadowAndSaysSo(t *testing.T) {
 	}
 }
 
-func TestWriteTwin_UnknownModelHasNoHint(t *testing.T) {
+func TestWriteTwin_UnknownModelGuard(t *testing.T) {
 	if v, ok := embedpkg.WriteTwinHint("bge-small-en-v1.5"); !ok || v != 0.93 {
 		t.Fatalf("bge-small hint = %v ok=%v, want 0.93", v, ok)
 	}
@@ -468,21 +468,38 @@ func TestWriteTwin_UnknownModelHasNoHint(t *testing.T) {
 	env.eng.SetWriteTwinFeed(idleFeed{})
 	w := env.write("layout", "helix", "the helix climbs two percent per turn")
 	res := env.eng.WriteTwinInline(context.Background(), "layout", w.String(), nil)
-	if res == nil || res.Unavailable != twinNoModelHint {
-		t.Fatalf("an unregistered model must get no hint (no_model_hint), got %+v", res)
+	if res == nil || res.Unavailable != twinCalibrating {
+		t.Errorf("unmeasured guard: %+v", res)
+	}
+	env.eng.WaitWriteTimeIdle()
+	res = env.eng.WriteTwinInline(t.Context(), "layout", w.String(), nil)
+	if res == nil || res.Unavailable != writetwin.GuardColdStart {
+		t.Errorf("cold guard: %+v", res)
 	}
 	lc := captureLogs(t)
-	before := testutil.ToFloat64(metrics.WriteTwinUnavailableTotal.WithLabelValues(twinNoModelHint))
+	before := testutil.ToFloat64(metrics.WriteTwinUnavailableTotal.WithLabelValues(writetwin.GuardColdStart))
 	a := env.write("layout", "turnout", "the yard turnout uses a code 83 frog")
 	env.embed("layout", a, twinUnit(1))
 	b := env.write("layout", "turnout", "the yard turnout uses a code 83 insulated frog")
 	env.embed("layout", b, twinAt(twinUnit(1), 0.99, 2))
 	env.eng.WaitWriteTimeIdle()
-	if got := testutil.ToFloat64(metrics.WriteTwinUnavailableTotal.WithLabelValues(twinNoModelHint)) - before; got != 2 {
-		t.Fatalf("the shadow worker must count no_model_hint per write (2), counted %v", got)
+	if got := testutil.ToFloat64(metrics.WriteTwinUnavailableTotal.WithLabelValues(writetwin.GuardColdStart)) - before; got != 2 {
+		t.Fatalf("the shadow worker must count cold_start per write (2), counted %v", got)
 	}
 	if l := lc.lines(writetwin.FlagLogMsg); len(l) != 0 {
-		t.Fatalf("no hint, no rule: nothing may be flagged, got %v", l)
+		t.Fatalf("cold start: nothing may be flagged, got %v", l)
+	}
+	ws := env.store.ResolveVaultPrefix("layout")
+	scores := make([]float64, 1000)
+	for i := range scores {
+		scores[i] = 1
+	}
+	env.eng.twin.mu.Lock()
+	env.eng.twin.guards[ws].rank1 = scores
+	env.eng.twin.mu.Unlock()
+	res = env.eng.WriteTwinInline(t.Context(), "layout", w.String(), nil)
+	if res == nil || res.Unavailable != writetwin.GuardTooHomogeneous {
+		t.Errorf("homogeneous guard: %+v", res)
 	}
 }
 

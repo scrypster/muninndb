@@ -40,7 +40,9 @@ func printVaultUsage() {
 	fmt.Println("  reindex-hnsw <name>                              Rebuild the vector graph in the background")
 	fmt.Println("  repair-watermark-reset <name> --which <evolve|assoc_weight|all>  Re-arm a repair pass on this node")
 	fmt.Println("  rename      <old-name> <new-name>                  Rename a vault (metadata only)")
-	fmt.Println("  reembed     <name>                               Clear embeddings and re-embed with current model")
+	fmt.Println("  reembed     <name>                               Rebuild embeddings with the configured model")
+	fmt.Println("  space status <vault>                             Show active, shadow and rollback spaces")
+	fmt.Println("  space rollback <vault> [--yes]                   Restore the previous embedding space")
 	fmt.Println("  recall-mode <vault> [mode]                        Get or set default recall mode")
 	fmt.Println("  behavior    <vault> [--mode <mode>] [--instructions <text>]  Get or set vault behavior mode")
 	fmt.Println("  plasticity  <vault> [--preset <name>] [--set <key>=<value>]...  Get or set vault plasticity config")
@@ -90,6 +92,12 @@ func runVault(args []string) {
 
 	// Validate the subcommand before authenticating so typos get fast feedback.
 	switch sub {
+	case "space":
+		if err := validateVaultSpace(subArgs); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			osExit(1)
+			return
+		}
 	case "create", "delete", "clear", "clone", "merge", "rename", "export", "export-markdown", "import", "reindex-fts", "reindex-hnsw", "repair-watermark-reset", "reembed", "recall-mode", "behavior", "plasticity":
 	default:
 		fmt.Printf("Unknown vault command: %q\n", sub)
@@ -131,6 +139,8 @@ func runVault(args []string) {
 		runVaultReindexHNSW(subArgs)
 	case "repair-watermark-reset":
 		runVaultRepairWatermarkReset(subArgs)
+	case "space":
+		err = runVaultSpace(subArgs, os.Stdin)
 	case "reembed":
 		err = runVaultReembed(subArgs)
 	case "recall-mode":
@@ -764,8 +774,7 @@ func runVaultReembed(args []string) error {
 	if err := runVaultAction(vaultName, "reembed", nil, 30*time.Second); err != nil {
 		return err
 	}
-	fmt.Println("  Embedding flags cleared. RetroactiveProcessor will re-embed in the background.")
-	fmt.Println("  Monitor progress: GET /api/admin/embed/status")
+	fmt.Printf("  Check the active space with muninn vault space status %s.\n", vaultName)
 	return nil
 }
 
@@ -1727,4 +1736,60 @@ func runVaultPlasticity(args []string) {
 	for _, k := range keys {
 		fmt.Printf("    %s = %v\n", k, changes[k])
 	}
+}
+
+func validateVaultSpace(args []string) error {
+	if len(args) >= 2 && auth.IsValidVaultName(args[1]) {
+		switch args[0] {
+		case "status":
+			if len(args) == 2 {
+				return nil
+			}
+		case "rollback":
+			if len(args) == 2 || (len(args) == 3 && args[2] == "--yes") {
+				return nil
+			}
+		}
+	}
+	return errors.New("Usage: muninn vault space status <vault> | muninn vault space rollback <vault> [--yes]")
+}
+
+func runVaultSpace(args []string, input io.Reader) error {
+	if err := validateVaultSpace(args); err != nil {
+		return err
+	}
+	name := args[1]
+	endpoint := vaultAdminBase + "/api/admin/vaults/" + url.PathEscape(name) + "/space"
+	method := http.MethodGet
+	if args[0] == "rollback" {
+		if len(args) == 2 {
+			fmt.Fprintf(os.Stderr, "Restore the previous embedding space for %q? Type the vault name to confirm: ", name)
+			scanner := bufio.NewScanner(input)
+			if !scanner.Scan() || strings.TrimSpace(scanner.Text()) != name {
+				return errors.New("rollback cancelled")
+			}
+		}
+		endpoint += "/rollback"
+		method = http.MethodPost
+	}
+	req, err := http.NewRequest(method, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	addSessionCookie(req)
+	resp, err := httpClientForURL(endpoint, 30*time.Second).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return responseError(resp)
+	}
+	var status json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(status)
 }

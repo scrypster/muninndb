@@ -569,14 +569,16 @@ var evolveFieldBuckets = map[string]map[string]string{
 	// Derived from the NEW content. Carrying these would assert the
 	// predecessor's text is true of the successor's.
 	"contentDerived": {
-		"Content":   "the whole point of the verb",
-		"Embedding": "vector of the new content; caller-supplied or re-embedded",
-		"EmbedDim":  "dimension of the new embedding, stamped by storage on write",
-		"Summary":   "left EMPTY on purpose so the summarize stage regenerates it — a non-empty Summary is treated as caller-authoritative and would pin the stale text forever, and KeyPoints with it",
-		"KeyPoints": "produced only by the summarize stage, alongside Summary",
+		"CallerVector": "provenance belongs to the embedding supplied for the successor",
+		"Content":      "the whole point of the verb",
+		"Embedding":    "vector of the new content; caller-supplied or re-embedded",
+		"EmbedDim":     "dimension of the new embedding, stamped by storage on write",
+		"Summary":      "left EMPTY on purpose so the summarize stage regenerates it — a non-empty Summary is treated as caller-authoritative and would pin the stale text forever, and KeyPoints with it",
+		"KeyPoints":    "produced only by the summarize stage, alongside Summary",
 	},
 	// Owned by the verb itself: identity, lifecycle, and the valid-time axis.
 	"structural": {
+		"InitialSpace": "only a first write to an empty space initializes its manifest",
 		"DedupMode":    "the write chooses the lookup to update, either ordinary content or an explicit upsert key",
 		"ID":           "a new ULID; the successor is a new record linked by a supersedes association",
 		"CreatedAt":    "when this revision was created",

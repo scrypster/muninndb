@@ -61,6 +61,10 @@ func (ps *PebbleStore) applyArchive(ctx context.Context, ws [8]byte, archive *va
 		model:       []byte(archive.manifest.EmbedderModel),
 		resetAt:     resetAt,
 	}
+	if err := ps.prepareSpaceCopy(&plan, archive.active); err != nil {
+		return nil, err
+	}
+	plan.archiveCallers = archive.callers
 	src := archiveRecords{
 		ctx:     ctx,
 		records: archive.sections[prefix.Engram].reader(ws),
@@ -72,7 +76,7 @@ func (ps *PebbleStore) applyArchive(ctx context.Context, ws [8]byte, archive *va
 	}
 	for _, p := range vaultScopedExportPrefixes {
 		section := archive.sections[p]
-		if p == prefix.Engram || p == prefix.Meta || p == prefix.Embedding || section.size == 0 {
+		if p == prefix.EmbedModel || p == prefix.Engram || p == prefix.Meta || p == prefix.Embedding || section.size == 0 {
 			continue
 		}
 		if populated {
