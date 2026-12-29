@@ -139,7 +139,7 @@ func TestVoteCallerDeadline(t *testing.T) {
 			c.start(t)
 			a := c.peers["a"]
 			stallVotes(t, a, "c", tc.flushHeaders, replication.Freeze)
-			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 			defer cancel()
 			_, err := a.Call(ctx, "c", a.sessions["c"].key, replication.Request{Op: replication.Freeze})
 			if err != context.DeadlineExceeded {
@@ -160,22 +160,28 @@ func pruneLeader(t *testing.T, c *cluster, payload string) replication.Position 
 	return head
 }
 
+const snapshotTimeout = 400 * time.Millisecond
+
 func TestSnapshotProgress(t *testing.T) {
-	c := newClusterWithClock(t, monotonicClock{time.Now()}, grant, 150*time.Millisecond)
+	c := newClusterWithClock(t, monotonicClock{time.Now()}, grant, snapshotTimeout)
 	c.start(t)
 	head := pruneLeader(t, c, strings.Repeat("p", 32<<10))
 	d := c.disks["a"]
-	d.onPut = func() { time.Sleep(4 * time.Millisecond) }
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	d.onPut = func() { time.Sleep(13 * time.Millisecond) }
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
+	start := time.Now()
 	must(t, c.peers["a"].Node.CatchUp(ctx, "c"))
+	if elapsed := time.Since(start); elapsed <= 2*snapshotTimeout {
+		t.Fatalf("snapshot took %v, want more than twice the progress timeout", elapsed)
+	}
 	if len(d.installed) != 1 || d.installed[0].Head != head {
 		t.Fatal("snapshot did not install at the pruned leader's head")
 	}
 }
 
 func TestStalledSnapshot(t *testing.T) {
-	c := newClusterWithClock(t, monotonicClock{time.Now()}, grant, 200*time.Millisecond)
+	c := newClusterWithClock(t, monotonicClock{time.Now()}, grant, snapshotTimeout)
 	c.start(t)
 	a := c.peers["a"]
 	key := a.sessions["c"].key
@@ -201,7 +207,7 @@ func TestStalledSnapshot(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			timeout := 2 * time.Second
 			if mode == "request" {
-				timeout = 100 * time.Millisecond
+				timeout = snapshotTimeout / 2
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), timeout)
 			defer cancel()

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,10 +14,12 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/prefix"
+	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/storage/migrate"
 	"github.com/scrypster/muninndb/internal/types"
+	"github.com/scrypster/muninndb/internal/v2/spaces"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
@@ -471,7 +474,9 @@ func (d decoder) decode(r *Record) error {
 			return r.unresolved()
 		}
 		r.Fields = [][]byte{k[9:17], k[17:], v}
-	case prefix.Coherence, prefix.VaultWeights, prefix.EmbedModel, prefix.DreamState:
+	case prefix.EmbedModel:
+		return embeddingRecord(r)
+	case prefix.Coherence, prefix.VaultWeights, prefix.DreamState:
 		if len(k) != 9 {
 			return r.unresolved()
 		}
@@ -486,6 +491,84 @@ func (d decoder) decode(r *Record) error {
 		return r.unresolved()
 	}
 	return nil
+}
+
+func embeddingRecord(r *Record) error {
+	k, v := r.SourceKey, r.SourceValue
+	switch {
+	case len(k) == 9:
+		r.Fields = [][]byte{v}
+	case len(k) == 10 && k[9] == 's':
+		r.Family = "SpaceManifest"
+		_, err := decodeSpaceManifest(v)
+		return err
+	case len(k) == 26 && k[9] == 'a':
+		if !bytes.Equal(v, []byte{1}) {
+			return r.unresolved()
+		}
+		r.Family = "CallerEmbedding"
+		r.Fields = [][]byte{k[10:]}
+	case len(k) == 42 && k[9] == 'c':
+		r.Family = "CalibrationSnapshot"
+		r.Fields = [][]byte{k[10:], v}
+	case len(k) == 68 && k[9] == 'v':
+		id, err := parseSpaceULID(string(k[42:]))
+		if err != nil {
+			return r.unresolved()
+		}
+		r.Family = "SpaceVector"
+		r.Fields = [][]byte{k[10:42], id[:], v}
+	default:
+		return r.unresolved()
+	}
+	return nil
+}
+
+func decodeSpaceManifest(raw []byte) (*storage.SpaceManifest, error) {
+	var m storage.SpaceManifest
+	if err := decodeSpaceRow(raw, &m); err != nil {
+		return nil, fmt.Errorf("invalid embedding space manifest: %w", err)
+	}
+	s := m.State
+	if s.Epoch == 0 || s.Desired.ID == (spaces.SpaceID{}) || m.Completed < 0 || m.Completed > m.Total {
+		return nil, errors.New("invalid embedding space state")
+	}
+	for _, space := range []spaces.Space{s.Active, s.Desired, s.Previous} {
+		if space != (spaces.Space{}) && (space.Dim == 0 || m.Specs[space.ID].Dim != space.Dim) {
+			return nil, errors.New("invalid embedding space reference")
+		}
+	}
+	for id, spec := range m.Specs {
+		if actual, err := spec.ID(); err != nil || actual != id || m.Configured[id] == (spaces.SpaceID{}) {
+			return nil, errors.New("invalid embedding space identity")
+		}
+	}
+	for id, until := range m.Frozen {
+		_, known := m.Specs[id]
+		legacy := id == (spaces.SpaceID{}) && m.Legacy
+		if (!known && !legacy) || until.IsZero() || id == s.Active.ID || id == s.Desired.ID {
+			return nil, errors.New("invalid frozen embedding space")
+		}
+	}
+	if s.Previous != (spaces.Space{}) && m.Frozen[s.Previous.ID].IsZero() {
+		return nil, errors.New("missing embedding space rollback deadline")
+	}
+	if s.Cursor != "" {
+		id, err := parseSpaceULID(s.Cursor)
+		if err != nil {
+			return nil, err
+		}
+		m.State.Cursor = hex.EncodeToString(id[:])
+	}
+	return &m, nil
+}
+
+func parseSpaceULID(s string) (types.ULID, error) {
+	id, err := types.ParseULID(s)
+	if err != nil || id.String() != s || id == (types.ULID{}) {
+		return types.ULID{}, errors.New("invalid embedding space ULID")
+	}
+	return id, nil
 }
 
 func recallRecord(r *Record) error {

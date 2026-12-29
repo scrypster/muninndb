@@ -28,11 +28,12 @@ type productionTarget struct {
 }
 
 type importVault struct {
-	scope   prefix.Scope
-	name    string
-	ordinal uint64
-	spaces  map[[32]byte]codec.SpaceSpec
-	graph   legacyGraph
+	scope    prefix.Scope
+	name     string
+	ordinal  uint64
+	spaces   map[[32]byte]codec.SpaceSpec
+	manifest *importManifest
+	graph    legacyGraph
 }
 
 func NewTarget() Target { return &productionTarget{} }
@@ -85,6 +86,7 @@ func (t *productionTarget) prepare(root codec.NodeRoot, source pebble.Reader, wo
 			switch kind {
 			case v1.VaultMeta:
 				vault.name = string(v)
+				return vault.loadManifest(source, [8]byte(k[1:9]))
 			case v1.ContentHash, v1.UpsertKey:
 				if len(k) == 41 && len(v) == 16 {
 					key := ownerKey(k[1:9], v)
@@ -208,6 +210,11 @@ func (t *productionTarget) finishRows(out rowSink) error {
 		}
 		for id, spec := range v.spaces {
 			snapshot := calibration.Snapshot{Target: calibration.Target{Vault: v.name, Profile: calibration.Profile{SpaceID: id, Dim: int(spec.Dim)}}, Basis: calibration.NoModelBaseline}
+			if v.manifest != nil {
+				if saved, ok := v.manifest.snapshots[id]; ok {
+					snapshot = saved
+				}
+			}
 			raw, err := msgpack.Marshal(snapshot)
 			if err != nil {
 				return err
@@ -219,7 +226,11 @@ func (t *productionTarget) finishRows(out rowSink) error {
 				return err
 			}
 		}
-		if len(v.spaces) > 0 {
+		if v.manifest != nil {
+			if err := v.manifest.write(v.scope, out); err != nil {
+				return err
+			}
+		} else if len(v.spaces) > 0 {
 			if err := out.at(prefix.ActiveSpacePtrKey(v.scope))(codec.EncodeActiveSpacePtr(codec.ActiveSpacePtr{Epoch: 1})); err != nil {
 				return err
 			}
@@ -343,7 +354,11 @@ func (t *productionTarget) inlineEdge(ws [8]byte, src memoryID, a erf.Associatio
 }
 
 func (t *productionTarget) hasMemory(ws [8]byte, id memoryID) (bool, error) {
-	_, closer, err := t.source.Get(keys.EngramKey(ws, id))
+	return t.hasSourceKey(keys.EngramKey(ws, id))
+}
+
+func (t *productionTarget) hasSourceKey(key []byte) (bool, error) {
+	_, closer, err := t.source.Get(key)
 	if err == nil {
 		return true, closer.Close()
 	}

@@ -75,6 +75,8 @@ func (t *productionTarget) project(r Record, out rowSink) error {
 	switch r.Family {
 	case "UnresolvedLegacyRow", "LegacyMetadata", "ReplicationMetadata", "ReplicationLog", "EmbedModel":
 		return t.seal(r, out)
+	case "CallerEmbedding":
+		return nil
 	case "ReplicationHalt":
 		return out.at(prefix.ReplicationHaltKey())(codec.EncodeReplHalt(codec.ReplHalt{Reason: string(f[1])}))
 	case "ProviderHealth":
@@ -130,6 +132,15 @@ func (t *productionTarget) project(r Record, out rowSink) error {
 			return err
 		}
 		return out.at(prefix.IdempotencyReceiptKey(s, h))(codec.EncodeIdempotencyReceipt(codec.IdempotencyReceipt{EngramID: memoryID(f[1]), CreatedAtNs: int64(binary.BigEndian.Uint64(f[2]))}))
+	case "SpaceManifest":
+		if v.manifest == nil {
+			return errors.New("missing embedding space registration")
+		}
+		return t.seal(r, out)
+	case "CalibrationSnapshot":
+		return v.importCalibration(r)
+	case "SpaceVector":
+		return t.spaceVector(v, r, out)
 	case "Engram":
 		return t.memory(r, v, out)
 	case "ContentHash", "UpsertKey":
@@ -143,7 +154,7 @@ func (t *productionTarget) project(r Record, out rowSink) error {
 		if len(f) == 3 {
 			data = r.SourceValue
 		}
-		return t.vector(v, memoryID(f[0]), r.Family, data, r.Family == "AffineVector", out)
+		return t.vector(v, r, memoryID(f[0]), data, r.Family == "AffineVector", out)
 	case "DigestFlags", "EnrichmentStageRev", "DigestFailure":
 		return t.digest(v, r, out)
 	case "Provenance":
@@ -332,16 +343,41 @@ func (t *productionTarget) memory(r Record, v *importVault, out rowSink) error {
 		}
 	}
 	if len(r.Fields) == 4 {
-		return t.vector(v, e.ID, "InlineVector", r.Fields[3], r.Fields[2][0] != 0, out)
+		return t.vector(v, r, e.ID, r.Fields[3], r.Fields[2][0] != 0, out)
 	}
 	return nil
 }
 
 func float32BE(data []byte) float32 { return math.Float32frombits(binary.BigEndian.Uint32(data)) }
 
-func (t *productionTarget) vector(v *importVault, id memoryID, origin string, data []byte, affine bool, out rowSink) error {
+func (t *productionTarget) vector(v *importVault, r Record, id memoryID, data []byte, affine bool, out rowSink) error {
+	ws := [8]byte(r.Vault)
+	hasServing := v.manifest != nil && v.manifest.ptr.HasServing
+	inline := r.Family == "Engram"
+	if hasServing && r.Family != "FloatVector" {
+		if exists, err := t.hasSourceKey(keys.HNSWNodeKey(ws, id, 0xff)); err != nil || exists {
+			return err
+		}
+		if inline {
+			if exists, err := t.hasSourceKey(keys.EmbeddingKey(ws, id)); err != nil || exists {
+				return err
+			}
+		}
+	}
+	origin := codec.VectorOriginLegacyUnattributed
+	if !hasServing || !inline {
+		marker, err := get(t.source, keys.CallerEmbeddingKey(ws, id))
+		if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+			return err
+		}
+		if bytes.Equal(marker, []byte{1}) {
+			origin = codec.VectorOriginCaller
+		} else if hasServing {
+			origin = codec.VectorOriginGenerated
+		}
+	}
 	t.vectorSeq++
-	vec := codec.Vector{Origin: codec.VectorOriginLegacyUnattributed, InputRev: 1, VectorSeq: t.vectorSeq}
+	vec := codec.Vector{Origin: origin, InputRev: 1, VectorSeq: t.vectorSeq}
 	if affine {
 		if len(data) <= 8 || len(data)-8 > math.MaxUint16 {
 			return codec.ErrInvalidVector
@@ -365,7 +401,18 @@ func (t *productionTarget) vector(v *importVault, id memoryID, origin string, da
 			vec.Float32[i] = float32BE(data[i*4:])
 		}
 	}
-	spec := codec.SpaceSpec{Provider: "legacy", Model: origin, Dim: vec.Dim}
+	if hasServing && !inline {
+		space := v.manifest.ptr.ServingSpaceID
+		if vec.Dim != v.spaces[space].Dim {
+			return codec.ErrInvalidVector
+		}
+		return t.uniqueRows(r, out).at(prefix.VectorKey(v.scope, space, id))(codec.EncodeVector(vec))
+	}
+	model := r.Family
+	if inline {
+		model = "InlineVector"
+	}
+	spec := codec.SpaceSpec{Provider: "legacy", Model: model, Dim: vec.Dim}
 	space := spec.SpaceID()
 	v.spaces[space] = spec
 	return out.at(prefix.VectorKey(v.scope, space, id))(codec.EncodeVector(vec))
