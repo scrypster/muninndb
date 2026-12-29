@@ -365,69 +365,91 @@ func memPebble(t testing.TB) *pebble.DB {
 	return db
 }
 
-// buildCorpus stores and inserts every vector of c into a fresh index on db,
-// in corpus order, then waits for persistence.
+func graphIndex(db *pebble.DB, ws [8]byte) *Index {
+	idx := New(db, ws)
+	idx.forceGraph = true
+	return idx
+}
+
+func graphRegistry(db *pebble.DB) *Registry {
+	reg := NewRegistry(db)
+	reg.forceGraph = true
+	return reg
+}
+
+func (idx *Index) ForceGraphForTest(t testing.TB) {
+	t.Helper()
+	idx.waitRepair()
+	idx.mu.Lock()
+	idx.forceGraph = true
+	if len(idx.base.Load().levels) > 0 && idx.delta.size == 0 {
+		idx.mu.Unlock()
+		return
+	}
+	err := idx.startRepair()
+	idx.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx.waitRepair()
+	if s := idx.RebuildStatus(); s == nil || s.State != "done" {
+		t.Fatalf("forced graph build: %+v", s)
+	}
+}
+
 func buildCorpus(t testing.TB, c *corpus, db *pebble.DB, ws [8]byte, configure func(*Index)) *Index {
 	t.Helper()
 	idx := New(db, ws)
 	if configure != nil {
 		configure(idx)
 	}
-	for i, v := range c.vecs {
-		if db != nil {
+	if db != nil {
+		for i, v := range c.vecs {
 			if err := idx.StoreVector(c.ids[i], v); err != nil {
 				t.Fatal(err)
 			}
 		}
-		idx.Insert(c.ids[i], v)
+		if _, err := idx.load(); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		g, err := build(t.Context(), VectorSnapshot{Vectors: c.vecMap()}, Params{Space: ws, ForceGraphForTest: true}, false, idx.legacy, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx.base.Store(g)
+		idx.count, idx.dim = len(g.ids), g.dim
+		idx.forceGraph = true
+		return idx
 	}
-	idx.Close()
+	idx.ForceGraphForTest(t)
 	return idx
 }
 
-// closedAgainstEntry counts the nodes (with vectors) from which no path of
-// layer-0 edges leads back to the entry point — the members of closed
-// islands. A greedy walk that enters such a node can never leave its island.
 func closedAgainstEntry(idx *Index) int {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	return countClosed(idx.nodes, idx.entryPoint)
+	_, closed := idx.base.Load().disconnected()
+	return closed
 }
 
-func countClosed(nodes map[[16]byte]*HNSWNode, entry [16]byte) int {
-	rev := make(map[[16]byte][][16]byte, len(nodes))
-	withVec := 0
-	for id, n := range nodes {
-		if len(n.vec) == 0 {
-			continue
-		}
-		withVec++
-		for _, nb := range n.getLayer(0) {
-			rev[nb] = append(rev[nb], id)
-		}
-	}
-	if nodes[entry] == nil {
-		return withVec
-	}
-	seen := map[[16]byte]bool{entry: true}
-	q := [][16]byte{entry}
+func reachable(g *GraphImage, start uint32) map[[16]byte]bool {
+	seen := map[[16]byte]bool{g.ids[start]: true}
+	q := []uint32{start}
 	for len(q) > 0 {
-		cur := q[0]
-		q = q[1:]
-		for _, p := range rev[cur] {
-			if !seen[p] {
-				seen[p] = true
-				q = append(q, p)
+		for _, slot := range g.neighbors(q[0], 0) {
+			id := g.ids[slot]
+			if !seen[id] {
+				seen[id] = true
+				q = append(q, slot)
 			}
 		}
+		q = q[1:]
 	}
-	reach := 0
-	for id := range seen {
-		if n := nodes[id]; n != nil && len(n.vec) > 0 {
-			reach++
-		}
-	}
-	return withVec - reach
+	return seen
+}
+
+func reachableCount(idx *Index) int {
+	g := idx.base.Load()
+	return len(reachable(g, g.entry))
 }
 
 func topIDs(t testing.TB, idx *Index, q []float32, k int) [][16]byte {

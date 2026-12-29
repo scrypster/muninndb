@@ -1,0 +1,24 @@
+//go:build arm64
+
+#include "textflag.h"
+
+TEXT ·dotBlocks(SB), NOSPLIT, $0-28
+ MOVD a+0(FP), R0
+ MOVD b+8(FP), R1
+ MOVD n+16(FP), R2
+ VEOR V4.B16, V4.B16, V4.B16
+ VEOR V5.B16, V5.B16, V5.B16
+loop:
+ VLD1.P 32(R0), [V0.S4, V1.S4]
+ VLD1.P 32(R1), [V2.S4, V3.S4]
+ VFMUL V0.S4, V2.S4, V0.S4
+ VFMUL V1.S4, V3.S4, V1.S4
+ VFADD V0.S4, V4.S4, V4.S4
+ VFADD V1.S4, V5.S4, V5.S4
+ SUBS $8, R2
+ BNE loop
+ VFADDP V5.S4, V4.S4, V4.S4
+ VFADDP V4.S4, V4.S4, V4.S4
+ VFADDP V4.S4, V4.S4, V4.S4
+ FMOVS F4, ret+24(FP)
+ RET

@@ -4,10 +4,10 @@ import (
 	"context"
 	"math"
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/cockroachdb/pebble"
-	"github.com/scrypster/muninndb/internal/storage/keys"
 )
 
 // unitVec returns base + eps*noise, L2-normalized. With a small eps this
@@ -29,15 +29,11 @@ func unitVec(rng *rand.Rand, base []float32, eps float32) []float32 {
 
 // inEdgeCount counts layer-0 edges across the graph that point at id.
 func inEdgeCount(idx *Index, id [16]byte) int {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
+	g := idx.base.Load()
 	count := 0
-	for nid, n := range idx.nodes {
-		if nid == id {
-			continue
-		}
-		for _, e := range n.getLayer(0) {
-			if e == id {
+	for i := range g.ids {
+		for _, slot := range g.neighbors(uint32(i), 0) {
+			if g.ids[slot] == id {
 				count++
 			}
 		}
@@ -45,15 +41,6 @@ func inEdgeCount(idx *Index, id [16]byte) int {
 	return count
 }
 
-// TestInsert_DenseCluster_LateInsertsStayReachable reproduces #620's insert-time
-// mechanism: when a new node's nearest neighbors all have full layer-0 lists of
-// mutually-closer nodes, distance-only pruning drops the just-added back-edge at
-// every neighbor. The node ends with zero in-edges, greedy search from the entry
-// point can never reach it, and a memory that was just written is unfindable by
-// its own embedding — silently, while FTS and status stay green.
-//
-// The contract asserted here is the user-visible one: a vector that was just
-// inserted must be findable by searching for that same vector.
 func TestInsert_DenseCluster_LateInsertsStayReachable(t *testing.T) {
 	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
 	if err != nil {
@@ -64,7 +51,7 @@ func TestInsert_DenseCluster_LateInsertsStayReachable(t *testing.T) {
 	var ws [8]byte
 	copy(ws[:], []byte("DENSE620"))
 	idx := New(db, ws)
-	defer idx.Close() // wait out async persists before the deferred db.Close
+	defer idx.Close()
 	rng := rand.New(rand.NewSource(620))
 	ctx := context.Background()
 
@@ -118,47 +105,36 @@ func TestInsert_DenseCluster_LateInsertsStayReachable(t *testing.T) {
 				k, inEdgeCount(idx, id))
 		}
 	}
+	idx.ForceGraphForTest(t)
+	for k, id := range lateIDs {
+		if inEdgeCount(idx, id) == 0 || !slices.Contains(topIDs(t, idx, lateVecs[k], 10), id) {
+			t.Errorf("late vector %d unreachable in generation", k)
+		}
+	}
 }
 
-// stripInEdges removes every persisted layer reference to the victim ids from
-// all other nodes, leaving the victims' own keys (vector + forward edges)
-// intact. This produces on disk exactly the #620 end state: forward-only nodes
-// with zero in-edges, invisible to graph search.
 func stripInEdges(t *testing.T, db *pebble.DB, ws [8]byte, victims map[[16]byte]bool) {
 	t.Helper()
-	probe := New(db, ws)
+	probe := graphIndex(db, ws)
 	if err := probe.LoadFromPebble(); err != nil {
 		t.Fatal(err)
 	}
-	for id, n := range probe.nodes {
-		if victims[id] {
-			continue
-		}
-		for l := range n.layers {
-			filtered := make([][16]byte, 0, len(n.layers[l]))
-			changed := false
-			for _, e := range n.layers[l] {
-				if victims[e] {
-					changed = true
-					continue
-				}
-				filtered = append(filtered, e)
-			}
-			if changed {
-				if err := db.Set(keys.HNSWNodeKey(ws, id, uint8(l)), encodeNeighbors(filtered), pebble.Sync); err != nil {
-					t.Fatal(err)
-				}
+	g := probe.base.Load()
+	for i := range g.ids {
+		adj := g.neighbors(uint32(i), 0)
+		keep := adj[:0]
+		for _, to := range adj {
+			if !victims[g.ids[to]] {
+				keep = append(keep, to)
 			}
 		}
+		g.set(uint32(i), 0, keep)
+	}
+	if err := probe.persistGraph(t.Context(), g); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// TestLoadFromPebble_FewOrphans_RepairedOnLoad reproduces #620's restart shape:
-// a handful of unreachable nodes — far below the 50% full-rebuild threshold —
-// must not stay orphaned across loads. Production logs show gaps like
-// reachable_from_entry=1536 of nodes=1549 with rebuilt=false on every restart:
-// the damage is permanent because nothing between "perfect" and "majority
-// disconnected" ever repairs.
 func TestLoadFromPebble_FewOrphans_RepairedOnLoad(t *testing.T) {
 	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
 	if err != nil {
@@ -174,7 +150,7 @@ func TestLoadFromPebble_FewOrphans_RepairedOnLoad(t *testing.T) {
 
 	// Choose three level-0 victims (nodes with no persisted upper layers), so
 	// stripping their in-edges makes them fully invisible to descent + beam.
-	probe := New(db, ws)
+	probe := graphIndex(db, ws)
 	if err := probe.LoadFromPebble(); err != nil {
 		t.Fatal(err)
 	}
@@ -184,10 +160,10 @@ func TestLoadFromPebble_FewOrphans_RepairedOnLoad(t *testing.T) {
 		if len(victims) == 3 {
 			break
 		}
-		if id == probe.entryPoint {
+		if id == probe.base.Load().ids[probe.base.Load().entry] {
 			continue
 		}
-		if node := probe.nodes[id]; node != nil && len(node.layers) == 1 {
+		if g := probe.base.Load(); g.levels[g.slots[id]] == 0 {
 			victims[id] = true
 			victimVecs[id] = vecs[i]
 		}
@@ -199,11 +175,11 @@ func TestLoadFromPebble_FewOrphans_RepairedOnLoad(t *testing.T) {
 	stripInEdges(t, db, ws, victims)
 
 	// First reload: the orphans must come back reachable and findable.
-	idx2 := New(db, ws)
+	idx2 := graphIndex(db, ws)
 	if err := idx2.LoadFromPebble(); err != nil {
 		t.Fatal(err)
 	}
-	if got := bfsReachable(idx2.nodes, idx2.entryPoint); got != n {
+	if got := reachableCount(idx2); got != n {
 		t.Errorf("post-load reachable=%d/%d — small orphan set was not repaired", got, n)
 	}
 	ctx := context.Background()
@@ -226,12 +202,12 @@ func TestLoadFromPebble_FewOrphans_RepairedOnLoad(t *testing.T) {
 
 	// The repair must also persist: a second, fresh load starts healthy.
 	idx2.Close()
-	idx3 := New(db, ws)
+	idx3 := graphIndex(db, ws)
 	defer idx3.Close()
 	if err := idx3.LoadFromPebble(); err != nil {
 		t.Fatal(err)
 	}
-	if got := bfsReachable(idx3.nodes, idx3.entryPoint); got != n {
+	if got := reachableCount(idx3); got != n {
 		t.Errorf("second load reachable=%d/%d — repair was not persisted", got, n)
 	}
 }

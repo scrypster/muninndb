@@ -6,13 +6,8 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble"
-	"github.com/scrypster/muninndb/internal/storage/keys"
 )
 
-// buildPersistedGraph stores n random vectors and inserts them into a fresh
-// Index, then blocks until async persistence completes. It mirrors the
-// production write path (StoreVector persists the 0xFF vector slot; Insert
-// persists the per-layer neighbor lists).
 func buildPersistedGraph(t *testing.T, db *pebble.DB, ws [8]byte, n, dim int, seed int64) (*Index, [][16]byte, [][]float32) {
 	t.Helper()
 	rng := rand.New(rand.NewSource(seed))
@@ -32,15 +27,11 @@ func buildPersistedGraph(t *testing.T, db *pebble.DB, ws [8]byte, n, dim int, se
 		}
 		idx.Insert(id, v)
 	}
-	idx.Close() // wait for async persistNode goroutines
+	idx.persist = true
+	idx.ForceGraphForTest(t)
 	return idx, ids, vecs
 }
 
-// TestLoadFromPebble_DisconnectedEntryPoint_Rebuilds reproduces the production
-// failure (an entry point whose persisted neighbor list is only itself) and
-// asserts the load path detects the disconnection and rebuilds the graph from
-// the still-intact vectors. Without the rebuild, bfsReachable from the
-// self-looped entry point is 1 and this test fails.
 func TestLoadFromPebble_DisconnectedEntryPoint_Rebuilds(t *testing.T) {
 	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
 	if err != nil {
@@ -58,28 +49,28 @@ func TestLoadFromPebble_DisconnectedEntryPoint_Rebuilds(t *testing.T) {
 	// point (the highest persisted layer), and confirm the freshly built graph
 	// is navigable — so the only thing that can make the reload navigable again
 	// is the rebuild.
-	probe := New(db, ws)
+	probe := graphIndex(db, ws)
 	if err := probe.LoadFromPebble(); err != nil {
 		t.Fatalf("probe LoadFromPebble: %v", err)
 	}
-	entry := probe.entryPoint
-	if got := bfsReachable(probe.nodes, entry); got < n*9/10 {
+	g := probe.base.Load()
+	if got := reachableCount(probe); got < n*9/10 {
 		t.Fatalf("precondition: freshly built graph not navigable (reachable=%d/%d)", got, n)
 	}
 
 	// Corrupt the persisted entry point's layer-0 neighbor list to [self] — the
 	// degenerate apex observed in production. The 0xFF vector slots are left
 	// intact, so the vectors remain the reliable source of truth for a rebuild.
-	if err := db.Set(keys.HNSWNodeKey(ws, entry, 0), encodeNeighbors([][16]byte{entry}), pebble.Sync); err != nil {
+	if err := persistDisconnected(t, probe, g); err != nil {
 		t.Fatalf("corrupt entry point: %v", err)
 	}
 
-	idx2 := New(db, ws)
+	idx2 := graphIndex(db, ws)
 	if err := idx2.LoadFromPebble(); err != nil {
 		t.Fatalf("LoadFromPebble: %v", err)
 	}
 
-	if got := bfsReachable(idx2.nodes, idx2.entryPoint); got < n*9/10 {
+	if got := reachableCount(idx2); got < n*9/10 {
 		t.Fatalf("post-load reachable=%d/%d — disconnected graph was not rebuilt", got, n)
 	}
 
@@ -108,11 +99,16 @@ func TestLoadFromPebble_HealthyGraph_LoadsNavigable(t *testing.T) {
 
 	buildPersistedGraph(t, db, ws, n, dim, 23)
 
-	idx2 := New(db, ws)
+	idx2 := graphIndex(db, ws)
 	if err := idx2.LoadFromPebble(); err != nil {
 		t.Fatalf("LoadFromPebble: %v", err)
 	}
-	if got := bfsReachable(idx2.nodes, idx2.entryPoint); got < n*9/10 {
+	if got := reachableCount(idx2); got < n*9/10 {
 		t.Fatalf("healthy graph loaded with reachable=%d/%d", got, n)
 	}
+}
+
+func persistDisconnected(t *testing.T, idx *Index, g *GraphImage) error {
+	g.set(g.entry, 0, nil)
+	return idx.persistGraph(t.Context(), g)
 }

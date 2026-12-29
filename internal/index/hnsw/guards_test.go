@@ -12,15 +12,6 @@ import (
 	"github.com/scrypster/muninndb/internal/storage/keys"
 )
 
-// guardFixture is the old-rule corpus the guard tests repair: the same shape
-// as oldRuleFixture (topic vectors plus an 80-vector near-identical cluster,
-// dim 64) at 250 vectors instead of 400. A guard test is about the commit
-// protocol around a FULL repair — cancel, clear, wipe, replay — not about the
-// repaired graph's quality, which the migration tests measure on the
-// 400-vector fixture. 250 is the smallest size at which every vault name
-// measured still islands under the old rule (40-258 closed nodes), and
-// persistGuardVault fails the test if a vault ever stops needing a full
-// repair, so the smaller fixture cannot quietly change the path under test.
 func guardFixture() *corpus { return makeCorpus("dup80", 64, 250, 7) }
 
 // persistGuardVault persists guardFixture into ws under the old rule and
@@ -29,12 +20,12 @@ func persistGuardVault(t *testing.T, db *pebble.DB, ws [8]byte) *corpus {
 	t.Helper()
 	c := guardFixture()
 	persistCorpus(t, c, db, ws, true)
-	plan, err := New(db, ws).load()
-	if err != nil {
+	probe := graphIndex(db, ws)
+	if _, err := probe.load(); err != nil {
 		t.Fatal(err)
 	}
-	if plan.kind != repairFull {
-		t.Fatalf("fixture precondition: vault %q assessed %s (closed %d), want a full repair", ws[:], plan.kind, plan.closed)
+	if !probe.needsBuild() {
+		t.Fatal("legacy fixture needs a full rebuild")
 	}
 	return c
 }
@@ -46,7 +37,7 @@ func repairAt(t *testing.T, stage string, ws [8]byte) (*Registry, *pebble.DB, *c
 	t.Cleanup(func() { db.Close() })
 	c := persistGuardVault(t, db, ws)
 	gate := newStageGate(stage)
-	reg := NewRegistry(db)
+	reg := graphRegistry(db)
 	reg.repairHook = gate.hook
 	_ = reg.VaultVectors(ws)
 	gate.wait(t)
@@ -131,9 +122,6 @@ func TestGuard_ClearCannotInterleaveWithCommit(t *testing.T) {
 	reg.Close()
 }
 
-// TestGuard_CommitRefusedWhenVaultWiped: a wipe that bypasses the clear
-// protocol is still caught at the commit — the vault's vectors are gone, so
-// the old lists are not written back.
 func TestGuard_CommitRefusedWhenVaultWiped(t *testing.T) {
 	var ws [8]byte
 	copy(ws[:], "GWIPE001")
@@ -151,8 +139,6 @@ func TestGuard_CommitRefusedWhenVaultWiped(t *testing.T) {
 	reg.Close()
 }
 
-// TestGuard_CancelledBeforeCommitWritesNothing: a cancellation that arrives
-// while the repair waits for the write lock is honoured at the commit.
 func TestGuard_CancelledBeforeCommitWritesNothing(t *testing.T) {
 	var ws [8]byte
 	copy(ws[:], "GCANCEL1")
@@ -171,61 +157,23 @@ func TestGuard_CancelledBeforeCommitWritesNothing(t *testing.T) {
 	reg.Close()
 }
 
-// TestGuard_InFlightListWritesDrainBeforeCommit: list writes queued by an
-// insert on the served graph must land before the batch; landing after, they
-// would overwrite repaired lists with old ones.
-func TestGuard_InFlightListWritesDrainBeforeCommit(t *testing.T) {
-	var ws [8]byte
-	copy(ws[:], "GDRAIN01")
-	db := memPebble(t)
-	defer db.Close()
-	c := persistGuardVault(t, db, ws)
-	built := newStageGate("built")
-	release := make(chan struct{})
-	released := false
-	free := func() {
-		if !released {
-			released = true
-			close(release)
-		}
-	}
-	reg := NewRegistry(db)
-	reg.repairHook = func(w [8]byte, stage string) {
-		built.hook(w, stage)
-		// Whichever comes first: the drain (persists must land before the
-		// commit) or the commit itself (the drain is gone; persists land
-		// after it, as they would in production).
-		if stage == "drain-wait" || stage == "committed" {
-			free()
-		}
-	}
-	_ = reg.VaultVectors(ws)
-	built.wait(t)
+func TestGuard_IncompleteChunksNeverReplaceManifest(t *testing.T) {
+	ws := [8]byte{91}
+	reg, db, _, gate := repairAt(t, "chunks", ws)
 	idx := reg.get(ws)
-	idx.persistHook = func() { <-release }
-	r := newRand(5)
-	for i := 0; i < 5; i++ {
-		var id [16]byte
-		r.Read(id[:])
-		if err := reg.Insert(context.Background(), ws, id, cNear(r, c.vecs[i], 0.2)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	close(built.release)
+	before := idx.manifest(db)
+	idx.repair.mu.Lock()
+	cancel := idx.repair.cancel
+	idx.repair.mu.Unlock()
+	cancel()
+	close(gate.release)
 	reg.WaitRepairs()
-	idx.Close()
+	if after := idx.manifest(db); before != after || !after.Legacy {
+		t.Fatal("interrupted chunks replaced manifest")
+	}
 	reg.Close()
-	re := New(db, ws)
-	if _, err := re.load(); err != nil {
-		t.Fatal(err)
-	}
-	if d := sameStructure(idx, re); d != 0 {
-		t.Errorf("persisted graph differs from the swapped-in graph at %d nodes: list writes from the old graph landed after the commit", d)
-	}
 }
 
-// TestGuard_ReembedDuringRepairIsReplayed: an id re-inserted with a new
-// vector while the repair builds must carry the NEW vector after the swap.
 func TestGuard_ReembedDuringRepairIsReplayed(t *testing.T) {
 	var ws [8]byte
 	copy(ws[:], "GREEMB01")
@@ -238,13 +186,6 @@ func TestGuard_ReembedDuringRepairIsReplayed(t *testing.T) {
 	}
 	close(gate.release)
 	reg.WaitRepairs()
-	idx := reg.get(ws)
-	idx.mu.RLock()
-	got := idx.nodes[id].vec
-	idx.mu.RUnlock()
-	if !sameVector(got, nv) {
-		t.Error("after the swap the re-embedded id carries its OLD vector")
-	}
 	res, _ := reg.Search(context.Background(), ws, nv, 1)
 	if len(res) == 0 || res[0].ID != id {
 		t.Error("the re-embedded id is not the top hit for its new vector")
@@ -252,10 +193,7 @@ func TestGuard_ReembedDuringRepairIsReplayed(t *testing.T) {
 	reg.Close()
 }
 
-// TestGuard_InsertJustBeforeTheLockIsReplayed: an insert landing after the
-// unlocked replay passes and before the write lock is caught by the final,
-// locked pass.
-func TestGuard_InsertJustBeforeTheLockIsReplayed(t *testing.T) {
+func TestGuard_InsertAfterCommitSurvivesPublish(t *testing.T) {
 	var ws [8]byte
 	copy(ws[:], "GLATE001")
 	db := memPebble(t)
@@ -265,9 +203,9 @@ func TestGuard_InsertJustBeforeTheLockIsReplayed(t *testing.T) {
 	r := newRand(12)
 	r.Read(lateID[:])
 	lateVec := cNear(r, c.vecs[0], 0.2)
-	reg := NewRegistry(db)
+	reg := graphRegistry(db)
 	reg.repairHook = func(w [8]byte, stage string) {
-		if stage == "replayed" {
+		if stage == "committed" {
 			if err := reg.Insert(context.Background(), w, lateID, lateVec); err != nil {
 				t.Error(err)
 			}
@@ -275,23 +213,14 @@ func TestGuard_InsertJustBeforeTheLockIsReplayed(t *testing.T) {
 	}
 	_ = reg.VaultVectors(ws)
 	reg.WaitRepairs()
-	idx := reg.get(ws)
-	idx.mu.RLock()
-	n := idx.nodes[lateID]
-	idx.mu.RUnlock()
-	if n == nil {
-		t.Fatal("a vector inserted just before the swap is missing from the swapped-in graph")
-	}
-	if idx.repair.replayedUnderLock.Load() != 1 {
-		t.Errorf("locked replay pass applied %d inserts, want 1", idx.repair.replayedUnderLock.Load())
+	hits, err := reg.Search(t.Context(), ws, lateVec, 1)
+	if err != nil || len(hits) != 1 || hits[0].ID != lateID {
+		t.Fatalf("insert missing after swap: %v %v", hits, err)
 	}
 	reg.Close()
 }
 
-// TestGuard_InsertsDuringBuildReplayedOutsideTheLock: inserts that land while
-// the scratch graph builds are replayed BEFORE the write lock is taken, so
-// searches are not held up by them.
-func TestGuard_InsertsDuringBuildReplayedOutsideTheLock(t *testing.T) {
+func TestGuard_InsertsDuringBuildRetainedInOverlay(t *testing.T) {
 	var ws [8]byte
 	copy(ws[:], "GOUTSID1")
 	reg, _, c, gate := repairAt(t, "built", ws)
@@ -306,9 +235,6 @@ func TestGuard_InsertsDuringBuildReplayedOutsideTheLock(t *testing.T) {
 	close(gate.release)
 	reg.WaitRepairs()
 	idx := reg.get(ws)
-	if n := idx.repair.replayedUnderLock.Load(); n != 0 {
-		t.Errorf("%d of 20 inserts were replayed under the write lock", n)
-	}
 	if s := idx.RebuildStatus(); s == nil || s.ReplayedInserts != 20 {
 		t.Errorf("status = %+v, want 20 replayed inserts", s)
 	}
@@ -323,40 +249,42 @@ func TestGuard_EnsureNavigableEndsIslandsAndOrphans(t *testing.T) {
 	var ws [8]byte
 	copy(ws[:], "GNAVIG01")
 	idx := buildCorpus(t, c, nil, ws, nil)
-	island := map[[16]byte]bool{}
-	for _, id := range c.ids[:12] {
-		if id != idx.entryPoint {
-			island[id] = true
+	g := idx.base.Load()
+	var members []uint32
+	for i := range g.ids {
+		if uint32(i) != g.entry {
+			members = append(members, uint32(i))
 		}
 	}
-	var members [][16]byte
-	for id := range island {
-		members = append(members, id)
+	for i, id := range members[:12] {
+		g.set(id, 0, []uint32{members[(i+1)%12]})
 	}
-	for i, id := range members { // a ring with no way out
-		idx.nodes[id].layers[0] = [][16]byte{members[(i+1)%len(members)]}
-	}
-	orphan := c.ids[150]
-	for _, n := range idx.nodes { // nothing points at the orphan
-		var keep [][16]byte
-		for _, nb := range n.layers[0] {
-			if nb != orphan {
-				keep = append(keep, nb)
+	orphan := members[150]
+	for i := range g.ids {
+		adj := g.neighbors(uint32(i), 0)
+		keep := adj[:0]
+		for _, j := range adj {
+			if j != orphan {
+				keep = append(keep, j)
 			}
 		}
-		n.layers[0] = keep
+		g.set(uint32(i), 0, keep)
 	}
-	if p := assessGraph(idx.nodes, idx.entryPoint, false); p.closed == 0 || p.unreachable == 0 {
-		t.Fatalf("setup: closed %d, unreachable %d", p.closed, p.unreachable)
+	if out, in := g.disconnected(); out == 0 || in == 0 {
+		t.Fatal("expected island and orphan")
 	}
-	added := idx.ensureNavigable()
-	p := assessGraph(idx.nodes, idx.entryPoint, false)
-	if p.closed != 0 || p.unreachable != 0 || p.kind != repairNone {
-		t.Errorf("after ensureNavigable (%d edges): closed %d, unreachable %d, plan %s", added, p.closed, p.unreachable, p.kind)
+	b := builder{g: g}
+	before := g.escapes
+	b.ensureNavigable()
+	if added := g.escapes - before; added > 2 {
+		t.Fatalf("added %d edges to repair one island and one orphan", added)
 	}
-	for _, n := range idx.nodes {
-		if len(n.layers[0]) > M0 {
-			t.Fatalf("a list grew past M0: %d", len(n.layers[0]))
+	if out, in := g.disconnected(); out+in != 0 {
+		t.Fatalf("unreachable %d, closed %d", out, in)
+	}
+	for i := range g.ids {
+		if len(g.neighbors(uint32(i), 0)) > M0 {
+			t.Fatal("degree exceeds M0")
 		}
 	}
 }

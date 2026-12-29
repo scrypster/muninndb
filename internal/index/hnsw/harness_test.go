@@ -76,20 +76,17 @@ func harnessBuild(t testing.TB, c *corpus, legacy bool) (*Index, time.Duration, 
 	var ws [8]byte
 	copy(ws[:], "HARNESS1")
 	start := time.Now()
-	idx := New(nil, ws) // no database: build cost is the graph, not Pebble
-	idx.legacy = legacy
-	for i, v := range c.vecs {
-		idx.Insert(c.ids[i], v)
-	}
+	idx := buildCorpus(t, c, nil, ws, func(idx *Index) { idx.legacy = legacy })
 	bt := time.Since(start)
 	runtime.GC()
 	runtime.ReadMemStats(&m1)
 	tot := 0
-	for _, n := range idx.nodes {
-		tot += len(n.layers[0])
+	g := idx.base.Load()
+	for i := range g.ids {
+		tot += len(g.neighbors(uint32(i), 0))
 	}
 	heap := float64(int64(m1.HeapAlloc)-int64(m0.HeapAlloc)) / 1e6
-	return idx, bt, heap, float64(tot) / float64(len(idx.nodes))
+	return idx, bt, heap, float64(tot) / float64(len(g.ids))
 }
 
 func harnessEval(idx *Index, c *corpus, qs []query) map[string]*harnessCell {
@@ -102,9 +99,9 @@ func harnessEval(idx *Index, c *corpus, qs []query) map[string]*harnessCell {
 			cell = &harnessCell{class: q.class}
 			out[q.class] = cell
 		}
-		var dist int
-		g10, _ := idx.search(q.q, 10, &dist)
-		g50, _ := idx.search(q.q, 50, nil)
+		g10, _, stats, _ := idx.SearchLive(context.Background(), q.q, 10, nil, 0)
+		dist := stats.Distances
+		g50, _ := idx.Search(context.Background(), q.q, 50)
 		w50, d50 := exactTopKD(c, q.q, 50, nil)
 		w10, k10, k50 := w50[:10], d50[9], d50[len(d50)-1]
 		cell.r10 += recallStrict(g10, w10)
@@ -292,6 +289,7 @@ func TestHarness_RetiredTrigger(t *testing.T) {
 			for _, i := range perm {
 				idx.Insert(c.ids[i], c.vecs[i])
 			}
+			idx.ForceGraphForTest(t)
 			type acc struct{ r, ex, d, n float64 }
 			res := map[string]*acc{}
 			for _, q := range qs {

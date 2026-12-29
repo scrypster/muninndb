@@ -1,8 +1,5 @@
 package hnsw
 
-// Migration: graphs persisted by the pre-fix (nearest-only) rule are detected
-// at load, served as loaded, repaired in the background and swapped in once.
-
 import (
 	"bytes"
 	"context"
@@ -11,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -35,15 +33,11 @@ const watchdog = 2 * time.Minute
 // runs them under -race.
 func oldRuleFixture(seed int64) *corpus { return makeCorpus("dup80", 64, 400, seed) }
 
-// persistCorpus stores and inserts c into ws on db under the given rule and
-// waits for every list to be written.
 func persistCorpus(t *testing.T, c *corpus, db *pebble.DB, ws [8]byte, legacy bool) *Index {
 	t.Helper()
 	return buildCorpus(t, c, db, ws, func(idx *Index) { idx.legacy = legacy })
 }
 
-// graphKeys returns every 0x07 layer key (not the 0xFF vectors) of ws and its
-// value: the persisted graph, byte for byte.
 func graphKeys(t *testing.T, db *pebble.DB, ws [8]byte) map[string][]byte {
 	t.Helper()
 	lo := append([]byte{0x07}, ws[:]...)
@@ -84,34 +78,21 @@ func sameGraphKeys(a, b map[string][]byte) (missing, extra, changed int) {
 	return
 }
 
-// sameStructure reports how many nodes' layer lists differ between a and b.
 func sameStructure(a, b *Index) int {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+	x, y := a.base.Load(), b.base.Load()
+	if x.entry != y.entry || !slices.Equal(x.ids, y.ids) || !slices.Equal(x.levels, y.levels) {
+		return max(len(x.ids), len(y.ids))
+	}
 	differ := 0
-	for id, an := range a.nodes {
-		bn := b.nodes[id]
-		if bn == nil || len(an.layers) != len(bn.layers) {
-			differ++
-			continue
-		}
-		for l := range an.layers {
-			if !sameIDs(an.layers[l], bn.layers[l]) {
+	for i, level := range x.levels {
+		for l := 0; l <= int(level); l++ {
+			if !slices.Equal(x.neighbors(uint32(i), l), y.neighbors(uint32(i), l)) {
 				differ++
 				break
 			}
 		}
 	}
-	return differ + abs(len(a.nodes)-len(b.nodes))
-}
-
-func abs(x int) int {
-	if x < 0 {
-		return -x
-	}
-	return x
+	return differ
 }
 
 // stageGate blocks a repair at one named stage until released, and reports
@@ -180,21 +161,17 @@ func meanRecall(c *corpus, qs []query, got [][][16]byte) float64 {
 	return sum / float64(len(qs))
 }
 
-// TestMigration_OldRuleGraphServedThenReplacedOnce: a graph persisted by the
-// old rule is served exactly as loaded — deterministically — while the repair
-// builds; the repaired graph replaces it in one step, is persisted complete
-// (no stale layers), and the next load needs no repair: results change once.
-func TestMigration_OldRuleGraphServedThenReplacedOnce(t *testing.T) {
+func TestMigration_ExactUntilGenerationPublishedOnce(t *testing.T) {
 	// Hermetic (its own seeded corpus, store and index; no package state), so it
 	// runs in parallel and its -race cost overlaps the package's other heavy tests.
 	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		seed int64
-		want repairKind
+		want string
 	}{
-		{"seed-3", 3, repairFull},
-		{"seed-7", 7, repairFull},
+		{"seed-3", 3, "full"},
+		{"seed-7", 7, "full"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := oldRuleFixture(tc.seed)
@@ -206,16 +183,13 @@ func TestMigration_OldRuleGraphServedThenReplacedOnce(t *testing.T) {
 			persistCorpus(t, c, db, ws, true)
 			before := graphKeys(t, db, ws)
 
-			// What the loaded (unrepaired) graph answers, from an index that
-			// only loads.
-			probe := New(db, ws)
-			plan, err := probe.load()
+			probe := graphIndex(db, ws)
+			_, err := probe.load()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if plan.kind != tc.want {
-				t.Fatalf("old-rule graph assessed %s (closed %d, unreachable %d of %d), want %s",
-					plan.kind, plan.closed, plan.unreachable, plan.vectors, tc.want)
+			if !probe.needsBuild() {
+				t.Fatal("legacy generation accepted")
 			}
 			var oldAnswers [][][16]byte
 			for _, q := range qs {
@@ -223,12 +197,12 @@ func TestMigration_OldRuleGraphServedThenReplacedOnce(t *testing.T) {
 			}
 
 			gate := newStageGate("built")
-			reg := NewRegistry(db)
+			reg := graphRegistry(db)
 			reg.repairHook = gate.hook
 			first := searchAll(t, reg, ws, qs, 10)
 			gate.wait(t)
 			during := searchAll(t, reg, ws, qs, 10)
-			if s := reg.RebuildStatus(ws); s == nil || s.State != "running" || s.Kind != tc.want.String() {
+			if s := reg.RebuildStatus(ws); s == nil || s.State != "running" || s.Kind != tc.want {
 				t.Errorf("status during repair = %+v, want running %s", s, tc.want)
 			}
 			if n := countSame(oldAnswers, first); n != len(qs) {
@@ -248,17 +222,17 @@ func TestMigration_OldRuleGraphServedThenReplacedOnce(t *testing.T) {
 			}
 			after := searchAll(t, reg, ws, qs, 10)
 			rOld, rNew := meanRecall(c, qs, first), meanRecall(c, qs, after)
-			t.Logf("recall@10 against exact: loaded graph %.3f, repaired %.3f", rOld, rNew)
+			t.Logf("recall@10 against exact: exact fallback %.3f, repaired %.3f", rOld, rNew)
 			if rNew < 0.95 {
 				t.Errorf("repaired graph recall@10 %.3f < 0.95", rNew)
 			}
 			if _, _, changed := sameGraphKeys(before, graphKeys(t, db, ws)); changed == 0 {
 				t.Error("repair swapped in memory but persisted nothing")
 			}
-			reg.Close()
+			defer reg.Close()
 
 			// Next start: the persisted graph IS the repaired one.
-			reg2 := NewRegistry(db)
+			reg2 := graphRegistry(db)
 			again := searchAll(t, reg2, ws, qs, 10)
 			reg2.WaitRepairs()
 			if s := reg2.RebuildStatus(ws); s != nil {
@@ -286,30 +260,20 @@ func TestMigration_OldRuleBootLoopEnds(t *testing.T) {
 	copy(ws[:], "BOOTLOOP")
 	persistCorpus(t, c, db, ws, true)
 	for boot := 1; boot <= 3; boot++ {
-		idx := New(db, ws)
-		plan, err := idx.load()
-		if err != nil {
+		idx := graphIndex(db, ws)
+		if err := idx.LoadFromPebble(); err != nil {
 			t.Fatal(err)
 		}
-		t.Logf("boot %d: %s (closed %d, unreachable %d of %d)", boot, plan.kind, plan.closed, plan.unreachable, plan.vectors)
-		if boot == 1 && plan.kind == repairNone {
-			t.Fatal("setup: the old-rule graph needs no repair")
+		if (idx.RebuildStatus() != nil) != (boot == 1) {
+			t.Errorf("boot %d: unexpected repair status %+v", boot, idx.RebuildStatus())
 		}
-		if boot > 1 && (plan.kind != repairNone || plan.closed != 0 || plan.unreachable != 0) {
-			t.Errorf("boot %d: %s repair, %d closed, %d unreachable: the repair did not end the islands",
-				boot, plan.kind, plan.closed, plan.unreachable)
-		}
-		if plan.kind != repairNone {
-			idx.runRepair(context.Background(), plan, nil)
+		if closedAgainstEntry(idx) != 0 || reachableCount(idx) != len(c.vecs) {
+			t.Fatal("disconnected graph after restart")
 		}
 		idx.Close()
 	}
 }
 
-// TestMigration_CancelledRepairWritesNothing: a repair stopped before its
-// swap (vault reset, shutdown — or a crash, since nothing is written before
-// the commit) leaves the persisted graph exactly as it was; the next start
-// assesses it again and completes.
 func TestMigration_CancelledRepairWritesNothing(t *testing.T) {
 	c := oldRuleFixture(7)
 	db := memPebble(t)
@@ -320,7 +284,7 @@ func TestMigration_CancelledRepairWritesNothing(t *testing.T) {
 	before := graphKeys(t, db, ws)
 
 	gate := newStageGate("built")
-	reg := NewRegistry(db)
+	reg := graphRegistry(db)
 	reg.repairHook = gate.hook
 	_ = reg.VaultVectors(ws)
 	gate.wait(t)
@@ -353,7 +317,7 @@ func TestMigration_CancelledRepairWritesNothing(t *testing.T) {
 		t.Errorf("status = %+v, want cancelled", s)
 	}
 
-	reg2 := NewRegistry(db)
+	reg2 := graphRegistry(db)
 	_ = reg2.VaultVectors(ws)
 	reg2.WaitRepairs()
 	if s := reg2.RebuildStatus(ws); s == nil || s.State != "done" {
@@ -365,9 +329,6 @@ func TestMigration_CancelledRepairWritesNothing(t *testing.T) {
 	reg2.Close()
 }
 
-// TestMigration_InsertsDuringRepairSurvive: vectors inserted while the
-// repair builds are searchable at once (old graph) and after the swap, and
-// are persisted with the repaired graph.
 func TestMigration_InsertsDuringRepairSurvive(t *testing.T) {
 	c := oldRuleFixture(7)
 	db := memPebble(t)
@@ -377,7 +338,7 @@ func TestMigration_InsertsDuringRepairSurvive(t *testing.T) {
 	persistCorpus(t, c, db, ws, true)
 
 	gate := newStageGate("built")
-	reg := NewRegistry(db)
+	reg := graphRegistry(db)
 	reg.repairHook = gate.hook
 	_ = reg.VaultVectors(ws)
 	gate.wait(t)
@@ -424,7 +385,7 @@ func TestMigration_InsertsDuringRepairSurvive(t *testing.T) {
 		t.Errorf("index holds %d vectors after the swap, want %d", n, len(c.vecs)+len(added))
 	}
 	reg.Close()
-	reg2 := NewRegistry(db)
+	reg2 := graphRegistry(db)
 	findable(reg2, "after a restart")
 	reg2.WaitRepairs()
 	if s := reg2.RebuildStatus(ws); s != nil {
@@ -446,7 +407,7 @@ func TestMigration_RepairDoesNotHoldRegistryLock(t *testing.T) {
 	persistCorpus(t, other, db, wsOther, false)
 
 	gate := newStageGate("built")
-	reg := NewRegistry(db)
+	reg := graphRegistry(db)
 	reg.repairHook = gate.hook
 	go func() { _ = reg.VaultVectors(wsOld) }()
 	gate.wait(t)
@@ -468,55 +429,28 @@ func TestMigration_RepairDoesNotHoldRegistryLock(t *testing.T) {
 	reg.Close()
 }
 
-// TestFormat_ListsReadableByBothRules: the on-disk format is unchanged; only
-// list contents differ. A graph written by the new rule loads under the old
-// rule's load checks with no repair and identical structure; a graph written
-// by the old rule loads under the new code as a valid (if islanded) graph,
-// identical to what was written, before any repair.
-func TestFormat_ListsReadableByBothRules(t *testing.T) {
+func TestFormat_BothRulesRecoverFromAuthoritativeVectors(t *testing.T) {
 	c := oldRuleFixture(13)
-	for _, written := range []string{"new", "old"} {
-		t.Run("written-by-"+written, func(t *testing.T) {
-			db := memPebble(t)
-			defer db.Close()
-			var ws [8]byte
-			copy(ws[:], "FORMAT01")
-			live := persistCorpus(t, c, db, ws, written == "old")
-			reader := New(db, ws)
-			reader.legacy = written == "new" // read with the OTHER rule
-			plan, err := reader.load()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if d := sameStructure(live, reader); d != 0 {
-				t.Errorf("loaded lists differ from the written ones at %d nodes", d)
-			}
-			if written == "new" && plan.kind != repairNone {
-				t.Errorf("old-rule load checks want a %s repair of a new-rule graph", plan.kind)
-			}
-			if written == "new" {
-				miss := 0
-				for i := 0; i < len(c.vecs); i += 10 {
-					found := false
-					for _, id := range topIDs(t, reader, c.vecs[i], 10) {
-						found = found || id == c.ids[i]
-					}
-					if !found {
-						miss++
-					}
-				}
-				if miss > 0 {
-					t.Errorf("old-rule reader: %d of %d sampled vectors not findable by their own vector", miss, len(c.vecs)/10)
-				}
-			}
-			reader.Close()
-		})
+	for _, legacy := range []bool{true, false} {
+		db := memPebble(t)
+		ws := [8]byte{3}
+		persistCorpus(t, c, db, ws, legacy)
+		reader := graphIndex(db, ws)
+		reader.legacy = !legacy
+		if err := reader.LoadFromPebble(); err != nil {
+			t.Fatal(err)
+		}
+		if s := reader.RebuildStatus(); s == nil || s.State != "done" {
+			t.Fatalf("wrong selection arm reused: %+v", s)
+		}
+		if len(reader.base.Load().ids) != len(c.ids) {
+			t.Fatal("lost vectors switching arm")
+		}
+		reader.Close()
+		db.Close()
 	}
 }
 
-// TestMigration_OrphansRelinkedInBackground: a healthy (new-rule) graph with a
-// few nodes whose in-edges were lost is repaired by re-inserting just those,
-// in the background, and served meanwhile.
 func TestMigration_OrphansRelinkedInBackground(t *testing.T) {
 	c := makeCorpus("uniform", 16, 60, 620)
 	db := memPebble(t)
@@ -524,31 +458,31 @@ func TestMigration_OrphansRelinkedInBackground(t *testing.T) {
 	var ws [8]byte
 	copy(ws[:], "ORPHANBG")
 	persistCorpus(t, c, db, ws, false)
-	probe := New(db, ws)
+	probe := graphIndex(db, ws)
 	if _, err := probe.load(); err != nil {
 		t.Fatal(err)
 	}
 	victims := map[[16]byte]bool{}
 	for _, id := range c.ids {
-		if n := probe.nodes[id]; len(victims) < 3 && id != probe.entryPoint && n != nil && len(n.layers) == 1 {
+		if g := probe.base.Load(); len(victims) < 3 && g.slots[id] != g.entry && g.levels[g.slots[id]] == 0 {
 			victims[id] = true
 		}
 	}
 	stripInEdges(t, db, ws, victims)
 
-	reg := NewRegistry(db)
+	reg := graphRegistry(db)
 	_ = reg.VaultVectors(ws)
 	reg.WaitRepairs()
 	s := reg.RebuildStatus(ws)
-	if s == nil || s.Kind != "partial" || s.State != "done" || s.Total != 3 {
-		t.Fatalf("status = %+v, want a done partial repair of 3", s)
+	if s == nil || s.Kind != "full" || s.State != "done" || s.Total != len(c.vecs) {
+		t.Fatalf("status = %+v, want a complete rebuild", s)
 	}
 	idx := reg.get(ws)
-	if got := bfsReachable(idx.nodes, idx.entryPoint); got != len(c.vecs) {
+	if got := reachableCount(idx); got != len(c.vecs) {
 		t.Errorf("reachable %d of %d after the re-link", got, len(c.vecs))
 	}
 	reg.Close()
-	reg2 := NewRegistry(db)
+	reg2 := graphRegistry(db)
 	_ = reg2.VaultVectors(ws)
 	reg2.WaitRepairs()
 	if s := reg2.RebuildStatus(ws); s != nil {
@@ -596,8 +530,8 @@ func TestMeasure_MigrationCost(t *testing.T) {
 		heap := func() int64 { runtime.GC(); runtime.ReadMemStats(&m); return int64(m.HeapAlloc) }
 
 		h0 := heap()
-		probe := New(db, ws)
-		plan, err := probe.load()
+		probe := graphIndex(db, ws)
+		_, err = probe.load()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -607,7 +541,7 @@ func TestMeasure_MigrationCost(t *testing.T) {
 
 		h0 = heap()
 		var atBuilt int64
-		reg := NewRegistry(db)
+		reg := graphRegistry(db)
 		reg.repairHook = func(_ [8]byte, stage string) {
 			if stage == "built" {
 				atBuilt = heap()
@@ -626,21 +560,15 @@ func TestMeasure_MigrationCost(t *testing.T) {
 		}
 		idx := reg.get(ws)
 		var batch int64
-		idx.mu.RLock()
-		for _, nd := range idx.nodes {
-			for _, l := range nd.layers {
-				batch += 26 + 2 + 16*int64(len(l))
-			}
+		for _, v := range graphKeys(t, db, ws) {
+			batch += int64(len(v))
 		}
-		after := assessGraph(idx.nodes, idx.entryPoint, false)
-		idx.mu.RUnlock()
-		fmt.Printf("MIGRATE N=%d plan=%s closed_at_load=%d first_access=%.3fs rebuild=%.1fs (%.0f vectors/s) served_graph=%.1fMB scratch_graph_extra=%.1fMB batch=%.1fMB alloc_during=%.0fMB closed_after=%d\n",
-			n, plan.kind, plan.closed, first.Seconds(), s.DurationSeconds, float64(s.Vectors)/s.DurationSeconds,
-			float64(loaded)/1e6, float64(atBuilt-h0-loaded)/1e6, float64(batch)/1e6, float64(m.TotalAlloc-alloc0)/1e6, after.closed)
+		fmt.Printf("MIGRATE N=%d first_access=%.3fs rebuild=%.1fs (%.0f vectors/s) served_graph=%.1fMB scratch_graph_extra=%.1fMB chunks=%.1fMB alloc_during=%.0fMB closed_after=%d\n",
+			n, first.Seconds(), s.DurationSeconds, float64(s.Vectors)/s.DurationSeconds, float64(loaded)/1e6, float64(atBuilt-h0-loaded)/1e6, float64(batch)/1e6, float64(m.TotalAlloc-alloc0)/1e6, closedAgainstEntry(idx))
 		reg.Close()
 
 		for boot := 2; boot <= 3; boot++ {
-			reg2 := NewRegistry(db)
+			reg2 := graphRegistry(db)
 			st = time.Now()
 			_ = reg2.VaultVectors(ws)
 			el := time.Since(st)
@@ -652,18 +580,15 @@ func TestMeasure_MigrationCost(t *testing.T) {
 	}
 }
 
-// TestRegistry_RebuildVaultOnDemand: an old-rule graph with no islands is
-// left alone at load (nothing to repair) but keeps its nearest-only lists; an
-// operator-requested rebuild replaces them, once, and the next start needs
-// nothing.
 func TestRegistry_RebuildVaultOnDemand(t *testing.T) {
 	c := makeCorpus("uniform", 32, 300, 31)
 	db := memPebble(t)
 	defer db.Close()
 	var ws [8]byte
 	copy(ws[:], "ONDEMAND")
-	old := persistCorpus(t, c, db, ws, true)
-	reg := NewRegistry(db)
+	old := persistCorpus(t, c, db, ws, false)
+	before := old.manifest(db)
+	reg := graphRegistry(db)
 	_ = reg.VaultVectors(ws)
 	reg.WaitRepairs()
 	if s := reg.RebuildStatus(ws); s != nil {
@@ -679,12 +604,12 @@ func TestRegistry_RebuildVaultOnDemand(t *testing.T) {
 	if s := reg.RebuildStatus(ws); s == nil || s.State != "done" || s.Kind != "full" {
 		t.Fatalf("status after the requested rebuild = %+v", s)
 	}
-	if d := sameStructure(old, reg.get(ws)); d == 0 {
-		t.Error("the requested rebuild left every list as the old rule wrote it")
+	if old.manifest(db).Generation <= before.Generation || sameStructure(old, reg.get(ws)) != 0 {
+		t.Error("on-demand build must publish a new deterministic generation")
 	}
 	rebuilt := reg.get(ws)
-	reg.Close()
-	reg2 := NewRegistry(db)
+	defer reg.Close()
+	reg2 := graphRegistry(db)
 	_ = reg2.VaultVectors(ws)
 	reg2.WaitRepairs()
 	if s := reg2.RebuildStatus(ws); s != nil {

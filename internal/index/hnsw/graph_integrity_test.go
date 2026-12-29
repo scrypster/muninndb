@@ -50,6 +50,7 @@ func TestBulkInsertSelfQuery(t *testing.T) {
 		}
 	}
 
+	reg.get(ws).ForceGraphForTest(t)
 	hist := map[int]int{}
 	selfHits := 0
 	top1 := map[[16]byte]int{}
@@ -108,14 +109,10 @@ func TestBulkInsertReloadSelfQuery(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Wait for async persistence, then reload into a fresh registry.
-	reg.mu.RLock()
-	for _, idx := range reg.indexes {
-		idx.Close()
-	}
-	reg.mu.RUnlock()
+	reg.get(ws).ForceGraphForTest(t)
+	reg.Close()
 
-	reg2 := NewRegistry(db)
+	reg2 := graphRegistry(db)
 	// Closed before the database: loading may start a background repair,
 	// which must not outlive the test.
 	defer reg2.Close()

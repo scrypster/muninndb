@@ -1,328 +1,339 @@
 package hnsw
 
 import (
+	"cmp"
 	"context"
-	"math"
-	"sort"
+	"errors"
+	"slices"
+	"sync"
 
 	"github.com/scrypster/muninndb/internal/rankorder"
+	"github.com/scrypster/muninndb/internal/types"
 )
 
-// LiveSearchStats reports how much extra work SearchLive did beyond an
-// ordinary beam search, so tests and measurements can see the bound hold.
 type LiveSearchStats struct {
-	// RetiredSeen counts retired nodes whose distance was computed.
-	RetiredSeen int
-	// RetiredExpanded counts retired nodes whose neighbour lists were followed
-	// (used as routing nodes). Never exceeds RetiredBudget.
+	RetiredSeen     int
 	RetiredExpanded int
-	// RetiredBudget is the expansion budget this search was given.
-	RetiredBudget int
-	// ExactScan reports that the graph walk could not produce a full beam of
-	// live hits and the search fell back to one exact pass over the index.
-	ExactScan bool
-	// Distances counts the query-to-node distances computed, descent and
-	// exact pass included — the search's cost in the unit an exact scan of N
-	// nodes costs N.
-	Distances int
+	RetiredBudget   int
+	ExactScan       bool
+	Distances       int
 }
 
-// SearchLive is Search for a vault whose index holds RETIRED vectors — soft-
-// deleted or superseded engrams whose vectors stay in the graph on purpose
-// (HNSW has no delete, and COG-28 needs an old version's vector so a query
-// worded like it can still reach the current head).
-//
-// Search counts every node it meets toward its beam of ef results, so a dense
-// cluster of retired versions near a query fills the beam and the live
-// memories behind it never become candidates: a 50-version chain took 44 of
-// 45 slots in a 2,000-memory vault and recall returned 0 of 20 relevant live
-// memories. SearchLive changes exactly one thing: a node for which
-// retired(id) is true (or that is tombstoned) is a ROUTING node — its
-// neighbours are explored as usual — but it never occupies a result slot. The
-// beam therefore widens until it holds ef LIVE hits or the graph is exhausted.
-//
-// Retired nodes are not discarded either. The nearest shadowBudget of them
-// (tombstoned nodes excepted — a hard-deleted engram is gone) are returned
-// separately as shadows: evidence the recall pipeline may resolve to a chain
-// head, on a budget that is NOT counted against the live k.
-//
-// BOUNDS ON EXTRA WORK, both derived from the index rather than tuned:
-//
-//   - Retired expansions are capped at max(ef, N/M0), N = nodes in the
-//     index. Each expansion costs at most M0 distance evaluations, so the
-//     routing detour through retired nodes costs at most about one exact pass
-//     over the index (N/M0 × M0 = N) — the price at which an exact scan
-//     becomes the cheaper way to finish.
-//   - If the walk routed through ef or more retired nodes, spent the retired
-//     budget, or exhausted the reachable graph with fewer than ef live hits,
-//     while nodes remain unvisited, the search makes ONE exact pass over the
-//     unvisited nodes. A query landing in a
-//     closed island of near-identical retired vectors (on graphs built before
-//     the diverse selection rule, select.go; repaired at load) can otherwise
-//     reach nothing live at all, and
-//     a walk that ran out of budget inside a big retired region returns a
-//     beam of distant live hits. Worst case for a whole search: ≈ 2N distance
-//     evaluations plus the ordinary beam, i.e. never more than about two exact
-//     scans of the vault; it is paid only by queries that spend the budget.
-//
-// With nothing retired encountered this walks the same path as Search;
-// callers with an empty retired set should call Search itself (the engine
-// does), so a vault with no retired versions is untouched by construction.
-func (idx *Index) SearchLive(ctx context.Context, query []float32, k int, retired func([16]byte) bool, shadowBudget int) (live, shadows []ScoredID, stats LiveSearchStats, err error) {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
+type hit struct {
+	id               [16]byte
+	score            float32
+	slot             uint32
+	changed, retired bool
+}
 
-	if len(idx.nodes) == 0 || k <= 0 {
+func compareHits(a, b hit) int {
+	if d := cmp.Compare(b.score, a.score); d != 0 {
+		return d
+	}
+	if a.id == b.id {
+		return 0
+	}
+	if rankorder.Before(a.id, b.id) {
+		return -1
+	}
+	return 1
+}
+
+type beam struct {
+	items   []hit
+	nearest bool
+}
+
+func (h *beam) first(a, b hit) bool {
+	if h.nearest {
+		return compareHits(a, b) < 0
+	}
+	return compareHits(a, b) > 0
+}
+
+func (h *beam) push(v hit) {
+	i := len(h.items)
+	h.items = append(h.items, v)
+	for i > 0 {
+		p := (i - 1) / 2
+		if !h.first(v, h.items[p]) {
+			break
+		}
+		h.items[i] = h.items[p]
+		i = p
+	}
+	h.items[i] = v
+}
+
+func (h *beam) replace(v hit) {
+	i := 0
+	for 2*i+1 < len(h.items) {
+		child := 2*i + 1
+		if child+1 < len(h.items) && h.first(h.items[child+1], h.items[child]) {
+			child++
+		}
+		if !h.first(h.items[child], v) {
+			break
+		}
+		h.items[i] = h.items[child]
+		i = child
+	}
+	h.items[i] = v
+}
+
+func (h *beam) pop() hit {
+	v := h.items[0]
+	n := len(h.items) - 1
+	tail := h.items[n]
+	h.items = h.items[:n]
+	if n > 0 {
+		h.replace(tail)
+	}
+	return v
+}
+
+func (h *beam) offer(v hit, k int) {
+	if len(h.items) < k {
+		h.push(v)
+	} else if k > 0 && compareHits(v, h.items[0]) < 0 {
+		h.replace(v)
+	}
+}
+
+func (h *beam) sorted() []hit {
+	slices.SortFunc(h.items, compareHits)
+	return h.items
+}
+
+func (h *beam) results(k int) []ScoredID {
+	if len(h.items) == 0 {
+		return nil
+	}
+	out := make([]ScoredID, min(k, len(h.items)))
+	for i, v := range h.sorted()[:len(out)] {
+		out[i] = ScoredID{ID: v.id, Score: float64(v.score)}
+	}
+	return out
+}
+
+type walk struct {
+	seen                    []uint64
+	frontier, best, shadows beam
+}
+
+var walks = sync.Pool{New: func() any { return &walk{frontier: beam{nearest: true}} }}
+
+func acquireWalk(n int) *walk {
+	w := walks.Get().(*walk)
+	size := (n + 63) / 64
+	w.seen = slices.Grow(w.seen[:0], size)[:size]
+	clear(w.seen)
+	return w
+}
+
+func (w *walk) release() {
+	w.frontier.items = w.frontier.items[:0]
+	w.best.items = w.best.items[:0]
+	w.shadows.items = w.shadows.items[:0]
+	walks.Put(w)
+}
+
+func (w *walk) visited(i uint32) bool {
+	bit := uint64(1) << (i % 64)
+	word := &w.seen[i/64]
+	if *word&bit != 0 {
+		return true
+	}
+	*word |= bit
+	return false
+}
+
+func (g *GraphImage) descend(ep uint32, l int, score func(uint32) float32) uint32 {
+	best := score(ep)
+	for {
+		start := ep
+		for _, j := range g.neighbors(start, l) {
+			if s := score(j); s > best {
+				best = s
+				ep = j
+			}
+		}
+		if ep == start {
+			return ep
+		}
+	}
+}
+
+type filter struct {
+	ctx           context.Context
+	delta         overlay
+	retired       func([16]byte) bool
+	shadowBudget  int
+	stats         LiveSearchStats
+	noBeamTrigger bool
+}
+
+func (f *filter) skip(w *walk, v hit) bool {
+	if f.retired == nil || !f.retired(v.id) {
+		return false
+	}
+	f.stats.RetiredSeen++
+	w.shadows.offer(v, f.shadowBudget)
+	return true
+}
+
+func (w *walk) search(g *GraphImage, ep uint32, l, ef int, score func(uint32) float32, f *filter) {
+	visit := func(i uint32) {
+		if w.visited(i) {
+			return
+		}
+		v := hit{slot: i, id: g.ids[i], score: score(i)}
+		if f != nil {
+			_, v.changed = f.delta.get(v.id)
+			v.retired = !v.changed && f.skip(w, v)
+		}
+		if len(w.best.items) < ef || compareHits(v, w.best.items[0]) <= 0 {
+			w.frontier.push(v)
+			if !v.changed && !v.retired {
+				w.best.offer(v, ef)
+			}
+		}
+	}
+	visit(ep)
+	spent := false
+	for len(w.frontier.items) > 0 {
+		v := w.frontier.pop()
+		if len(w.best.items) >= ef && compareHits(v, w.best.items[0]) > 0 {
+			break
+		}
+		if v.retired {
+			if f.stats.RetiredExpanded >= f.stats.RetiredBudget {
+				spent = true
+				continue
+			}
+			f.stats.RetiredExpanded++
+		}
+		for _, nb := range g.neighbors(v.slot, l) {
+			visit(nb)
+		}
+	}
+	if f != nil && (spent || len(w.best.items) < ef || (!f.noBeamTrigger && f.stats.RetiredExpanded >= ef)) {
+		for i, id := range g.ids {
+			if i%256 == 0 && f.ctx.Err() != nil {
+				return
+			}
+			if w.visited(uint32(i)) {
+				continue
+			}
+			f.stats.ExactScan = true
+			if _, changed := f.delta.get(id); changed {
+				continue
+			}
+			v := hit{id: id, score: score(uint32(i))}
+			if !f.skip(w, v) {
+				w.best.offer(v, ef)
+			}
+		}
+	}
+}
+
+func (idx *Index) Search(ctx context.Context, query []float32, k int) ([]ScoredID, error) {
+	hits, _, _, err := idx.SearchLive(ctx, query, k, nil, 0)
+	return hits, err
+}
+
+func (g *GraphImage) SearchLive(ctx context.Context, query []float32, k, ef int, retired func([16]byte) bool, shadowBudget int) ([]ScoredID, []ScoredID, LiveSearchStats, error) {
+	if g.closed.Load() || g.owned != nil && !g.owned.pin() {
+		return nil, nil, LiveSearchStats{}, errors.New("hnsw: closed graph image")
+	}
+	if g.owned != nil {
+		defer g.owned.release()
+	}
+	if ef <= 0 {
+		ef = EfSearch
+	}
+	v := view{graph: g, dim: g.dim, count: len(g.ids)}
+	return v.search(ctx, query, k, ef, retired, shadowBudget, false, false)
+}
+
+func (idx *Index) SearchLive(ctx context.Context, query []float32, k int, retired func([16]byte) bool, shadowBudget int) (live, shadows []ScoredID, stats LiveSearchStats, err error) {
+	view := idx.pin()
+	defer view.release()
+	exact := small(view.count, view.dim) && !idx.forceGraph && !idx.legacy
+	return view.search(ctx, query, k, idx.efS(), retired, shadowBudget, exact, idx.noRetiredBeamTrigger)
+}
+
+func (view view) search(ctx context.Context, query []float32, k, ef int, retired func([16]byte) bool, shadowBudget int, exact, noBeamTrigger bool) (live, shadows []ScoredID, stats LiveSearchStats, err error) {
+	if err := validateFinite(query); err != nil {
+		return nil, nil, stats, err
+	}
+	if (view.count == 0 && view.disk == nil) || k <= 0 {
 		return nil, nil, stats, nil
 	}
-	ep := idx.entryPoint
-	epNode := idx.nodes[ep]
-	if epNode == nil || len(epNode.vec) == 0 {
-		return nil, nil, stats, idx.entryError()
+	if err := types.CheckDim(view.dim, len(query)); err != nil {
+		return nil, nil, stats, err
 	}
-	epDist := 1.0 - float64(CosineSimilarity(query, epNode.vec))
-	stats.Distances++
-
-	// Phase 1: greedy descent through the upper layers. Retired nodes route
-	// here exactly as in Search — the descent only chooses where layer 0
-	// starts, it fills no result slot.
-	for l := idx.maxLevel; l > 0; l-- {
-		node := idx.nodes[ep]
-		if node == nil {
-			break
+	if err := ctx.Err(); err != nil {
+		return nil, nil, stats, err
+	}
+	q := make([]float32, len(query))
+	normalize(q, query)
+	ef = max(k, ef)
+	f := filter{ctx: ctx, delta: view.delta, retired: retired, shadowBudget: shadowBudget, noBeamTrigger: noBeamTrigger}
+	f.stats.RetiredBudget = max(ef, view.count/M0)
+	g := view.graph
+	w := acquireWalk(len(g.ids))
+	defer w.release()
+	offer := func(id [16]byte, v []float32) {
+		f.stats.Distances++
+		h := hit{id: id, score: dot(q, v)}
+		if !f.skip(w, h) {
+			w.best.offer(h, k)
 		}
-		changed := true
-		for changed {
-			changed = false
-			for _, nID := range node.getLayer(l) {
-				nNode := idx.nodes[nID]
-				if nNode == nil || len(nNode.vec) == 0 {
-					continue
-				}
-				nDist := 1.0 - float64(CosineSimilarity(query, nNode.vec))
-				stats.Distances++
-				if nDist < epDist {
-					ep = nID
-					epDist = nDist
-					node = idx.nodes[ep]
-					changed = true
-				}
+	}
+	if view.disk != nil {
+		f.stats.ExactScan = true
+		if err := view.disk.scanDisk(ctx, view.disk.db, view.dim, offer); err != nil {
+			return nil, nil, f.stats, err
+		}
+		return w.best.results(k), w.shadows.results(shadowBudget), f.stats, nil
+	}
+	if len(g.levels) == 0 || exact {
+		f.stats.ExactScan = true
+		for i, id := range g.ids {
+			if i%256 == 0 && ctx.Err() != nil {
+				return nil, nil, f.stats, ctx.Err()
+			}
+			if _, changed := view.delta.get(id); !changed {
+				offer(id, g.vector(uint32(i)))
 			}
 		}
-	}
-
-	ef := idx.efS()
-	if k > ef {
-		ef = k
-	}
-	budget := len(idx.nodes) / M0
-	if budget < ef {
-		budget = ef
-	}
-	stats.RetiredBudget = budget
-
-	tombstoned := func(id [16]byte) bool {
-		_, t := idx.deleted.Load(id)
-		return t
-	}
-	skip := func(id [16]byte) bool {
-		return tombstoned(id) || (retired != nil && retired(id))
-	}
-
-	type item struct {
-		id   [16]byte
-		dist float64
-	}
-	// worse reports whether a ranks below b in the result order: farther, or
-	// at an exact tie OLDER (rankorder: newest-first survives a cut — the same
-	// rule Search applies at its eviction and its final sort).
-	worse := func(a, b item) bool {
-		if a.dist != b.dist {
-			return a.dist > b.dist
-		}
-		return rankorder.Before(b.id, a.id)
-	}
-
-	// W: live results, at most ef. wMax is its farthest distance once full.
-	var w []item
-	wMax := math.Inf(1)
-	recomputeWMax := func() {
-		if len(w) < ef {
-			wMax = math.Inf(1)
-			return
-		}
-		wMax = 0
-		for _, v := range w {
-			if v.dist > wMax {
-				wMax = v.dist
-			}
-		}
-	}
-	offerLive := func(it item) {
-		w = append(w, it)
-		if len(w) > ef {
-			worst := 0
-			for i := 1; i < len(w); i++ {
-				if worse(w[i], w[worst]) {
-					worst = i
-				}
-			}
-			w[worst] = w[len(w)-1]
-			w = w[:len(w)-1]
-		}
-		recomputeWMax()
-	}
-	// Shadow heap: nearest shadowBudget retired (non-tombstoned) nodes.
-	var sh []item
-	offerShadow := func(it item) {
-		stats.RetiredSeen++
-		if shadowBudget <= 0 || tombstoned(it.id) {
-			return
-		}
-		sh = append(sh, it)
-		if len(sh) > shadowBudget {
-			worst := 0
-			for i := 1; i < len(sh); i++ {
-				if worse(sh[i], sh[worst]) {
-					worst = i
-				}
-			}
-			sh[worst] = sh[len(sh)-1]
-			sh = sh[:len(sh)-1]
-		}
-	}
-
-	candidates := []item{{id: ep, dist: epDist}}
-	seen := map[[16]byte]bool{ep: true}
-	if skip(ep) {
-		offerShadow(item{ep, epDist})
 	} else {
-		offerLive(item{ep, epDist})
+		if int(g.entry) >= len(g.ids) {
+			return nil, nil, stats, ErrEntryWithoutVector
+		}
+		score := func(i uint32) float32 {
+			f.stats.Distances++
+			return dot(q, g.vector(i))
+		}
+		ep := g.entry
+		for l := int(g.levels[ep]); l > 0; l-- {
+			ep = g.descend(ep, l, score)
+		}
+		w.search(g, ep, 0, ef, score, &f)
 	}
-
-	stoppedByDistance := false
-	budgetSpent := false
-	for len(candidates) > 0 {
-		minIdx := 0
-		for i := 1; i < len(candidates); i++ {
-			if candidates[i].dist < candidates[minIdx].dist {
-				minIdx = i
-			}
+	for _, bucket := range view.delta.buckets {
+		if ctx.Err() != nil {
+			return nil, nil, f.stats, ctx.Err()
 		}
-		curr := candidates[minIdx]
-		candidates[minIdx] = candidates[len(candidates)-1]
-		candidates = candidates[:len(candidates)-1]
-
-		if len(w) >= ef && curr.dist > wMax {
-			stoppedByDistance = true
-			break
-		}
-		if skip(curr.id) {
-			if stats.RetiredExpanded >= budget {
-				budgetSpent = true
-				continue
-			}
-			stats.RetiredExpanded++
-		}
-		node := idx.nodes[curr.id]
-		if node == nil {
-			continue
-		}
-		for _, nID := range node.getLayer(0) {
-			if seen[nID] {
-				continue
-			}
-			seen[nID] = true
-			nNode := idx.nodes[nID]
-			if nNode == nil || len(nNode.vec) == 0 {
-				continue
-			}
-			nDist := 1.0 - float64(CosineSimilarity(query, nNode.vec))
-			stats.Distances++
-			isSkip := skip(nID)
-			if isSkip {
-				offerShadow(item{nID, nDist})
-			}
-			if len(w) < ef || nDist < wMax {
-				candidates = append(candidates, item{nID, nDist})
-				// Same bound on the frontier as Search: drop the farthest
-				// candidate once it exceeds 2·ef.
-				if len(candidates) > ef*2 {
-					maxC := 0
-					for i := 1; i < len(candidates); i++ {
-						if candidates[i].dist > candidates[maxC].dist {
-							maxC = i
-						}
-					}
-					candidates[maxC] = candidates[len(candidates)-1]
-					candidates = candidates[:len(candidates)-1]
-				}
-				if !isSkip {
-					offerLive(item{nID, nDist})
-				}
+		for id, v := range bucket {
+			if v != nil {
+				offer(id, v)
 			}
 		}
 	}
-
-	// Exact fallback, one pass over the unvisited nodes, when any of
-	//   - the walk routed through at least ef retired nodes (a full beam's
-	//     worth): the query landed in a retired region, and a beam filled from
-	//     around it is made of distant live hits — the frontier cap (2·ef)
-	//     drops candidates while the walk is inside the region, so it stops
-	//     "by distance" on the wrong neighbourhood. Measured on a 12k index
-	//     with ten 500-version chains, chain-aimed recall@10 against exact
-	//     search over live vectors: 0.44 firing only on a short beam, 0.52
-	//     adding budget exhaustion, 1.00 with this trigger (off-topic
-	//     queries on that 42%-retired index: 0.84 → 0.92; the pass fired on
-	//     81 of 200 of them, ~1.4 ms each);
-	//   - the retired-routing budget ran out; or
-	//   - the walk exhausted what it could reach with fewer than ef live hits
-	//     (a closed island of near-duplicates).
-	// Cost: one distance per unvisited node (≤ N), paid only by queries that
-	// spent a beam on retired routing.
-	//
-	// Re-measured on the diverse graph (decision record, "closed islands"):
-	// at 12k / dim 384 the beam-of-retired trigger bought no recall (25% and
-	// 90% retired; ten 500-version chains) and forced the exact pass on every
-	// query of a 90%-retired vault; on the 64-dim chain fixture
-	// (TestSearchLive_ChainAimedRecallAgainstExact) it still lifts recall@10
-	// from 0.956 to 1.000. Kept until its removal is its own evidenced change.
-	beamOfRetired := stats.RetiredExpanded >= ef && !idx.noRetiredBeamTrigger
-	if (budgetSpent || beamOfRetired || (!stoppedByDistance && len(w) < ef)) && len(seen) < len(idx.nodes) {
-		stats.ExactScan = true
-		n := 0
-		for id, node := range idx.nodes {
-			if seen[id] || node == nil || len(node.vec) == 0 {
-				continue
-			}
-			n++
-			if n%1024 == 0 && ctx.Err() != nil {
-				return nil, nil, stats, ctx.Err()
-			}
-			d := 1.0 - float64(CosineSimilarity(query, node.vec))
-			stats.Distances++
-			if skip(id) {
-				offerShadow(item{id, d})
-			} else {
-				offerLive(item{id, d})
-			}
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, f.stats, err
 	}
-
-	sort.Slice(w, func(i, j int) bool { return worse(w[j], w[i]) })
-	sort.Slice(sh, func(i, j int) bool { return worse(sh[j], sh[i]) })
-	if len(w) > k {
-		w = w[:k]
-	}
-	live = make([]ScoredID, len(w))
-	for i, v := range w {
-		live[i] = ScoredID{ID: v.id, Score: 1.0 - v.dist}
-	}
-	if len(sh) > 0 {
-		shadows = make([]ScoredID, len(sh))
-		for i, v := range sh {
-			shadows[i] = ScoredID{ID: v.id, Score: 1.0 - v.dist}
-		}
-	}
-	return live, shadows, stats, nil
+	return w.best.results(k), w.shadows.results(shadowBudget), f.stats, nil
 }

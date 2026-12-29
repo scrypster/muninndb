@@ -73,6 +73,7 @@ func starvationIndex(t *testing.T, bg, rel, dup int) (*hnsw.Index, map[[16]byte]
 		dupIDs[id] = true
 		idx.Insert(id, nearVec(rng, topic, 0.25))
 	}
+	idx.ForceGraphForTest(t)
 	return idx, relIDs, dupIDs, nearVec(rand.New(rand.NewSource(7)), topic, 0.25)
 }
 
@@ -231,6 +232,7 @@ func TestSearchLive_ChainAimedRecallAgainstExact(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
+	idx.ForceGraphForTest(t)
 	qr := rand.New(rand.NewSource(2))
 	sum, nq := 0.0, 0
 	for c := range topics {

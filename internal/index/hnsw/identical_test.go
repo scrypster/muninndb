@@ -52,7 +52,8 @@ func assertAllIdenticalReachable(t *testing.T, idx *Index, dupVec []float32, dup
 		t.Errorf("%d nodes cannot reach the entry point", n)
 	}
 	idx.mu.RLock()
-	fwd := bfsReachableSet(idx.nodes, idx.entryPoint)
+	g := idx.base.Load()
+	fwd := reachable(g, g.entry)
 	idx.mu.RUnlock()
 	unreached := 0
 	for id := range dupIDs {
@@ -121,7 +122,7 @@ func TestIdentical_RestartCyclesRepairAtMostOnce(t *testing.T) {
 			copy(ws[:], "IDENT002")
 			persistCorpus(t, c, db, ws, tc.legacy)
 			for boot := 1; boot <= 5; boot++ {
-				reg := NewRegistry(db)
+				reg := graphRegistry(db)
 				_ = reg.VaultVectors(ws)
 				reg.WaitRepairs()
 				s := reg.RebuildStatus(ws)
@@ -145,7 +146,8 @@ func TestInsert_ReinsertEntryPointKeepsGraphSearchable(t *testing.T) {
 	var ws [8]byte
 	copy(ws[:], "REENTRY1")
 	idx := buildCorpus(t, c, nil, ws, nil)
-	ep := idx.entryPoint
+	g := idx.base.Load()
+	ep := g.ids[g.entry]
 	r := newRand(6)
 	idx.Insert(ep, cUnit(cGauss(r, 32, 1)))
 	for i := 0; i < 20; i++ {
@@ -177,14 +179,14 @@ func TestLoad_VectorlessLeftoversIgnoredAndCleaned(t *testing.T) {
 				id[0] = 0 // smallest id, highest layer: the old entry rule's favourite
 			}
 			for l := 0; l <= 5; l++ {
-				if err := db.Set(keys.HNSWNodeKey(ws, id, uint8(l)), encodeNeighbors([][16]byte{id}), pebble.Sync); err != nil {
+				if err := db.Set(keys.HNSWNodeKey(ws, id, uint8(l)), append([]byte{0, 1}, id[:]...), pebble.Sync); err != nil {
 					t.Fatal(err)
 				}
 			}
 		}
 	}
 	junk(30)
-	reg := NewRegistry(db)
+	reg := graphRegistry(db)
 	for i := 0; i < 60; i++ {
 		var id [16]byte
 		r.Read(id[:])
@@ -219,10 +221,8 @@ func TestSearch_EntryWithoutVectorIsALoudError(t *testing.T) {
 	copy(ws[:], "NOENTRY1")
 	idx := New(nil, ws)
 	idx.Insert([16]byte{0x90}, []float32{1, 0, 0, 0})
-	idx.mu.Lock()
-	idx.nodes[[16]byte{0x01}] = &HNSWNode{id: [16]byte{0x01}, layers: [][][16]byte{{}}}
-	idx.entryPoint = [16]byte{0x01}
-	idx.mu.Unlock()
+	idx.ForceGraphForTest(t)
+	idx.base.Load().entry = 1
 	_, err := idx.Search(context.Background(), []float32{1, 0, 0, 0}, 5)
 	if !errors.Is(err, ErrEntryWithoutVector) {
 		t.Errorf("search from a vector-less entry point: err = %v, want ErrEntryWithoutVector", err)

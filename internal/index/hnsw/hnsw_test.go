@@ -114,7 +114,7 @@ func TestInsertAndSearch(t *testing.T) {
 	db := newTestDB(t)
 	ws := testWS()
 	idx := hnsw.New(db, ws)
-	t.Cleanup(idx.Close) // drain persistNode goroutines before db.Close() fires
+	t.Cleanup(idx.Close)
 	rng := rand.New(rand.NewSource(42))
 	ctx := context.Background()
 
@@ -205,8 +205,6 @@ func TestPersistenceRoundTrip(t *testing.T) {
 		insertVector(t, idx1, db, ids[i], vecs[i])
 	}
 
-	// Block until all persistNode goroutines finish writing to Pebble,
-	// then load a fresh index from the persisted state.
 	idx1.Close()
 
 	// Second index: load from Pebble.

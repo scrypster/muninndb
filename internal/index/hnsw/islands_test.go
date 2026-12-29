@@ -41,6 +41,7 @@ func islandFixture(t *testing.T, outsiders, members int, memberEps float32) (idx
 		}
 		idx.Insert(id, v)
 	}
+	idx.ForceGraphForTest(t)
 	return idx, isOut, memberIDs, centroid
 }
 
@@ -50,7 +51,8 @@ func assertNoClosedMembers(t *testing.T, idx *Index, isOut map[[16]byte]bool, me
 	t.Helper()
 	closed := 0
 	for _, m := range members {
-		reach := bfsReachableSet(idx.nodes, m)
+		g := idx.base.Load()
+		reach := reachable(g, g.slots[m])
 		escapes := false
 		for id := range reach {
 			if isOut[id] {
@@ -175,33 +177,13 @@ func TestLoadFromPebble_DiverseGraphReloadsIdentically(t *testing.T) {
 	var ws [8]byte
 	copy(ws[:], "RELOAD01")
 	live := buildCorpus(t, c, db, ws, nil)
-	re := New(db, ws)
+	re := graphIndex(db, ws)
 	if err := re.LoadFromPebble(); err != nil {
 		t.Fatal(err)
 	}
-	re.Close()
-	if re.entryPoint != live.entryPoint || re.maxLevel != live.maxLevel {
-		t.Errorf("reloaded entry/maxLevel %x/%d, live %x/%d", re.entryPoint[:4], re.maxLevel, live.entryPoint[:4], live.maxLevel)
-	}
-	// Structural identity first: every node's every layer list, element by
-	// element. A load-time repair or rebuild shows up here even when it
-	// happens not to move any top-10.
-	differ := 0
-	for id, ln := range live.nodes {
-		rn := re.nodes[id]
-		if rn == nil || len(rn.layers) != len(ln.layers) {
-			differ++
-			continue
-		}
-		for l := range ln.layers {
-			if !sameIDs(ln.layers[l], rn.layers[l]) {
-				differ++
-				break
-			}
-		}
-	}
-	if differ != 0 || len(re.nodes) != len(live.nodes) {
-		t.Errorf("reloaded graph differs from the live graph at %d of %d nodes (loaded %d nodes)", differ, len(live.nodes), len(re.nodes))
+	defer re.Close()
+	if d := sameStructure(live, re); d != 0 {
+		t.Errorf("reloaded graph differs at %d nodes", d)
 	}
 	qs := makeQueries(c, 200, 9)
 	same := 0
@@ -215,62 +197,39 @@ func TestLoadFromPebble_DiverseGraphReloadsIdentically(t *testing.T) {
 	}
 }
 
-// scriptedSource is a rand.Source whose Int63 values are scripted, so a test
-// can force the level randomLevel draws: 0 → "go up a level", max → "stop".
-type scriptedSource struct{ vals []int64 }
-
-func (s *scriptedSource) Int63() int64 {
-	if len(s.vals) == 0 {
-		return 1 << 62
-	}
-	v := s.vals[0]
-	s.vals = s.vals[1:]
-	return v
-}
-func (s *scriptedSource) Seed(int64) {}
-
-// TestEntryPoint_LiveEqualsLoaded: two nodes reach the same top level, the
-// larger id first. Load picks the smallest id at the top level; the live
-// graph must agree, or the first query after a restart starts its descent
-// somewhere else.
 func TestEntryPoint_LiveEqualsLoaded(t *testing.T) {
 	db := memPebble(t)
 	defer db.Close()
-	var ws [8]byte
-	copy(ws[:], "ENTRY001")
-	idx := New(db, ws)
-	const stop = 1 << 62
-	// big: level 1; small: level 1; then 20 nodes at level 0.
-	src := &scriptedSource{vals: []int64{0, stop, 0, stop}}
-	idx.rng = rand.New(src)
-	rng := rand.New(rand.NewSource(4))
-	big := [16]byte{0xF0, 1}
-	small := [16]byte{0x10, 1}
-	for _, id := range [][16]byte{big, small} {
-		v := unitVec(rng, make([]float32, 16), 1)
-		_ = idx.StoreVector(id, v)
-		idx.Insert(id, v)
+	ws := [8]byte{7}
+	c := makeCorpus("uniform", 16, 100, 4)
+	idx := buildCorpus(t, c, db, ws, nil)
+	g := idx.base.Load()
+	var highest uint8
+	var smallest [16]byte
+	ties := 0
+	for _, id := range c.ids {
+		level := levelFor(Params{Space: ws}, id)
+		if level > highest {
+			highest, smallest, ties = level, id, 1
+		} else if level == highest {
+			ties++
+			if string(id[:]) < string(smallest[:]) {
+				smallest = id
+			}
+		}
 	}
-	for i := 0; i < 20; i++ {
-		var id [16]byte
-		rng.Read(id[:])
-		v := unitVec(rng, make([]float32, 16), 1)
-		_ = idx.StoreVector(id, v)
-		idx.Insert(id, v)
+	if ties < 2 {
+		t.Fatal("fixture needs tied highest levels")
 	}
-	idx.Close()
-	re := New(db, ws)
+	if g.ids[g.entry] != smallest {
+		t.Fatal("noncanonical live entry")
+	}
+	re := graphIndex(db, ws)
 	if err := re.LoadFromPebble(); err != nil {
 		t.Fatal(err)
 	}
-	re.Close()
-	if idx.maxLevel != 1 || re.maxLevel != 1 {
-		t.Fatalf("setup: maxLevel live %d loaded %d, want 1", idx.maxLevel, re.maxLevel)
-	}
-	if re.entryPoint != small {
-		t.Fatalf("loaded entry %x, want the smallest id at the top level %x", re.entryPoint[:2], small[:2])
-	}
-	if idx.entryPoint != re.entryPoint {
-		t.Errorf("live entry %x differs from loaded entry %x", idx.entryPoint[:2], re.entryPoint[:2])
+	loaded := re.base.Load()
+	if loaded.ids[loaded.entry] != smallest {
+		t.Fatal("noncanonical persisted entry")
 	}
 }
