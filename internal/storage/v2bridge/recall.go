@@ -2,10 +2,10 @@ package v2bridge
 
 import (
 	"context"
-
 	"time"
 
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 )
@@ -100,4 +100,53 @@ func (s *Store) CountRecallEventsSince(ctx context.Context, ws [8]byte, since ti
 		}
 	}
 	return n, nil
+}
+
+func (s *Store) UpsertRecallLabel(ctx context.Context, ws [8]byte, event, k id, cred [8]byte, l storage.RecallLabel, h *storage.RecallROHeader) (storage.RecallLabel, bool, error) {
+	row := codec.RecallLabel{EventID: event, EngramID: k, CredHash: cred, Polarity: l.Polarity, Count: 1, FirstAt: l.LastAt, LastAt: l.LastAt, Membership: l.Membership, Rank: l.Rank, SetSize: l.SetSize, Source: l.Source, RecallCred: l.RecallCred, RecallSess: l.RecallSess, LabelSess: l.LabelSess, Self: l.Self, Superseded: l.Superseded, Channel: l.Channel}
+	var header *codec.RecallReadOnlyHeader
+	if h != nil {
+		header = &codec.RecallReadOnlyHeader{EventID: event, Unverified: h.Unverified, RecallCred: h.RecallCred, RecallSess: h.RecallSess, At: h.At}
+	}
+	cmd, err := v2.PrepareRecallLabel(row, header)
+	r, err := submit[codec.RecallLabel](s, ctx, ws, cmd, err)
+	return storage.RecallLabel{Polarity: r.Polarity, Count: r.Count, FirstAt: r.FirstAt, LastAt: r.LastAt, Membership: r.Membership, Rank: r.Rank, SetSize: r.SetSize, Source: r.Source, RecallCred: r.RecallCred, RecallSess: r.RecallSess, LabelSess: r.LabelSess, Self: r.Self, Superseded: r.Superseded, Channel: r.Channel}, r.Count == 1, err
+}
+
+func marker(r codec.RecallDayMarker) storage.RecallDayMarker {
+	return storage.RecallDayMarker{Posts: r.Posts, FirstAt: r.FirstAt, BumpedAt: r.BumpedAt, Verified: r.Verified, Token: r.Token, Legacy: r.Legacy, Positive: r.Positive, Negative: r.Negative}
+}
+
+func (s *Store) UpsertRecallDayMarker(ctx context.Context, ws [8]byte, day int64, k id, cred [8]byte, now int64, bump bool, post storage.DayMarkerPost) (storage.RecallDayMarker, bool, bool, error) {
+	r := codec.RecallDayMarker{DayID: keys.RecallDayEventID(day), EngramID: k, CredHash: cred, FirstAt: now}
+	switch post.Membership {
+	case storage.LabelMembershipVerified:
+		r.Verified++
+	case storage.LabelMembershipToken:
+		r.Token++
+	default:
+		r.Legacy++
+	}
+	if post.Positive {
+		r.Positive++
+	} else {
+		r.Negative++
+	}
+	result, err := submit[v2.MarkerResult](s, ctx, ws, v2.PrepareRecallMarker(r, bump), nil)
+	return marker(result.Marker), result.Marker.Posts == 1, result.Granted, err
+}
+
+func (s *Store) ScanRecallDayMarkers(ctx context.Context, ws [8]byte, from, to int64, fn func(id, [8]byte, *storage.RecallDayMarker) error) error {
+	v, err := s.Pin(ctx, ws)
+	if err != nil {
+		return emptyVaultError(err)
+	}
+	defer v.Close()
+	return v2.ScanRecallMarkers(v, keys.RecallDayEventID(from), keys.RecallDayEventID(to+1), func(r codec.RecallDayMarker) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		m := marker(r)
+		return fn(r.EngramID, r.CredHash, &m)
+	})
 }

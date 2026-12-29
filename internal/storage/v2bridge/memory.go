@@ -41,6 +41,14 @@ func readEngram(v v2.View, key id) (*storage.Engram, error) {
 	if h.Ownership == codec.OwnershipContent {
 		e.DedupMode = storage.DedupByContent
 	}
+	vec, found, err := servingVector(v, key)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		e.CallerVector = vec.Origin == codec.VectorOriginCaller
+		e.Embedding = vec.ToFloat32()
+	}
 	return e, nil
 }
 
@@ -235,7 +243,8 @@ func (s *Store) WriteEngram(ctx context.Context, ws [8]byte, e *storage.Engram) 
 	if err != nil {
 		return id{}, err
 	}
-	result := c.Result.([]any)[0].(v2.RememberResult)
+	results := c.Result.([]any)
+	result := results[len(results)-1].(v2.RememberResult)
 	e.ID = result.ID
 	return e.ID, nil
 }
@@ -248,7 +257,7 @@ func (s *Store) WriteEngramBatch(ctx context.Context, items []storage.EngramBatc
 	return ids, errs
 }
 
-func (s *Store) rememberInput(ctx context.Context, ws [8]byte, e *storage.Engram) (v2.RememberInput, error) {
+func (s *Store) rememberInput(e *storage.Engram, space [32]byte) (v2.RememberInput, error) {
 	if e == nil {
 		return v2.RememberInput{}, v2.ErrInvalidRequest
 	}
@@ -278,14 +287,7 @@ func (s *Store) rememberInput(ctx context.Context, ws [8]byte, e *storage.Engram
 		in.Associations = append(in.Associations, v2.InlineAssocInput{TargetID: a.TargetID, RelType: codec.RelType(a.RelType), Weight: a.Weight, Confidence: a.Confidence})
 	}
 	if len(e.Embedding) > 0 {
-		ptr, ok, err := s.ActiveSpacePtr(ctx, ws)
-		if err != nil {
-			return in, err
-		}
-		if !ok || !ptr.HasServing {
-			return in, v2.ErrNotFound
-		}
-		in.SpaceID = ptr.ServingSpaceID
+		in.SpaceID = space
 		in.Embedding = e.Embedding
 		in.VectorOrigin = codec.VectorOriginGenerated
 		if e.CallerVector {

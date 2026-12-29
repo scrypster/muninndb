@@ -1013,7 +1013,7 @@ func TestEntityBoost_InjectionFailsClosedOnLeaseReadError(t *testing.T) {
 	// (including calls from other concurrently-running tests) is unaffected.
 	faultyID := target
 	orig := getLeaseForInjection
-	getLeaseForInjection = func(ctx context.Context, s *storage.PebbleStore, wsPrefix [8]byte, id storage.ULID) (storage.Lease, error) {
+	getLeaseForInjection = func(ctx context.Context, s storage.EngineStore, wsPrefix [8]byte, id storage.ULID) (storage.Lease, error) {
 		if id == faultyID {
 			return storage.Lease{}, fmt.Errorf("simulated lease read failure")
 		}

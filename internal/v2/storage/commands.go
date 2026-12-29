@@ -17,6 +17,10 @@ func checkCommandGrant(grant policy.Grant, req Prepared, nowNs int64) error {
 		return err
 	}
 	switch cmd := req.(type) {
+	case *PreparedCreateVault:
+		if cmd.initial != nil {
+			return checkCommandGrant(grant, cmd.initial, nowNs)
+		}
 	case *PreparedBatch:
 		for _, child := range cmd.commands {
 			if err := checkCommandGrant(grant, child, nowNs); err != nil {
@@ -62,7 +66,7 @@ func (s *Store) dispatchCommand(scratch *cmdScratch, grant policy.Grant, req Pre
 		return results, nil
 	}
 	if req.preparedKind() == cmdCreateVault {
-		return s.execCreateVault(scratch, physicalDatasetID, req.(*PreparedCreateVault))
+		return s.execCreateVault(scratch, grant, physicalDatasetID, req.(*PreparedCreateVault), nowNs)
 	}
 
 	if datasetCommand(req.preparedKind()) && grant.VaultID() == [16]byte{} {
@@ -146,7 +150,7 @@ func (s *Store) executeVaultCommand(scratch *cmdScratch, grant policy.Grant, sco
 	}
 }
 
-func (s *Store) execCreateVault(scratch *cmdScratch, physicalDatasetID [16]byte, cmd *PreparedCreateVault) (CreateVaultResult, error) {
+func (s *Store) execCreateVault(scratch *cmdScratch, grant policy.Grant, physicalDatasetID [16]byte, cmd *PreparedCreateVault, nowNs int64) (CreateVaultResult, error) {
 	byIDKey := prefix.GlobalVaultNameByIDKey(physicalDatasetID, cmd.vaultID)
 	if _, found, err := scratch.Get(byIDKey); err != nil {
 		return CreateVaultResult{}, err
@@ -183,10 +187,21 @@ func (s *Store) execCreateVault(scratch *cmdScratch, physicalDatasetID [16]byte,
 		return CreateVaultResult{}, err
 	}
 	scratch.Set(prefix.VaultStatsKey(scope), encStats)
+	var results []any
+	if cmd.initial != nil {
+		for _, change := range cmd.initial.commands {
+			result, err := s.executeVaultCommand(scratch, grant, scope, change, nowNs)
+			if err != nil {
+				return CreateVaultResult{}, err
+			}
+			results = append(results, result)
+		}
+	}
 	scratch.newIncarnations[cmd.vaultID] = cmd.incarnationID
 	scratch.vaultNames[cmd.name] = cmd.vaultID
 
 	return CreateVaultResult{
+		Initial:       results,
 		Name:          cmd.name,
 		VaultID:       cmd.vaultID,
 		IncarnationID: cmd.incarnationID,

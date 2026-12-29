@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/scoring"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/v2/codec"
@@ -22,6 +23,9 @@ type Backend interface {
 }
 
 type Store struct {
+	locks       [256]sync.Mutex
+	feedbackMu  sync.Mutex
+	throttle    *scoring.FeedbackThrottle
 	transitions *storage.TransitionCache
 	backend     Backend
 	clock       policy.Clock
@@ -33,7 +37,7 @@ var _ storage.EngineStore = (*Store)(nil)
 var _ storage.TransitionStore = (*Store)(nil)
 
 func New(backend Backend, clock policy.Clock) *Store {
-	return &Store{backend: backend, clock: clock, names: make(map[[8]byte]string)}
+	return &Store{throttle: scoring.NewFeedbackThrottle(), backend: backend, clock: clock, names: make(map[[8]byte]string)}
 }
 
 func (s *Store) now() time.Time { return time.Unix(0, s.clock.NowUnixNano()).UTC() }
@@ -128,6 +132,10 @@ func (s *Store) list(ctx context.Context) ([]string, error) {
 }
 
 func (s *Store) ListVaultNames() ([]string, error) { return s.list(context.Background()) }
+func (s *Store) VaultOwner(ws [8]byte) (string, error) {
+	return s.name(context.Background(), ws)
+}
+
 func (s *Store) name(ctx context.Context, ws [8]byte) (string, error) {
 	s.mu.RLock()
 	name, ok := s.names[ws]
@@ -193,6 +201,12 @@ func (s *Store) resolve(ctx context.Context, ws [8]byte, op policy.OpClass, crea
 }
 
 func (s *Store) Pin(ctx context.Context, ws [8]byte) (v2.View, error) {
+	if snap, ok := ctx.Value(snapshotKey{}).(readSnapshot); ok && snap.store == s && snap.ws == ws {
+		if snap.view == nil {
+			return nil, v2.ErrVaultNotFound
+		}
+		return v2.Retain(snap.view)
+	}
 	g, err := s.resolve(ctx, ws, policy.OpRead, false)
 	if err != nil {
 		return nil, err
@@ -201,11 +215,54 @@ func (s *Store) Pin(ctx context.Context, ws [8]byte) (v2.View, error) {
 }
 
 func (s *Store) Submit(ctx context.Context, ws [8]byte, p v2.Prepared) (v2.Commit, error) {
-	g, err := s.resolve(ctx, ws, policy.OpMutate, true)
+	g, err := s.resolve(ctx, ws, policy.OpMutate, false)
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return s.createAndSubmit(ctx, ws, p)
+	}
 	if err != nil {
 		return v2.Commit{}, err
 	}
 	return s.commit(ctx, g, p)
+}
+
+func (s *Store) createAndSubmit(ctx context.Context, ws [8]byte, p v2.Prepared) (v2.Commit, error) {
+	name, err := s.name(ctx, ws)
+	if err != nil {
+		return v2.Commit{}, err
+	}
+	batch, isBatch := p.(*v2.PreparedBatch)
+	if !isBatch {
+		batch, err = v2.PrepareBatch(p)
+		if err != nil {
+			return v2.Commit{}, err
+		}
+	}
+	create, err := v2.PrepareCreateVaultWithBatch(name, s.clock, batch)
+	if err != nil {
+		return v2.Commit{}, err
+	}
+	admin, err := s.grant([16]byte{}, [16]byte{}, policy.OpAdmin)
+	if err != nil {
+		return v2.Commit{}, err
+	}
+	c, err := s.commit(ctx, admin, create)
+	if errors.Is(err, v2.ErrVaultExists) {
+		grant, err := s.resolve(ctx, ws, policy.OpMutate, false)
+		if err != nil {
+			return v2.Commit{}, err
+		}
+		return s.commit(ctx, grant, p)
+	}
+	if err != nil {
+		return v2.Commit{}, err
+	}
+	results := c.Result.(v2.CreateVaultResult).Initial
+	if isBatch {
+		c.Result = results
+	} else {
+		c.Result = results[0]
+	}
+	return c, nil
 }
 
 func (s *Store) SubmitPinned(ctx context.Context, stamp v2.Stamp, p v2.Prepared) (v2.Commit, error) {
@@ -249,14 +306,20 @@ func emptyVaultError(err error) error {
 	return err
 }
 
-func (s *Store) admin(ctx context.Context, ws [8]byte, p v2.Prepared) (int64, error) {
+type adminResult struct {
+	count  int64
+	result any
+}
+
+func (s *Store) admin(ctx context.Context, ws [8]byte, p v2.Prepared, rename bool) (adminResult, error) {
+	var result adminResult
 	s.mu.RLock()
 	cache := s.transitions
 	s.mu.RUnlock()
 	if cache != nil {
-		if _, rename := p.(*v2.PreparedRenameVault); rename {
+		if rename {
 			if err := cache.Flush(ctx); err != nil {
-				return 0, err
+				return result, err
 			}
 		}
 		guard := cache.FlushGuard()
@@ -265,28 +328,40 @@ func (s *Store) admin(ctx context.Context, ws [8]byte, p v2.Prepared) (int64, er
 	}
 	g, err := s.resolve(ctx, ws, policy.OpAdmin, false)
 	if err != nil {
-		return 0, err
+		return result, err
 	}
-	v, err := s.backend.Pin(ctx, g)
+	if !rename {
+		v, err := s.backend.Pin(ctx, g)
+		if err != nil {
+			return result, err
+		}
+		stats, err := v.Stats()
+		v.Close()
+		if err != nil {
+			return result, err
+		}
+		result.count = int64(stats.Total)
+	}
+	commit, err := s.commit(ctx, g, p)
 	if err != nil {
-		return 0, err
-	}
-	stats, err := v.Stats()
-	v.Close()
-	if err != nil {
-		return 0, err
-	}
-	if _, err = s.commit(ctx, g, p); err != nil {
-		return 0, err
+		return adminResult{}, err
 	}
 	if cache != nil {
 		cache.InvalidateVault(ws)
 	}
-	return int64(stats.Total), nil
+	result.result = commit.Result
+	return result, nil
+}
+
+func (s *Store) forgetName(ws [8]byte) {
+	s.mu.Lock()
+	delete(s.names, ws)
+	s.mu.Unlock()
 }
 
 func (s *Store) ClearVault(ctx context.Context, ws [8]byte) (int64, error) {
-	return s.admin(ctx, ws, v2.PrepareClearVault(s.clock))
+	r, err := s.admin(ctx, ws, v2.PrepareClearVault(s.clock), false)
+	return r.count, err
 }
 
 func (s *Store) RenameVault(ctx context.Context, from, to string) error {
@@ -295,12 +370,10 @@ func (s *Store) RenameVault(ctx context.Context, from, to string) error {
 		return err
 	}
 	ws := keys.VaultPrefix(from)
-	if _, err = s.admin(ctx, ws, p); err != nil {
+	if _, err = s.admin(ctx, ws, p, true); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	delete(s.names, ws)
-	s.mu.Unlock()
+	s.forgetName(ws)
 	s.VaultPrefix(to)
 	return nil
 }
@@ -311,13 +384,11 @@ func (s *Store) DeleteVault(ctx context.Context, name string) (int64, error) {
 		return 0, err
 	}
 	ws := keys.VaultPrefix(name)
-	n, err := s.admin(ctx, ws, p)
+	r, err := s.admin(ctx, ws, p, false)
 	if err == nil {
-		s.mu.Lock()
-		delete(s.names, ws)
-		s.mu.Unlock()
+		s.forgetName(ws)
 	}
-	return n, err
+	return r.count, err
 }
 
 func (s *Store) VaultStats(ctx context.Context, ws [8]byte) (codec.VaultStats, error) {

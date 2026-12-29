@@ -898,7 +898,7 @@ func TestEnrichment_DoesNotRestoreClearedEmbedBitAfterReembedReset(t *testing.T)
 		t.Fatalf("UpdateDigest v1: %v", err)
 	}
 
-	if _, err := eng.store.ClearEmbedFlagsForVault(ctx, ws); err != nil {
+	if _, err := eng.store.(*storage.PebbleStore).ClearEmbedFlagsForVault(ctx, ws); err != nil {
 		t.Fatalf("ClearEmbedFlagsForVault: %v", err)
 	}
 

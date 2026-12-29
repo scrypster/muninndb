@@ -10,10 +10,10 @@ import (
 	"github.com/scrypster/muninndb/internal/types"
 )
 
-// pluginStoreAdapter wraps *storage.PebbleStore and the HNSW registry to
+// pluginStoreAdapter wraps storage.EngineStore and the HNSW registry to
 // implement the plugin.PluginStore interface.
 type pluginStoreAdapter struct {
-	store    *storage.PebbleStore
+	store    storage.EngineStore
 	hnsw     *hnswpkg.Registry
 	source   string
 	explicit bool
@@ -21,15 +21,15 @@ type pluginStoreAdapter struct {
 }
 
 // NewStoreAdapter returns a PluginStore backed by the given PebbleStore and HNSW registry.
-func NewStoreAdapter(store *storage.PebbleStore, hnsw *hnswpkg.Registry) PluginStore {
+func NewStoreAdapter(store storage.EngineStore, hnsw *hnswpkg.Registry) PluginStore {
 	return &pluginStoreAdapter{store: store, hnsw: hnsw, source: "plugin:enrich"}
 }
 
-func NewEnrichmentStore(store *storage.PebbleStore, source string) EnrichmentStore {
+func NewEnrichmentStore(store storage.EngineStore, source string) EnrichmentStore {
 	return &pluginStoreAdapter{store: store, source: source}
 }
 
-func PersistEnrichmentLocked(ctx context.Context, store *storage.PebbleStore, ref EngramRef, source string, explicit bool, stages EnrichmentStages, result *EnrichmentResult, opts AtomicEnrichmentOptions) (AtomicEnrichmentOutcome, error) {
+func PersistEnrichmentLocked(ctx context.Context, store storage.EngineStore, ref EngramRef, source string, explicit bool, stages EnrichmentStages, result *EnrichmentResult, opts AtomicEnrichmentOptions) (AtomicEnrichmentOutcome, error) {
 	if source == "" {
 		source = "mcp_agent"
 	}
@@ -161,7 +161,7 @@ func (a *pluginStoreAdapter) PendingEngrams(ctx context.Context, exclude uint16,
 }
 
 func (a *pluginStoreAdapter) ScanPending(ctx context.Context, span storage.PendingRange) EngramIterator {
-	return a.store.ScanPending(ctx, span)
+	return a.store.OpenPending(ctx, span)
 }
 
 func (a *pluginStoreAdapter) SetDigestFlag(ctx context.Context, ref EngramRef, flag uint16) error {

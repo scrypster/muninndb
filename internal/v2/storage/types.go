@@ -11,6 +11,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/oklog/ulid/v2"
 	"github.com/scrypster/muninndb/internal/v2/calibration"
@@ -22,6 +23,7 @@ import (
 
 var (
 	ErrNotFound                 = errors.New("storage: not found")
+	ErrTargetNotLive            = errors.New("storage: enrichment target no longer live")
 	ErrConflict                 = errors.New("storage: conflict")
 	ErrOverloaded               = errors.New("storage: admission queue full")
 	ErrTooLarge                 = errors.New("storage: command exceeds 16 MiB limit")
@@ -300,6 +302,7 @@ type EntityReader interface {
 type GrantVerifier func(g policy.Grant, nowNs int64) error
 
 type Options struct {
+	Lock                  *pebble.Lock
 	Path                  string
 	FS                    vfs.FS
 	InMemoryStaging       bool
@@ -664,6 +667,7 @@ func PrepareRemember(in RememberInput, clock policy.Clock) (*PreparedRemember, e
 }
 
 type PreparedCreateVault struct {
+	initial       *PreparedBatch
 	frozen        bool
 	name          string
 	vaultID       [16]byte
@@ -701,6 +705,19 @@ func PrepareCreateVault(name string, clock policy.Clock) (*PreparedCreateVault, 
 		incarnationID: NewULIDAt(ts),
 		estBytes:      addSaturatingBytes(int64(unsafe.Sizeof(PreparedCreateVault{})), int64(len(n))),
 	}, nil
+}
+
+func PrepareCreateVaultWithBatch(name string, clock policy.Clock, initial *PreparedBatch) (*PreparedCreateVault, error) {
+	if !initial.isPrepared() || initial.kind != cmdDomain || initial.class > policy.OpMutate {
+		return nil, ErrInvalidRequest
+	}
+	create, err := PrepareCreateVault(name, clock)
+	if err != nil {
+		return nil, err
+	}
+	create.initial = initial.cloneOwned().(*PreparedBatch)
+	create.estBytes = addSaturatingBytes(create.estBytes, initial.size)
+	return create, nil
 }
 
 func prepareCreateVaultWithIDs(name string, vaultID, incID [16]byte) (*PreparedCreateVault, error) {
@@ -1766,6 +1783,7 @@ func PrepareSeedLegacyConflict(lineageID [16]byte, conflict codec.LineageConflic
 }
 
 type CreateVaultResult struct {
+	Initial       []any
 	Name          string
 	VaultID       [16]byte
 	IncarnationID [16]byte

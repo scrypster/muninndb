@@ -43,7 +43,7 @@ type visibilityGate struct {
 // duration of a single test (save/restore) since the real store only errors
 // on a genuine read/decode failure, never on a missing lease. Production code
 // must never reassign this var.
-var getLeaseForInjection = func(ctx context.Context, s *storage.PebbleStore, wsPrefix [8]byte, id storage.ULID) (storage.Lease, error) {
+var getLeaseForInjection = func(ctx context.Context, s storage.EngineStore, wsPrefix [8]byte, id storage.ULID) (storage.Lease, error) {
 	return s.GetLease(ctx, wsPrefix, id)
 }
 
@@ -65,7 +65,7 @@ func newVisibilityGate(req *activation.ActivateRequest, now time.Time) *visibili
 // the whole request on the same fault, and silently admitting a
 // possibly-checked-out engram is worse than dropping an optional injection.
 // A missing lease record is not an error on either path.
-func (g *visibilityGate) Admits(ctx context.Context, store *storage.PebbleStore, ws [8]byte, eng *storage.Engram) bool {
+func (g *visibilityGate) Admits(ctx context.Context, store storage.EngineStore, ws [8]byte, eng *storage.Engram) bool {
 	return g.Nameable(ctx, store, ws, eng) && g.ValidForView(eng)
 }
 
@@ -82,7 +82,7 @@ func (g *visibilityGate) Admits(ctx context.Context, store *storage.PebbleStore,
 // precisely to name them ("this expired fact was replaced by X"). Expiry
 // bounds what may be CURRENT for the view (ValidForView), not what may be
 // referred to.
-func (g *visibilityGate) Nameable(ctx context.Context, store *storage.PebbleStore, ws [8]byte, eng *storage.Engram) bool {
+func (g *visibilityGate) Nameable(ctx context.Context, store storage.EngineStore, ws [8]byte, eng *storage.Engram) bool {
 	return g.nameable(ctx, store, ws, eng, false)
 }
 
@@ -110,11 +110,11 @@ func (g *visibilityGate) Nameable(ctx context.Context, store *storage.PebbleStor
 //
 // It is a SEPARATE METHOD on purpose. Loosening Nameable itself would make the
 // bad state representable for every other injector at once (principle #3).
-func (g *visibilityGate) NameableAsLineage(ctx context.Context, store *storage.PebbleStore, ws [8]byte, eng *storage.Engram) bool {
+func (g *visibilityGate) NameableAsLineage(ctx context.Context, store storage.EngineStore, ws [8]byte, eng *storage.Engram) bool {
 	return g.nameable(ctx, store, ws, eng, true)
 }
 
-func (g *visibilityGate) nameable(ctx context.Context, store *storage.PebbleStore, ws [8]byte, eng *storage.Engram, asLineage bool) bool {
+func (g *visibilityGate) nameable(ctx context.Context, store storage.EngineStore, ws [8]byte, eng *storage.Engram, asLineage bool) bool {
 	if eng == nil || g.ViewFuture(eng) {
 		return false
 	}

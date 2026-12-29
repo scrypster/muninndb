@@ -91,7 +91,7 @@ func ulidLess(a, b storage.ULID) bool { return bytes.Compare(a[:], b[:]) < 0 }
 // Vectors are the stored 0x18 vectors (dequantized int8), which is what HNSW
 // holds after a restart; a live process compares the float vectors of writes
 // it embedded itself. The difference is ~1e-3 in cosine.
-func Replay(ctx context.Context, store *storage.PebbleStore, ws [8]byte, opt ReplayOptions) (*ReplayReport, []ReplayPair, *Corpus, error) {
+func Replay(ctx context.Context, store storage.EngineStore, ws [8]byte, opt ReplayOptions) (*ReplayReport, []ReplayPair, *Corpus, error) {
 	opt = opt.withDefaults()
 	from := opt.Now.Add(-time.Duration(opt.Days) * 24 * time.Hour)
 
@@ -287,7 +287,7 @@ func findEngram(all []replayEngram, id storage.ULID) int {
 	return -1
 }
 
-func loadReplayEngrams(ctx context.Context, store *storage.PebbleStore, ws [8]byte) ([]replayEngram, error) {
+func loadReplayEngrams(ctx context.Context, store storage.EngineStore, ws [8]byte) ([]replayEngram, error) {
 	var all []replayEngram
 	err := store.ScanEngrams(ctx, ws, func(eng *storage.Engram) error {
 		all = append(all, replayEngram{id: eng.ID, created: eng.CreatedAt, vec: eng.Embedding,

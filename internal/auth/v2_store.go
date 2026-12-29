@@ -85,7 +85,15 @@ func (s *v2Store) putConfig(cfg VaultConfig) error {
 	if err != nil {
 		return err
 	}
-	cmd, err := storage.PreparePutVaultConfig(codec.VaultConfig{
+	var expiry *time.Time
+	if !cfg.Public && IsWorkflowVaultName(cfg.Name) {
+		record, _, err := s.config(cfg.Name)
+		if err != nil {
+			return err
+		}
+		expiry = record.WorkflowExpiresAt
+	}
+	cmd, err := storage.PreparePutVaultConfig(codec.VaultConfig{WorkflowExpiresAt: expiry,
 		VaultID: g.VaultID(), Name: cfg.Name, Public: cfg.Public, Plasticity: (*codec.PlasticityConfig)(cfg.Plasticity),
 	})
 	if err != nil {
@@ -102,7 +110,7 @@ func readConfig(v storage.View, name string) (VaultRecord, bool, error) {
 	if row.Name != name {
 		return VaultRecord{}, false, codec.ErrMalformedPayload
 	}
-	return VaultRecord{VaultConfig: VaultConfig{Name: name, Public: row.Public, Plasticity: (*PlasticityConfig)(row.Plasticity)}}, true, nil
+	return VaultRecord{WorkflowExpiresAt: row.WorkflowExpiresAt, VaultConfig: VaultConfig{Name: name, Public: row.Public, Plasticity: (*PlasticityConfig)(row.Plasticity)}}, true, nil
 }
 
 func (s *v2Store) config(name string) (VaultRecord, bool, error) {
@@ -193,4 +201,61 @@ func (s *v2Store) deleteConfig(name string) error {
 		return err
 	}
 	return s.submit(g, storage.PrepareDeleteVaultConfig())
+}
+
+func (s *v2Store) createWorkflow(r VaultRecord, label string, now time.Time) (string, Capability, error) {
+	token, cap, h, err := newCapability(r.Name, label, ModeFull, "workflow_vault", now, r.WorkflowExpiresAt)
+	if err != nil {
+		return "", Capability{}, err
+	}
+	cfg := codec.VaultConfig{Name: r.Name, Plasticity: (*codec.PlasticityConfig)(r.Plasticity), WorkflowExpiresAt: r.WorkflowExpiresAt}
+	err = s.submitGlobal(storage.PrepareCreateWorkflowVault(cfg, capabilityRow(cap, h), s.clock))
+	if errors.Is(err, storage.ErrVaultExists) {
+		err = ErrWorkflowVaultExists
+	}
+	if err != nil {
+		return "", Capability{}, err
+	}
+	return token, cap, nil
+}
+
+func (s *v2Store) retire(name, next string, reclaimAt *time.Time) ([]string, error) {
+	g, err := s.grant(name)
+	if err != nil {
+		return nil, err
+	}
+	cmd, err := storage.PrepareVaultRetirement(name, next, false, reclaimAt)
+	if err != nil {
+		return nil, err
+	}
+	c, err := s.backend.Submit(context.Background(), g, cmd)
+	if err != nil {
+		return nil, err
+	}
+	var principals []string
+	for _, hash := range c.Result.([]any)[0].([][]byte) {
+		principals = append(principals, CapabilityPrincipal(hash))
+	}
+	return principals, nil
+}
+
+func (s *v2Store) canReclaim(name string) (bool, error) {
+	g, err := s.grant(name)
+	if errors.Is(err, storage.ErrVaultNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	view, err := s.backend.Pin(context.Background(), g)
+	if err != nil {
+		return false, err
+	}
+	defer view.Close()
+	stats, err := view.Stats()
+	if err != nil || stats.Total > 0 {
+		return false, err
+	}
+	keys, err := view.ListAPIKeys(name)
+	return len(keys) == 0, err
 }

@@ -12,15 +12,19 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/scoring"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/types"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/lineage"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/prefix"
+	"github.com/scrypster/muninndb/internal/v2/spaces"
 	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 	"github.com/scrypster/muninndb/internal/v2/upgrade"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -579,12 +583,12 @@ func TestSessionPaging(t *testing.T) {
 	require.Equal(t, ids[0], next[1].ID)
 }
 
-type changingFork struct {
+type beforeSubmitBackend struct {
 	v2bridge.Backend
 	before func()
 }
 
-func (b changingFork) Submit(ctx context.Context, g policy.Grant, p v2.Prepared) (v2.Commit, error) {
+func (b beforeSubmitBackend) Submit(ctx context.Context, g policy.Grant, p v2.Prepared) (v2.Commit, error) {
 	b.before()
 	return b.Backend.Submit(ctx, g, p)
 }
@@ -604,7 +608,7 @@ func TestRetireForkWithDescendants(t *testing.T) {
 	req := storage.ForkResolution{Root: root, Keep: keep, Rivals: []storage.ULID{rival}, Retire: true}
 	require.ErrorIs(t, f.ResolveFork(ctx, ws, req), storage.ErrForkChanged)
 	req.Rivals = append(req.Rivals, child)
-	stale := v2bridge.New(changingFork{f.db, func() { require.NoError(t, f.ResolveFork(ctx, ws, req)) }}, f.clock)
+	stale := v2bridge.New(beforeSubmitBackend{f.db, func() { require.NoError(t, f.ResolveFork(ctx, ws, req)) }}, f.clock)
 	stale.VaultPrefix("sample")
 	require.ErrorIs(t, stale.ResolveFork(ctx, ws, req), storage.ErrForkChanged)
 	for _, key := range req.Rivals {
@@ -612,5 +616,249 @@ func TestRetireForkWithDescendants(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, storage.StateSoftDeleted, e.State)
 	}
+	f.check(t)
+}
+
+func TestEngineFeedbackAndIndexMaintenance(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	key := f.write(t, "orchard")
+	require.NoError(t, f.DeleteVaultNameOnly(ctx, "sample", ws))
+	require.True(t, f.VaultNameExists("sample"))
+	count, err := f.RebuildFTS(ctx, ws)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	hits, err := fts.NewV2Index(f.Store).Search(ctx, ws, "orchard", 10)
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	require.Equal(t, [16]byte(key), hits[0].ID)
+	now := time.Unix(0, f.clock.NowUnixNano())
+	day := now.Unix() / 86400
+	cred := [8]byte{1}
+	for i := range 200 {
+		_, first, bump, err := f.UpsertRecallDayMarker(ctx, ws, day, key, cred, now.UnixMilli()+int64(i), true, storage.DayMarkerPost{Positive: i%2 == 0})
+		require.NoError(t, err)
+		require.Equal(t, i == 0, first)
+		require.Equal(t, i == 0, bump)
+		f.RecordFeedback(ctx, ws, scoring.FeedbackSignal{EngramID: key, Timestamp: now.Add(time.Duration(i) * time.Second), Accessed: true})
+	}
+	weights, ok, err := f.GetVaultWeights(ctx, ws)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.EqualValues(t, 1, weights.UpdateCount)
+	markers := 0
+	require.NoError(t, f.ScanRecallDayMarkers(ctx, ws, day, day, func(id storage.ULID, c [8]byte, m *storage.RecallDayMarker) error {
+		markers++
+		require.Equal(t, key, id)
+		require.Equal(t, cred, c)
+		require.EqualValues(t, 200, m.Posts)
+		require.EqualValues(t, 100, m.Positive)
+		require.EqualValues(t, 100, m.Negative)
+		return nil
+	}))
+	require.Equal(t, 1, markers)
+	f.check(t)
+}
+
+func TestEngineEnrichmentAndPending(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	key := f.write(t, "orchard")
+	e, err := f.GetEngram(ctx, ws, key)
+	require.NoError(t, err)
+	hash := storage.EnrichmentInputHash(e)
+	applied, err := f.ApplyEmbeddingAtomic(ctx, ws, key, []float32{0, 1}, 2, hash, nil)
+	require.NoError(t, err)
+	require.True(t, applied)
+	result, err := f.ApplyEnrichmentAtomicWithOutcome(ctx, ws, key, storage.EnrichmentBundle{RequireLive: true, ExpectedInputHash: hash, ApplySummary: true, Summary: "fruit trees"})
+	require.NoError(t, err)
+	require.EqualValues(t, 0x42, result.DigestFlags)
+	e, err = f.GetEngram(ctx, ws, key)
+	require.NoError(t, err)
+	require.Equal(t, "fruit trees", e.Summary)
+	require.Equal(t, []float32{0, 1}, e.Embedding)
+	require.False(t, e.CallerVector)
+	next := f.write(t, "blossom")
+	work, err := f.PendingEngrams(ctx, 2, 10)
+	require.NoError(t, err)
+	require.Len(t, work.Ranges, 1)
+	it := f.OpenPending(ctx, work.Ranges[0])
+	require.True(t, it.Next())
+	require.Equal(t, next, it.Engram().ID)
+	require.False(t, it.Next())
+	require.NoError(t, it.Close())
+	f.check(t)
+}
+
+func TestMergeDuplicateTagsAndArchive(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx := t.Context()
+	survivor := f.write(t, "tree")
+	duplicate := f.write(t, "orchard")
+	require.NoError(t, f.UpdateTags(ctx, f.ws, duplicate, []string{"fruit:apple", "ripe"}))
+	cluster := storage.DuplicateCluster{Survivor: survivor, Duplicates: []storage.ULID{survivor, duplicate, duplicate}}
+	unlock := f.LockDuplicateCluster(cluster)
+	merge, err := f.MergeDuplicatesLocked(ctx, f.ws, cluster)
+	unlock()
+	require.NoError(t, err)
+	require.Equal(t, 1, merge.Archived)
+	require.NotNil(t, merge.Tags)
+	require.Equal(t, []string{"fruit:apple"}, merge.Tags.PreviousTags)
+	require.Equal(t, []string{"fruit:apple", "ripe"}, merge.Tags.Engram.Tags)
+	got, err := f.GetEngram(ctx, f.ws, survivor)
+	require.NoError(t, err)
+	require.Equal(t, merge.Tags.Engram.Tags, got.Tags)
+	archived, err := f.GetEngram(ctx, f.ws, duplicate)
+	require.NoError(t, err)
+	require.Equal(t, storage.StateArchived, archived.State)
+	f.check(t)
+}
+
+func TestUncommittedVectors(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx := t.Context()
+	batch := f.NewBatch()
+	require.NoError(t, batch.WriteEngram(ctx, f.ws, &storage.Engram{Concept: "orchard", Content: "pear", Embedding: []float32{1, 0}}))
+	batch.Discard()
+	assert.False(t, f.VaultNameExists("sample"))
+	missing := f.VaultPrefix("absent")
+	assert.ErrorIs(t, f.UpdateExistingEmbedding(ctx, missing, storage.NewULID(), []float32{0, 1}), storage.ErrNotFound)
+	assert.False(t, f.VaultNameExists("absent"))
+	bad := f.NewBatch()
+	require.NoError(t, bad.WriteEngram(ctx, f.VaultPrefix("rejected"), &storage.Engram{Concept: "orchard", Content: "pear", Embedding: []float32{1, 0}, Associations: []storage.Association{{TargetID: storage.NewULID(), RelType: storage.RelSupports, Weight: .5}}}))
+	require.ErrorIs(t, bad.Commit(), storage.ErrDanglingEndpoint)
+	assert.False(t, f.VaultNameExists("rejected"))
+	f.write(t, "apple", 1, 0)
+	key := f.write(t, "pear")
+	assert.ErrorIs(t, f.UpdateExistingEmbedding(ctx, f.ws, storage.NewULID(), []float32{1, 0}), storage.ErrNotFound)
+	applied, err := f.ApplyEmbeddingAtomic(ctx, f.ws, key, []float32{1, 0, 0}, 2, [32]byte{}, nil)
+	assert.False(t, applied)
+	var mismatch *types.DimMismatchError
+	if assert.ErrorAs(t, err, &mismatch) {
+		assert.Equal(t, types.DimMismatchError{Want: 2, Got: 3}, *mismatch)
+	}
+	names, err := f.ListVaultNames()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"sample"}, names)
+	f.check(t)
+}
+
+func TestRelinkOneShot(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	key := f.write(t, "migration")
+	require.NoError(t, f.ArmIntention(ctx, ws, key, []string{"Postgres", "Migration-Plan"}, true))
+	require.NoError(t, f.RelinkProspectiveIntent(ctx, ws, "Postgres", "PostgreSQL"))
+	old, err := f.ScanArmedForEntity(ctx, ws, "postgres")
+	require.NoError(t, err)
+	assert.Empty(t, old)
+	moved, err := f.ScanArmedForEntity(ctx, ws, "postgresql")
+	require.NoError(t, err)
+	assert.Len(t, moved, 1)
+	sibling, err := f.ScanArmedForEntity(ctx, ws, "migration-plan")
+	require.NoError(t, err)
+	require.Len(t, sibling, 1)
+	assert.Equal(t, []string{"PostgreSQL", "Migration-Plan"}, sibling[0].Cues)
+	require.NoError(t, f.MarkIntentionFired(ctx, ws, key, sibling[0].Cues, true))
+	remaining, err := f.ListProspectiveIntents(ctx, ws, 0)
+	require.NoError(t, err)
+	require.Empty(t, remaining)
+}
+
+func TestResetEmbeddingStages(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	failed := f.write(t, "failed")
+	both := f.write(t, "both")
+	require.NoError(t, f.SetDigestFlag(ctx, ws, failed, 0x80))
+	require.NoError(t, f.SetDigestFlag(ctx, ws, both, 0x82))
+	n, err := f.ResetEmbeddings(ctx, ws)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, n)
+	work, err := f.PendingEngrams(ctx, 0x82, 10)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, work.Total)
+}
+
+func TestArchiveWithoutActivation(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	a, b := f.write(t, "apple"), f.write(t, "pear")
+	edge := codec.AssocEdge{RelType: codec.RelCoActivated, Weight: .1, PeakWeight: .1, CoActivationCount: 2, TimePresenceMask: codec.AssocTimeCreated, CreatedAtNs: f.clock.NowUnixNano()}
+	cmd, err := v2.PrepareImportAssociation(v2.AssocRecord{SourceID: a, TargetID: b, Edge: edge}, f.clock)
+	require.NoError(t, err)
+	_, err = f.Submit(ctx, ws, cmd)
+	require.NoError(t, err)
+	f.clock.Advance(48 * time.Hour)
+	archived, err := f.DecayAssocWeights(ctx, ws, time.Hour, .05, .05)
+	require.NoError(t, err)
+	require.Equal(t, 1, archived)
+	n, err := f.GCArchivedEdges(ctx, ws)
+	require.NoError(t, err)
+	require.Zero(t, n)
+}
+
+func TestRequireLiveAtCommit(t *testing.T) {
+	for _, change := range []string{"retire", "expire", "delete", "edit"} {
+		t.Run(change, func(t *testing.T) {
+			f := open(t, t.TempDir())
+			ctx, ws := t.Context(), f.ws
+			key, err := f.WriteEngram(ctx, ws, &storage.Engram{Concept: "tree", Content: "apple", ValidUntil: time.Unix(0, f.clock.NowUnixNano()).Add(time.Hour)})
+			require.NoError(t, err)
+			stale := v2bridge.New(beforeSubmitBackend{f.db, func() {
+				switch change {
+				case "retire":
+					require.NoError(t, f.SoftDelete(ctx, ws, key))
+				case "expire":
+					f.clock.Advance(time.Hour)
+				case "delete":
+					_, err := f.DeleteEngram(ctx, ws, key)
+					require.NoError(t, err)
+				case "edit":
+					require.NoError(t, f.UpdateTags(ctx, ws, key, []string{"fruit"}))
+				}
+			}}, f.clock)
+			stale.VaultPrefix("sample")
+			_, err = stale.ApplyEnrichmentAtomicWithOutcome(ctx, ws, key, storage.EnrichmentBundle{RequireLive: true, ApplySummary: true, Summary: "fruit tree"})
+			if change == "edit" {
+				require.ErrorIs(t, err, storage.ErrEnrichmentConflict)
+			} else {
+				require.ErrorIs(t, err, storage.ErrSupersededDeleted)
+			}
+		})
+	}
+}
+
+func TestReclaimImportedLegacySpace(t *testing.T) {
+	f := open(t, t.TempDir())
+	ctx, ws := t.Context(), f.ws
+	key := f.write(t, "pear", 1, 0)
+	legacy, err := f.RegisterSpace(ctx, ws, codec.SpaceSpec{Provider: "legacy", Model: "SpaceVector", Dim: 2})
+	require.NoError(t, err)
+	_, err = f.PutVector(ctx, ws, key, legacy.SpaceID, codec.Vector{Origin: codec.VectorOriginLegacyUnattributed, Codec: codec.VectorCodecRawFloat32, Dim: 2, Float32: []float32{0, 1}})
+	require.NoError(t, err)
+	m, err := f.LoadManifest(ws)
+	require.NoError(t, err)
+	now := time.Unix(0, f.clock.NowUnixNano())
+	m.Frozen[spaces.SpaceID{}] = now.Add(time.Hour)
+	m.Frozen[m.State.Active.ID] = now.Add(24 * time.Hour)
+	m.State.Previous = m.State.Active
+	next := spaces.EmbeddedSpec(3)
+	sid, err := next.ID()
+	require.NoError(t, err)
+	m.Specs[sid] = next
+	m.State.Active = spaces.Space{ID: sid, Dim: 3}
+	m.State.Desired = m.State.Active
+	require.NoError(t, f.SaveManifest(ctx, ws, m))
+	m, err = f.LoadManifest(ws)
+	require.NoError(t, err)
+	require.True(t, m.Frozen[spaces.SpaceID{}].Equal(now.Add(time.Hour)))
+	f.clock.Advance(time.Hour)
+	delete(m.Frozen, spaces.SpaceID{})
+	err = f.SaveManifest(ctx, ws, m, spaces.SpaceID{})
+	require.NoError(t, err)
+	_, ok, err := f.SpaceSpec(ctx, ws, legacy.SpaceID)
+	require.NoError(t, err)
+	require.False(t, ok)
 	f.check(t)
 }

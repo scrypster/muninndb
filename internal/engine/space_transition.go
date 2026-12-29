@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/vaultjob"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
@@ -127,25 +128,25 @@ func (s *semanticEngine) initializeSpace(ctx context.Context, name string, ws [8
 	if err != nil || initial == nil {
 		return err
 	}
+	if s.native != nil {
+		return s.native.SaveManifest(ctx, ws, *initial.Native)
+	}
 	batch := s.persistence.newBatch()
 	defer batch.Close()
 	initial.Queue(batch, ws)
-	return s.engine.store.CommitVaultRegistration(ws, name, batch)
+	return s.engine.store.(legacySpaces).CommitVaultRegistration(ws, name, batch)
 }
 
 func (s *semanticEngine) initialSpace(ctx context.Context, ws [8]byte, size int) (*storage.InitialSpace, error) {
-	raw, err := s.persistence.get(keys.SpaceManifestKey(ws))
-	if err != nil || raw != nil && size == 0 {
+	current, err := s.manifest(ws)
+	if err != nil {
 		return nil, err
 	}
-	if raw != nil {
-		m, err := decodeManifest(raw)
-		if err != nil {
-			return nil, err
+	if current.State.Active.Dim != 0 {
+		if size == 0 {
+			return nil, nil
 		}
-		if m.State.Active.Dim != 0 {
-			return nil, clientEmbeddingError(types.CheckDim(m.State.Active.Dim, size))
-		}
+		return nil, clientEmbeddingError(types.CheckDim(current.State.Active.Dim, size))
 	}
 	dim, err := s.engine.store.VaultEmbedDimOnDisk(ws)
 	if err != nil {
@@ -166,7 +167,7 @@ func (s *semanticEngine) initialSpace(ctx context.Context, ws [8]byte, size int)
 			return nil, clientEmbeddingError(err)
 		}
 	}
-	if raw != nil {
+	if current.State.Epoch != 0 {
 		return nil, nil
 	}
 	if err := s.writable(ctx); err != nil {
@@ -174,6 +175,9 @@ func (s *semanticEngine) initialSpace(ctx context.Context, ws [8]byte, size int)
 	}
 	m := storage.ActiveManifest(spaces.Space{ID: id, Dim: spec.Dim}, spec, id)
 	m.SampleRev = s.vault(ws).sampleRev.Load()
+	if s.native != nil {
+		return &storage.InitialSpace{Native: &m}, nil
+	}
 	data, err := msgpack.Marshal(m)
 	if err != nil {
 		return nil, err
@@ -293,7 +297,7 @@ func (s *semanticEngine) backfill(ctx context.Context, b *spaceBatch, job *vault
 	state.Enumerated = false
 	b.SetState(state)
 	clear(b.jobs)
-	if b.Configured[state.Active.ID] == b.Configured[state.Desired.ID] || state.Active.ID == (spaces.SpaceID{}) {
+	if b.Configured[state.Active.ID] == b.Configured[state.Desired.ID] || state.Active.ID == (spaces.SpaceID{}) || b.Specs[state.Active.ID] == spaces.EmbeddedSpec(state.Active.Dim) {
 		for _, id := range b.ids {
 			current, err := s.currentVector(b, id)
 			if err != nil {
@@ -382,13 +386,16 @@ func (s *semanticEngine) activate(ctx context.Context, b *spaceBatch, rollback b
 	}
 	defer image.Close()
 	b.ready = target.ID
-	batch := s.persistence.newBatch()
-	defer batch.Close()
-	if err := storage.QueueSpacePublication(batch, b.ws, target, len(vectors)); err != nil {
-		return err
-	}
-	if err := batch.Set(keys.EmbedModelKey(b.ws), []byte(b.Specs[target.ID].Model), nil); err != nil {
-		return err
+	var batch *pebble.Batch
+	if s.native == nil {
+		batch = s.persistence.newBatch()
+		defer batch.Close()
+		if err := storage.QueueSpacePublication(batch, b.ws, target, len(vectors)); err != nil {
+			return err
+		}
+		if err := batch.Set(keys.EmbedModelKey(b.ws), []byte(b.Specs[target.ID].Model), nil); err != nil {
+			return err
+		}
 	}
 	v := s.vault(b.ws)
 	v.gate.Lock()
@@ -534,14 +541,14 @@ func (a *embeddingStore) ApplyEmbeddingAtomic(ctx context.Context, ref plugin.En
 	if !a.allowed(ref.WS) {
 		return false, nil
 	}
-	if marker, err := a.s.persistence.get(keys.CallerEmbeddingKey(ref.WS, ref.ID)); err != nil || marker != nil {
+	if caller, err := a.s.callerEmbedding(ref.WS, ref.ID); err != nil || caller {
 		return false, err
 	}
 	applied, err := a.atomicStore.ApplyEmbeddingAtomic(ctx, ref, vec, flag, hash)
 	if applied {
 		v.revision.Add(1)
-		if guard, err := a.s.engine.store.VaultRepairGuard(ref.WS); err == nil && guard.Owner != "" {
-			a.s.wake(guard.Owner)
+		if owner, err := a.s.engine.store.VaultOwner(ref.WS); err == nil && owner != "" {
+			a.s.wake(owner)
 		}
 	}
 	return applied, err

@@ -60,3 +60,10 @@ func TestBatchStagedAssociationCollision(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Equal(t, codec.RelSupports, rows[0].Edge.RelType)
 }
+
+func TestSupersessionImportRequiresClock(t *testing.T) {
+	a := AssocRecord{SourceID: [16]byte{1}, TargetID: [16]byte{2}}
+	a.Edge.RelType = codec.RelSupersedes
+	_, err := PrepareImportAssociation(a, nil)
+	require.ErrorIs(t, err, ErrInvalidRequest)
+}

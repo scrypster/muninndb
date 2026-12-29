@@ -9,7 +9,7 @@ import (
 
 // runPhase1Replay replays activation on the top 50 most-accessed engrams in the vault
 // to reinforce Hebbian associations. In DryRun mode, just counts candidates.
-func (w *Worker) runPhase1Replay(ctx context.Context, store *storage.PebbleStore, wsPrefix [8]byte, report *ConsolidationReport) error {
+func (w *Worker) runPhase1Replay(ctx context.Context, store storage.EngineStore, wsPrefix [8]byte, report *ConsolidationReport) error {
 	const topK = 50
 
 	// Get top-K most-relevant engrams using the relevance bucket index

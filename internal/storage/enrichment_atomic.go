@@ -632,7 +632,7 @@ func encodeHNSWVector(vec []float32) []byte {
 	return buf
 }
 
-func missingEnrichmentStagesForScan(eng *Engram, flags uint16) uint16 {
+func MissingEnrichmentStagesForScan(eng *Engram, flags uint16) uint16 {
 	missing := AllEnrichmentStageFlags
 	if eng.Summary != "" {
 		missing &^= digestSummarizedFlag

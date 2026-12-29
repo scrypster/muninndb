@@ -40,6 +40,7 @@ func vaultKey(scope prefix.Scope) string {
 
 type spaceBatch struct {
 	record     spaceRecord
+	retired    []spaces.SpaceID
 	original   codec.ActiveSpacePtr
 	scope      prefix.Scope
 	view       storage.View
@@ -70,7 +71,7 @@ func (a *SpacesAdapter) load(scope prefix.Scope, v storage.View) (*spaceBatch, e
 		if !ok || spec.SpaceID() != key {
 			return spaces.Space{}, storage.ErrNotFound
 		}
-		s := spaces.SpaceSpec{Provider: spec.Provider, EndpointID: spec.EndpointID, Model: spec.Model, Revision: spec.ModelRev, Dim: int(spec.Dim), Pooling: spec.Pooling, QueryPrefix: spec.QueryPrefix, PassagePrefix: spec.PassagePrefix, Truncation: spec.Truncation, Normalization: spec.Normalization, Quantization: spec.Quantization}
+		s := spec.EngineSpec()
 		id, err := s.ID()
 		if err != nil {
 			return spaces.Space{}, err
@@ -204,6 +205,7 @@ func (tx *spaceBatch) FrozenUntil(id spaces.SpaceID) (time.Time, bool) {
 }
 func (tx *spaceBatch) Thaw(id spaces.SpaceID) { delete(tx.record.Frozen, name(id)) }
 func (tx *spaceBatch) DeleteSpaceRange(id spaces.SpaceID) {
+	tx.retired = append(tx.retired, id)
 	tx.Thaw(id)
 	tx.ClearObligations(id)
 	delete(tx.record.Keys, id)
@@ -264,6 +266,9 @@ func (a *SpacesAdapter) persist(ctx context.Context, g policy.Grant, tx *spaceBa
 		return err
 	}
 	changes = append(changes, jobs...)
+	for _, id := range tx.retired {
+		changes = append(changes, storage.PrepareReclaimSpace(id))
+	}
 
 	if tx.err != nil {
 		return tx.err

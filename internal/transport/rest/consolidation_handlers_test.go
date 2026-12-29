@@ -20,7 +20,7 @@ type consolidationMockEngine struct {
 }
 
 // Store implements consolidation.EngineInterface.
-func (m *consolidationMockEngine) Store() *storage.PebbleStore {
+func (m *consolidationMockEngine) Store() storage.EngineStore {
 	return m.store
 }
 

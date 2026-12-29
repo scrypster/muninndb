@@ -201,3 +201,11 @@ func (s *EngramScan) advanceEmbedding(id ULID) ([]byte, error) {
 	}
 	return nil, s.embeddings.Error()
 }
+
+func FieldsOf(e *Engram) EngramFields {
+	f := EngramFields{ID: e.ID, CreatedAt: e.CreatedAt, LastAccess: e.LastAccess, State: e.State, Confidence: e.Confidence, Relevance: e.Relevance, Stability: e.Stability, AccessCount: e.AccessCount}
+	for _, tag := range e.Tags {
+		f.tags = append(f.tags, []byte(tag))
+	}
+	return f
+}

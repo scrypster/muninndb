@@ -3,9 +3,11 @@ package storage
 import (
 	"bytes"
 	"strings"
+	"time"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/prefix"
 )
 
@@ -270,6 +272,22 @@ func PrepareDeleteVault(name string) (*PreparedDeleteVault, error) {
 	}), nil
 }
 
+func PrepareDeleteEmptyVault(name string) (*PreparedDeleteVault, error) {
+	if !isValidVaultName(name) {
+		return nil, ErrInvalidRequest
+	}
+	return newMutation(cmdAdmin, deleteVault(strings.Clone(name)), len(name), func(w *cmdScratch, s prefix.Scope, _ int64, n deleteVault) (any, error) {
+		stats, err := readVaultStatsScratch(w, s)
+		if err != nil {
+			return nil, err
+		}
+		if stats.Total != 0 {
+			return nil, ErrConflict
+		}
+		return nil, changeVault(w, s, string(n), "")
+	}), nil
+}
+
 func changeVault(w *cmdScratch, s prefix.Scope, from, to string) error {
 	reg, err := registration(w, s)
 	if err != nil {
@@ -312,6 +330,7 @@ func changeVault(w *cmdScratch, s prefix.Scope, from, to string) error {
 	}
 	if ok {
 		cfg.Name = to
+		cfg.WorkflowExpiresAt = nil
 		raw, err := codec.EncodeVaultConfig(cfg)
 		if err != nil {
 			return err
@@ -347,4 +366,106 @@ func deleteReceiptLocators(w *cmdScratch, s prefix.Scope) error {
 		}
 	}
 	return it.Error()
+}
+
+func PrepareCreateWorkflowVault(cfg codec.VaultConfig, capability codec.Capability, clock policy.Clock) (*PreparedCreateVault, error) {
+	create, err := PrepareCreateVault(cfg.Name, clock)
+	if err != nil {
+		return nil, err
+	}
+	cfg.VaultID = create.vaultID
+	config, err := PreparePutVaultConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cap, err := PreparePutCapability(capability)
+	if err != nil {
+		return nil, err
+	}
+	create.initial, err = PrepareBatch(config, cap)
+	if err != nil {
+		return nil, err
+	}
+	create.estBytes = addSaturatingBytes(create.estBytes, create.initial.size)
+	return create, nil
+}
+
+type retirement struct {
+	name, next string
+	reclaim    bool
+	remove     bool
+	at         time.Time
+}
+
+func PrepareVaultRetirement(name, next string, remove bool, reclaimAt *time.Time) (*PreparedBatch, error) {
+	if !isValidVaultName(name) || next != "" && !isValidVaultName(next) {
+		return nil, ErrInvalidRequest
+	}
+	r := retirement{name: name, next: next, remove: remove}
+	if reclaimAt != nil {
+		r.reclaim = true
+		r.at = *reclaimAt
+	}
+	return PrepareBatch(newMutation(cmdAdmin, r, len(name)+len(next), retireVault))
+}
+
+func retireVault(w *cmdScratch, s prefix.Scope, _ int64, r retirement) (any, error) {
+	reg, err := registration(w, s)
+	if err != nil {
+		return nil, err
+	}
+	if reg.Name != r.name {
+		return nil, ErrVaultNotFound
+	}
+	cfgKey := prefix.GlobalVaultConfigKey(s.DatasetID, s.VaultID)
+	if r.reclaim {
+		cfg, ok, err := scratchRow(w, cfgKey, codec.DecodeVaultConfig)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || cfg.Public || cfg.WorkflowExpiresAt == nil || !r.at.After(*cfg.WorkflowExpiresAt) {
+			return nil, ErrConflict
+		}
+		stats, err := readVaultStatsScratch(w, s)
+		if err != nil {
+			return nil, err
+		}
+		if stats.Total != 0 {
+			return nil, ErrConflict
+		}
+		lo := prefix.CredentialIndexPrefix(s.DatasetID, s.VaultID, apiKeys.indexKind)
+		rows, err := w.ScanRange(lo, prefix.PrefixUpperBound(lo))
+		if err != nil {
+			return nil, err
+		}
+		if len(rows) != 0 {
+			return nil, ErrConflict
+		}
+	}
+	lo := prefix.CredentialIndexPrefix(s.DatasetID, s.VaultID, capabilities.indexKind)
+	rows, err := w.ScanRange(lo, prefix.PrefixUpperBound(lo))
+	if err != nil {
+		return nil, err
+	}
+	var hashes [][]byte
+	for _, row := range rows {
+		idx, err := codec.DecodeDomainRow(row.Key, row.Value, capabilities.decodeIndex)
+		if err != nil {
+			return nil, err
+		}
+		cap, ok, err := scratchRow(w, capabilities.key(s.DatasetID, idx.KeyHash), capabilities.decode)
+		if err != nil {
+			return nil, err
+		}
+		if !ok || cap.Vault != r.name || cap.ID != idx.ID {
+			return nil, ErrConflict
+		}
+		hashes = append(hashes, cap.StorageHash)
+		capabilities.remove(w, s, idx)
+	}
+	if r.remove || r.reclaim || r.next != "" {
+		return hashes, changeVault(w, s, r.name, r.next)
+	}
+	w.Delete(cfgKey)
+	return hashes, nil
 }

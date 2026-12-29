@@ -252,7 +252,7 @@ type countingEngineInterface struct {
 	pebbleStore *storage.PebbleStore
 }
 
-func (c *countingEngineInterface) Store() *storage.PebbleStore {
+func (c *countingEngineInterface) Store() storage.EngineStore {
 	return c.pebbleStore
 }
 
@@ -415,7 +415,7 @@ func TestSafeRunOnce_NormalExecution(t *testing.T) {
 // panicEngineInterface panics when Store() is called, used to test safeRunOnce recovery.
 type panicEngineInterface struct{}
 
-func (p *panicEngineInterface) Store() *storage.PebbleStore {
+func (p *panicEngineInterface) Store() storage.EngineStore {
 	panic("deliberate panic for testing safeRunOnce")
 }
 
@@ -432,7 +432,7 @@ type mockEngineInterface struct {
 	store *storage.PebbleStore
 }
 
-func (m *mockEngineInterface) Store() *storage.PebbleStore {
+func (m *mockEngineInterface) Store() storage.EngineStore {
 	return m.store
 }
 

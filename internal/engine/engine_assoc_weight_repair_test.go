@@ -10,13 +10,12 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
-	"github.com/stretchr/testify/require"
-
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/stretchr/testify/require"
 )
 
 // Legacy key bytes derived INDEPENDENTLY of the encoder under repair: the
@@ -210,6 +209,7 @@ func bareRepairEngine(t *testing.T, store *storage.PebbleStore) *Engine {
 	t.Helper()
 	e := &Engine{
 		store:                   store,
+		legacyRepairs:           store,
 		assocWeightRepairDelay:  time.Millisecond,
 		assocWeightRepairDone:   make(chan struct{}),
 		assocWeightRepairExited: make(chan struct{}),

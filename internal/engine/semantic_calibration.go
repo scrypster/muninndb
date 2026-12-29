@@ -37,6 +37,7 @@ type SpaceConfig struct {
 }
 
 type semanticEngine struct {
+	native      nativeSpaces
 	persistence spacePersistence
 	engine      *Engine
 	cfg         SpaceConfig
@@ -64,7 +65,9 @@ func (s *semanticEngine) vault(ws [8]byte) *semanticVault {
 }
 
 func newSemanticEngine(e *Engine, cfg SpaceConfig) (*semanticEngine, error) {
-	if cfg.DB == nil || cfg.Passage == nil || activation.IsNoopEmbedder(e.embedder) {
+	native, _ := e.store.(nativeSpaces)
+	legacy, _ := e.store.(legacySpaces)
+	if (native == nil && (legacy == nil || cfg.DB == nil)) || cfg.Passage == nil || activation.IsNoopEmbedder(e.embedder) {
 		return nil, errors.New("embedding spaces require storage and both embedding clients")
 	}
 	tm, err := spaces.NewTransitionManager(cfg.Clock, cfg.Grace)
@@ -73,7 +76,7 @@ func newSemanticEngine(e *Engine, cfg SpaceConfig) (*semanticEngine, error) {
 	}
 	s := &semanticEngine{
 		engine: e, cfg: cfg, transitions: tm,
-		persistence: pebbleSpaces{cfg.DB, e.store},
+		native: native, persistence: pebbleSpaces{cfg.DB, legacy},
 	}
 	if p, ok := e.embedder.(interface{ ProviderManager() *provider.Manager }); ok {
 		s.manager = p.ProviderManager()
@@ -226,6 +229,9 @@ func calibrationKey(ws [8]byte, id spaces.SpaceID) []byte {
 }
 
 func (s *semanticEngine) snapshot(ws [8]byte, id spaces.SpaceID) (calibration.Snapshot, error) {
+	if s.native != nil {
+		return s.native.ReadCalibration(ws, id)
+	}
 	var snap calibration.Snapshot
 	raw, err := s.persistence.get(calibrationKey(ws, id))
 	if err == nil && raw != nil {
@@ -261,6 +267,9 @@ func (s *semanticEngine) Update(ctx context.Context, t calibration.Target, apply
 	next, save := apply(current, s.policy(e.ResolveVaultPlasticity(t.Vault)), prev)
 	if !save {
 		return nil
+	}
+	if s.native != nil {
+		return s.native.WriteCalibration(ctx, ws, t.Profile.SpaceID, next)
 	}
 	data, err := json.Marshal(next)
 	if err != nil {

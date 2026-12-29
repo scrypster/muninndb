@@ -371,7 +371,7 @@ func TestTransitionPendingAtClear(t *testing.T) {
 	e.transitionWorker.Stop()
 	c := e.store.TransitionCache()
 	require.NoError(t, c.Flush(ctx))
-	transitions, err := e.store.GetTopTransitions(ctx, ws, ids[0], 10)
+	transitions, err := e.store.(storage.TransitionStore).GetTopTransitions(ctx, ws, ids[0], 10)
 	require.NoError(t, err)
 	after := e.activation.AssocLog().RecentForVault(wsVaultID(ws), 5)
 	require.Empty(t, transitions)

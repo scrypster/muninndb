@@ -25,11 +25,14 @@ func (s *v2Store) putKey(key APIKey, hash [32]byte) error {
 	return s.submit(g, cmd)
 }
 
-func (s *v2Store) putCapability(c Capability, hash [32]byte) error {
-	cmd, err := storage.PreparePutCapability(codec.Capability{
+func capabilityRow(c Capability, hash [32]byte) codec.Capability {
+	return codec.Capability{
 		ID: c.ID, Vault: c.Vault, Label: c.Label, Mode: c.Mode, Origin: c.Origin, Prefix: "cap_",
 		CreatedAt: c.CreatedAt, ExpiresAt: c.ExpiresAt, StorageHash: c.StorageHash, KeyHash: hash,
-	})
+	}
+}
+func (s *v2Store) putCapability(c Capability, hash [32]byte) error {
+	cmd, err := storage.PreparePutCapability(capabilityRow(c, hash))
 	if err != nil {
 		return err
 	}

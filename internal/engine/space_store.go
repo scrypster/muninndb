@@ -13,6 +13,7 @@ import (
 	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/v2/calibration"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
 	"github.com/vmihailenco/msgpack/v5"
 )
@@ -24,9 +25,24 @@ type spacePersistence interface {
 	commitVault([8]byte, string, *pebble.Batch) error
 }
 
+type nativeSpaces interface {
+	LoadManifest([8]byte) (storage.SpaceManifest, error)
+	SaveManifest(context.Context, [8]byte, storage.SpaceManifest, ...spaces.SpaceID) error
+	StageVectors(context.Context, [8]byte, spaces.SpaceSpec, map[storage.ULID]spaces.Vector) error
+	ReadVectors([8]byte, spaces.SpaceSpec, func(string, spaces.Vector)) error
+	CallerEmbedding([8]byte, storage.ULID) (bool, error)
+	ReadCalibration([8]byte, spaces.SpaceID) (calibration.Snapshot, error)
+	WriteCalibration(context.Context, [8]byte, spaces.SpaceID, calibration.Snapshot) error
+}
+
+type legacySpaces interface {
+	CommitSpaceBatch([8]byte, string, *pebble.Batch) error
+	CommitVaultRegistration([8]byte, string, *pebble.Batch) error
+}
+
 type pebbleSpaces struct {
 	db    *pebble.DB
-	store *storage.PebbleStore
+	store legacySpaces
 }
 
 func (p pebbleSpaces) get(key []byte) ([]byte, error) {
@@ -53,6 +69,10 @@ func (m spaceManifest) matches(spec spaces.SpaceSpec) bool {
 }
 
 func (s *semanticEngine) manifest(ws [8]byte) (spaceManifest, error) {
+	if s.native != nil {
+		m, err := s.native.LoadManifest(ws)
+		return spaceManifest(m), err
+	}
 	raw, err := s.persistence.get(keys.SpaceManifestKey(ws))
 	if err != nil {
 		return spaceManifest{}, err
@@ -193,6 +213,16 @@ func (b *spaceBatch) DeleteSpaceRange(id spaces.SpaceID) {
 }
 
 func (s *semanticEngine) save(ctx context.Context, b *spaceBatch, batch *pebble.Batch) error {
+	if s.native != nil {
+		if err := s.writable(ctx); err != nil {
+			return err
+		}
+		if err := s.native.SaveManifest(ctx, b.ws, storage.SpaceManifest(b.spaceManifest), b.deleted...); err != nil {
+			return err
+		}
+		b.deleted = nil
+		return nil
+	}
 	for _, id := range b.deleted {
 		prefix := keys.SpaceVectorPrefix(b.ws, id)
 		if err := batch.DeleteRange(prefix, keys.PrefixUpperBound(prefix), nil); err != nil {
@@ -232,6 +262,12 @@ func (s *semanticEngine) stageVector(ctx context.Context, b *spaceBatch, batch *
 }
 
 func (s *semanticEngine) checkpoint(ctx context.Context, b *spaceBatch, ids []string) error {
+	if s.native != nil {
+		if err := s.stageNative(ctx, b, b.State().Desired.ID, ids); err != nil {
+			return err
+		}
+		return s.save(ctx, b, nil)
+	}
 	batch := s.persistence.newBatch()
 	defer batch.Close()
 	target := b.State().Desired.ID
@@ -250,6 +286,9 @@ func (s *semanticEngine) checkpoint(ctx context.Context, b *spaceBatch, ids []st
 }
 
 func (s *semanticEngine) readVectors(b *spaceBatch, id spaces.SpaceID) error {
+	if s.native != nil {
+		return s.native.ReadVectors(b.ws, b.Specs[id], func(key string, v spaces.Vector) { b.PutVector(id, key, v) })
+	}
 	prefix := keys.SpaceVectorPrefix(b.ws, id)
 	it, err := s.persistence.prefix(prefix)
 	if err != nil {
@@ -297,6 +336,12 @@ func (s *semanticEngine) currentVector(b *spaceBatch, id string) (spaces.Vector,
 	row := b.rows[id]
 	rev, _ := b.SearchableRevision(id)
 	v := spaces.Vector{Origin: spaces.Generated, InputRev: rev, Values: row.Embedding}
+	if s.native != nil {
+		if row.CallerVector {
+			v.Origin = spaces.Caller
+		}
+		return v, nil
+	}
 	raw, err := s.persistence.get(keys.HNSWNodeKey(b.ws, row.ID, 0xff))
 	if err != nil {
 		return v, err
@@ -320,7 +365,37 @@ func (s *semanticEngine) currentVector(b *spaceBatch, id string) (spaces.Vector,
 	return v, err
 }
 
+func (s *semanticEngine) stageNative(ctx context.Context, b *spaceBatch, space spaces.SpaceID, ids []string) error {
+	vectors := make(map[storage.ULID]spaces.Vector)
+	for _, key := range ids {
+		if v, ok := b.Vector(space, key); ok {
+			vectors[b.rows[key].ID] = v
+		}
+	}
+	if len(vectors) == 0 {
+		return nil
+	}
+	return s.native.StageVectors(ctx, b.ws, b.Specs[space], vectors)
+}
+
+func (s *semanticEngine) callerEmbedding(ws [8]byte, id storage.ULID) (bool, error) {
+	if s.native != nil {
+		return s.native.CallerEmbedding(ws, id)
+	}
+	raw, err := s.persistence.get(keys.CallerEmbeddingKey(ws, id))
+	return raw != nil, err
+}
+
 func (s *semanticEngine) stageSwitch(ctx context.Context, b *spaceBatch, target spaces.Space) error {
+	if s.native != nil {
+		var callers []string
+		for _, key := range b.ids {
+			if v, ok := b.Vector(target.ID, key); ok && v.Origin == spaces.Caller {
+				callers = append(callers, key)
+			}
+		}
+		return s.stageNative(ctx, b, target.ID, callers)
+	}
 	batch := s.persistence.newBatch()
 	defer batch.Close()
 	active := b.State().Active.ID

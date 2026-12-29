@@ -13,7 +13,7 @@ import (
 // - Out-degree >= 10 (at least 10 forward associations)
 // - Relevance >= 0.8
 // Promotion boost: relevance = min(relevance * 1.1, 1.0)
-func (w *Worker) runPhase3SchemaPromotion(ctx context.Context, store *storage.PebbleStore, wsPrefix [8]byte, report *ConsolidationReport) error {
+func (w *Worker) runPhase3SchemaPromotion(ctx context.Context, store storage.EngineStore, wsPrefix [8]byte, report *ConsolidationReport) error {
 	const minOutDegree = 10
 	const minRelevance = 0.8
 	const boostFactor = 1.1

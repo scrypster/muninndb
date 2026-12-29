@@ -95,7 +95,7 @@ func TestRecordDedupAndEnrichment(t *testing.T) {
 	summary := "summary"
 	_, err = f.ApplyEnrichment(ctx, ws, v2.EnrichmentInput{ID: key, Stage: 1, ExpectedInputRev: &rev, ClaimToken: "worker", IsWorker: true, ProviderGen: 1, Summary: &summary})
 	require.NoError(t, err)
-	_, ok, err := f.GetDigestState(ctx, ws, key, 1, [32]byte{})
+	_, ok, err := f.DigestStage(ctx, ws, key, 1, [32]byte{})
 	require.NoError(t, err)
 	require.True(t, ok)
 	got, err := f.GetEngram(ctx, ws, key)

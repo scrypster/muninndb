@@ -15,9 +15,8 @@ package muninn
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
@@ -26,9 +25,11 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/index/fts"
 	hnswpkg "github.com/scrypster/muninndb/internal/index/hnsw"
-	"github.com/scrypster/muninndb/internal/replication"
-	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/migrate"
+	"github.com/scrypster/muninndb/internal/runtime"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/spaces"
+	"github.com/scrypster/muninndb/internal/v2/upgrade"
 )
 
 // Options configures an embedded DB instance.
@@ -50,12 +51,14 @@ type Embedder interface {
 // DB is an open MuninnDB instance. Use [Open] to create one.
 // DB is safe for concurrent use from multiple goroutines.
 type DB struct {
-	eng     *engine.Engine
-	store   *storage.PebbleStore
-	hebbW   *cognitive.HebbianWorker
-	transW  *cognitive.TransitionWorker
-	cancel  context.CancelFunc
-	workers sync.WaitGroup // tracks contradW and confidW goroutines
+	eng      *engine.Engine
+	embedder Embedder
+	store    *v2bridge.Store
+	session  *upgrade.Session
+	hebbW    *cognitive.HebbianWorker
+	transW   *cognitive.TransitionWorker
+	cancel   context.CancelFunc
+	workers  sync.WaitGroup // tracks contradW and confidW goroutines
 }
 
 // Open opens (or creates) a MuninnDB database at dataDir.
@@ -73,36 +76,31 @@ func Open(dataDir string, opts ...func(*Options)) (*DB, error) {
 		fn(&o)
 	}
 
-	pebblePath := filepath.Join(dataDir, "pebble")
-	if err := os.MkdirAll(pebblePath, 0o755); err != nil {
-		return nil, fmt.Errorf("muninndb: create data dir %q: %w", pebblePath, err)
+	if o.Embedder != nil {
+		if _, err := spaces.VectorBytes(o.Embedder.Dims(), 1); err != nil {
+			return nil, fmt.Errorf("muninndb: invalid embedding dimensions: %w", err)
+		}
 	}
-
-	rawDB, err := storage.OpenPebble(pebblePath, storage.DefaultOptions())
+	session, err := upgrade.EnsureV2(dataDir, upgrade.Options{Target: upgrade.NewTarget()})
 	if err != nil {
 		if isLockError(err) {
 			return nil, fmt.Errorf("muninndb: %q is held by another process (daemon running?): %w", dataDir, err)
 		}
-		return nil, fmt.Errorf("muninndb: open pebble: %w", err)
+		return nil, fmt.Errorf("muninndb: upgrade %q: %w", dataDir, err)
 	}
-
-	if err := replication.CheckAndSetSchemaVersion(rawDB); err != nil {
-		_ = rawDB.Close()
-		return nil, fmt.Errorf("muninndb: schema version check: %w", err)
+	clock := policy.NewSystemClock()
+	optsV2, err := session.StorageOptions(clock)
+	if err != nil {
+		return nil, errors.Join(err, session.Close())
 	}
-
-	migRunner := migrate.NewRunner(rawDB)
-	migrate.RegisterMigrations(migRunner)
-	if _, err := migRunner.Run(); err != nil {
-		_ = rawDB.Close()
-		return nil, fmt.Errorf("muninndb: migration: %w", err)
+	budget := hnswpkg.NewMemoryBudget(0)
+	rt, err := runtime.Open(context.Background(), runtime.Config{Storage: optsV2, GraphBudget: budget})
+	if err != nil {
+		return nil, errors.Join(err, session.Close())
 	}
-
-	store := storage.NewPebbleStore(rawDB, storage.PebbleStoreConfig{CacheSize: 10000})
-
-	ftsIndex := fts.New(rawDB)
-	hnswReg := hnswpkg.NewRegistry(rawDB)
-
+	store := v2bridge.New(rt, clock)
+	ftsIndex := fts.NewV2Index(store)
+	hnswReg := hnswpkg.NewV2Registry(store, budget)
 	var actEmbedder activation.Embedder
 	if o.Embedder != nil {
 		actEmbedder = &embedderAdapter{pub: o.Embedder}
@@ -133,11 +131,13 @@ func Open(dataDir string, opts ...func(*Options)) (*DB, error) {
 	eng.SetTransitionWorker(transW)
 
 	db := &DB{
-		eng:    eng,
-		store:  store,
-		hebbW:  hebbW,
-		transW: transW,
-		cancel: cancel,
+		eng:      eng,
+		store:    store,
+		session:  session,
+		embedder: o.Embedder,
+		hebbW:    hebbW,
+		transW:   transW,
+		cancel:   cancel,
 	}
 
 	db.workers.Add(2)
@@ -155,7 +155,7 @@ func (db *DB) Close() error {
 	db.eng.Stop()     // coherence flush, novelty/FTS drain, job drain
 	db.hebbW.Stop()   // AFTER eng.Stop — flushes buffered Hebbian writes
 	db.transW.Stop()
-	return db.store.Close()
+	return errors.Join(db.store.Close(), db.session.Close())
 }
 
 // isLockError reports whether err indicates that the Pebble database is already

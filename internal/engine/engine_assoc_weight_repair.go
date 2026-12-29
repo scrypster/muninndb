@@ -110,6 +110,9 @@ func (e *Engine) runLegacyFullWeightAssocRepair() {
 // Shutdown mid-pass is not clean (the sweep did not finish), but it also does
 // not matter: the prune worker is shutting down with it.
 func (e *Engine) assocWeightRepairPass() bool {
+	if e.legacyRepairs == nil {
+		return true
+	}
 	timer := time.NewTimer(e.assocWeightRepairDelay)
 	defer timer.Stop()
 	select {
@@ -134,7 +137,7 @@ func (e *Engine) assocWeightRepairPass() bool {
 		}
 		ws := e.store.ResolveVaultPrefix(vaultName)
 
-		mark, err := e.store.GetAssocWeightRepairMark(ctx, ws)
+		mark, err := e.legacyRepairs.GetAssocWeightRepairMark(ctx, ws)
 		if err != nil {
 			slog.Warn("engine: legacy full-weight association repair: read watermark", "vault", vaultName, "err", err)
 			unrepaired = append(unrepaired, vaultName)
@@ -166,7 +169,7 @@ func (e *Engine) assocWeightRepairPass() bool {
 		// A watermark-write failure does NOT park decay: the vault's keys are
 		// repaired, so decay over it is safe. The only cost is re-scanning it
 		// on the next boot, which the pass is built to tolerate.
-		if err := e.store.SetAssocWeightRepairMark(ctx, ws, assocWeightRepairVersion); err != nil {
+		if err := e.legacyRepairs.SetAssocWeightRepairMark(ctx, ws, assocWeightRepairVersion); err != nil {
 			slog.Warn("engine: legacy full-weight association repair: write watermark", "vault", vaultName, "err", err)
 		}
 	}
@@ -184,7 +187,7 @@ func (e *Engine) repairAssocWeights(ctx context.Context, ws [8]byte) (int, error
 	if e.repairAssocWeightsFn != nil {
 		return e.repairAssocWeightsFn(ctx, ws)
 	}
-	return e.store.RepairLegacyFullWeightAssocKeys(ctx, ws)
+	return e.legacyRepairs.RepairLegacyFullWeightAssocKeys(ctx, ws)
 }
 
 // logAssocRepairParked emits the one message an operator must not miss: the
@@ -233,11 +236,14 @@ func defaultAssocWeightRepairDelay() time.Duration {
 // logged and retried on the next decay pass; it never stops decay, which no
 // longer touches supersedes edges or overwrites another relation's archive row.
 func (e *Engine) restoreArchivedSupersedesOnce(ctx context.Context, vaultName string, ws [8]byte) {
-	swept, err := e.store.GetAssocWeightRepairMark(ctx, ws)
+	if e.legacyRepairs == nil {
+		return
+	}
+	swept, err := e.legacyRepairs.GetAssocWeightRepairMark(ctx, ws)
 	if err != nil || swept < assocWeightRepairVersion {
 		return
 	}
-	done, err := e.store.GetSupersedesRestoreMark(ctx, ws)
+	done, err := e.legacyRepairs.GetSupersedesRestoreMark(ctx, ws)
 	if err != nil || done >= supersedesRestoreVersion {
 		return
 	}
@@ -247,7 +253,7 @@ func (e *Engine) restoreArchivedSupersedesOnce(ctx context.Context, vaultName st
 		}
 		return
 	}
-	if err := e.store.SetSupersedesRestoreMark(ctx, ws, supersedesRestoreVersion); err != nil {
+	if err := e.legacyRepairs.SetSupersedesRestoreMark(ctx, ws, supersedesRestoreVersion); err != nil {
 		slog.Warn("engine: archived supersedes restore: write watermark", "vault", vaultName, "err", err)
 	}
 }
@@ -266,7 +272,7 @@ func (e *Engine) restoreArchivedSupersedesOnce(ctx context.Context, vaultName st
 // was linked to the target again since is already in effect: the row is
 // dropped and nothing is written. Nothing live is deleted here.
 func (e *Engine) restoreArchivedSupersedes(ctx context.Context, vaultName string, ws [8]byte) error {
-	rows, err := e.store.ArchivedSupersedes(ctx, ws)
+	rows, err := e.legacyRepairs.ArchivedSupersedes(ctx, ws)
 	if err != nil {
 		return err
 	}
@@ -274,7 +280,7 @@ func (e *Engine) restoreArchivedSupersedes(ctx context.Context, vaultName string
 	for _, r := range rows {
 		mu := e.evolveLock(ws, r.Dst)
 		mu.Lock()
-		outcome, holders, err := e.store.RestoreArchivedSupersedes(ctx, ws, r.Src, r.Dst)
+		outcome, holders, err := e.legacyRepairs.RestoreArchivedSupersedes(ctx, ws, r.Src, r.Dst)
 		mu.Unlock()
 		if err != nil {
 			return err

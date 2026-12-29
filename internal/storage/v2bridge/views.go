@@ -143,7 +143,7 @@ func (s *Store) ListProvenance(ctx context.Context, ws [8]byte, key id) ([]codec
 	return v.Memories().ListProvenance(key)
 }
 
-func (s *Store) GetDigestState(ctx context.Context, ws [8]byte, key id, stage uint8, space [32]byte) (codec.DigestState, bool, error) {
+func (s *Store) DigestStage(ctx context.Context, ws [8]byte, key id, stage uint8, space [32]byte) (codec.DigestState, bool, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
 		return codec.DigestState{}, false, emptyVaultError(err)

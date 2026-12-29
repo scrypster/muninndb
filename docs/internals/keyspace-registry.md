@@ -99,8 +99,9 @@ committing the manifest, active HNSW vectors (`0x07`), quantized embeddings
 (`0x18`), caller markers and removal of the target staging range together.
 All nodes must understand this publication record before switching spaces.
 
-The v1 upgrade reader currently recognizes only the nine-byte model key. It
-classifies the subkeys as unresolved legacy rows.
+The [v1 upgrade reader](../../internal/v2/upgrade/v1reader.go) migrates the
+nine-byte model key and all four subkeys, including caller provenance and
+per-space calibration snapshots.
 
 ## Auth prefixes (`internal/auth/keys.go`)
 

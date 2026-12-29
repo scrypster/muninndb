@@ -15,7 +15,9 @@ import (
 )
 
 type PendingRange struct {
-	exclude      uint16
+	Workspace    [8]byte
+	IDs          []ULID
+	Exclude      uint16
 	lower, upper []byte
 }
 
@@ -29,7 +31,7 @@ func (ps *PebbleStore) PendingEngrams(ctx context.Context, exclude uint16, limit
 		return PendingWork{}, fmt.Errorf("invalid pending range limit %d", limit)
 	}
 	it := ps.ScanPending(ctx, PendingRange{
-		exclude: exclude,
+		Exclude: exclude,
 		lower:   []byte{prefix.Engram},
 		upper:   []byte{prefix.Meta},
 	})
@@ -43,7 +45,7 @@ func (ps *PebbleStore) PendingEngrams(ctx context.Context, exclude uint16, limit
 		key := it.iter.Key()
 		if work.Total%int64(limit) == 0 || !bytes.Equal(current.lower[:9], key[:9]) {
 			work.Ranges = append(work.Ranges, PendingRange{
-				exclude: exclude,
+				Exclude: exclude,
 				lower:   bytes.Clone(key),
 				upper:   make([]byte, len(key)+1),
 			})
@@ -530,7 +532,7 @@ func (it *PluginEngramIterator) nextCandidate() bool {
 			it.iterErr = err
 			return false
 		}
-		if flags&it.span.exclude&^legacyDigestEnrichFailed != 0 {
+		if flags&it.span.Exclude&^legacyDigestEnrichFailed != 0 {
 			continue
 		}
 		data := it.iter.Value()
@@ -541,15 +543,15 @@ func (it *PluginEngramIterator) nextCandidate() bool {
 		if state == StateSoftDeleted || state == StateArchived {
 			continue
 		}
-		if it.span.exclude&DigestEnrichFlag != 0 {
+		if it.span.Exclude&DigestEnrichFlag != 0 {
 			if validUntil := erf.GetValidUntil(data); !validUntil.IsZero() && !validUntil.After(it.ps.now()) {
 				continue
 			}
 		}
 		ws := [8]byte(key[1:9])
 		id := ULID([16]byte(key[9:]))
-		failedEnrich := flags&it.span.exclude&legacyDigestEnrichFailed != 0
-		if failedEnrich || it.span.exclude&(DigestEmbedFlag|DigestEnrichFlag) != 0 {
+		failedEnrich := flags&it.span.Exclude&legacyDigestEnrichFailed != 0
+		if failedEnrich || it.span.Exclude&(DigestEmbedFlag|DigestEnrichFlag) != 0 {
 			hasFailure, err := it.hasAnyDigestFailure(ws, id)
 			if err != nil {
 				it.iterErr = err
@@ -569,11 +571,11 @@ func (it *PluginEngramIterator) nextCandidate() bool {
 					it.iterErr = err
 					return false
 				}
-				if it.span.exclude&DigestEmbedFlag != 0 && failed&DigestEmbedFlag != 0 {
+				if it.span.Exclude&DigestEmbedFlag != 0 && failed&DigestEmbedFlag != 0 {
 					continue
 				}
-				if failedEnrich || it.span.exclude&DigestEnrichFlag != 0 {
-					remaining := missingEnrichmentStagesForScan(eng, flags)
+				if failedEnrich || it.span.Exclude&DigestEnrichFlag != 0 {
+					remaining := MissingEnrichmentStagesForScan(eng, flags)
 					effectiveFailed := failed
 					if effectiveFailed&DigestEntitiesFlag != 0 && flags&DigestEntitiesFlag == 0 {
 						effectiveFailed |= DigestRelationshipsFlag
@@ -629,8 +631,8 @@ func (it *PluginEngramIterator) SplitRemainder() []PendingRange {
 	sum := new(big.Int).Add(new(big.Int).SetBytes(lower), new(big.Int).SetBytes(upper))
 	midpoint := sum.Rsh(sum, 1).Bytes()
 	return []PendingRange{
-		{exclude: it.span.exclude, lower: midpoint, upper: upper},
-		{exclude: it.span.exclude, lower: lower, upper: midpoint},
+		{Exclude: it.span.Exclude, lower: midpoint, upper: upper},
+		{Exclude: it.span.Exclude, lower: lower, upper: midpoint},
 	}
 }
 

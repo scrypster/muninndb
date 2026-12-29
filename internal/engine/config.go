@@ -17,7 +17,7 @@ import (
 // All pointer fields except Store are optional (nil-safe) unless documented otherwise.
 type EngineConfig struct {
 	Spaces           *SpaceConfig
-	Store            *storage.PebbleStore
+	Store            storage.EngineStore
 	AuthStore        *auth.Store // nil → use plasticity defaults
 	FTSIndex         *fts.Index  // nil → full-text search disabled
 	ActivationEngine *activation.ActivationEngine

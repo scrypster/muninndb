@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/storage"
 )
 
 type Progress struct {
@@ -33,7 +36,21 @@ type Session struct {
 	guard    *guard
 }
 
-func (s *Session) Close() error { return errors.Join(s.DB.Close(), s.guard.close()) }
+func (s *Session) Close() error {
+	if s.DB == nil {
+		return s.guard.close()
+	}
+	return errors.Join(s.DB.Close(), s.guard.close())
+}
+
+func (s *Session) StorageOptions(clock policy.Clock) (storage.Options, error) {
+	db := s.DB
+	s.DB = nil
+	if err := db.Close(); err != nil {
+		return storage.Options{}, err
+	}
+	return storage.Options{FS: vfs.Default, Path: s.guard.target.path, Lock: s.guard.target.lock, Clock: clock}, nil
+}
 
 type cutover struct {
 	HistoryID [16]byte

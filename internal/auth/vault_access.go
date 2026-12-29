@@ -3,8 +3,6 @@ package auth
 import (
 	"errors"
 	"sync"
-
-	"github.com/cockroachdb/pebble"
 )
 
 var ErrVaultBusy = errors.New("vault is in use")
@@ -26,7 +24,6 @@ type vaultUsers struct {
 
 type VaultRegistry interface {
 	ResolveVault(name string) ([8]byte, bool, error)
-	CommitVaultRegistration(ws [8]byte, name string, batch *pebble.Batch) error
 }
 
 type VaultAccess struct {

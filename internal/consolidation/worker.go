@@ -13,7 +13,7 @@ import (
 // It avoids circular imports while providing all necessary operations.
 type EngineInterface interface {
 	// Store returns the underlying PebbleStore for direct storage access
-	Store() *storage.PebbleStore
+	Store() storage.EngineStore
 	// ListVaults returns all vault names
 	ListVaults(ctx context.Context) ([]string, error)
 	MergeDuplicates(ctx context.Context, vault string, ws [8]byte, cluster storage.DuplicateCluster) (int, error)

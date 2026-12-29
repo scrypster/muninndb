@@ -3,18 +3,32 @@ package muninn
 import (
 	"context"
 	"fmt"
+	"log/slog"
 
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/scrypster/muninndb/internal/v2/spaces"
 )
 
 // Remember stores a new memory in the given vault and returns its ID.
 // concept is a short label (e.g. "Go tips"); content is the full text.
 func (db *DB) Remember(ctx context.Context, vault, concept, content string) (string, error) {
-	resp, err := db.eng.Write(ctx, &mbp.WriteRequest{
+	req := &mbp.WriteRequest{
 		Vault:   vault,
 		Concept: concept,
 		Content: content,
-	})
+	}
+	if db.embedder != nil {
+		vec, err := db.embedder.Embed(ctx, concept+" "+content)
+		if err == nil {
+			err = spaces.ValidateVector(db.embedder.Dims(), vec)
+		}
+		if err != nil {
+			slog.Warn("muninndb: storing memory with keyword search only", "error", err)
+		} else {
+			req.Embedding = vec
+		}
+	}
+	resp, err := db.eng.Write(ctx, req)
 	if err != nil {
 		return "", fmt.Errorf("muninndb remember: %w", err)
 	}

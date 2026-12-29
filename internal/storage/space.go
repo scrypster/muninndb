@@ -136,6 +136,7 @@ type SpaceManifest struct {
 }
 
 type InitialSpace struct {
+	Native   *SpaceManifest
 	Model    string
 	Manifest []byte
 }

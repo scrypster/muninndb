@@ -1835,7 +1835,7 @@ func TestReplayEnrichment_RelationshipsCompletesWhenEntitiesCompletedEmpty(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.store.ApplyEnrichmentAtomic(ctx, ws, id, storage.EnrichmentBundle{
+	if err := eng.store.(*storage.PebbleStore).ApplyEnrichmentAtomic(ctx, ws, id, storage.EnrichmentBundle{
 		ApplyEntities: true,
 		Entities:      []storage.EntityRecord{},
 		Source:        "plugin:enrich",

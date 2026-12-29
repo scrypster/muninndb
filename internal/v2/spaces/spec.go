@@ -25,6 +25,13 @@ type SpaceSpec struct {
 	Quantization  string
 }
 
+func EmbeddedSpec(dim int) SpaceSpec {
+	return SpaceSpec{
+		Provider: "embedded", EndpointID: "embedded", Model: "external", Revision: "1", Dim: dim,
+		Pooling: "unspecified", Truncation: "unspecified", Normalization: "unspecified", Quantization: "float32",
+	}
+}
+
 func (s SpaceSpec) ID() (SpaceID, error) {
 	if _, err := VectorBytes(s.Dim, 1); err != nil {
 		return SpaceID{}, err

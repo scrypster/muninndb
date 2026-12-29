@@ -9,7 +9,7 @@ import (
 )
 
 // benchHebbianAdapter adapts PebbleStore to the HebbianStore interface.
-type benchHebbianAdapter struct{ store *storage.PebbleStore }
+type benchHebbianAdapter struct{ store storage.EngineStore }
 
 func (a *benchHebbianAdapter) GetAssocWeight(ctx context.Context, ws [8]byte, src, dst [16]byte) (float32, error) {
 	return a.store.GetAssocWeight(ctx, ws, storage.ULID(src), storage.ULID(dst))
@@ -39,7 +39,7 @@ func (a *benchHebbianAdapter) UpdateAssocWeightBatch(ctx context.Context, update
 }
 
 // benchConfidenceAdapter adapts PebbleStore to the ConfidenceStore interface.
-type benchConfidenceAdapter struct{ store *storage.PebbleStore }
+type benchConfidenceAdapter struct{ store storage.EngineStore }
 
 func (a *benchConfidenceAdapter) GetConfidence(ctx context.Context, ws [8]byte, id [16]byte) (float32, error) {
 	return a.store.GetConfidence(ctx, ws, storage.ULID(id))
@@ -49,7 +49,7 @@ func (a *benchConfidenceAdapter) UpdateConfidence(ctx context.Context, ws [8]byt
 }
 
 // benchContradictAdapter adapts PebbleStore to the ContradictionStore interface.
-type benchContradictAdapter struct{ store *storage.PebbleStore }
+type benchContradictAdapter struct{ store storage.EngineStore }
 
 func (a *benchContradictAdapter) FlagContradiction(ctx context.Context, ws [8]byte, engramA, engramB [16]byte) (bool, error) {
 	return a.store.FlagContradiction(ctx, ws, storage.ULID(engramA), storage.ULID(engramB))

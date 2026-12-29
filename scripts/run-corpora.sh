@@ -5,7 +5,7 @@
 #
 # "Re-run the standing corpora to show your change did not move them" was an
 # instruction with no referent: nothing in the repo said which runs they were.
-# They are the four measurement harnesses in internal/engine/activation. They
+# They are the measurement harnesses in internal/engine/activation. They
 # already run inside a full `go test ./...`, so this target is not extra
 # coverage — it is the artifact. What a reviewer needs is a diff, and raw
 # `go test -v` output is not diffable: it interleaves timestamped INFO logs and
@@ -31,6 +31,7 @@ PKG="./internal/engine/activation/..."
 HARNESSES=(
 	TestMeasureAbstentionGate
 	TestMeasureRecallQuerySet
+	TestMeasureEngineRecall
 	TestMeasureRelevanceBandHint
 	TestMeasureShadowPrecision_GraftedChain
 )

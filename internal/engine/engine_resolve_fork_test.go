@@ -59,7 +59,7 @@ func TestResolveForkRecall(t *testing.T) {
 			if got := itemByID(h.recall("apple packing shed"), rival); (got != nil) != (action == "unlink") {
 				t.Fatalf("rival after %s: %+v", action, got)
 			}
-			entries, err := h.eng.store.ProvenanceStore().Get(ctx, h.ws, h.mustParse(rival))
+			entries, err := h.eng.store.HistoryStore().Get(ctx, h.ws, h.mustParse(rival))
 			if err != nil {
 				t.Fatal(err)
 			}

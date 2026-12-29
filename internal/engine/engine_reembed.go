@@ -64,8 +64,11 @@ func (e *Engine) runReembed(job *vaultjob.Job, ws [8]byte, unlock func()) {
 	}()
 
 	if e.semantic != nil {
-		defer unlock()
-		if err := e.semantic.reconcile(e.stopCtx, job.Source, ws, job); err != nil {
+		err := func() error {
+			defer unlock()
+			return e.semantic.reconcile(e.stopCtx, job.Source, ws, job)
+		}()
+		if err != nil {
 			e.jobManager.Fail(job, err)
 			return
 		}
@@ -93,16 +96,7 @@ func (e *Engine) resetEmbeddings(ctx context.Context, job *vaultjob.Job, ws [8]b
 		return err
 	}
 	e.resetTwinVault(ws)
-	if err := e.store.ClearHNSWForVault(ws); err != nil {
-		return fmt.Errorf("clear HNSW: %w", err)
-	}
-	cleared, err := e.store.ClearEmbedFlagsForVault(ctx, ws)
+	cleared, err := e.store.ResetEmbeddings(ctx, ws)
 	job.CopyCurrent.Store(cleared)
-	if err != nil {
-		return fmt.Errorf("clear embed flags: %w", err)
-	}
-	if err := e.store.SetEmbedModel(ws, ""); err != nil {
-		return fmt.Errorf("clear embed model: %w", err)
-	}
-	return nil
+	return err
 }

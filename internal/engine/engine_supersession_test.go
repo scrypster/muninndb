@@ -606,7 +606,7 @@ func TestApplySupersession_LeaseReadErrorFailsClosed(t *testing.T) {
 		t.Fatalf("parse head: %v", err)
 	}
 	orig := getLeaseForInjection
-	getLeaseForInjection = func(ctx context.Context, s *storage.PebbleStore, wsPrefix [8]byte, id storage.ULID) (storage.Lease, error) {
+	getLeaseForInjection = func(ctx context.Context, s storage.EngineStore, wsPrefix [8]byte, id storage.ULID) (storage.Lease, error) {
 		if id == faultyID {
 			return storage.Lease{}, fmt.Errorf("simulated lease read failure")
 		}

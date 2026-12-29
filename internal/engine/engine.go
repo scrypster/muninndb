@@ -61,10 +61,11 @@ type CognitiveForwarder interface {
 
 // Engine is the cognitive database engine implementing mbp.EngineAPI.
 type Engine struct {
-	semantic  *semanticEngine
-	store     *storage.PebbleStore
-	authStore *auth.Store // nil = use Plasticity defaults (e.g. in tests)
-	fts       *fts.Index
+	semantic      *semanticEngine
+	store         storage.EngineStore
+	legacyRepairs storage.LegacyRepairs
+	authStore     *auth.Store // nil = use Plasticity defaults (e.g. in tests)
+	fts           *fts.Index
 
 	// kwCoverage caches keywordUnindexedLive per vault (observability.go).
 	kwCoverageMu sync.Mutex
@@ -199,8 +200,8 @@ type Engine struct {
 	// failure policy: a real forced storage error is not reachable from a test
 	// without closing the store out from under the engine.
 	repairAssocWeightsFn func(ctx context.Context, ws [8]byte) (int, error)
-	coherence            *coherence.Registry // per-vault incremental coherence counters
-	scoring              *scoring.Store      // per-vault learnable scoring weights
+	coherence            *coherence.Registry   // per-vault incremental coherence counters
+	scoring              storage.FeedbackStore // per-vault learnable scoring weights
 
 	// semanticOKAt / semanticDegradedAt are the Unix-nano times of the most
 	// recent recall whose query embedding succeeded / fell back to BM25-only
@@ -213,7 +214,7 @@ type Engine struct {
 	// recent degraded recall (stored alongside semanticDegradedAt).
 	semanticDegradedReason atomic.Pointer[string]
 
-	prov *provenance.Store // audit trail per-engram
+	prov storage.HistoryStore // audit trail per-engram
 
 	// Fix 5: coherence persistence lifecycle
 	coherenceFlushStop chan struct{}
@@ -543,8 +544,8 @@ func NewEngine(cfg EngineConfig) *Engine {
 		noveltyDone:      make(chan struct{}),
 		pruneDone:        make(chan struct{}),
 		coherence:        coherence.NewRegistry(),
-		scoring:          store.ScoringStore(),
-		prov:             store.ProvenanceStore(),
+		scoring:          store.FeedbackStore(),
+		prov:             store.HistoryStore(),
 		stopCtx:          stopCtx,
 		stopCancel:       stopCancel,
 		hnswRegistry:     cfg.HNSWRegistry,
@@ -583,6 +584,7 @@ func NewEngine(cfg EngineConfig) *Engine {
 	if cfg.FTSIndex != nil {
 		e.ftsWorker = fts.NewWorker(cfg.FTSIndex)
 	}
+	e.legacyRepairs, _ = store.(storage.LegacyRepairs)
 	if err := store.InitializeVaults(cfg.AuthStore.KnownVaultNames); err != nil {
 		slog.Error("engine: initialize vaults", "err", err)
 	}
@@ -1113,7 +1115,7 @@ func (e *Engine) generateEmbeddingBrief(ctx context.Context, items []mbp.Activat
 // Prefer the typed engine methods (GetEngram, UpdateTags)
 // over direct Store() access. Store() is retained for HNSW plugin wiring that
 // requires the raw store adapter.
-func (e *Engine) Store() *storage.PebbleStore {
+func (e *Engine) Store() storage.EngineStore {
 	return e.store
 }
 
@@ -1768,7 +1770,10 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 		defer gate.RUnlock()
 	}
 	// Pin a Pebble snapshot so all read phases see a consistent point-in-time view.
-	ctx, snap := e.store.NewSnapshotContext(ctx)
+	ctx, snap, err := e.store.ReadSnapshot(ctx, wsPrefix)
+	if err != nil {
+		return nil, err
+	}
 	defer snap.Close()
 	activateStart := time.Now()
 
@@ -3640,7 +3645,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 		LastAccess:   now,
 		Embedding:    embedding,
 		InitialSpace: initial,
-		CallerVector: e.semantic != nil && len(embedding) > 0,
+		CallerVector: e.callerVector(embedding),
 		Trust:        newTrust,
 		ValidFrom:    effectiveAt,
 	}

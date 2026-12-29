@@ -8,7 +8,7 @@ import (
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
-func (w *Worker) runPhase5TransitiveInference(ctx context.Context, store *storage.PebbleStore, wsPrefix [8]byte, report *ConsolidationReport) error {
+func (w *Worker) runPhase5TransitiveInference(ctx context.Context, store storage.EngineStore, wsPrefix [8]byte, report *ConsolidationReport) error {
 	//   - autoassoc mints edges at 0.3;
 	//   - archive restore returns them at peakWeight * 0.25;
 	//   - Hebbian growth needs the dead engram to appear in a recall RESULT,

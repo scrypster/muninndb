@@ -191,7 +191,7 @@ var ErrNoPairs = errors.New("no flagged pairs for this vault in the log")
 // non-successor write made over the same period: span (the log's coverage)
 // cut at now−minAge, so a write too young to have a mature verdict is not
 // counted either.
-func Audit(ctx context.Context, store *storage.PebbleStore, ws [8]byte, pairs []LoggedPair, span LogSpan, now time.Time, minAge time.Duration) (*AuditReport, error) {
+func Audit(ctx context.Context, store storage.EngineStore, ws [8]byte, pairs []LoggedPair, span LogSpan, now time.Time, minAge time.Duration) (*AuditReport, error) {
 	wsHex := hexWS(ws)
 	rep := &AuditReport{MinAgeDays: int(minAge / (24 * time.Hour))}
 	cut := now.Add(-minAge)
@@ -259,7 +259,7 @@ func Audit(ctx context.Context, store *storage.PebbleStore, ws [8]byte, pairs []
 	return rep, nil
 }
 
-func pairUnresolved(ctx context.Context, store *storage.PebbleStore, ws [8]byte, a, b storage.ULID) (bool, error) {
+func pairUnresolved(ctx context.Context, store storage.EngineStore, ws [8]byte, a, b storage.ULID) (bool, error) {
 	ctx = storage.ContextWithNoAccessCacheStamp(ctx)
 	for _, id := range []storage.ULID{a, b} {
 		eng, err := store.GetEngram(ctx, ws, id)

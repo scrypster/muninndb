@@ -50,7 +50,7 @@ func TestStartReembedVault_Success(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, eng.store.SetDigestFlag(ctx, ws, ids[i], plugin.DigestEmbed))
 	}
-	require.NoError(t, eng.store.SetEmbedModel(ws, "original"))
+	require.NoError(t, eng.store.(*storage.PebbleStore).SetEmbedModel(ws, "original"))
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
@@ -143,4 +143,19 @@ func TestStartReembedVault_ReplacesInFlightEmbedding(t *testing.T) {
 		return true
 	}, 5*time.Second, 5*time.Millisecond)
 	require.Greater(t, hitScore, 0.9999)
+}
+
+func TestReembedReleasesVaultBeforePublishingCompletion(t *testing.T) {
+	e, _ := openSpaceEngine(t, t.TempDir(), "orchard", &spaceClient{dim: 2}, new(spaceClock), true)
+	const name = "library"
+	ws := e.store.ResolveVaultPrefix(name)
+	unlock, err := e.lockVaultForJob(name)
+	require.NoError(t, err)
+	require.NoError(t, e.store.WriteVaultName(ws, name))
+	job, err := e.jobManager.Create("reembed", name, name)
+	require.NoError(t, err)
+	var status vaultjob.Status
+	e.runReembed(job, ws, func() { status = job.GetStatus(); unlock() })
+	require.Equal(t, vaultjob.StatusRunning, status)
+	require.Equal(t, vaultjob.StatusDone, job.GetStatus(), job.GetErr())
 }

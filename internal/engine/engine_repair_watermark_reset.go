@@ -58,16 +58,19 @@ func (e *Engine) ResetRepairWatermark(ctx context.Context, vaultName string, whi
 	mu.Lock()
 	defer mu.Unlock()
 
+	if e.legacyRepairs == nil {
+		return fmt.Errorf("repair watermarks only exist on legacy storage")
+	}
 	switch which {
 	case RepairWatermarkEvolve:
-		return e.store.DeleteEvolveRepairMark(ctx, ws)
+		return e.legacyRepairs.DeleteEvolveRepairMark(ctx, ws)
 	case RepairWatermarkAssocWeight:
-		return e.store.DeleteAssocWeightRepairMark(ctx, ws)
+		return e.legacyRepairs.DeleteAssocWeightRepairMark(ctx, ws)
 	case RepairWatermarkAll:
-		if err := e.store.DeleteEvolveRepairMark(ctx, ws); err != nil {
+		if err := e.legacyRepairs.DeleteEvolveRepairMark(ctx, ws); err != nil {
 			return fmt.Errorf("reset repair watermark: evolve: %w", err)
 		}
-		if err := e.store.DeleteAssocWeightRepairMark(ctx, ws); err != nil {
+		if err := e.legacyRepairs.DeleteAssocWeightRepairMark(ctx, ws); err != nil {
 			return fmt.Errorf("reset repair watermark: assoc_weight: %w", err)
 		}
 		return nil

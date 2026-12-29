@@ -292,7 +292,7 @@ func (e *Engine) AddChild(ctx context.Context, vault, parentID string, input *Ad
 		Tags:         slices.Clone(input.Tags),
 		Embedding:    slices.Clone(input.Embedding),
 		InitialSpace: initial,
-		CallerVector: e.semantic != nil && len(input.Embedding) > 0,
+		CallerVector: e.callerVector(input.Embedding),
 		Trust:        storage.TrustInferred, // all new MCP writes default to inferred
 	}
 	if input.Type != "" {

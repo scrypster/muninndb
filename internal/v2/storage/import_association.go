@@ -18,6 +18,9 @@ func PrepareImportAssociation(a AssocRecord, clock policy.Clock) (Prepared, erro
 	}
 	in := importedAssociation{AssocRecord: a}
 	if a.Edge.RelType == codec.RelSupersedes {
+		if clock == nil {
+			return nil, ErrInvalidRequest
+		}
 		in.lineageID = NewULIDAt(clock.NowUnixNano())
 	}
 	return newMutation(cmdDomain, in, 0, importAssociation), nil

@@ -111,6 +111,7 @@ func Open(opts Options) (*Store, error) {
 
 	fenceState := &storeFenceSink{}
 	pebbleOpts := &pebble.Options{
+		Lock:   opts.Lock,
 		Logger: fenceState,
 		EventListener: &pebble.EventListener{
 			BackgroundError: func(err error) {

@@ -1189,3 +1189,21 @@ func SearchKeywordsLive(v View, query string, topK, shadowBudget int, retired fu
 		return p.isRetiredByID(key)
 	}, shadowBudget)
 }
+
+func Retain(v View) (View, error) {
+	p, ok := v.(*pinnedView)
+	if !ok {
+		return nil, ErrInvalidRequest
+	}
+	p.store.pubMu.Lock()
+	defer p.store.pubMu.Unlock()
+	if p.closed.Load() {
+		return nil, ErrStoreClosed
+	}
+	p.root.refs++
+	return &pinnedView{store: p.store, root: p.root, grant: p.grant, scope: p.scope}, nil
+}
+
+func Metrics(v View) *pebble.Metrics { return v.(*pinnedView).store.db.Metrics() }
+
+func Checkpoint(v View, path string) error { return v.(*pinnedView).store.db.Checkpoint(path) }

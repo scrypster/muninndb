@@ -8,7 +8,7 @@ import (
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
-func (w *Worker) runPhase4DecayAcceleration(ctx context.Context, store *storage.PebbleStore, wsPrefix [8]byte, report *ConsolidationReport, now time.Time) error {
+func (w *Worker) runPhase4DecayAcceleration(ctx context.Context, store storage.EngineStore, wsPrefix [8]byte, report *ConsolidationReport, now time.Time) error {
 	const maxAccessCount = 2
 	const maxRelevance = 0.3
 	const ageThreshold = 30 * 24 * time.Hour

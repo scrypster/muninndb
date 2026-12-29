@@ -9,7 +9,7 @@ import (
 	"github.com/scrypster/muninndb/internal/storage"
 )
 
-func (w *Worker) runPhase2Dedup(ctx context.Context, store *storage.PebbleStore, wsPrefix [8]byte, report *ConsolidationReport, vault string) error {
+func (w *Worker) runPhase2Dedup(ctx context.Context, store storage.EngineStore, wsPrefix [8]byte, report *ConsolidationReport, vault string) error {
 	_, candidates, err := scanDedupVault(ctx, store, wsPrefix, vault)
 	if err != nil {
 		return err

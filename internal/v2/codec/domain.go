@@ -39,10 +39,11 @@ type CredentialIndex struct {
 }
 
 type VaultConfig struct {
-	VaultID    [16]byte
-	Name       string            `json:"name"`
-	Public     bool              `json:"public"`
-	Plasticity *PlasticityConfig `json:"plasticity"`
+	WorkflowExpiresAt *time.Time `json:"workflow_expires_at,omitempty"`
+	VaultID           [16]byte
+	Name              string            `json:"name"`
+	Public            bool              `json:"public"`
+	Plasticity        *PlasticityConfig `json:"plasticity"`
 }
 
 type PlasticityConfig struct {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/scrypster/muninndb/internal/storage"
 )
 
 // TestResetRepairWatermark_Evolve/AssocWeight/All are the #761 reproduction:
@@ -20,7 +22,7 @@ func TestResetRepairWatermark_Evolve(t *testing.T) {
 	if err := eng.store.WriteVaultName(ws, vaultName); err != nil {
 		t.Fatalf("WriteVaultName: %v", err)
 	}
-	if err := eng.store.SetEvolveRepairMark(ctx, ws, 5); err != nil {
+	if err := eng.store.(*storage.PebbleStore).SetEvolveRepairMark(ctx, ws, 5); err != nil {
 		t.Fatalf("SetEvolveRepairMark: %v", err)
 	}
 
@@ -28,7 +30,7 @@ func TestResetRepairWatermark_Evolve(t *testing.T) {
 		t.Fatalf("ResetRepairWatermark: %v", err)
 	}
 
-	got, err := eng.store.GetEvolveRepairMark(ctx, ws)
+	got, err := eng.legacyRepairs.GetEvolveRepairMark(ctx, ws)
 	if err != nil {
 		t.Fatalf("GetEvolveRepairMark: %v", err)
 	}
@@ -47,7 +49,7 @@ func TestResetRepairWatermark_AssocWeight(t *testing.T) {
 	if err := eng.store.WriteVaultName(ws, vaultName); err != nil {
 		t.Fatalf("WriteVaultName: %v", err)
 	}
-	if err := eng.store.SetAssocWeightRepairMark(ctx, ws, 4); err != nil {
+	if err := eng.legacyRepairs.SetAssocWeightRepairMark(ctx, ws, 4); err != nil {
 		t.Fatalf("SetAssocWeightRepairMark: %v", err)
 	}
 
@@ -55,7 +57,7 @@ func TestResetRepairWatermark_AssocWeight(t *testing.T) {
 		t.Fatalf("ResetRepairWatermark: %v", err)
 	}
 
-	got, err := eng.store.GetAssocWeightRepairMark(ctx, ws)
+	got, err := eng.legacyRepairs.GetAssocWeightRepairMark(ctx, ws)
 	if err != nil {
 		t.Fatalf("GetAssocWeightRepairMark: %v", err)
 	}
@@ -74,10 +76,10 @@ func TestResetRepairWatermark_All(t *testing.T) {
 	if err := eng.store.WriteVaultName(ws, vaultName); err != nil {
 		t.Fatalf("WriteVaultName: %v", err)
 	}
-	if err := eng.store.SetEvolveRepairMark(ctx, ws, 5); err != nil {
+	if err := eng.store.(*storage.PebbleStore).SetEvolveRepairMark(ctx, ws, 5); err != nil {
 		t.Fatalf("SetEvolveRepairMark: %v", err)
 	}
-	if err := eng.store.SetAssocWeightRepairMark(ctx, ws, 4); err != nil {
+	if err := eng.legacyRepairs.SetAssocWeightRepairMark(ctx, ws, 4); err != nil {
 		t.Fatalf("SetAssocWeightRepairMark: %v", err)
 	}
 
@@ -85,10 +87,10 @@ func TestResetRepairWatermark_All(t *testing.T) {
 		t.Fatalf("ResetRepairWatermark: %v", err)
 	}
 
-	if got, err := eng.store.GetEvolveRepairMark(ctx, ws); err != nil || got != 0 {
+	if got, err := eng.legacyRepairs.GetEvolveRepairMark(ctx, ws); err != nil || got != 0 {
 		t.Errorf("evolve mark after reset-all: got %d, err %v; want 0", got, err)
 	}
-	if got, err := eng.store.GetAssocWeightRepairMark(ctx, ws); err != nil || got != 0 {
+	if got, err := eng.legacyRepairs.GetAssocWeightRepairMark(ctx, ws); err != nil || got != 0 {
 		t.Errorf("assoc_weight mark after reset-all: got %d, err %v; want 0", got, err)
 	}
 }

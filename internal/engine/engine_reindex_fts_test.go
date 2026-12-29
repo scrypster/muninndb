@@ -24,7 +24,7 @@ func TestReindexFTSVault_SetsVersionMarker(t *testing.T) {
 	ctx := context.Background()
 
 	const vaultName = "reindextest"
-	store := eng.Store()
+	store := eng.Store().(*storage.PebbleStore)
 	ws := store.VaultPrefix(vaultName)
 
 	// Register the vault name so ReindexFTSVault can find it in ListVaultNames.
@@ -376,7 +376,7 @@ func TestReindexFTSVault_CancelledScanDoesNotStampVersionMarker(t *testing.T) {
 	if _, err := eng.ReindexFTSVault(cancelCtx, vault); err == nil {
 		t.Fatal("expected cancellation error from ReindexFTSVault")
 	}
-	if ver, ok, err := eng.store.FTSVersionMarker(ws); err != nil || ok {
+	if ver, ok, err := eng.store.(*storage.PebbleStore).FTSVersionMarker(ws); err != nil || ok {
 		t.Fatalf("cancelled ReindexFTSVault stamped version marker (%d, %v, %v)", ver, ok, err)
 	}
 }

@@ -45,7 +45,7 @@ func (e *Engine) ListEngrams(ctx context.Context, params ListEngramsParams) (*Li
 		return nil, err
 	}
 	defer release()
-	scan, err := e.store.NewEngramScan(ctx, ws)
+	scan, err := e.store.OpenScan(ctx, ws)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +98,7 @@ type listCandidate struct {
 	at time.Time
 }
 
-func (p *ListEngramsParams) selectPage(scan *storage.EngramScan) ([]listCandidate, int, error) {
+func (p *ListEngramsParams) selectPage(scan storage.MemoryScan) ([]listCandidate, int, error) {
 	throughNextRow := math.MaxInt
 	if p.Limit < math.MaxInt-p.Offset {
 		throughNextRow = p.Offset + p.Limit + 1
@@ -119,7 +119,7 @@ func (p *ListEngramsParams) selectPage(scan *storage.EngramScan) ([]listCandidat
 	return rows[p.Offset:end], total, nil
 }
 
-func (p *ListEngramsParams) scanMatches(scan *storage.EngramScan, rows []listCandidate, keep int) ([]listCandidate, int, error) {
+func (p *ListEngramsParams) scanMatches(scan storage.MemoryScan, rows []listCandidate, keep int) ([]listCandidate, int, error) {
 	var state *storage.LifecycleState
 	if p.State != "" {
 		if parsed, err := storage.ParseLifecycleState(p.State); err == nil {

@@ -97,6 +97,8 @@ type StoreBatch interface {
 // Implemented by the Pebble-backed store. All operations are vault-scoped
 // via the vault prefix in the key construction.
 type EngineStore interface {
+	EngineOperations
+
 	// NewBatch returns a StoreBatch for atomic multi-engram writes.
 	// The caller must call Commit or Discard exactly once on the returned batch.
 	NewBatch() StoreBatch

@@ -182,7 +182,7 @@ func TestInlineSupersedes_RetiresTargetExactlyAsLink(t *testing.T) {
 			}
 
 			// And the audit trail records the retirement the way Link's does.
-			h.eng.store.DrainProvenance()
+			h.eng.store.(*storage.PebbleStore).DrainProvenance()
 			stamped := func(id string) int {
 				entries, err := h.eng.GetProvenance(h.ctx, "default", id)
 				if err != nil {

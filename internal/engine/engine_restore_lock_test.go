@@ -57,7 +57,7 @@ func TestRestore_ReadsCommittedStateUnderLock(t *testing.T) {
 	if _, err := eng.Forget(ctx, &mbp.ForgetRequest{Vault: vault, ID: id.String()}); err != nil {
 		t.Fatal(err)
 	}
-	eng.store.InvalidateAllCaches() // Restore's read must be a Pebble read
+	eng.store.(*storage.PebbleStore).InvalidateAllCaches() // Restore's read must be a Pebble read
 
 	var fired atomic.Bool
 	var wg sync.WaitGroup
@@ -70,7 +70,7 @@ func TestRestore_ReadsCommittedStateUnderLock(t *testing.T) {
 		if hws != ws || hid != id || !fired.CompareAndSwap(false, true) {
 			return
 		}
-		if !eng.store.EngramStripeHeldForTesting(id) {
+		if !eng.store.(*storage.PebbleStore).EngramStripeHeldForTesting(id) {
 			concurrent()
 			return
 		}

@@ -166,13 +166,15 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		return result, v2.ErrVaultExists
 	}
 	batch := func() *StoreBatch { return &StoreBatch{s: s, ws: ws, ctx: ctx, grant: grant} }
+	var space [32]byte
 	if t.space.Dim != 0 {
+		space = t.space.SpaceID()
 		ptr, ok, err := target.ActiveSpacePtr()
 		if err != nil {
 			return result, err
 		}
 		if ok && ptr.HasServing {
-			if ptr.ServingSpaceID != t.space.SpaceID() {
+			if ptr.ServingSpaceID != space {
 				return result, errors.New("incompatible embedding spaces")
 			}
 		} else {
@@ -180,7 +182,7 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 			if err != nil {
 				return result, err
 			}
-			active, err := v2.PrepareSetActiveSpacePtr(codec.ActiveSpacePtr{HasServing: true, ServingSpaceID: t.space.SpaceID(), Epoch: ptr.Epoch + 1}, ptr.Epoch)
+			active, err := v2.PrepareSetActiveSpacePtr(codec.ActiveSpacePtr{HasServing: true, ServingSpaceID: space, Epoch: ptr.Epoch + 1}, ptr.Epoch)
 			if err != nil {
 				return result, err
 			}
@@ -217,7 +219,7 @@ func (s *Store) receive(ctx context.Context, ws [8]byte, t transfer, merge, rese
 		if !merge {
 			e.AccessCount = 0
 		}
-		in, err := s.rememberInput(ctx, ws, e)
+		in, err := s.rememberInput(e, space)
 		if err != nil {
 			return result, err
 		}

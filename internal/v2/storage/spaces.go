@@ -10,6 +10,7 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/prefix"
+	"github.com/scrypster/muninndb/internal/v2/spaces"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
@@ -130,7 +131,7 @@ func PrepareSpaceUpdate(changes ...Prepared) (*PreparedSpaceUpdate, error) {
 			return nil, ErrInvalidRequest
 		}
 		switch c.(type) {
-		case *PreparedRegisterSpace, *PreparedSetActiveSpacePtr, *PreparedSetSpaceTransitionCursor, *PreparedSetSpaceObligation:
+		case *PreparedRegisterSpace, *PreparedSetActiveSpacePtr, *PreparedSetSpaceTransitionCursor, *PreparedSetSpaceObligation, *mutation[spaces.SpaceID]:
 		default:
 			return nil, ErrInvalidRequest
 		}
@@ -341,4 +342,69 @@ func updateSpaceObligation(scratch *cmdScratch, scope prefix.Scope, id [16]byte)
 	}
 	scratch.Set(key, change.encoded)
 	return nil
+}
+
+func PrepareInitializeSpace(space [32]byte) Prepared {
+	return newMutation(cmdDomain, space, 0, func(w *cmdScratch, s prefix.Scope, now int64, key [32]byte) (any, error) {
+		current, ok, err := scratchRow(w, prefix.ActiveSpacePtrKey(s), codec.DecodeActiveSpacePtr)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			if !current.HasServing || current.ServingSpaceID != key {
+				return nil, ErrConflict
+			}
+			return nil, nil
+		}
+		ptr := codec.ActiveSpacePtr{ServingSpaceID: key, HasServing: true, DesiredSpaceID: key, HasDesired: true, Epoch: 1, UpdatedAtNs: now}
+		command, err := PrepareSetActiveSpacePtr(ptr, 0)
+		if err != nil {
+			return nil, err
+		}
+		return nil, setActiveSpace(w, s, command)
+	})
+}
+
+func PrepareReclaimSpace(id spaces.SpaceID) Prepared {
+	return newMutation(cmdDomain, id, 0, reclaimSpace)
+}
+
+func reclaimSpace(w *cmdScratch, s prefix.Scope, _ int64, id spaces.SpaceID) (any, error) {
+	ptr, _, err := scratchRow(w, prefix.ActiveSpacePtrKey(s), codec.DecodeActiveSpacePtr)
+	if err != nil {
+		return nil, err
+	}
+	rng := prefix.VaultKindRange(prefix.VaultAuthoritative, s, prefix.KindAuthSpaceSpec)
+	rows, err := w.ScanRange(rng.Lower, rng.Upper)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		spec, err := codec.DecodeSpaceSpec(row.Value)
+		if err != nil {
+			return nil, err
+		}
+		key := spec.SpaceID()
+		logical, err := spec.EngineSpec().ID()
+		if err != nil {
+			logical = key
+			if id == (spaces.SpaceID{}) && (spec.Provider == "legacy" && spec.Model == "SpaceVector" || spec.Provider == "embedded" && spec.Model == "external") {
+				logical = spaces.SpaceID{}
+			}
+		}
+		if logical != id || spec.IsDimensionStub() {
+			continue
+		}
+		if key == ptr.ServingSpaceID || key == ptr.DesiredSpaceID || key == ptr.PreviousSpaceID {
+			return nil, ErrConflict
+		}
+		deletePrefix(w, prefix.VectorSpacePrefix(s, key))
+		deletePrefix(w, prefix.ChangedVectorDeltaSpacePrefix(s, key))
+		deletePrefix(w, prefix.OrderedVectorDeltaSpacePrefix(s, key))
+		deletePrefix(w, prefix.SpaceObligationKey(s, key, [16]byte{})[:prefix.VaultKindPrefixLen+prefix.Hash32Len])
+		w.Delete(prefix.CalibrationSnapshotKey(s, key))
+		w.Delete(cursorKey(s, key))
+		w.Delete(row.Key)
+	}
+	return nil, nil
 }

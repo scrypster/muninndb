@@ -17,7 +17,7 @@ type VaultSummary struct {
 	IsLegal      bool
 }
 
-func scanDedupVault(ctx context.Context, store *storage.PebbleStore, ws [8]byte, vault string) (*VaultSummary, []*storage.Engram, error) {
+func scanDedupVault(ctx context.Context, store storage.EngineStore, ws [8]byte, vault string) (*VaultSummary, []*storage.Engram, error) {
 	summary := &VaultSummary{Vault: vault, IsLegal: isLegalVault(vault)}
 	var candidates []*storage.Engram
 	var relevance, stability float64

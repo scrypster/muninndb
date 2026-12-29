@@ -52,7 +52,7 @@ func (e *Engine) createVaultJob(ctx context.Context, operation, source, target s
 	if keyed {
 		return nil, ErrVaultNameCollision
 	}
-	created, err := e.store.CreateVaultIfAbsent(target, nil)
+	created, err := e.store.CreateEmptyVault(target)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +183,10 @@ func (e *Engine) reindexVault(ctx context.Context, ws [8]byte, job *vaultjob.Job
 	if e.fts != nil {
 		defer e.fts.InvalidateVault(ws)
 	}
-	ctx, snapshot := e.store.NewSnapshotContext(ctx)
+	ctx, snapshot, err := e.store.ReadSnapshot(ctx, ws)
+	if err != nil {
+		return err
+	}
 	defer snapshot.Close()
 	if e.ftsWorker != nil {
 		wait, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -207,7 +210,7 @@ func (e *Engine) reindexVault(ctx context.Context, ws [8]byte, job *vaultjob.Job
 		ftsBatchBytes = 0
 		return nil
 	}
-	err := e.store.ScanEngrams(ctx, ws, func(eng *storage.Engram) error {
+	err = e.store.ScanEngrams(ctx, ws, func(eng *storage.Engram) error {
 		if e.fts != nil && (eng.State != storage.StateSoftDeleted || activation.CarriesSupersessionSignature(eng)) {
 			doc := fts.Document{Concept: eng.Concept, CreatedBy: eng.CreatedBy, Content: eng.Content, Tags: eng.Tags}
 			found, err := e.fts.HasPostings(ws, eng.ID, doc)

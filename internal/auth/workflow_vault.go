@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/v2/storage"
 )
 
 type WorkflowVaultRegistry interface {
@@ -18,9 +19,6 @@ type WorkflowVaultRegistry interface {
 var ErrWorkflowVaultExists = errors.New("workflow vault already exists")
 
 func (s *Store) CreateWorkflowVault(registry WorkflowVaultRegistry, name, label string, now, expiry time.Time) (string, Capability, error) {
-	if s.v2 != nil {
-		return "", Capability{}, errors.ErrUnsupported
-	}
 	if err := s.refuseNonLeaderWrite(); err != nil {
 		return "", Capability{}, err
 	}
@@ -45,6 +43,9 @@ func (s *Store) CreateWorkflowVault(registry WorkflowVaultRegistry, name, label 
 	record := VaultRecord{
 		VaultConfig:       VaultConfig{Name: name, Plasticity: &PlasticityConfig{Preset: "working", MultiUser: &multiUser}},
 		WorkflowExpiresAt: &expiry,
+	}
+	if s.v2 != nil {
+		return s.v2.createWorkflow(record, label, now)
 	}
 	data, err := json.Marshal(record)
 	if err != nil {
@@ -123,9 +124,6 @@ func (r VaultRecord) WorkflowExpired(now time.Time) bool {
 }
 
 func (s *Store) ReclaimWorkflowVault(registry WorkflowVaultRegistry, name string, now time.Time, beginClear func() (func(), error)) (bool, error) {
-	if s.v2 != nil {
-		return false, errors.ErrUnsupported
-	}
 	if err := s.refuseNonLeaderWrite(); err != nil {
 		return false, err
 	}
@@ -140,6 +138,28 @@ func (s *Store) ReclaimWorkflowVault(registry WorkflowVaultRegistry, name string
 	}
 	if record.Name != name || !record.WorkflowExpired(now) {
 		return false, nil
+	}
+	if s.v2 != nil {
+		eligible, err := s.v2.canReclaim(name)
+		if err != nil || !eligible {
+			return false, err
+		}
+		if beginClear != nil {
+			finish, err := beginClear()
+			if err != nil {
+				return false, err
+			}
+			defer finish()
+		}
+		principals, err := s.v2.retire(name, "", &now)
+		if errors.Is(err, storage.ErrConflict) || errors.Is(err, storage.ErrVaultNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		s.NotifyPrincipalsRevoked(principals, "vault_retired")
+		return true, nil
 	}
 	if keyed, err := s.hasCredential(apiKeyVaultIdxPrefix(name)); err != nil || keyed {
 		return false, err
@@ -167,11 +187,11 @@ func (s *Store) QueueVaultRetirementCollect(batch *pebble.Batch, name, newName s
 	if s == nil {
 		return nil, nil
 	}
-	if s.v2 != nil {
-		return nil, errors.ErrUnsupported
-	}
 	if err := s.refuseNonLeaderWrite(); err != nil {
 		return nil, err
+	}
+	if s.v2 != nil {
+		return s.v2.retire(name, newName, nil)
 	}
 	if newName != "" {
 		record, found, err := s.lookupVaultRecord(name)

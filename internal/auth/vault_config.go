@@ -256,7 +256,13 @@ func (s *Store) ConfigureVault(name string, edit func(*VaultConfig)) error {
 	if s.vaults.registry == nil {
 		return s.commit(batch)
 	}
-	return s.vaults.registry.CommitVaultRegistration(ws, name, batch)
+	registry, ok := s.vaults.registry.(interface {
+		CommitVaultRegistration([8]byte, string, *pebble.Batch) error
+	})
+	if !ok {
+		return fmt.Errorf("incompatible vault registry")
+	}
+	return registry.CommitVaultRegistration(ws, name, batch)
 }
 
 func queueVaultConfig(batch *pebble.Batch, name string, cfg VaultConfig) error {

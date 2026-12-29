@@ -50,6 +50,9 @@ const evolveRepairVersion uint8 = 1
 // divergence between predecessor and successor.
 func (e *Engine) runEvolveEntityLinkRepair() {
 	defer close(e.evolveRepairDone)
+	if e.legacyRepairs == nil {
+		return
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			if !storage.IsClosedPanic(r) {
@@ -115,7 +118,7 @@ func (e *Engine) repairEvolveVault(ctx context.Context, vaultName string) {
 		return
 	}
 
-	guard, err := e.store.VaultRepairGuard(ws)
+	guard, err := e.legacyRepairs.VaultRepairGuard(ws)
 	if err != nil {
 		if ctx.Err() == nil {
 			slog.Warn("engine: evolve entity-link repair: read vault guard", "vault", vaultName, "err", err)
@@ -123,7 +126,7 @@ func (e *Engine) repairEvolveVault(ctx context.Context, vaultName string) {
 		return
 	}
 
-	mark, err := e.store.GetEvolveRepairMark(ctx, ws)
+	mark, err := e.legacyRepairs.GetEvolveRepairMark(ctx, ws)
 	if err != nil {
 		slog.Warn("engine: evolve entity-link repair: read watermark", "vault", vaultName, "err", err)
 		return
@@ -140,7 +143,7 @@ func (e *Engine) repairEvolveVault(ctx context.Context, vaultName string) {
 	slog.Info("engine: evolve entity-link repair swept vault",
 		"vault", vaultName, "repaired", repairedEngrams, "links", repairedLinks, "clean", clean)
 	if clean && !e.evolveRepairBlockedByRole() {
-		if _, err := e.store.SetEvolveRepairMarkIfUnchanged(ctx, ws, evolveRepairVersion, guard); err != nil {
+		if _, err := e.legacyRepairs.SetEvolveRepairMarkIfUnchanged(ctx, ws, evolveRepairVersion, guard); err != nil {
 			slog.Warn("engine: evolve entity-link repair: write watermark", "vault", vaultName, "err", err)
 		}
 	}
@@ -243,7 +246,7 @@ func (e *Engine) repairEvolveEntityLinksOnce(ws [8]byte) (int, int, error) {
 			if hasSubstantiveRelationships(predRels) {
 				digestFlags |= plugin.DigestRelationships
 			}
-			did, err := e.store.RepairEvolveEntityCarry(ctx, ws, succID, predEntities, predRels, digestFlags)
+			did, err := e.legacyRepairs.RepairEvolveEntityCarry(ctx, ws, succID, predEntities, predRels, digestFlags)
 			if err != nil {
 				return err
 			}

@@ -59,7 +59,19 @@ func (e *Engine) ReindexFTSVault(ctx context.Context, vaultName string) (int64, 
 		defer e.fts.InvalidateVault(ws)
 	}
 
-	if err := e.store.ClearFTSKeys(ws); err != nil {
+	if native, ok := e.store.(interface {
+		RebuildFTS(context.Context, [8]byte) (int64, error)
+	}); ok {
+		return native.RebuildFTS(opCtx, ws)
+	}
+	legacy, ok := e.store.(interface {
+		ClearFTSKeys([8]byte) error
+		SetFTSVersionMarker([8]byte, byte) error
+	})
+	if !ok {
+		return 0, fmt.Errorf("reindex-fts: missing index writer")
+	}
+	if err := legacy.ClearFTSKeys(ws); err != nil {
 		return 0, fmt.Errorf("reindex-fts: clear keys: %w", err)
 	}
 
@@ -109,7 +121,7 @@ func (e *Engine) ReindexFTSVault(ctx context.Context, vaultName string) (int64, 
 		return indexed, fmt.Errorf("reindex-fts: index batch: %w", err)
 	}
 
-	if err := e.store.SetFTSVersionMarker(ws, 0x01); err != nil {
+	if err := legacy.SetFTSVersionMarker(ws, 0x01); err != nil {
 		return indexed, fmt.Errorf("reindex-fts: set version marker: %w", err)
 	}
 

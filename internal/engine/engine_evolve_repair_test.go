@@ -15,8 +15,6 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
-	"github.com/stretchr/testify/require"
-
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
@@ -27,6 +25,7 @@ import (
 	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
+	"github.com/stretchr/testify/require"
 )
 
 // simulateStrippedEvolve reproduces what the pre-fix Evolve left on disk:
@@ -574,7 +573,7 @@ func TestEvolveEntityLinkRepair_ClearAndHardDeleteDoNotResurrect(t *testing.T) {
 		releaseReset()
 
 		require.Empty(t, engramEntities(t, eng, ws, succID), "repair must not run while reset admission is held")
-		mark, err := eng.store.GetEvolveRepairMark(ctx, ws)
+		mark, err := eng.legacyRepairs.GetEvolveRepairMark(ctx, ws)
 		require.NoError(t, err)
 		require.Equal(t, uint8(0), mark, "skipped vault must remain unmarked")
 	})
@@ -622,7 +621,7 @@ func TestEvolveEntityLinkRepair_ClearAndHardDeleteDoNotResurrect(t *testing.T) {
 			close(resume)
 			t.Fatal("repair did not reach beforeCommitLocked hook")
 		}
-		require.True(t, eng.store.EngramStripeHeldForTesting(succID), "repair must hold engram stripe lock across commit")
+		require.True(t, eng.store.(*storage.PebbleStore).EngramStripeHeldForTesting(succID), "repair must hold engram stripe lock across commit")
 
 		delDone := make(chan error, 1)
 		go func() {
@@ -676,7 +675,7 @@ func TestEvolveEntityLinkRepair_ClearAndHardDeleteDoNotResurrect(t *testing.T) {
 			require.False(t, found, "0x0B state index for state %d must not contain hard-deleted successor", state)
 		}
 
-		did, err := eng.store.RepairEvolveEntityCarry(ctx, ws, succID, []string{"Nora"}, nil, plugin.DigestEntities)
+		did, err := eng.legacyRepairs.RepairEvolveEntityCarry(ctx, ws, succID, []string{"Nora"}, nil, plugin.DigestEntities)
 		require.NoError(t, err)
 		require.False(t, did, "repair after hard delete must observe ErrNotFound and write nothing")
 		_, err = eng.store.GetEngramUncached(ctx, ws, succID)
@@ -726,7 +725,7 @@ func TestEvolveEntityLinkRepair_ClearAndHardDeleteDoNotResurrect(t *testing.T) {
 			close(resume)
 			t.Fatal("repair did not reach beforeCommit hook")
 		}
-		require.False(t, eng.store.EngramStripeHeldForTesting(succID), "repair must not hold engram stripe lock before acquiring applierMu")
+		require.False(t, eng.store.(*storage.PebbleStore).EngramStripeHeldForTesting(succID), "repair must not hold engram stripe lock before acquiring applierMu")
 
 		_, delErr := eng.Forget(ctx, &mbp.ForgetRequest{
 			Vault: "test",
@@ -796,7 +795,7 @@ func TestEvolveEntityLinkRepair_CorruptBodyChecksumAbortsAndLeavesUnmarked(t *te
 	_, err = eng.store.GetEngramUncached(ctx, ws, succID)
 	require.Error(t, err, "corrupted successor must still fail normal decode")
 
-	mark, err := eng.store.GetEvolveRepairMark(ctx, ws)
+	mark, err := eng.legacyRepairs.GetEvolveRepairMark(ctx, ws)
 	require.NoError(t, err)
 	require.Equal(t, uint8(0), mark, "checksum failure must leave vault watermark unmarked")
 }
@@ -827,7 +826,7 @@ func TestEvolveEntityLinkRepair_PredecessorCorruptRelationshipAbortsAndLeavesUnm
 	require.Error(t, err)
 
 	eng.repairEvolveVault(ctx, "test")
-	mark, err := eng.store.GetEvolveRepairMark(ctx, ws)
+	mark, err := eng.legacyRepairs.GetEvolveRepairMark(ctx, ws)
 	require.NoError(t, err)
 	require.Equal(t, uint8(0), mark, "corrupt predecessor relationship must leave vault unmarked")
 	require.Empty(t, engramEntities(t, eng, ws, succID))
@@ -1567,7 +1566,7 @@ func TestRead_MalformedRelationshipRowDoesNotHideSubsequentValidRows(t *testing.
 	_, _, err = eng.repairEvolveEntityLinksOnce(ws)
 	require.Error(t, err, "repair must fail strictly on malformed predecessor relationship row")
 	eng.repairEvolveVault(ctx, "test")
-	mark, err := eng.store.GetEvolveRepairMark(ctx, ws)
+	mark, err := eng.legacyRepairs.GetEvolveRepairMark(ctx, ws)
 	require.NoError(t, err)
 	require.Equal(t, uint8(0), mark, "strict repair failure must leave vault watermark unmarked")
 	require.Empty(t, engramEntities(t, eng, ws, succID))

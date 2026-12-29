@@ -179,15 +179,7 @@ func (e *Engine) clearVault(ctx context.Context, vaultName string, remove bool) 
 
 	var retiredPrincipals []string
 	if remove {
-		var retire storage.VaultRetirement
-		if e.authStore != nil {
-			retire = func(batch *pebble.Batch, name, newName string) error {
-				var rErr error
-				retiredPrincipals, rErr = e.authStore.QueueVaultRetirementCollect(batch, name, newName)
-				return rErr
-			}
-		}
-		_, err = e.store.DeleteVault(ctx, ws, vaultName, retire)
+		retiredPrincipals, err = e.retireVault(ctx, ws, vaultName, "")
 	} else {
 		_, err = e.store.ClearVault(ctx, ws)
 	}
@@ -430,19 +422,16 @@ func (e *Engine) RenameVault(ctx context.Context, oldName, newName string) error
 		return fmt.Errorf("vault %q: %w", newName, ErrVaultNameCollision)
 	}
 	var retiredPrincipals []string
-	var retire storage.VaultRetirement
-	if e.authStore != nil {
-		retire = func(batch *pebble.Batch, name, newName string) error {
-			var rErr error
-			retiredPrincipals, rErr = e.authStore.QueueVaultRetirementCollect(batch, name, newName)
-			return rErr
-		}
-	}
-	if err := e.store.RenameVaultWithConfig(ws, oldName, newName, retire); err != nil {
+	retiredPrincipals, err = e.retireVault(ctx, ws, oldName, newName)
+	if err != nil {
 		return fmt.Errorf("rename vault storage: %w", err)
 	}
 	if e.authStore != nil {
 		e.authStore.NotifyPrincipalsRevoked(retiredPrincipals, "vault_retired")
+	}
+
+	if e.hnswRegistry != nil && e.store.ResolveVaultPrefix(newName) != ws {
+		e.hnswRegistry.ResetVault(ws)
 	}
 
 	// Coherence: move counters.
@@ -472,7 +461,8 @@ func (e *Engine) CreateWorkflowVault(ctx context.Context, name, label string, no
 		return "", auth.Capability{}, errors.New("engine is shutting down")
 	}
 	defer e.endVaultOp()
-	return e.authStore.CreateWorkflowVault(e.store, name, label, now, expiry)
+	registry, _ := e.store.(auth.WorkflowVaultRegistry)
+	return e.authStore.CreateWorkflowVault(registry, name, label, now, expiry)
 }
 
 func (e *Engine) reclaimWorkflowVault(ctx context.Context, name string, now time.Time) error {
@@ -484,7 +474,8 @@ func (e *Engine) reclaimWorkflowVault(ctx context.Context, name string, now time
 	}
 	defer e.endVaultOp()
 	ws := e.store.VaultPrefix(name)
-	_, err := e.authStore.ReclaimWorkflowVault(e.store, name, now, func() (func(), error) {
+	registry, _ := e.store.(auth.WorkflowVaultRegistry)
+	_, err := e.authStore.ReclaimWorkflowVault(registry, name, now, func() (func(), error) {
 		if e.jobManager != nil && e.jobManager.HasActiveJobUsing(name, nil) {
 			return nil, ErrVaultJobActive
 		}
@@ -504,4 +495,33 @@ func (e *Engine) reclaimWorkflowVault(ctx context.Context, name string, now time
 		return nil
 	}
 	return err
+}
+
+func (e *Engine) retireVault(ctx context.Context, ws [8]byte, name, next string) ([]string, error) {
+	if native, ok := e.store.(interface {
+		RetireVault(context.Context, string, string) ([][]byte, error)
+	}); ok {
+		hashes, err := native.RetireVault(ctx, name, next)
+		var principals []string
+		for _, hash := range hashes {
+			principals = append(principals, auth.CapabilityPrincipal(hash))
+		}
+		return principals, err
+	}
+	legacy := e.store.(interface {
+		DeleteVault(context.Context, [8]byte, string, storage.VaultRetirement) (int64, error)
+		RenameVaultWithConfig([8]byte, string, string, storage.VaultRetirement) error
+	})
+	var principals []string
+	retire := func(batch *pebble.Batch, name, next string) error {
+		var err error
+		principals, err = e.authStore.QueueVaultRetirementCollect(batch, name, next)
+		return err
+	}
+	if next != "" {
+		err := legacy.RenameVaultWithConfig(ws, name, next, retire)
+		return principals, err
+	}
+	_, err := legacy.DeleteVault(ctx, ws, name, retire)
+	return principals, err
 }

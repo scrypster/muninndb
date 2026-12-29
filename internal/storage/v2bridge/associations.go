@@ -194,6 +194,9 @@ func descendants(ctx context.Context, v v2.View, root, keep id) ([]id, error) {
 
 func (s *Store) ResolveFork(ctx context.Context, ws [8]byte, req storage.ForkResolution) error {
 	v, err := s.Pin(ctx, ws)
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return storage.ErrForkChanged
+	}
 	if err != nil {
 		return err
 	}
@@ -383,7 +386,7 @@ func (s *Store) ArchiveBloomMayContain(src [16]byte) bool {
 func (s *Store) RestoreArchivedEdges(ctx context.Context, ws [8]byte, src [16]byte, limit int) ([][16]byte, error) {
 	v, err := s.Pin(ctx, ws)
 	if err != nil {
-		return nil, err
+		return nil, emptyVaultError(err)
 	}
 	stamp := v.Stamp()
 	found, err := v2.HasArchivedEdges(v, src)
@@ -418,4 +421,74 @@ func (s *Store) RestoreArchivedEdgesTransitive(ctx context.Context, ws [8]byte, 
 		out = append(out, more...)
 	}
 	return out, nil
+}
+
+func (s *Store) DeclaredContradictions(ctx context.Context, ws [8]byte, limit int) (storage.DeclaredContradictionScan, error) {
+	out := storage.DeclaredContradictionScan{Complete: true}
+	if limit <= 0 {
+		limit = storage.DefaultDeclaredContradictionScanCap
+	}
+	v, err := s.Pin(ctx, ws)
+	if err != nil {
+		return out, emptyVaultError(err)
+	}
+	defer v.Close()
+	keys, err := allIDs(v)
+	if err != nil {
+		return out, err
+	}
+	seen := map[[2]id]int{}
+	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		rows, err := v.Relations().GetForward(k, limit-out.Scanned+1)
+		if err != nil {
+			return out, err
+		}
+		for _, row := range rows {
+			if out.Scanned == limit {
+				out.Complete = false
+				return out, nil
+			}
+			out.Scanned++
+			if row.Edge.RelType != codec.RelContradicts {
+				continue
+			}
+			a, b := id(row.SourceID), id(row.TargetID)
+			if storage.CompareULIDs(a, b) > 0 {
+				a, b = b, a
+			}
+			pair := [2]id{a, b}
+			at := timestamp(row.Edge.CreatedAtNs, row.Edge.TimePresenceMask&codec.AssocTimeCreated != 0)
+			if i, ok := seen[pair]; ok {
+				if !at.IsZero() && (out.Records[i].DeclaredAt.IsZero() || at.Before(out.Records[i].DeclaredAt)) {
+					out.Records[i].DeclaredAt = at
+				}
+				continue
+			}
+			seen[pair] = len(out.Records)
+			out.Records = append(out.Records, storage.ContradictionRecord{A: a, B: b, DeclaredAt: at})
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) InferAssociation(ctx context.Context, ws [8]byte, src, dst id, weight float32, dry bool) (bool, error) {
+	unlock := s.LockEngram(src)
+	defer unlock()
+	rows, err := s.GetAssociations(ctx, ws, []id{src}, 0)
+	if err != nil {
+		return false, err
+	}
+	for _, row := range rows[src] {
+		if row.TargetID == dst {
+			return false, nil
+		}
+	}
+	if dry {
+		return true, nil
+	}
+	err = s.WriteAssociation(ctx, ws, src, dst, &storage.Association{TargetID: dst, Weight: weight, Confidence: 1})
+	return err == nil, err
 }

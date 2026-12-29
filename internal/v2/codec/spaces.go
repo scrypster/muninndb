@@ -7,11 +7,24 @@ import (
 
 	"github.com/scrypster/muninndb/internal/v2/calibration"
 	"github.com/scrypster/muninndb/internal/v2/prefix"
+	"github.com/scrypster/muninndb/internal/v2/spaces"
 	"github.com/vmihailenco/msgpack/v5"
 	"github.com/vmihailenco/msgpack/v5/msgpcode"
 )
 
+func (s SpaceSpec) EngineSpec() spaces.SpaceSpec {
+	return spaces.SpaceSpec{Provider: s.Provider, EndpointID: s.EndpointID, Model: s.Model, Revision: s.ModelRev, Dim: int(s.Dim), Pooling: s.Pooling, QueryPrefix: s.QueryPrefix, PassagePrefix: s.PassagePrefix, Truncation: s.Truncation, Normalization: s.Normalization, Quantization: s.Quantization}
+}
+
+type SpaceProgress struct {
+	Total, Completed int
+	SampleRev        uint64
+	RolledBackFrom   [32]byte
+	RepairMissing    bool
+	Configured       map[[32]byte][32]byte
+}
 type SpaceTransitionCursor struct {
+	Progress   *SpaceProgress `msgpack:",omitempty"`
 	After      string
 	Enumerated bool
 	Frozen     map[string]time.Time
@@ -61,6 +74,9 @@ func validatePrivateSpaceValue(key, raw []byte) error {
 			return ErrMalformedPayload
 		}
 	case prefix.KindPrivSpaceTransitionCursor:
+		if len(payload) > 0 && payload[0] == msgpcode.FixedMapLow|4 {
+			return decode(&SpaceTransitionCursor{}, 4)
+		}
 		return decode(&SpaceTransitionCursor{}, 3)
 	case prefix.KindPrivCalibrationSnapshot:
 		var snapshot calibration.Snapshot

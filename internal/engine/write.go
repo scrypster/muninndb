@@ -52,6 +52,11 @@ func dedupMode(upsert bool) storage.DedupMode {
 	return storage.DedupByContent
 }
 
+func (e *Engine) callerVector(vector []float32) bool {
+	_, native := e.store.(nativeSpaces)
+	return len(vector) > 0 && (native || e.semantic != nil)
+}
+
 func (e *Engine) prepareWrite(ctx context.Context, ws [8]byte, req *mbp.WriteRequest, now time.Time) (preparedWrite, error) {
 	trust, err := resolveTrust(ctx, req.Trust)
 	if err != nil {
@@ -110,7 +115,7 @@ func (e *Engine) prepareWrite(ctx context.Context, ws [8]byte, req *mbp.WriteReq
 		return preparedWrite{}, err
 	}
 	eng.Embedding = slices.Clone(req.Embedding)
-	eng.CallerVector = e.semantic != nil && len(eng.Embedding) > 0
+	eng.CallerVector = e.callerVector(eng.Embedding)
 	return p, nil
 }
 

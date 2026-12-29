@@ -127,7 +127,7 @@ func (e *Engine) Observability(ctx context.Context, version string, uptimeSecond
 
 	// 2. Storage stats
 	diskBytes := e.store.DiskSize()
-	pm := e.store.PebbleMetrics()
+	pm := e.store.Metrics()
 
 	var numSSTables int64
 	for i := range pm.Levels {

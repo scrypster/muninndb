@@ -16,6 +16,8 @@ import (
 	"github.com/scrypster/muninndb/internal/episodic"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
 	rt "github.com/scrypster/muninndb/internal/runtime"
+	legacy "github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/prefix"
@@ -355,4 +357,90 @@ func TestV2FollowerRevalidatesStreamsAfterReplication(t *testing.T) {
 	replicate()
 	require.ErrorIs(t, reader.StreamStillAuthorized(ctx, "sample"), auth.ErrKeyNoLongerValid)
 	require.ErrorIs(t, reader.StreamStillAuthorized(t.Context(), "sample"), auth.ErrVaultNoLongerPublic)
+}
+
+func TestV2WorkflowLifecycle(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	expiry := now.Add(time.Hour)
+	clock := policy.NewManualClock(now.UnixNano())
+	s, db := openV2Auth(t, t.TempDir(), clock)
+	const name = "wf-ephemeral"
+	token, cap, err := s.CreateWorkflowVault(nil, name, "task", now, expiry)
+	require.NoError(t, err)
+	_, _, exists := db.LookupVault(name)
+	require.True(t, exists)
+	record, err := s.GetVaultRecord(name)
+	require.NoError(t, err)
+	require.Equal(t, expiry, *record.WorkflowExpiresAt)
+	require.Equal(t, "working", record.Plasticity.Preset)
+	require.True(t, *record.Plasticity.MultiUser)
+	got, err := s.ValidateCapability(token)
+	require.NoError(t, err)
+	require.Equal(t, cap.ID, got.ID)
+	_, _, err = s.CreateWorkflowVault(nil, name, "other", now, expiry)
+	require.ErrorIs(t, err, auth.ErrWorkflowVaultExists)
+	ok, err := s.ReclaimWorkflowVault(nil, name, expiry, nil)
+	require.NoError(t, err)
+	require.False(t, ok)
+	ok, err = s.ReclaimWorkflowVault(nil, name, expiry.Add(time.Second), nil)
+	require.NoError(t, err)
+	require.True(t, ok)
+	_, _, exists = db.LookupVault(name)
+	require.False(t, exists)
+	_, err = s.ValidateCapability(token)
+	require.Error(t, err)
+	_, cap, err = s.CreateWorkflowVault(nil, name, "replacement", now, expiry)
+	require.NoError(t, err)
+	principals, err := s.QueueVaultRetirementCollect(nil, name, "")
+	require.NoError(t, err)
+	require.Equal(t, []string{auth.CapabilityPrincipal(cap.StorageHash)}, principals)
+	inUse, err := s.VaultNameInUse(name)
+	require.NoError(t, err)
+	require.False(t, inUse)
+}
+
+func TestV2WorkflowReclaimGuards(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	expiry := now.Add(time.Hour)
+	clock := policy.NewManualClock(now.UnixNano())
+	s, db := openV2Auth(t, t.TempDir(), clock)
+	bridge := v2bridge.New(db, clock)
+	for _, name := range []string{"wf-keyed", "wf-nonempty"} {
+		token, _, err := s.CreateWorkflowVault(nil, name, "task", now, expiry)
+		require.NoError(t, err)
+		if name == "wf-keyed" {
+			_, _, err = s.GenerateAPIKey(name, "key", auth.ModeFull, nil)
+		} else {
+			_, err = bridge.WriteEngram(t.Context(), bridge.VaultPrefix(name), &legacy.Engram{Concept: "orchard", Content: "pear"})
+		}
+		require.NoError(t, err)
+		reclaimed, err := s.ReclaimWorkflowVault(nil, name, expiry.Add(time.Minute), func() (func(), error) {
+			t.Error("started clearing a retained workflow")
+			return func() {}, nil
+		})
+		require.NoError(t, err)
+		require.False(t, reclaimed)
+		_, err = s.ValidateCapability(token)
+		require.NoError(t, err)
+	}
+}
+
+func TestV2ConcurrentWorkflowCreation(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	clock := policy.NewManualClock(now.UnixNano())
+	s, db := openV2Auth(t, t.TempDir(), clock)
+	peer := auth.NewV2Store(db, clock)
+	results := make(chan error, 2)
+	for _, store := range []*auth.Store{s, peer} {
+		go func() {
+			_, _, err := store.CreateWorkflowVault(nil, "wf-concurrent", "task", now, now.Add(time.Hour))
+			results <- err
+		}()
+	}
+	first, second := <-results, <-results
+	if first != nil {
+		first, second = second, first
+	}
+	require.NoError(t, first)
+	require.ErrorIs(t, second, auth.ErrWorkflowVaultExists)
 }

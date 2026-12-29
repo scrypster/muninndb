@@ -8,9 +8,8 @@ import (
 	"sync"
 	"time"
 
-	lru "github.com/hashicorp/golang-lru/v2"
-
 	"github.com/cockroachdb/pebble"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/scrypster/muninndb/internal/storage/keys"
 )
 
@@ -24,20 +23,41 @@ type Store struct {
 	db *pebble.DB
 	mu sync.RWMutex
 	// in-memory cache: avoid Pebble round-trip on every scoring call
-	cache map[[8]byte]*VaultWeights
-	// lastUpdateLRU tracks last update time per (vault, engram) pair to throttle
-	// RecordFeedback. Bounded to lastUpdateLRUSize entries; thread-safe internally.
-	lastUpdateLRU *lru.Cache[[24]byte, time.Time]
+	cache    map[[8]byte]*VaultWeights
+	throttle *FeedbackThrottle
 }
 
-// NewStore creates a new scoring weight store.
-func NewStore(db *pebble.DB) *Store {
-	lruCache, _ := lru.New[[24]byte, time.Time](lastUpdateLRUSize)
-	return &Store{
-		db:            db,
-		cache:         make(map[[8]byte]*VaultWeights),
-		lastUpdateLRU: lruCache,
+type FeedbackThrottle struct {
+	mu      sync.Mutex
+	updates *lru.Cache[[24]byte, time.Time]
+}
+
+func NewFeedbackThrottle() *FeedbackThrottle {
+	updates, _ := lru.New[[24]byte, time.Time](lastUpdateLRUSize)
+	return &FeedbackThrottle{updates: updates}
+}
+
+func (f *FeedbackThrottle) Purge() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.updates.Purge()
+}
+
+func (f *FeedbackThrottle) Allow(ws [8]byte, signal FeedbackSignal) bool {
+	var key [24]byte
+	copy(key[:8], ws[:])
+	copy(key[8:], signal.EngramID[:])
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if last, ok := f.updates.Peek(key); ok && signal.Timestamp.Sub(last) < 30*time.Minute {
+		return false
 	}
+	f.updates.Add(key, signal.Timestamp)
+	return true
+}
+
+func NewStore(db *pebble.DB) *Store {
+	return &Store{db: db, cache: make(map[[8]byte]*VaultWeights), throttle: NewFeedbackThrottle()}
 }
 
 // Get returns weights for a vault prefix. Returns DefaultWeights if not found.
@@ -121,17 +141,9 @@ func (s *Store) RecordFeedback(ctx context.Context, ws [8]byte, signal FeedbackS
 		}
 	}()
 
-	// Build tracking key: vault_prefix(8) + engram_id(16)
-	var trackKey [24]byte
-	copy(trackKey[:8], ws[:])
-	copy(trackKey[8:24], signal.EngramID[:])
-
-	now := signal.Timestamp
-	lastUpdate, ok := s.lastUpdateLRU.Peek(trackKey)
-	if ok && now.Sub(lastUpdate) < 30*time.Minute {
-		return // throttle: skip this update
+	if !s.throttle.Allow(ws, signal) {
+		return
 	}
-	s.lastUpdateLRU.Add(trackKey, now)
 
 	// Retrieve current weights (async best-effort)
 	vw, err := s.Get(ctx, ws)
@@ -156,5 +168,5 @@ func (s *Store) InvalidateCache() {
 	s.mu.Lock()
 	s.cache = make(map[[8]byte]*VaultWeights)
 	s.mu.Unlock()
-	s.lastUpdateLRU.Purge()
+	s.throttle.Purge()
 }
