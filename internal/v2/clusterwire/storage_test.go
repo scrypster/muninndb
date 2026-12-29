@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"iter"
 	"sync"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/replication"
 )
 
@@ -28,7 +30,7 @@ type disk struct {
 	onPut     func()
 }
 
-func newDisk(t *testing.T, history replication.Digest) *disk {
+func newDisk(t *testing.T, history [16]byte) *disk {
 	db, err := pebble.Open("store", &pebble.Options{FS: vfs.NewMem()})
 	must(t, err)
 	closeDB := sync.OnceFunc(func() {
@@ -85,17 +87,36 @@ func (d *disk) SyncState(state replication.State) error {
 
 func dataKey(seq uint64) []byte { return binary.BigEndian.AppendUint64([]byte{0x50}, seq) }
 
-func (d *disk) Prepare(_ context.Context, e replication.Entry, state replication.State) (*pebble.Batch, error) {
+func proposal(payload string) []codec.ReplicationOp {
+	return []codec.ReplicationOp{{Kind: codec.ReplOpSet, Value: []byte(payload)}}
+}
+
+func (d *disk) CommitEntry(ctx context.Context, e replication.Entry, s replication.State, _ replication.AuthoritySnapshot, valid func() bool) error {
 	b := d.db.NewBatch()
-	if err := save(b, state); err != nil {
-		b.Close()
-		return nil, err
+	defer b.Close()
+	if err := save(b, s); err != nil {
+		return err
 	}
-	if err := b.Set(dataKey(e.Seq), e.Payload, nil); err != nil {
-		b.Close()
-		return nil, err
+	if err := b.Set(dataKey(e.Seq), e.Ops[0].Value, nil); err != nil {
+		return err
 	}
-	return b, nil
+	raw, err := codec.EncodeReplicationEntry(e.Record())
+	if err != nil {
+		return err
+	}
+	if err := b.Set(replication.EntryKey(e.Seq), raw, nil); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !valid() {
+		return replication.ErrFenced
+	}
+	if err := b.Commit(pebble.Sync); err != nil {
+		return errors.Join(replication.ErrUncertain, err)
+	}
+	return nil
 }
 func (d *disk) Publish(state replication.State) { d.published = state.Head }
 func (d *disk) Entry(seq uint64) (replication.Entry, error) {
@@ -189,7 +210,7 @@ func (s *stage) Put(r replication.Record) error {
 	return s.batch.Set(r.Key, r.Value, nil)
 }
 func (s *stage) Close() { s.batch.Close() }
-func (s *stage) InstallSync(state replication.State, floor replication.Position) error {
+func (s *stage) InstallSync(state replication.State, floor replication.Position, _ time.Duration) error {
 	if err := save(s.batch, state); err != nil {
 		return err
 	}

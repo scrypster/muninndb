@@ -3,8 +3,8 @@ package replication
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
+	"io/fs"
 	"iter"
 	"maps"
 	"slices"
@@ -12,8 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble"
-	"github.com/cockroachdb/pebble/vfs"
+	"github.com/scrypster/muninndb/internal/v2/codec"
 )
 
 func must(t *testing.T, err error) {
@@ -30,7 +29,8 @@ func want(t *testing.T, err, expected error) {
 }
 
 type disk struct {
-	db                *pebble.DB
+	rows              map[string][]byte
+	state             State
 	published         Position
 	failVote          bool
 	prepare           func()
@@ -41,84 +41,63 @@ type disk struct {
 	onStage           func()
 }
 
-var meta = []byte{0x49, 3}
 var value = []byte{0x50, 1}
+var errDisk = errors.New("sync failed")
 
 func newDisk(t *testing.T, s State) *disk {
-	db, err := pebble.Open("data", &pebble.Options{FS: vfs.NewMem()})
-	must(t, err)
-	t.Cleanup(func() { must(t, db.Close()) })
-	d := &disk{db: db, retention: Retention{Floor: s.Head, Acks: make(map[string]Position)}, sizes: make(map[uint64]uint64)}
+	d := &disk{rows: make(map[string][]byte), retention: Retention{Floor: s.Head, Acks: make(map[string]Position)}, sizes: make(map[uint64]uint64)}
 	must(t, d.SyncState(s))
 	return d
 }
 
 func (d *disk) read(k []byte) ([]byte, error) {
-	b, c, err := d.db.Get(k)
-	if err != nil {
-		return nil, err
+	b, ok := d.rows[string(k)]
+	if !ok {
+		return nil, fs.ErrNotExist
 	}
-	return bytes.Clone(b), c.Close()
+	return bytes.Clone(b), nil
 }
 
-type diskState struct {
-	State
-	Floor Position
-}
-
-func (d *disk) metadata() (diskState, error) {
-	b, err := d.read(meta)
-	if err != nil {
-		return diskState{}, err
-	}
-	var s diskState
-	return s, json.Unmarshal(b, &s)
-}
-
-func (d *disk) Load() (State, error) {
-	s, err := d.metadata()
-	return s.State, err
-}
-
-func writeState(b *pebble.Batch, s State, floor Position) error {
-	buf, err := json.Marshal(diskState{s, floor})
-	if err != nil {
-		return err
-	}
-	if s.Halted {
-		if err := b.Set([]byte{0x49, 4}, []byte{1}, nil); err != nil {
-			return err
-		}
-	} else if err := b.Delete([]byte{0x49, 4}, nil); err != nil {
-		return err
-	}
-	return b.Set(meta, buf, nil)
-}
-
-var errDisk = errors.New("sync failed")
+func (d *disk) Load() (State, error) { return d.state, nil }
 
 func (d *disk) SyncState(s State) error {
 	if d.failVote && s.VotedFor != "" {
 		return errDisk
 	}
-	b := d.db.NewBatch()
-	defer b.Close()
-	if err := writeState(b, s, d.retention.Floor); err != nil {
-		return err
+	d.state = s
+	halt := string([]byte{0x49, 4})
+	if s.Halted {
+		d.rows[halt] = []byte{1}
+	} else {
+		delete(d.rows, halt)
 	}
-	return b.Commit(pebble.Sync)
+	return nil
 }
 
-func (d *disk) Prepare(_ context.Context, e Entry, s State) (*pebble.Batch, error) {
+func proposal(payload string) []codec.ReplicationOp {
+	return []codec.ReplicationOp{{Kind: codec.ReplOpSet, Value: []byte(payload)}}
+}
+
+func (d *disk) CommitEntry(ctx context.Context, e Entry, s State, _ AuthoritySnapshot, valid func() bool) error {
 	if d.prepare != nil {
 		d.prepare()
 	}
-	b := d.db.NewBatch()
-	if err := writeState(b, s, d.retention.Floor); err != nil {
-		b.Close()
-		return nil, err
+	raw, err := codec.EncodeReplicationEntry(e.Record())
+	if err != nil {
+		return err
 	}
-	return b, b.Set(value, e.Payload, nil)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !valid() {
+		return ErrFenced
+	}
+	if err := d.SyncState(s); err != nil {
+		return errors.Join(ErrUncertain, err)
+	}
+	d.rows[string(value)] = bytes.Clone(e.Ops[0].Value)
+	d.rows[string(EntryKey(e.Seq))] = raw
+	return nil
 }
 func (d *disk) Publish(s State) { d.published = s.Head }
 func (d *disk) Entry(seq uint64) (Entry, error) {
@@ -144,12 +123,7 @@ func (d *disk) SizeAndAge(seq uint64) (uint64, time.Duration, error) {
 }
 func (d *disk) Retention() (Retention, error) {
 	r := d.retention
-	s, err := d.metadata()
-	if err != nil {
-		return r, err
-	}
-	r.Floor = s.Floor
-	for i := r.Floor.Seq; i < s.Head.Seq; i++ {
+	for i := r.Floor.Seq; i < d.state.Head.Seq; i++ {
 		size, _, err := d.SizeAndAge(i + 1)
 		if err != nil {
 			return r, err
@@ -160,87 +134,70 @@ func (d *disk) Retention() (Retention, error) {
 }
 func (d *disk) SyncAck(id string, p Position) error { d.retention.Acks[id] = p; return nil }
 func (d *disk) SyncPrune(p PrunePlan) error {
-	b := d.db.NewBatch()
-	defer b.Close()
 	for _, pos := range p.Retain {
-		if err := b.Set(ProofKey(pos.Seq), pos.Digest[:], nil); err != nil {
-			return err
+		d.rows[string(ProofKey(pos.Seq))] = bytes.Clone(pos.Digest[:])
+	}
+	for k := range d.rows {
+		if k >= string(p.Start) && k < string(p.End) {
+			delete(d.rows, k)
 		}
-	}
-	if err := b.DeleteRange(p.Start, p.End, nil); err != nil {
-		return err
-	}
-	s, err := d.Load()
-	if err != nil {
-		return err
-	}
-	if err := writeState(b, s, p.Floor); err != nil {
-		return err
-	}
-	if err := b.Commit(pebble.Sync); err != nil {
-		return err
 	}
 	d.retention.Floor = p.Floor
 	return nil
 }
 
 type root struct {
-	snap *pebble.Snapshot
+	rows map[string][]byte
 	pos  Position
 }
 
 func (r root) Position() Position { return r.pos }
-func (r root) Close()             { r.snap.Close() }
+func (r root) Close()             {}
 func (r root) Rows(ctx context.Context) iter.Seq2[Record, error] {
 	return func(yield func(Record, error) bool) {
-		it, err := r.snap.NewIterWithContext(ctx, nil)
-		if err != nil {
-			yield(Record{}, err)
-			return
-		}
-		defer it.Close()
-		for it.First(); it.Valid(); it.Next() {
-			if !yield(Record{it.Key(), it.Value()}, nil) {
+		for _, k := range slices.Sorted(maps.Keys(r.rows)) {
+			if err := ctx.Err(); err != nil {
+				yield(Record{}, err)
 				return
 			}
-		}
-		if err := it.Error(); err != nil {
-			yield(Record{}, err)
+			if !yield(Record{[]byte(k), r.rows[k]}, nil) {
+				return
+			}
 		}
 	}
 }
 
 func (d *disk) Pin(ctx context.Context) (PinnedRoot, error) {
 	d.pinned++
-	return root{d.db.NewSnapshot(), d.published}, nil
+	return root{maps.Clone(d.rows), d.published}, nil
 }
 
 type staging struct {
 	*disk
-	b *pebble.Batch
+	staged map[string][]byte
 }
 
 func (d *disk) Stage(_ context.Context, _ Manifest) (Stage, error) {
 	if d.onStage != nil {
 		d.onStage()
 	}
-	b := d.db.NewBatch()
-	for _, prefix := range []byte{0x48, 0x50, 0x51, 0x52} {
-		if err := b.DeleteRange([]byte{prefix}, []byte{prefix + 1}, nil); err != nil {
-			return nil, err
+	return &staging{d, make(map[string][]byte)}, nil
+}
+func (s *staging) Put(r Record) error {
+	s.staged[string(r.Key)] = bytes.Clone(r.Value)
+	return nil
+}
+func (s *staging) Close() { s.staged = nil }
+func (s *staging) InstallSync(state State, floor Position, _ time.Duration) error {
+	if err := s.SyncState(state); err != nil {
+		return err
+	}
+	for k := range s.rows {
+		if (Record{Key: []byte(k)}).replicated() {
+			delete(s.rows, k)
 		}
 	}
-	return &staging{d, b}, nil
-}
-func (s *staging) Put(r Record) error { return s.b.Set(r.Key, r.Value, nil) }
-func (s *staging) Close()             { s.b.Close() }
-func (s *staging) InstallSync(state State, floor Position) error {
-	if err := writeState(s.b, state, floor); err != nil {
-		return err
-	}
-	if err := s.b.Commit(pebble.Sync); err != nil {
-		return err
-	}
+	maps.Copy(s.rows, s.staged)
 	s.installed++
 	s.retention.Floor = floor
 	return nil
@@ -333,7 +290,7 @@ func newNetwork(t *testing.T, members ...Member) *network {
 	t.Helper()
 	net := &network{nodes: map[string]*Node{}, clocks: map[string]*fakeClock{}, disks: map[string]*disk{}, configs: map[string]Config{}, isolated: map[string]bool{}}
 	for _, m := range members {
-		policy := Policy{ClusterID: "cluster", MembershipGen: 1, HistoryID: Digest{1}, ManifestDigest: Digest{2}, Members: slices.Clone(members), GrantDuration: grant, MaxClockDriftPPM: 10000}
+		policy := Policy{ClusterID: "cluster", MembershipGen: 1, HistoryID: [16]byte{1}, ManifestDigest: Digest{2}, Members: slices.Clone(members), GrantDuration: grant, MaxClockDriftPPM: 10000}
 		net.configs[m.ID] = Config{ID: m.ID, Secret: bytes.Repeat([]byte{1}, 32), Policy: policy}
 		net.clocks[m.ID] = &fakeClock{wait: net.advance}
 		net.disks[m.ID] = newDisk(t, State{HistoryID: policy.HistoryID})
@@ -356,7 +313,7 @@ func write(t *testing.T, n *Node, payload string) Position {
 	t.Helper()
 	a, err := n.Admit()
 	must(t, err)
-	p, err := a.Commit(t.Context(), []byte(payload))
+	p, err := a.Commit(t.Context(), proposal(payload))
 	must(t, err)
 	return p
 }

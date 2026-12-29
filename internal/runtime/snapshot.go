@@ -6,8 +6,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"iter"
+	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/prefix"
 	"github.com/scrypster/muninndb/internal/v2/replication"
@@ -19,16 +19,16 @@ type pinnedRoot struct {
 	head     replication.Position
 }
 
-func (j *replicaJournal) Pin(ctx context.Context) (replication.PinnedRoot, error) {
+func (j *replicaSink) Pin(ctx context.Context) (replication.PinnedRoot, error) {
 	if j.stopped.Load() {
 		return nil, replication.ErrFenced
 	}
-	snap, err := j.store.ExportSnapshot(ctx)
+	snap, err := j.runtime.store.ExportSnapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
 	head := *j.published.Load()
-	if snap.Manifest().Position.Seq != head.Seq {
+	if snap.Manifest().Position != (storage.ReplicationPosition{Seq: head.Seq, Digest: head.Digest}) {
 		snap.Close()
 		return nil, replication.ErrPosition
 	}
@@ -110,7 +110,7 @@ func (i stageIterator[T]) Next() (T, bool, error) {
 func (i stageIterator[T]) Close() error { return nil }
 
 type snapshotStage struct {
-	journal       *replicaJournal
+	adapter       *replicaSink
 	ctx           context.Context
 	cancel        context.CancelFunc
 	position      replication.Position
@@ -122,9 +122,9 @@ type snapshotStage struct {
 	sendingProofs bool
 }
 
-func (j *replicaJournal) Stage(ctx context.Context, m replication.Manifest) (replication.Stage, error) {
+func (j *replicaSink) Stage(ctx context.Context, m replication.Manifest) (replication.Stage, error) {
 	run, cancel := context.WithCancel(ctx)
-	return &snapshotStage{journal: j, ctx: run, cancel: cancel, position: m.Position, rows: stageIterator[storage.KV]{run, make(chan storage.KV)}, proofs: stageIterator[codec.ReplicationChainProof]{run, make(chan codec.ReplicationChainProof)}}, nil
+	return &snapshotStage{adapter: j, ctx: run, cancel: cancel, position: m.Position, rows: stageIterator[storage.KV]{run, make(chan storage.KV)}, proofs: stageIterator[codec.ReplicationChainProof]{run, make(chan codec.ReplicationChainProof)}}, nil
 }
 func (s *snapshotStage) Close() {
 	s.cancel()
@@ -145,8 +145,8 @@ func (s *snapshotStage) Put(r replication.Record) error {
 		if err := json.Unmarshal(r.Value, &m); err != nil {
 			return err
 		}
-		opts := s.journal.opts
-		if m.Position.Seq != s.position.Seq || m.DatasetID != opts.DatasetID || m.HistoryID != opts.HistoryID {
+		opts := s.adapter.opts
+		if m.Position != (storage.ReplicationPosition{Seq: s.position.Seq, Digest: s.position.Digest}) || m.DatasetID != opts.DatasetID || m.HistoryID != opts.HistoryID {
 			return replication.ErrPosition
 		}
 		s.done = make(chan struct{})
@@ -191,26 +191,22 @@ func (s *snapshotStage) Put(r replication.Record) error {
 		return s.ctx.Err()
 	}
 }
-func (s *snapshotStage) InstallSync(state replication.State, floor replication.Position) error {
-	j := s.journal
+func (s *snapshotStage) InstallSync(state replication.State, floor replication.Position, until time.Duration) error {
+	j := s.adapter
 	if s.snapshot == nil || s.position != floor || state.Head != floor || state.Halted {
 		return replication.ErrPosition
 	}
-	peer, err := j.follow(s.ctx, state)
+	peer, err := j.follow(state, until)
 	if err != nil {
 		return err
 	}
-	if err := j.store.InstallSnapshot(s.ctx, peer, s.snapshot); err != nil {
+	fence := storage.RoleFence{Role: storage.RoleFollower, LeaderID: peer.PeerID(), Term: peer.Term(), HistoryID: peer.HistoryID(), LeaseValidUntilNs: peer.ValidUntilMonoNs(), LeaseCheck: peer.LiveAt}
+	if err := j.runtime.store.UpdateRole(s.ctx, fence); err != nil {
 		return err
 	}
-	j.invalidateGraphs(nil)
-	return j.write(func(b *pebble.Batch) error {
-		if err := b.DeleteRange(replication.EntryKey(0), replication.ProofKey(0), nil); err != nil {
-			return err
-		}
-		if err := b.Delete(prefix.ReplicationSnapshotProgressKey(), nil); err != nil {
-			return err
-		}
-		return saveHead(b, state, s.snapshot.Manifest().Position, replication.Retention{Floor: floor, Acks: make(map[string]replication.Position)})
-	})
+	if err := j.runtime.store.Cluster().InstallSnapshot(s.ctx, peer, s.snapshot, state); err != nil {
+		return err
+	}
+	j.runtime.HNSW.invalidate(nil)
+	return nil
 }

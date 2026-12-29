@@ -59,6 +59,10 @@ func (s *Store) executeCommand(scratch *cmdScratch, grant policy.Grant, req Prep
 		IncarnationID: incID,
 	}
 
+	return s.executeVaultCommand(scratch, grant, scope, req, nowNs)
+}
+
+func (s *Store) executeVaultCommand(scratch *cmdScratch, grant policy.Grant, scope prefix.Scope, req Prepared, nowNs int64) (any, error) {
 	switch cmd := req.(type) {
 	case *PreparedRemember:
 		return s.execRemember(scratch, grant, scope, cmd, nowNs)
@@ -84,6 +88,21 @@ func (s *Store) executeCommand(scratch *cmdScratch, grant policy.Grant, req Prep
 		return s.execClaimEnrichment(scratch, scope, cmd, nowNs)
 	case *PreparedPutVector:
 		return s.execPutVector(scratch, scope, cmd)
+	case *PreparedSpaceUpdate:
+		for _, change := range cmd.changes {
+			if _, err := s.executeVaultCommand(scratch, grant, scope, change, nowNs); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	case *PreparedSetActiveSpacePtr:
+		return nil, setActiveSpace(scratch, scope, cmd)
+	case *PreparedSetSpaceTransitionCursor:
+		return nil, setPrivate(scratch, cursorKey(scope, cmd.space), cmd.encoded)
+	case *PreparedSetSpaceObligation:
+		return nil, setPrivate(scratch, prefix.SpaceObligationKey(scope, cmd.space, cmd.id), cmd.encoded)
+	case *PreparedSaveCalibrationSnapshot:
+		return nil, saveCalibration(scratch, scope, cmd)
 	case *PreparedRegisterSpace:
 		return s.execRegisterSpace(scratch, scope, cmd)
 	case *PreparedClearVault:
@@ -880,6 +899,9 @@ func (s *Store) execHardDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 	}
 
 	scratch.Delete(prefix.HeaderV2Key(scope, hdr.ID))
+	if err := updateSpaceObligation(scratch, scope, hdr.ID); err != nil {
+		return HardDeleteResult{}, err
+	}
 	scratch.Delete(prefix.BodyV2Key(scope, hdr.ID))
 	fenceEnc, err := codec.EncodeHardDeleteFence(codec.HardDeleteFence{
 		DeletedAtNs: nowNs,
@@ -2099,7 +2121,7 @@ func writeHeaderScratch(scratch *cmdScratch, scope prefix.Scope, hdr *codec.Head
 		return err
 	}
 	scratch.Set(prefix.HeaderV2Key(scope, hdr.ID), enc)
-	return nil
+	return updateSpaceObligation(scratch, scope, hdr.ID)
 }
 
 func readVaultStatsScratch(scratch *cmdScratch, scope prefix.Scope) (codec.VaultStats, error) {
@@ -2294,7 +2316,7 @@ func writeVectorScratch(scratch *cmdScratch, scope prefix.Scope, spaceID [32]byt
 		return err
 	}
 	scratch.Set(prefix.OrderedVectorDeltaKey(scope, spaceID, vec.VectorSeq, id), encOrd)
-	return nil
+	return updateSpaceObligation(scratch, scope, id)
 }
 
 func listMentionsScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte) ([]string, error) {

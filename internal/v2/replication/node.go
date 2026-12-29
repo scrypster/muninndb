@@ -35,14 +35,15 @@ type Member struct {
 }
 
 type Policy struct {
-	ClusterID                 string
-	MembershipGen             uint64
-	ManifestDigest, HistoryID Digest
-	Anchor                    Position
-	Members                   []Member
-	GrantDuration             time.Duration
-	MaxClockDriftPPM          uint32
-	AutoTakeoverDisabled      bool
+	ClusterID            string
+	MembershipGen        uint64
+	ManifestDigest       Digest
+	HistoryID            [16]byte
+	Anchor               Position
+	Members              []Member
+	GrantDuration        time.Duration
+	MaxClockDriftPPM     uint32
+	AutoTakeoverDisabled bool
 }
 
 type Config struct {
@@ -64,7 +65,7 @@ type State struct {
 	VotedFor                                          string
 	LeaderID                                          string
 	LeaderTerm                                        uint64
-	HistoryID                                         Digest
+	HistoryID                                         [16]byte
 	Applied, Head                                     Position
 	Halted, InstallingSnapshot, Incomplete, Repairing bool
 	BarrierID                                         Digest
@@ -85,7 +86,7 @@ type StateStore interface {
 type AuthoritySnapshot struct {
 	LeaderID       string
 	Term           uint64
-	HistoryID      Digest
+	HistoryID      [16]byte
 	LeaseUntilMono time.Duration
 }
 
@@ -115,7 +116,7 @@ type Node struct {
 
 func New(c Config, clock Clock, store StateStore, sink StorageSink, log LogStore, transport PeerTransport) (*Node, error) {
 	invalid := errors.New("invalid replication membership, upgrade anchor or lease policy")
-	if c.ClusterID == "" || c.MembershipGen == 0 || c.ManifestDigest == (Digest{}) || c.HistoryID == (Digest{}) || !c.Anchor.valid() || len(c.Secret) < 32 || c.GrantDuration <= 0 || c.GrantDuration > math.MaxInt64/2000000 || c.MaxClockDriftPPM >= 1000000 || clock == nil || store == nil || transport == nil {
+	if c.ClusterID == "" || c.MembershipGen == 0 || c.ManifestDigest == (Digest{}) || c.HistoryID == ([16]byte{}) || !c.Anchor.valid() || len(c.Secret) < 32 || c.GrantDuration <= 0 || c.GrantDuration > math.MaxInt64/2000000 || c.MaxClockDriftPPM >= 1000000 || clock == nil || store == nil || transport == nil {
 		return nil, invalid
 	}
 	c.Secret = bytes.Clone(c.Secret)

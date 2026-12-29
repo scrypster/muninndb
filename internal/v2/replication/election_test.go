@@ -184,7 +184,7 @@ func TestFailedSyncAndUncertainPublication(t *testing.T) {
 		}
 		a, err := c.Admit()
 		must(t, err)
-		_, err = a.Commit(t.Context(), []byte("unsafe"))
+		_, err = a.Commit(t.Context(), proposal("unsafe"))
 		if after {
 			want(t, err, ErrUncertain)
 		} else {
@@ -286,7 +286,7 @@ func TestPromotionNeedsProofEvenWhenLongest(t *testing.T) {
 	must(t, a.CatchUp(t.Context(), "c"))
 	net.isolated["c"] = true
 	net.advance(grant)
-	must(t, net.disks["a"].db.Delete(EntryKey(1), nil))
+	delete(net.disks["a"].rows, string(EntryKey(1)))
 	want(t, a.Promote(t.Context(), 2), ErrPosition)
 	if _, err := a.Admit(); !errors.Is(err, ErrFenced) {
 		t.Fatal(err)

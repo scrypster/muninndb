@@ -65,7 +65,7 @@ func newClusterWithClock(t *testing.T, clk replication.Clock, duration, timeout 
 func newClusterWithListeners(t *testing.T, clk replication.Clock, duration, timeout time.Duration, listeners map[string]net.Listener, extra ...replication.Member) *cluster {
 	t.Helper()
 	members := append([]replication.Member{{ID: "c", Role: replication.Cortex}, {ID: "a", Role: replication.Lobe}, {ID: "s", Role: replication.Sentinel}}, extra...)
-	policy := replication.Policy{ClusterID: "test", MembershipGen: 7, HistoryID: replication.Digest{1}, ManifestDigest: replication.Digest{2}, Members: members, GrantDuration: duration}
+	policy := replication.Policy{ClusterID: "test", MembershipGen: 7, HistoryID: [16]byte{1}, ManifestDigest: replication.Digest{2}, Members: members, GrantDuration: duration}
 	cert := httptest.NewTLSServer(nil)
 	roots := x509.NewCertPool()
 	roots.AddCert(cert.Certificate())
@@ -146,7 +146,7 @@ func write(t *testing.T, node *replication.Node, payload string) replication.Pos
 	t.Helper()
 	a, err := node.Admit()
 	must(t, err)
-	p, err := a.Commit(t.Context(), []byte(payload))
+	p, err := a.Commit(t.Context(), proposal(payload))
 	must(t, err)
 	return p
 }
@@ -346,7 +346,7 @@ func TestHandoff(t *testing.T) {
 		runtime.Gosched()
 	}
 	for _, a := range accepted {
-		_, err := a.Commit(ctx, []byte("accepted"))
+		_, err := a.Commit(ctx, proposal("accepted"))
 		must(t, err)
 	}
 	<-done

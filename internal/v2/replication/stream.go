@@ -17,7 +17,10 @@ type stream struct {
 }
 
 func (s stream) live(n *Node) bool {
-	return s.term == n.state.Term && s.leader == n.state.LeaderID && n.authenticated(s.leader, s.session) && n.clock.Mono() < s.until
+	return s.liveFor(n, n.state)
+}
+func (s stream) liveFor(n *Node, state State) bool {
+	return s.term == state.Term && s.leader == state.LeaderID && n.authenticated(s.leader, s.session) && n.clock.Mono() < s.until
 }
 
 func (n *Node) fetch(ctx context.Context, peer string, p Position) (Reply, error) {
@@ -153,6 +156,15 @@ func (n *Node) receive(ctx context.Context, link stream, before State, r Reply) 
 		local.InstallingSnapshot = false
 		local.Halted = false
 	}
+	if r.Snapshot == nil && !before.Halted && local.Head != s.Head && r.Entry != nil {
+		previous := n.following
+		n.following = link
+		err := n.apply(ctx, link, *r.Entry, local)
+		if err != nil && n.following == link {
+			n.following = previous
+		}
+		return false, err
+	}
 	if local != before {
 		if err := n.save(local); err != nil {
 			return false, err
@@ -180,7 +192,7 @@ func (n *Node) receive(ctx context.Context, link stream, before State, r Reply) 
 	if r.Entry == nil {
 		return false, ErrGap
 	}
-	return false, n.apply(ctx, link, *r.Entry)
+	return false, n.apply(ctx, link, *r.Entry, local)
 }
 
 func (n *Node) Apply(ctx context.Context, peer string, key Digest, leaderTerm uint64, e Entry) (Position, error) {
@@ -189,18 +201,17 @@ func (n *Node) Apply(ctx context.Context, peer string, key Digest, leaderTerm ui
 	if n.following.term != leaderTerm || n.following.leader != peer || !hmac.Equal(n.following.session[:], key[:]) || !n.authenticated(peer, key) {
 		return Position{}, ErrAuthentication
 	}
-	if err := n.apply(ctx, n.following, e); err != nil {
+	if err := n.apply(ctx, n.following, e, n.state); err != nil {
 		return Position{}, err
 	}
 	return n.state.Applied, nil
 }
 
-func (n *Node) apply(ctx context.Context, link stream, e Entry) error {
-	valid := func() bool { return !n.failed && n.following == link && link.live(n) }
+func (n *Node) apply(ctx context.Context, link stream, e Entry, s State) error {
+	valid := func() bool { return !n.failed && n.following == link && link.liveFor(n, s) }
 	if !valid() {
 		return ErrRediscover
 	}
-	s := n.state
 	if s.Halted || s.InstallingSnapshot || s.Incomplete || s.Head != s.Applied {
 		return ErrHalted
 	}
@@ -220,6 +231,6 @@ func (n *Node) apply(ctx context.Context, link stream, e Entry) error {
 	if e.PrevDigest != s.Head.Digest {
 		return n.halt()
 	}
-	_, err := n.commit(ctx, e, valid)
+	_, err := n.commit(ctx, e, s, valid)
 	return err
 }

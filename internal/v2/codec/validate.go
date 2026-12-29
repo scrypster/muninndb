@@ -241,8 +241,14 @@ func validateAuthValue(key, value []byte) error {
 		_, err := DecodeVector(value)
 		return err
 	case prefix.KindAuthActiveSpacePtr:
-		_, err := DecodeActiveSpacePtr(value)
-		return err
+		ptr, err := DecodeActiveSpacePtr(value)
+		if err != nil {
+			return err
+		}
+		if !ptr.Valid() && ptr != (ActiveSpacePtr{Epoch: 1}) {
+			return ErrMalformedPayload
+		}
+		return nil
 	case prefix.KindAuthContradiction, prefix.KindAuthPASTransition, prefix.KindAuthOrdinal, prefix.KindAuthEpisode, prefix.KindAuthEpisodeFrame, prefix.KindAuthCoherence, prefix.KindAuthVaultWeights:
 		_, err := DecodeImportedFields(key, value)
 		return err
@@ -364,7 +370,9 @@ func validatePrivValue(key, value []byte) error {
 		return nil
 	case prefix.KindPrivWorkDueIdx:
 		return DecodeMarker(value)
-	case prefix.KindPrivDreamState, prefix.KindPrivRecallEvent, prefix.KindPrivRecallReadOnlyHeader, prefix.KindPrivRecallLabel, prefix.KindPrivRecallDayMarker, prefix.KindPrivProspectiveIntent, prefix.KindPrivCalibrationSnapshot:
+	case prefix.KindPrivSpaceObligation, prefix.KindPrivSpaceTransitionCursor, prefix.KindPrivCalibrationSnapshot:
+		return validatePrivateSpaceValue(key, value)
+	case prefix.KindPrivDreamState, prefix.KindPrivRecallEvent, prefix.KindPrivRecallReadOnlyHeader, prefix.KindPrivRecallLabel, prefix.KindPrivRecallDayMarker, prefix.KindPrivProspectiveIntent:
 		_, err := DecodeImportedFields(key, value)
 		return err
 	default:

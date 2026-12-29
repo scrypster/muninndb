@@ -530,6 +530,29 @@ func TestCalibrationRevisionsAcrossVaultsAndRestart(t *testing.T) {
 	saved := calibrate(alpha)
 	require.Greater(t, saved, first)
 	require.Equal(t, first, calibrate(beta))
+	snapshot := func(g policy.Grant) calibration.Snapshot {
+		t.Helper()
+		v, err := r.Pin(ctx, g)
+		require.NoError(t, err)
+		defer v.Close()
+		value, ok, err := v.CalibrationSnapshot(space)
+		require.NoError(t, err)
+		require.True(t, ok)
+		return value
+	}
+	established := snapshot(alpha)
+	stale := established
+	stale.Target.SampleRev = first
+	demotion := snapshot(beta)
+	demotion.Target = established.Target
+	demotion.Target.SampleRev = saved + 1
+	for _, value := range []calibration.Snapshot{stale, demotion} {
+		cmd, err := storage.PrepareSaveCalibrationSnapshot(space, value)
+		require.NoError(t, err)
+		_, err = r.Submit(ctx, alpha, cmd)
+		require.ErrorIs(t, err, storage.ErrConflict)
+		require.Equal(t, established, snapshot(alpha))
+	}
 	prior, err := r.Calibration.Floor(ctx, beta, s, p)
 	require.NoError(t, err)
 	require.Equal(t, calibration.ModelCorpusPrior, prior.Basis)
@@ -537,9 +560,26 @@ func TestCalibrationRevisionsAcrossVaultsAndRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, calibration.VaultCalibrated, mature.Basis)
 	require.InDelta(t, 0.925668, mature.B, 0.000001)
+
+	oldPrior := snapshot(beta)
+	newer := established
+	newer.Target = oldPrior.Target
+	newer.Target.ProviderGen = 2
+	newer.Target.SampleRev = 2
+	cmd, err := storage.PrepareSaveCalibrationSnapshot(space, newer)
+	require.NoError(t, err)
+	submit(t, r, beta, cmd)
+	oldPrior.Target.ProviderGen = 1
+	oldPrior.Target.SampleRev = 3
+	cmd, err = storage.PrepareSaveCalibrationSnapshot(space, oldPrior)
+	require.NoError(t, err)
+	_, err = r.Submit(ctx, beta, cmd)
+	require.ErrorIs(t, err, storage.ErrConflict)
+	require.Equal(t, newer, snapshot(beta))
 	require.NoError(t, r.Close(ctx))
 	probes(t, &cfg, nil, nil)
 	r = openRuntime(t, cfg)
+	require.Equal(t, newer, snapshot(beta))
 	restored, err := r.Calibration.SavedSampleRev(alpha, space)
 	require.NoError(t, err)
 	require.Equal(t, saved, restored)

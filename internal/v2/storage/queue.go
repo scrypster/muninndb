@@ -23,9 +23,11 @@ const (
 	envAnchorStandalone     envelopeKind = 7
 	envBeginSnapshotInstall envelopeKind = 8
 	envEndSnapshotInstall   envelopeKind = 9
+	envClusterState         envelopeKind = 10
 )
 
 type stagedSnapshotCommit struct {
+	cluster               *clusterWrite
 	installToken          uint64
 	manifest              SnapshotManifest
 	stagedPhysDataset     [16]byte
@@ -59,6 +61,7 @@ type snapshotInstallBeginResult struct {
 }
 
 type writeEnvelope struct {
+	cluster       *clusterWrite
 	kind          envelopeKind
 	vaultID       [16]byte
 	priority      PriorityClass
@@ -258,7 +261,7 @@ func (q *admissionQueue) PopBatch(ctx context.Context) ([]*writeEnvelope, bool) 
 		q.mu.Unlock()
 		return nil, false
 	}
-	if first.kind != envClientCommand || first.totalBytes() > q.groupMaxBytes {
+	if first.cluster != nil || first.kind != envClientCommand || first.totalBytes() > q.groupMaxBytes {
 		q.mu.Unlock()
 		return []*writeEnvelope{first}, true
 	}
@@ -302,7 +305,7 @@ func (q *admissionQueue) PopBatch(ctx context.Context) ([]*writeEnvelope, bool) 
 func (q *admissionQueue) fillBatchLocked(batch *[]*writeEnvelope, batchBytes *int64) {
 	for len(*batch) < q.groupMaxReqs && *batchBytes < q.groupMaxBytes && len(q.systemQueue) == 0 {
 		next := q.peekNextClientLocked()
-		if next == nil || next.totalBytes() > q.groupMaxBytes || addSaturatingBytes(*batchBytes, next.totalBytes()) > q.groupMaxBytes {
+		if next == nil || next.cluster != nil || next.totalBytes() > q.groupMaxBytes || addSaturatingBytes(*batchBytes, next.totalBytes()) > q.groupMaxBytes {
 			return
 		}
 		popped := q.popNextClientLocked()

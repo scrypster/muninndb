@@ -11,6 +11,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
 	rt "github.com/scrypster/muninndb/internal/runtime"
+	"github.com/scrypster/muninndb/internal/v2/calibration"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/replication"
 	"github.com/scrypster/muninndb/internal/v2/storage"
@@ -18,10 +19,11 @@ import (
 )
 
 type network struct {
-	nodes     map[string]*rt.Runtime
-	blocked   string
-	confirm   func()
-	snapshots int
+	nodes       map[string]*rt.Runtime
+	blocked     string
+	confirm     func()
+	snapshots   int
+	beforeFetch func()
 }
 type transport struct {
 	id  string
@@ -31,6 +33,9 @@ type transport struct {
 func (p transport) Call(ctx context.Context, to string, key replication.Digest, q replication.Request) (replication.Reply, error) {
 	if p.net.blocked == to || p.net.blocked == p.id {
 		return replication.Reply{}, replication.ErrUnavailable
+	}
+	if q.Op == replication.Fetch && p.net.beforeFetch != nil {
+		p.net.beforeFetch()
 	}
 	if q.Op == replication.Confirm && p.net.confirm != nil {
 		p.net.confirm()
@@ -168,7 +173,7 @@ type syncBarrier struct {
 
 func (b *syncBarrier) Create(name string) (vfs.File, error) {
 	f, err := b.FS.Create(name)
-	if err != nil || !strings.HasPrefix(name, "primary/") || !strings.HasSuffix(name, ".log") {
+	if err != nil || !strings.HasSuffix(name, ".log") {
 		return f, err
 	}
 	return &barrierFile{f, b}, nil
@@ -258,9 +263,7 @@ func TestCloseDrainsReplicatedCommit(t *testing.T) {
 				submit(t, a, g, cmd)
 			}
 			switch path {
-			case "leader":
-				barrier.remaining.Store(2)
-			case "apply":
+			case "leader", "apply":
 				barrier.remaining.Store(1)
 			case "snapshot":
 				barrier.remaining.Store(3)
@@ -323,4 +326,222 @@ func TestFollowerClearReleasesGraphBudget(t *testing.T) {
 	require.Zero(t, n.snapshots)
 	require.Zero(t, configs["b"].GraphBudget.ResidentBytes())
 	require.NoError(t, b.HNSW.Rebuild(ctx, beta, space))
+}
+
+func TestSingleStoreRecovery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	fs := vfs.NewStrictMem()
+	leader := &syncBarrier{FS: fs}
+	follower := &syncBarrier{FS: vfs.NewMem()}
+	n, configs, clock := configuredCluster(t, func(id string, c *rt.Config) {
+		c.Storage.Path = "pebble-v2"
+		switch id {
+		case "a":
+			c.Storage.FS = leader
+			probes(t, c, nil, nil)
+		case "b":
+			c.Storage.FS = follower
+		}
+	})
+	root, err := fs.OpenDir("/")
+	require.NoError(t, err)
+	require.NoError(t, root.Sync())
+	require.NoError(t, root.Close())
+	a, b := n.nodes["a"], n.nodes["b"]
+	require.NoError(t, a.Replication.Promote(ctx, 1))
+	cfg := configs["a"]
+	g := vault(t, a, cfg, "transitions")
+	id := remember(t, a, cfg, g, [32]byte{}, 1, nil)
+	s := model(2)
+	spec, err := rt.StorageSpec(s)
+	require.NoError(t, err)
+	space := spec.SpaceID()
+	leader.remaining.Store(0)
+	require.NoError(t, a.Spaces.Begin(ctx, g, s))
+	require.Equal(t, int32(-1), leader.remaining.Load())
+	_, done, err := a.Calibration.Schedule(ctx, g, s, calibration.Policy{})
+	require.NoError(t, err)
+	awaitCalibration(t, ctx, done)
+	require.Equal(t, int32(-2), leader.remaining.Load())
+	state, _ := a.Replication.Status()
+	require.Equal(t, uint64(4), state.Head.Seq)
+	var syncs []int32
+	n.beforeFetch = func() { syncs = append(syncs, -follower.remaining.Swap(0)) }
+	require.NoError(t, b.Replication.CatchUp(ctx, "a"))
+	n.beforeFetch = nil
+	require.Equal(t, []int32{1, 1, 1, 1}, syncs[1:])
+	require.NoError(t, n.nodes["c"].Replication.CatchUp(ctx, "a"))
+	clock.Advance(replication.MaxAge + time.Second)
+	require.NoError(t, a.Replication.Promote(ctx, 2))
+	require.NoError(t, a.Replication.Prune(ctx))
+	require.NoError(t, n.nodes["c"].Close(ctx))
+	fresh := configs["c"]
+	fresh.Storage.FS = vfs.NewMem()
+	c := openRuntime(t, fresh)
+	n.nodes["c"] = c
+	connect(t, n, "c")
+	require.NoError(t, c.Replication.CatchUp(ctx, "a"))
+	require.Equal(t, 1, n.snapshots)
+	for _, peer := range []*rt.Runtime{a, b, c} {
+		v, err := peer.Pin(ctx, g)
+		require.NoError(t, err)
+		job, ok, err := v.GetSpaceObligation(space, id)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, uint64(1), job.Epoch)
+		cursor, ok, err := v.SpaceTransitionCursor(space)
+		require.NoError(t, err)
+		require.True(t, ok && cursor.Enumerated)
+		prior, ok, err := v.CalibrationSnapshot(space)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, calibration.ModelCorpusPrior, prior.Basis)
+		require.NoError(t, v.Close())
+	}
+	jobs, err := a.Spaces.Pending(ctx, g)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	leader.remaining.Store(0)
+	applied, err := a.Spaces.Complete(ctx, g, jobs[0], []float32{0, 1})
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.NoError(t, a.Spaces.Cutover(ctx, g))
+	require.Equal(t, int32(-2), leader.remaining.Load())
+	head, _ := a.Replication.Status()
+	require.NoError(t, c.Replication.CatchUp(ctx, "a"))
+	fs.SetIgnoreSyncs(true)
+	require.NoError(t, a.Close(ctx))
+	fs.ResetToSyncedState()
+	fs.SetIgnoreSyncs(false)
+	dirs, err := fs.List("/")
+	require.NoError(t, err)
+	require.Equal(t, []string{"pebble-v2"}, dirs)
+	probes(t, &cfg, nil, nil)
+	reopened := openRuntime(t, cfg)
+	for _, peer := range []*rt.Runtime{reopened, c} {
+		st, _ := peer.Replication.Status()
+		require.Equal(t, head.Head, st.Head)
+		require.Equal(t, st.Head, st.Applied)
+		active, err := peer.Spaces.State(ctx, g)
+		require.NoError(t, err)
+		require.Equal(t, 2, active.Active.Dim)
+		v, err := peer.Pin(ctx, g)
+		require.NoError(t, err)
+		require.Equal(t, head.Head.Seq, v.Stamp().Seq)
+		pending, err := v.ListSpaceObligations(space)
+		require.NoError(t, err)
+		require.Empty(t, pending)
+		vec, ok, err := v.Vectors().GetVector(space, id)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, []float32{0, 1}, vec.ToFloat32())
+		require.NoError(t, v.Close())
+	}
+	floor, err := reopened.Calibration.Floor(ctx, g, s, calibration.Policy{})
+	require.NoError(t, err)
+	require.Equal(t, calibration.ModelCorpusPrior, floor.Basis)
+}
+
+type expireAfterCheck struct {
+	*policy.ManualClock
+	armed atomic.Bool
+}
+
+func (c *expireAfterCheck) MonotonicNano() int64 {
+	now := c.ManualClock.MonotonicNano()
+	if c.armed.Swap(false) {
+		c.Advance(2 * time.Second)
+	}
+	return now
+}
+
+func TestLeaseExpiresDuringSync(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for _, path := range []string{"leader", "apply", "snapshot"} {
+		t.Run(path, func(t *testing.T) {
+			target := "b"
+			if path == "leader" {
+				target = "a"
+			}
+			barrier := &syncBarrier{FS: vfs.NewMem(), ctx: ctx, reached: make(chan struct{}), stopped: make(chan struct{})}
+			n, configs, clock := configuredCluster(t, func(id string, c *rt.Config) {
+				if id == target && path != "snapshot" {
+					c.Storage.FS = barrier
+				}
+			})
+			a := n.nodes["a"]
+			require.NoError(t, a.Replication.Promote(ctx, 1))
+			g := vault(t, a, configs["a"], "lease")
+			var expiry expireAfterCheck
+			if path == "snapshot" {
+				for _, id := range []string{"b", "c"} {
+					require.NoError(t, n.nodes[id].Replication.CatchUp(ctx, "a"))
+				}
+				clock.Advance(replication.MaxAge + time.Second)
+				require.NoError(t, a.Replication.Promote(ctx, 2))
+				require.NoError(t, a.Replication.Prune(ctx))
+				require.NoError(t, n.nodes[target].Close(ctx))
+				cfg := configs[target]
+				cfg.Storage.FS = vfs.NewMem()
+				cfg.Storage.SnapshotAuth = installBarrier{cfg.Storage.SnapshotAuth, barrier}
+				expiry.ManualClock = clock
+				cfg.Storage.Clock = &expiry
+				configs[target] = cfg
+				n.nodes[target] = openRuntime(t, configs[target])
+				connect(t, n, target)
+			}
+			r := n.nodes[target]
+			cmd, err := storage.PrepareRemember(storage.RememberInput{Concept: "pending", Content: "during sync"}, clock)
+			require.NoError(t, err)
+			if path == "apply" {
+				require.NoError(t, r.Replication.CatchUp(ctx, "a"))
+			}
+			if path != "leader" {
+				submit(t, a, g, cmd)
+			}
+			if path == "snapshot" {
+				barrier.remaining.Store(3)
+			} else {
+				barrier.remaining.Store(1)
+			}
+			done := make(chan error, 1)
+			go func() {
+				if target == "a" {
+					_, err := r.Submit(ctx, g, cmd)
+					done <- err
+				} else {
+					done <- r.Replication.CatchUp(ctx, "a")
+				}
+			}()
+			select {
+			case <-barrier.reached:
+			case err := <-done:
+				t.Fatalf("early exit: %v", err)
+			case <-ctx.Done():
+				t.Fatalf("sync timed out: %v", <-done)
+			}
+			if path == "snapshot" {
+				expiry.armed.Store(true)
+			} else {
+				clock.Advance(2 * time.Second)
+			}
+			close(barrier.stopped)
+			err = <-done
+			require.ErrorIs(t, err, replication.ErrUncertain)
+			require.Equal(t, path == "snapshot", n.snapshots == 1)
+			halted, _ := r.Replication.Status()
+			require.NoError(t, r.Close(ctx))
+			reopened := openRuntime(t, configs[target])
+			state, status := reopened.Replication.Status()
+			require.Equal(t, 503, status)
+			require.Equal(t, uint64(2), state.Head.Seq)
+			require.Equal(t, state.Head, halted.Head)
+			require.True(t, state.Halted)
+			require.True(t, halted.Halted)
+			require.ErrorIs(t, err, replication.ErrHalted)
+			require.ErrorIs(t, reopened.Replication.Promote(ctx, 3), replication.ErrFenced)
+		})
+	}
 }

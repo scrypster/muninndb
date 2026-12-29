@@ -155,6 +155,7 @@ func commitTypeConfig(repoRoot string, dirs []string, files *token.FileSet) (*ty
 func TestNoRawPebbleCommitsInV2(t *testing.T) {
 	t.Parallel()
 	allowed := map[string]int{
+		"internal/v2/storage/writer.go:(*Store).syncClusterState":                      1,
 		"internal/v2/storage/writer.go:(*Store).anchorStandaloneBaseline":              1,
 		"internal/v2/storage/writer.go:(*Store).handleClientBatchChunk":                1,
 		"internal/v2/storage/writer.go:(*Store).applyReplicaEntry":                     1,
@@ -168,13 +169,12 @@ func TestNoRawPebbleCommitsInV2(t *testing.T) {
 		"internal/v2/upgrade/indexes.go:(*productionTarget).BuildIndexes":              1,
 		"internal/v2/upgrade/indexes.go:indexRows":                                     1,
 		"internal/v2/upgrade/manifest.go:migrateForward":                               1,
-		"internal/v2/replication/entry.go:(*Node).commit":                              1,
 	}
 	sites, err := AuditModuleRawPebbleCommits("../../..")
 	require.NoError(t, err)
 	var legacy int
 	for _, site := range sites {
-		if !strings.HasPrefix(site.File, "internal/v2/") {
+		if !strings.HasPrefix(site.File, "internal/v2/") && !strings.HasPrefix(site.File, "internal/runtime/") {
 			t.Logf("legacy %s line %d", site.owner(), site.Line)
 			legacy++
 			continue

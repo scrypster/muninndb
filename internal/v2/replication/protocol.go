@@ -199,7 +199,7 @@ const (
 type Request struct {
 	Op        Operation
 	Term      uint64
-	HistoryID Digest
+	HistoryID [16]byte
 	Position  Position
 	Handoff   Handoff
 }

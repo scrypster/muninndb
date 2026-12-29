@@ -4,12 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"iter"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/cockroachdb/pebble"
 )
 
 func TestLostHandoffReply(t *testing.T) {
@@ -63,7 +62,7 @@ func TestHandoffDrainsAcceptedBatches(t *testing.T) {
 	results := make(chan error, count)
 	var group sync.WaitGroup
 	for _, a := range accepted {
-		group.Go(func() { _, err := a.Commit(t.Context(), []byte("work")); results <- err })
+		group.Go(func() { _, err := a.Commit(t.Context(), proposal("work")); results <- err })
 	}
 	h, err := c.Handoff(t.Context(), "drain", "a")
 	group.Wait()
@@ -252,7 +251,7 @@ func TestSoftPruneByAgeAndBytes(t *testing.T) {
 		_, err := d.read(ProofKey(expected))
 		must(t, err)
 		_, err = d.Entry(expected)
-		want(t, err, pebble.ErrNotFound)
+		want(t, err, fs.ErrNotExist)
 	}
 }
 
@@ -288,7 +287,7 @@ func TestPrunedGapSnapshotAndSuffix(t *testing.T) {
 	}
 	d.sizes[67] = MaxFrame
 	for _, k := range []byte{0x46, 0x47, 0x48, 0x4a, 0x4b, 0x51, 0x52, 0x53} {
-		must(t, d.db.Set([]byte{k}, []byte("copy"), pebble.Sync))
+		d.rows[string([]byte{k})] = []byte("copy")
 	}
 	must(t, c.Prune(t.Context()))
 	if d.retention.Floor.Seq != 3 {
@@ -342,7 +341,7 @@ func TestPrunedGapSnapshotAndSuffix(t *testing.T) {
 	}
 	for _, k := range []byte{0x46, 0x47, 0x4a, 0x4b, 0x53} {
 		_, err = replica.read([]byte{k})
-		want(t, err, pebble.ErrNotFound)
+		want(t, err, fs.ErrNotExist)
 	}
 	for _, k := range []byte{0x48, 0x51, 0x52} {
 		b, err := replica.read([]byte{k})
@@ -356,10 +355,10 @@ func TestPrunedGapSnapshotAndSuffix(t *testing.T) {
 func TestUpgradeBarrierComparesReplicatedDataAtEqualPositions(t *testing.T) {
 	net := cluster(t, Member{"o", Observer})
 	observer := net.disks["o"]
-	must(t, observer.db.Set([]byte{0x48, 1}, []byte("different"), pebble.Sync))
+	observer.rows[string([]byte{0x48, 1})] = []byte("different")
 	want(t, net.nodes["c"].Promote(t.Context(), 1), ErrBarrier)
-	must(t, observer.db.Delete([]byte{0x48, 1}, pebble.Sync))
-	must(t, observer.db.Set([]byte{0x53, 1}, []byte("local"), pebble.Sync))
+	delete(observer.rows, string([]byte{0x48, 1}))
+	observer.rows[string([]byte{0x53, 1})] = []byte("local")
 	net.start(t)
 }
 
@@ -519,4 +518,23 @@ func TestResolveDuringTransfer(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCanceledCatchUpPreservesFollowerStream(t *testing.T) {
+	net := cluster(t)
+	net.start(t)
+	c, a := net.nodes["c"], net.nodes["a"]
+	write(t, c, "entry")
+	before, _ := a.Status()
+	link := a.following
+	connect(t, a, c)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	net.disks["a"].prepare = cancel
+	want(t, a.CatchUp(ctx, "c"), context.Canceled)
+	if s, _ := a.Status(); s != before || a.following != link {
+		t.Fatal("canceled entry changed follower state or stream")
+	}
+	net.disks["a"].prepare = nil
+	must(t, a.CatchUp(t.Context(), "c"))
 }

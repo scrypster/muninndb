@@ -5,7 +5,6 @@ import (
 
 	"github.com/scrypster/muninndb/internal/v2/calibration"
 	"github.com/scrypster/muninndb/internal/v2/policy"
-	"github.com/scrypster/muninndb/internal/v2/prefix"
 )
 
 type pausedCalibrationStore struct {
@@ -38,7 +37,11 @@ func (a *CalibrationAdapter) PauseUpdates(corpus *calibration.Corpus, ready chan
 }
 
 func (a *CalibrationAdapter) SavedSampleRev(g policy.Grant, space [32]byte) (uint64, error) {
-	var saved calibration.Snapshot
-	err := readJSON(a.metadata, prefix.CalibrationSnapshotKey(scopeOf(g), space), &saved)
+	v, err := a.runtime.Pin(context.Background(), g)
+	if err != nil {
+		return 0, err
+	}
+	defer v.Close()
+	saved, _, err := v.CalibrationSnapshot(space)
 	return saved.Target.SampleRev, err
 }

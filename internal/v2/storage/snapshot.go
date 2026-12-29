@@ -961,16 +961,11 @@ func StageSnapshot(
 			cleanupFile()
 			return nil, ErrReplicationDigest
 		}
-		if err := codec.ValidateKeyAndEnvelope(kv.Key, kv.Value); err != nil {
+		if err := validateSpaceRow(kv.Key, kv.Value, manifest.DatasetID, codec.ValidateKeyAndEnvelope); err != nil {
 			cleanupFile()
 			return nil, err
 		}
 		if kv.Key[0] != prefix.Replication {
-			dsID, hasDS := prefix.KeyDatasetID(kv.Key)
-			if !hasDS || dsID != manifest.DatasetID {
-				cleanupFile()
-				return nil, ErrReplicationDigest
-			}
 			if err := refTracker.Observe(kv.Key, kv.Value); err != nil {
 				cleanupFile()
 				return nil, err
@@ -1740,16 +1735,11 @@ func (s *Store) stageSnapshotIntoPebble(
 			cleanupStaged()
 			return nil, ErrReplicationDigest
 		}
-		if err := codec.ValidateKeyAndEnvelope(kv.Key, kv.Value); err != nil {
+		if err := validateSpaceRow(kv.Key, kv.Value, manifest.DatasetID, codec.ValidateKeyAndEnvelope); err != nil {
 			cleanupStaged()
 			return nil, err
 		}
 		if kv.Key[0] != prefix.Replication {
-			dsID, hasDS := prefix.KeyDatasetID(kv.Key)
-			if !hasDS || dsID != manifest.DatasetID {
-				cleanupStaged()
-				return nil, ErrReplicationDigest
-			}
 			if err := refTracker.Observe(kv.Key, kv.Value); err != nil {
 				cleanupStaged()
 				return nil, err

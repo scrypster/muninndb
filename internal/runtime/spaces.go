@@ -7,7 +7,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/prefix"
@@ -16,9 +15,8 @@ import (
 )
 
 type SpacesAdapter struct {
-	runtime  *Runtime
-	manager  *spaces.TransitionManager
-	metadata metadataStore
+	runtime *Runtime
+	manager *spaces.TransitionManager
 }
 
 func StorageSpec(s spaces.SpaceSpec) (codec.SpaceSpec, error) {
@@ -30,7 +28,7 @@ func StorageSpec(s spaces.SpaceSpec) (codec.SpaceSpec, error) {
 
 type spaceRecord struct {
 	State  spaces.State
-	Keys   map[string][32]byte
+	Keys   map[spaces.SpaceID][32]byte
 	Frozen map[string]time.Time
 }
 
@@ -39,25 +37,68 @@ func vaultKey(scope prefix.Scope) string {
 	key := prefix.EncodeScope(scope)
 	return hex.EncodeToString(key[:])
 }
-func cursorKey(scope prefix.Scope) []byte {
-	return append(prefix.VaultKindRange(prefix.VaultPrivateState, scope, prefix.KindPrivSpaceTransitionCursor).Lower, make([]byte, 32)...)
-}
 
 type spaceBatch struct {
 	record     spaceRecord
+	original   codec.ActiveSpacePtr
 	scope      prefix.Scope
 	view       storage.View
 	ids        []string
 	jobs       map[string]spaces.SpaceObligation
-	completion *spaces.SpaceObligation
+	completion bool
 	vector     *storage.PreparedPutVector
 	spec       *storage.PreparedRegisterSpace
 	err        error
 }
 
 func (a *SpacesAdapter) load(scope prefix.Scope, v storage.View) (*spaceBatch, error) {
-	tx := &spaceBatch{view: v, scope: scope, jobs: make(map[string]spaces.SpaceObligation), record: spaceRecord{Keys: make(map[string][32]byte), Frozen: make(map[string]time.Time)}}
-	return tx, readJSON(a.metadata, cursorKey(scope), &tx.record)
+	tx := &spaceBatch{view: v, scope: scope, jobs: make(map[string]spaces.SpaceObligation), record: spaceRecord{Keys: make(map[spaces.SpaceID][32]byte), Frozen: make(map[string]time.Time)}}
+	ptr, found, err := v.ActiveSpacePtr()
+	if err != nil || !found {
+		return tx, err
+	}
+	tx.original = ptr
+	tx.record.State.Epoch = ptr.Epoch
+	loadSpace := func(key [32]byte) (spaces.Space, error) {
+		if key == ([32]byte{}) {
+			return spaces.Space{}, nil
+		}
+		spec, ok, err := v.Vectors().GetSpaceSpec(key)
+		if err != nil {
+			return spaces.Space{}, err
+		}
+		if !ok || spec.SpaceID() != key {
+			return spaces.Space{}, storage.ErrNotFound
+		}
+		s := spaces.SpaceSpec{Provider: spec.Provider, EndpointID: spec.EndpointID, Model: spec.Model, Revision: spec.ModelRev, Dim: int(spec.Dim), Pooling: spec.Pooling, QueryPrefix: spec.QueryPrefix, PassagePrefix: spec.PassagePrefix, Truncation: spec.Truncation, Normalization: spec.Normalization, Quantization: spec.Quantization}
+		id, err := s.ID()
+		if err != nil {
+			return spaces.Space{}, err
+		}
+		tx.record.Keys[id] = key
+		return spaces.Space{ID: id, Dim: s.Dim}, nil
+	}
+	state := &tx.record.State
+	if state.Active, err = loadSpace(ptr.ServingSpaceID); err != nil {
+		return tx, err
+	}
+	if state.Desired, err = loadSpace(ptr.DesiredSpaceID); err != nil {
+		return tx, err
+	}
+	if state.Previous, err = loadSpace(ptr.PreviousSpaceID); err != nil {
+		return tx, err
+	}
+	if ptr.HasDesired {
+		cursor, _, err := v.SpaceTransitionCursor(ptr.DesiredSpaceID)
+		if err != nil {
+			return tx, err
+		}
+		state.Cursor, state.Enumerated = cursor.After, cursor.Enumerated
+		if cursor.Frozen != nil {
+			tx.record.Frozen = cursor.Frozen
+		}
+	}
+	return tx, nil
 }
 
 func (tx *spaceBatch) Vault() string           { return vaultKey(tx.scope) }
@@ -92,7 +133,7 @@ func (tx *spaceBatch) SearchableRevision(key string) (uint64, bool) {
 }
 
 func (tx *spaceBatch) Vector(space spaces.SpaceID, key string) (spaces.Vector, bool) {
-	v, ok, err := tx.view.Vectors().GetVector(tx.record.Keys[name(space)], tx.id(key))
+	v, ok, err := tx.view.Vectors().GetVector(tx.record.Keys[space], tx.id(key))
 	if err != nil {
 		tx.err = err
 	}
@@ -112,7 +153,7 @@ func (tx *spaceBatch) PutSpec(id spaces.SpaceID, s spaces.SpaceSpec) {
 		tx.err = err
 		return
 	}
-	tx.record.Keys[name(id)] = spec.SpaceID()
+	tx.record.Keys[id] = spec.SpaceID()
 	tx.spec, tx.err = storage.PrepareRegisterSpace(spec)
 }
 func (tx *spaceBatch) PutVector(space spaces.SpaceID, key string, v spaces.Vector) {
@@ -123,7 +164,7 @@ func (tx *spaceBatch) PutVector(space spaces.SpaceID, key string, v spaces.Vecto
 	if tx.err != nil {
 		return
 	}
-	tx.vector, tx.err = storage.PreparePutVector(tx.id(key), tx.record.Keys[name(space)], codec.Vector{Origin: origin, Codec: codec.VectorCodecRawFloat32, InputRev: v.InputRev, Dim: uint16(len(v.Values)), Float32: v.Values}, storage.PriorityMaintenance)
+	tx.vector, tx.err = storage.PreparePutVector(tx.id(key), tx.record.Keys[space], codec.Vector{Origin: origin, Codec: codec.VectorCodecRawFloat32, InputRev: v.InputRev, Dim: uint16(len(v.Values)), Float32: v.Values}, storage.PriorityMaintenance)
 }
 func (tx *spaceBatch) PutObligation(j spaces.SpaceObligation) { tx.jobs[j.ID] = j }
 func (tx *spaceBatch) ClearObligation(space spaces.SpaceID, key string) {
@@ -146,7 +187,7 @@ func (tx *spaceBatch) Remaining(space spaces.SpaceID) uint64 {
 	return n
 }
 func (tx *spaceBatch) IndexReady(id spaces.SpaceID) bool {
-	key, ok := tx.record.Keys[name(id)]
+	key, ok := tx.record.Keys[id]
 	if !ok {
 		return false
 	}
@@ -165,39 +206,109 @@ func (tx *spaceBatch) Thaw(id spaces.SpaceID) { delete(tx.record.Frozen, name(id
 func (tx *spaceBatch) DeleteSpaceRange(id spaces.SpaceID) {
 	tx.Thaw(id)
 	tx.ClearObligations(id)
-	delete(tx.record.Keys, name(id))
+	delete(tx.record.Keys, id)
 }
 
-func (a *SpacesAdapter) persist(tx *spaceBatch) error {
+func (a *SpacesAdapter) persist(ctx context.Context, g policy.Grant, tx *spaceBatch) error {
+	if tx.completion {
+		if tx.vector == nil {
+			return nil
+		}
+		_, err := a.runtime.submit(ctx, g, tx.vector)
+		return err
+	}
+	var changes []storage.Prepared
+	if tx.spec != nil {
+		changes = append(changes, tx.spec)
+	}
 	s := tx.State()
 	keys := tx.record.Keys
-	ptr, err := codec.EncodeActiveSpacePtr(codec.ActiveSpacePtr{
-		HasServing: s.Active.ID != (spaces.SpaceID{}), ServingSpaceID: keys[name(s.Active.ID)],
-		HasDesired: s.Desired.ID != (spaces.SpaceID{}), DesiredSpaceID: keys[name(s.Desired.ID)],
-		HasPrevious: s.Previous.ID != (spaces.SpaceID{}), PreviousSpaceID: keys[name(s.Previous.ID)],
-		Epoch: s.Epoch, UpdatedAtNs: a.runtime.clock.NowUnixNano(),
-	})
+	desired := keys[s.Desired.ID]
+	if s.Epoch != tx.original.Epoch {
+		ptr, err := storage.PrepareSetActiveSpacePtr(codec.ActiveSpacePtr{
+			HasServing: s.Active.ID != (spaces.SpaceID{}), ServingSpaceID: keys[s.Active.ID],
+			HasDesired: s.Desired.ID != (spaces.SpaceID{}), DesiredSpaceID: desired,
+			HasPrevious: s.Previous.ID != (spaces.SpaceID{}), PreviousSpaceID: keys[s.Previous.ID],
+			Epoch: s.Epoch, UpdatedAtNs: a.runtime.clock.NowUnixNano(),
+		}, tx.original.Epoch)
+		if err != nil {
+			return err
+		}
+		changes = append(changes, ptr)
+	}
+	if tx.original.HasDesired && tx.original.DesiredSpaceID != desired {
+		clear, err := storage.PrepareSetSpaceTransitionCursor(tx.original.DesiredSpaceID, nil)
+		if err != nil {
+			return err
+		}
+		changes = append(changes, clear)
+		obsolete, err := tx.view.ListSpaceObligations(tx.original.DesiredSpaceID)
+		if err != nil {
+			return err
+		}
+		for _, job := range obsolete {
+			remove, err := storage.PrepareSetSpaceObligation(tx.original.DesiredSpaceID, job.ID, nil)
+			if err != nil {
+				return err
+			}
+			changes = append(changes, remove)
+		}
+	}
+	cursor, err := storage.PrepareSetSpaceTransitionCursor(desired, &storage.SpaceTransitionCursor{After: s.Cursor, Enumerated: s.Enumerated, Frozen: tx.record.Frozen})
 	if err != nil {
 		return err
 	}
-	return a.metadata.write(func(b *pebble.Batch) error {
-		if err := b.Set(prefix.ActiveSpacePtrKey(tx.scope), ptr, nil); err != nil {
-			return err
-		}
-		if err := putJSON(b, cursorKey(tx.scope), tx.record); err != nil {
-			return err
-		}
-		rng := prefix.VaultKindRange(prefix.VaultPrivateState, tx.scope, prefix.KindPrivSpaceObligation)
-		if err := b.DeleteRange(rng.Lower, rng.Upper, nil); err != nil {
-			return err
-		}
-		for key, j := range tx.jobs {
-			if err := putJSON(b, prefix.SpaceObligationKey(tx.scope, keys[name(j.SpaceID)], tx.id(key)), j); err != nil {
-				return err
-			}
-		}
+	changes = append(changes, cursor)
+	jobs, err := tx.obligationChanges(desired)
+	if err != nil {
+		return err
+	}
+	changes = append(changes, jobs...)
+
+	if tx.err != nil {
 		return tx.err
-	})
+	}
+	update, err := storage.PrepareSpaceUpdate(changes...)
+	if err != nil {
+		return err
+	}
+	_, err = a.runtime.submit(ctx, g, update)
+	return err
+}
+
+func (tx *spaceBatch) obligationChanges(desired [32]byte) ([]storage.Prepared, error) {
+	var changes []storage.Prepared
+	existing, err := tx.view.ListSpaceObligations(desired)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range existing {
+		key := hex.EncodeToString(row.ID[:])
+		if job, ok := tx.jobs[key]; ok {
+			if job.InputRev == row.InputRev && job.Epoch == row.Epoch && job.AwaitCaller == row.AwaitCaller {
+				delete(tx.jobs, key)
+			}
+			continue
+		}
+		clear, err := storage.PrepareSetSpaceObligation(desired, row.ID, nil)
+		if err != nil {
+			return nil, err
+		}
+		changes = append(changes, clear)
+	}
+	for _, key := range tx.ids {
+		job, ok := tx.jobs[key]
+		if !ok {
+			continue
+		}
+		id := tx.id(key)
+		set, err := storage.PrepareSetSpaceObligation(desired, id, &storage.SpaceObligation{ID: id, InputRev: job.InputRev, Epoch: job.Epoch, AwaitCaller: job.AwaitCaller})
+		if err != nil {
+			return nil, err
+		}
+		changes = append(changes, set)
+	}
+	return changes, nil
 }
 
 func (a *SpacesAdapter) transaction(ctx context.Context, g policy.Grant, fn func(*spaceBatch) error) error {
@@ -233,23 +344,7 @@ func (a *SpacesAdapter) transaction(ctx context.Context, g policy.Grant, fn func
 	if err != nil || tx.err != nil {
 		return errors.Join(err, tx.err)
 	}
-	if tx.spec != nil {
-		if _, err := r.submit(ctx, g, tx.spec); err != nil {
-			return err
-		}
-	}
-	if tx.completion != nil {
-		if tx.vector == nil {
-			return nil
-		}
-		if _, err := r.submit(ctx, g, tx.vector); err != nil {
-			return err
-		}
-		j := tx.completion
-		key := prefix.SpaceObligationKey(tx.scope, tx.record.Keys[name(j.SpaceID)], tx.id(j.ID))
-		return a.metadata.write(func(b *pebble.Batch) error { return b.Delete(key, nil) })
-	}
-	return a.persist(tx)
+	return a.persist(ctx, g, tx)
 }
 
 func (a *SpacesAdapter) State(ctx context.Context, g policy.Grant) (spaces.State, error) {
@@ -321,7 +416,7 @@ func (a *SpacesAdapter) Complete(ctx context.Context, g policy.Grant, j spaces.S
 	var applied bool
 	err := a.transaction(ctx, g, func(tx *spaceBatch) error {
 		var err error
-		tx.completion = &j
+		tx.completion = true
 		applied, err = a.manager.Complete(tx, j, values)
 		return err
 	})

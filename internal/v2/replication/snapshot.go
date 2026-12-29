@@ -38,7 +38,7 @@ type Snapshot interface {
 
 type Stage interface {
 	Put(Record) error
-	InstallSync(state State, floor Position) error
+	InstallSync(state State, floor Position, leaseUntil time.Duration) error
 	Close()
 }
 
@@ -172,7 +172,11 @@ func (n *Node) install(ctx context.Context, link stream, local State, snap Snaps
 	local.Applied = m.Position
 	local.Head = m.Position
 	local.InstallingSnapshot = false
-	if err := stage.InstallSync(local, m.Position); err != nil {
+	if err := stage.InstallSync(local, m.Position, link.until); err != nil {
+		if errors.Is(err, ErrHalted) {
+			local.Halted = true
+			n.state = local
+		}
 		n.failed = true
 		n.fence()
 		return errors.Join(ErrUncertain, err)

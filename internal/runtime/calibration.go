@@ -9,12 +9,10 @@ import (
 	"math"
 	"sync"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/provider"
 	"github.com/scrypster/muninndb/internal/v2/calibration"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/policy"
-	"github.com/scrypster/muninndb/internal/v2/prefix"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
 	"github.com/scrypster/muninndb/internal/v2/storage"
 	"github.com/scrypster/muninndb/internal/v2/work"
@@ -28,7 +26,6 @@ type Backend struct {
 
 type CalibrationAdapter struct {
 	runtime     *Runtime
-	metadata    metadataStore
 	backends    map[spaces.SpaceID]Backend
 	bundled     spaces.SpaceID
 	coordinator *calibration.Coordinator
@@ -46,8 +43,8 @@ type sampleRevision struct {
 	revision    uint64
 }
 
-func newCalibration(r *Runtime, c Config, metadata metadataStore) (*CalibrationAdapter, error) {
-	a := &CalibrationAdapter{runtime: r, metadata: metadata, backends: maps.Clone(c.Providers)}
+func newCalibration(r *Runtime, c Config) (*CalibrationAdapter, error) {
+	a := &CalibrationAdapter{runtime: r, backends: maps.Clone(c.Providers)}
 	if c.BundledBGE != nil {
 		id, err := c.BundledBGE.ID()
 		if err != nil || c.BundledBGE.Model != "bge-small-en-v1.5" || c.BundledBGE.Dim != 384 {
@@ -262,16 +259,20 @@ func (a *CalibrationAdapter) Update(ctx context.Context, t calibration.Target, a
 	if err := a.AwaitPermit(ctx, t.Profile, t.ProviderGen); err != nil {
 		return err
 	}
-	key := prefix.CalibrationSnapshotKey(scopeOf(req.grant), req.space)
-	var previous calibration.Snapshot
-	if err := readJSON(a.metadata, key, &previous); err != nil {
+	previous, _, err := v.CalibrationSnapshot(req.space)
+	if err != nil {
 		return err
 	}
 	next, ok := apply(a.target(req.grant, t.Profile, t.SampleRev), req.policy, previous)
 	if !ok {
 		return nil
 	}
-	return a.metadata.write(func(b *pebble.Batch) error { return putJSON(b, key, next) })
+	save, err := storage.PrepareSaveCalibrationSnapshot(req.space, next)
+	if err != nil {
+		return err
+	}
+	_, err = a.runtime.submit(ctx, req.grant, save)
+	return err
 }
 
 func (a *CalibrationAdapter) Floor(ctx context.Context, g policy.Grant, s spaces.SpaceSpec, p calibration.Policy) (calibration.Floor, error) {
@@ -290,8 +291,8 @@ func (a *CalibrationAdapter) Floor(ctx context.Context, g policy.Grant, s spaces
 		return calibration.Floor{}, err
 	}
 	defer v.Close()
-	var saved calibration.Snapshot
-	if err := readJSON(a.metadata, prefix.CalibrationSnapshotKey(scopeOf(g), spec.SpaceID()), &saved); err != nil {
+	saved, _, err := v.CalibrationSnapshot(spec.SpaceID())
+	if err != nil {
 		return calibration.Floor{}, err
 	}
 	target := a.target(g, profile, saved.Target.SampleRev)
@@ -336,8 +337,8 @@ func (a *CalibrationAdapter) pinSample(ctx context.Context, g policy.Grant, spac
 	if err != nil {
 		return nil, 0, err
 	}
-	var saved calibration.Snapshot
-	if err := readJSON(a.metadata, prefix.CalibrationSnapshotKey(scopeOf(g), space), &saved); err != nil {
+	saved, _, err := v.CalibrationSnapshot(space)
+	if err != nil {
 		v.Close()
 		return nil, 0, err
 	}

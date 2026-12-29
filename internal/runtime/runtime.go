@@ -6,7 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
 	"github.com/scrypster/muninndb/internal/provider"
@@ -22,7 +21,6 @@ import (
 
 type Config struct {
 	Storage       storage.Options
-	MetadataPath  string
 	Streams       stream.Config
 	RollbackGrace time.Duration
 	GraphBudget   *hnsw.MemoryBudget
@@ -42,7 +40,6 @@ type Runtime struct {
 
 	store      *storage.Store
 	clock      policy.Clock
-	metadata   *pebble.DB
 	tracker    *work.Tracker
 	background context.Context
 	cancel     context.CancelFunc
@@ -63,8 +60,8 @@ func Open(ctx context.Context, c Config) (*Runtime, error) {
 		return nil, err
 	}
 	opts := c.Storage
-	if opts.Clock == nil || opts.FS == nil || opts.Path == "" || c.MetadataPath == "" || c.MetadataPath == opts.Path || c.GraphBudget == nil {
-		return nil, errors.New("runtime requires a clock, filesystem, distinct storage and metadata paths and graph budget")
+	if opts.Clock == nil || opts.FS == nil || opts.Path == "" || c.GraphBudget == nil {
+		return nil, errors.New("runtime requires a clock, filesystem, storage path and graph budget")
 	}
 	manager, err := spaces.NewTransitionManager(wallClock{opts.Clock}, c.RollbackGrace)
 	if err != nil {
@@ -89,21 +86,16 @@ func Open(ctx context.Context, c Config) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.metadata, err = pebble.Open(c.MetadataPath, &pebble.Options{FS: opts.FS})
-	if err != nil {
-		return nil, errors.Join(err, r.store.Close())
-	}
 	r.background, r.cancel = context.WithCancel(context.WithoutCancel(ctx))
 	r.HNSW = &HNSWBridge{runtime: r, budget: c.GraphBudget, images: make(map[imageKey]*generation)}
-	meta := pebbleMetadata{r.metadata}
-	r.Spaces = &SpacesAdapter{runtime: r, manager: manager, metadata: meta}
+	r.Spaces = &SpacesAdapter{runtime: r, manager: manager}
 	if c.Cluster != nil {
 		r.Replication, err = newReplication(r, *c.Cluster, opts)
 		if err != nil {
 			return nil, errors.Join(err, r.Close(context.Background()))
 		}
 	}
-	r.Calibration, err = newCalibration(r, c, meta)
+	r.Calibration, err = newCalibration(r, c)
 	if err != nil {
 		return nil, errors.Join(err, r.Close(context.Background()))
 	}
@@ -203,7 +195,7 @@ func (r *Runtime) shutdown() {
 		wg.Go(m.Stop)
 	}
 	if r.Replication != nil {
-		if stop := r.Replication.journal.config.Stop; stop != nil {
+		if stop := r.Replication.sink.config.Stop; stop != nil {
 			wg.Go(stop)
 		}
 	}
@@ -211,10 +203,10 @@ func (r *Runtime) shutdown() {
 	ctx := context.Background()
 	_, err := r.WaitIdle(ctx, r.tracker.LatestTicket())
 	if r.Replication != nil {
-		r.Replication.journal.stopped.Store(true)
+		r.Replication.sink.stopped.Store(true)
 	}
 	r.HNSW.invalidate(nil)
-	r.closeErr = errors.Join(err, r.metadata.Close(), r.store.Close(), r.store.WaitDBClosed(ctx))
+	r.closeErr = errors.Join(err, r.store.Close(), r.store.WaitDBClosed(ctx))
 }
 
 func scopeOf(g policy.Grant) prefix.Scope {

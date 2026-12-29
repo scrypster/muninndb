@@ -13,6 +13,7 @@ import (
 
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/oklog/ulid/v2"
+	"github.com/scrypster/muninndb/internal/v2/calibration"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/lineage"
 	"github.com/scrypster/muninndb/internal/v2/policy"
@@ -159,6 +160,11 @@ type ReplicaSink interface {
 }
 
 type View interface {
+	ActiveSpacePtr() (codec.ActiveSpacePtr, bool, error)
+	SpaceTransitionCursor([32]byte) (SpaceTransitionCursor, bool, error)
+	CalibrationSnapshot([32]byte) (calibration.Snapshot, bool, error)
+	GetSpaceObligation([32]byte, [16]byte) (SpaceObligation, bool, error)
+	ListSpaceObligations([32]byte) ([]SpaceObligation, error)
 	Stamp() Stamp
 	Memories() MemoryReader
 	Lineage() LineageReader
@@ -319,6 +325,11 @@ const (
 	cmdSetLease
 	cmdClearLease
 	cmdSeedLegacyConflict
+	cmdSpaceUpdate
+	cmdSetActiveSpacePtr
+	cmdSetSpaceTransitionCursor
+	cmdSetSpaceObligation
+	cmdSaveCalibrationSnapshot
 )
 
 type InlineAssocInput struct {
