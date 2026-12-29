@@ -215,18 +215,27 @@ func TestUIEvents_RingClearDoesNotSpinOrIgnoreShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /events: %v", err)
 	}
+	var reader sync.WaitGroup
+	defer reader.Wait()
 	defer resp.Body.Close()
 
+	const postClearMessage = "post-clear-seq-11"
+	postClearReceived := make(chan struct{})
 	done := make(chan string, 1)
-	go func() {
+	reader.Go(func() {
+		signalReceived := sync.OnceFunc(func() { close(postClearReceived) })
 		sc := bufio.NewScanner(resp.Body)
 		var out strings.Builder
 		for sc.Scan() {
-			out.WriteString(sc.Text())
+			line := sc.Text()
+			out.WriteString(line)
 			out.WriteByte('\n')
+			if strings.Contains(line, postClearMessage) {
+				signalReceived()
+			}
 		}
 		done <- out.String()
-	}()
+	})
 
 	select {
 	case <-cr.waited:
@@ -242,10 +251,11 @@ func TestUIEvents_RingClearDoesNotSpinOrIgnoreShutdown(t *testing.T) {
 		t.Fatalf("WaitCh called %d times while idle, want 1", waits)
 	}
 
-	rawRing.Add(logging.LogEntry{Level: "INFO", Time: time.Now().UTC(), Msg: "post-clear-seq-11"})
-	deadline := time.Now().Add(time.Second)
-	for cr.readAfterCalls.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	rawRing.Add(logging.LogEntry{Level: "INFO", Time: time.Now().UTC(), Msg: postClearMessage})
+	select {
+	case <-postClearReceived:
+	case <-time.After(time.Second):
+		t.Fatal("/events did not deliver the post-clear log entry within one second")
 	}
 
 	start := time.Now()
@@ -255,7 +265,7 @@ func TestUIEvents_RingClearDoesNotSpinOrIgnoreShutdown(t *testing.T) {
 		if time.Since(start) > 500*time.Millisecond {
 			t.Fatalf("handler took %v to exit after Ring.Clear + shutdown", time.Since(start))
 		}
-		if !strings.Contains(body, "post-clear-seq-11") {
+		if !strings.Contains(body, postClearMessage) {
 			t.Fatalf("expected post-clear log entry seq 11, got %q", body)
 		}
 		if !strings.Contains(body, `"shutdown"`) {

@@ -31,14 +31,25 @@ type CommitSite struct {
 func (s CommitSite) owner() string { return s.File + ":" + s.Function }
 
 func AuditModuleRawPebbleCommits(repoRoot string) ([]CommitSite, error) {
+	const db = "(*github.com/cockroachdb/pebble.DB)."
 	methods := map[string]string{
-		"Commit":      "(*github.com/cockroachdb/pebble.Batch).Commit",
-		"Apply":       "(*github.com/cockroachdb/pebble.DB).Apply",
-		"Set":         "(*github.com/cockroachdb/pebble.DB).Set",
-		"Delete":      "(*github.com/cockroachdb/pebble.DB).Delete",
-		"DeleteRange": "(*github.com/cockroachdb/pebble.DB).DeleteRange",
-		"Merge":       "(*github.com/cockroachdb/pebble.DB).Merge",
-		"LogData":     "(*github.com/cockroachdb/pebble.DB).LogData",
+		"Commit":              "(*github.com/cockroachdb/pebble.Batch).Commit",
+		"Apply":               db + "Apply",
+		"ApplyNoSyncWait":     db + "ApplyNoSyncWait",
+		"Set":                 db + "Set",
+		"Delete":              db + "Delete",
+		"SingleDelete":        db + "SingleDelete",
+		"DeleteRange":         db + "DeleteRange",
+		"DeleteSized":         db + "DeleteSized",
+		"Merge":               db + "Merge",
+		"LogData":             db + "LogData",
+		"Ingest":              db + "Ingest",
+		"IngestAndExcise":     db + "IngestAndExcise",
+		"IngestWithStats":     db + "IngestWithStats",
+		"IngestExternalFiles": db + "IngestExternalFiles",
+		"RangeKeySet":         db + "RangeKeySet",
+		"RangeKeyUnset":       db + "RangeKeyUnset",
+		"RangeKeyDelete":      db + "RangeKeyDelete",
 	}
 	files := token.NewFileSet()
 	tree := os.DirFS(repoRoot)
@@ -218,6 +229,11 @@ func (*DB) Delete() {}
 func (*DB) DeleteRange() {}
 func (*DB) Merge() {}
 func (*DB) LogData() {}
+func (*DB) ApplyNoSyncWait() {}
+func (*DB) SingleDelete() {}
+func (*DB) DeleteSized() {}
+func (*DB) RangeKeySet() {}
+func (*DB) IngestAndExcise() {}
 func (*Batch) Apply(b *Batch, opt any) {}
 `,
 		"sdk/go.mod": "module example.org/sdk\n",
@@ -234,6 +250,11 @@ func apply(db *pebble.DB, b *pebble.Batch) {
  db.DeleteRange()
  db.Merge()
  db.LogData()
+ db.ApplyNoSyncWait()
+ db.SingleDelete()
+ db.DeleteSized()
+ db.RangeKeySet()
+ db.IngestAndExcise()
 }
 `,
 		"old/legacy.go": `package old
@@ -275,6 +296,11 @@ func (*Store) extra(b *p.Batch) {
 		{"internal/v2/storage/apply.go", "apply", 8},
 		{"internal/v2/storage/apply.go", "apply", 9},
 		{"internal/v2/storage/apply.go", "apply", 10},
+		{"internal/v2/storage/apply.go", "apply", 11},
+		{"internal/v2/storage/apply.go", "apply", 12},
+		{"internal/v2/storage/apply.go", "apply", 13},
+		{"internal/v2/storage/apply.go", "apply", 14},
+		{"internal/v2/storage/apply.go", "apply", 15},
 		{"internal/v2/storage/extra.go", "(*Store).extra", 5},
 		{"old/legacy.go", "save", 7},
 		{"testdata/seed.go", "<initializer>", 3},
