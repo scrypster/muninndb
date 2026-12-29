@@ -36,6 +36,7 @@ type OpSpec struct {
 	MCPTool        string
 	Class          OpClass
 	Scope          ScopeRule
+	FullOnly       bool
 	LeaderRequired bool
 	Aliases        []AliasRule
 }
@@ -144,6 +145,7 @@ func newDefaultCatalog() *OpCatalog {
 		{Name: "merge_entity", MCPTool: "muninn_merge_entity", Class: ClassMutate, Scope: ScopeVault, LeaderRequired: true},
 		{Name: "release", MCPTool: "muninn_release", Class: ClassMutate, Scope: ScopeVault, LeaderRequired: true},
 		{Name: "replay_enrichment", MCPTool: "muninn_replay_enrichment", Class: ClassMutate, Scope: ScopeVault, LeaderRequired: true},
+		{Name: "resolve_fork", MCPTool: "muninn_resolve_fork", Class: ClassMutate, Scope: ScopeVault, LeaderRequired: true, FullOnly: true},
 		{Name: "restore", MCPTool: "muninn_restore", Class: ClassMutate, Scope: ScopeVault, LeaderRequired: true},
 		{Name: "retry_enrich", MCPTool: "muninn_retry_enrich", Class: ClassMutate, Scope: ScopeVault, LeaderRequired: true},
 		{Name: "state", MCPTool: "muninn_state", Class: ClassMutate, Scope: ScopeVault, LeaderRequired: true},
@@ -198,6 +200,9 @@ func (c *OpCatalog) Authorize(spec OpSpec, mode string, isAdmin bool) error {
 			return NewError(CodePermissionDenied, fmt.Sprintf("forbidden: %s requires admin session", spec.Name))
 		}
 		return nil
+	}
+	if spec.FullOnly && mode != auth.ModeFull {
+		return NewError(CodePermissionDenied, "forbidden: "+spec.Name+" requires full mode")
 	}
 	switch mode {
 	case auth.ModeFull:

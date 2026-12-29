@@ -15,6 +15,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+var ErrNotLeader = errors.New("this node is not the cluster's Cortex; writes are accepted only on the Cortex")
+
 type ErrorCode string
 
 const (
@@ -169,6 +171,9 @@ func Classify(err error) *Error {
 			LeaderID:   leaderID,
 			LeaderAddr: leaderAddr,
 		}
+	}
+	if errors.Is(err, ErrNotLeader) {
+		return WrapError(CodeNotLeader, err.Error(), err)
 	}
 	var nf notFoundMarker
 	if errors.As(err, &nf) && nf.NotFound() {

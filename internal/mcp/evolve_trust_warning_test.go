@@ -204,3 +204,17 @@ func TestTrustOverMCP_SupersededIdIsRefusedNamingTheCurrentVersion(t *testing.T)
 		t.Fatalf("muninn_trust(verified) on the current version did not succeed: %v", res)
 	}
 }
+
+func TestTrustOverMCPWriteKeyHidesSuccessor(t *testing.T) {
+	h, cleanup := newSupersedesMCPHarness(t)
+	defer cleanup()
+	root := h.seed("glaze")
+	head, err := h.eng.Evolve(t.Context(), supersedesTestVault, root, "Apply a second coat.", "", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := h.call("mk_write", "muninn_trust", map[string]any{"id": root, "trust": "inferred"})
+	if resp.Error == nil || !strings.Contains(resp.Error.Message, "superseded") || strings.Contains(resp.Error.Message, head.String()) {
+		t.Fatalf("trust refusal: %+v", resp.Error)
+	}
+}

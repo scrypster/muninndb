@@ -17,13 +17,6 @@ import (
 type substitutionBlock struct {
 	PredecessorID storage.ULID
 	Reason        string
-	// Truncated reports that the walk exhausted supersessionMaxDepth before
-	// reaching this refusal — the abstention is not "no current version
-	// exists" so much as "the walk could not tell within the depth cap".
-	// Carried from supersessionWalk.Truncated (#794): previously dropped on
-	// the abstain path, so a chain longer than the cap was indistinguishable
-	// downstream from a chain with no current version at all.
-	Truncated bool
 }
 
 // applyVersionHeadSubstitution is COG-28 (#763): if a query's evidence reached
@@ -110,14 +103,13 @@ func (e *Engine) applyVersionHeadSubstitution(
 	// shadow. Several shadows in one chain (A and B both matched, both resolve
 	// to C) therefore produce one row, one attribution, deterministically.
 	type headSub struct {
-		head      *storage.Engram
-		basis     activation.ShadowMatch
-		truncated bool
+		head  *storage.Engram
+		basis activation.ShadowMatch
 	}
 	var order []storage.ULID
 	subs := make(map[storage.ULID]*headSub, len(shadows))
 
-	memo := newChainReads()
+	memo := e.newChainReads(ctx)
 	for _, sh := range shadows {
 		if err := ctx.Err(); err != nil {
 			break
@@ -128,16 +120,7 @@ func (e *Engine) applyVersionHeadSubstitution(
 			// or forgotten engram that happened to match) and is not a block —
 			// nothing was refused, there was simply no declared chain.
 			if walk.Reason != supersessionBlockNotSuperseded {
-				if walk.Truncated {
-					// #794: the depth cap cut the walk short before it could
-					// tell whether a current head exists — WARN on refusal
-					// too, not only on the OK-but-truncated substitution path
-					// below, so this is never silently indistinguishable from
-					// "no current version exists".
-					warnChainOnce(ws, sh.Engram.ID, "truncated", "recall: version-head substitution abstained after the walk ran out at the chain walk limit; a current head may exist beyond it (logged once per engram per process)",
-						"predecessor", sh.Engram.ID.String(), "reason", walk.Reason, "walk_limit", memo.limit)
-				}
-				blocked = append(blocked, substitutionBlock{PredecessorID: sh.Engram.ID, Reason: walk.Reason, Truncated: walk.Truncated})
+				blocked = append(blocked, substitutionBlock{PredecessorID: sh.Engram.ID, Reason: walk.Reason})
 			}
 			continue
 		}
@@ -160,17 +143,12 @@ func (e *Engine) applyVersionHeadSubstitution(
 			blocked = append(blocked, substitutionBlock{PredecessorID: sh.Engram.ID, Reason: supersessionBlockHidden})
 			continue
 		}
-		if walk.Truncated {
-			warnChainOnce(ws, sh.Engram.ID, "truncated", "recall: version-head substitution truncated at the chain walk limit; the injected head may not be the terminus (logged once per engram per process)",
-				"predecessor", sh.Engram.ID.String(), "head", walk.Head.ID.String(), "walk_limit", memo.limit)
-		}
 		cur, ok := subs[walk.Head.ID]
 		if !ok {
-			subs[walk.Head.ID] = &headSub{head: walk.Head, basis: sh, truncated: walk.Truncated}
+			subs[walk.Head.ID] = &headSub{head: walk.Head, basis: sh}
 			order = append(order, walk.Head.ID)
 			continue
 		}
-		cur.truncated = cur.truncated || walk.Truncated
 		if sh.Final > cur.basis.Final {
 			cur.basis = sh
 		}
@@ -206,9 +184,8 @@ func (e *Engine) applyVersionHeadSubstitution(
 				results[idx].Score = s.basis.Final
 				results[idx].SubstitutedFor = s.basis.Engram.ID
 				results[idx].SubstitutionBasis = &basis
-				results[idx].ChainTruncated = results[idx].ChainTruncated || s.truncated
 				if req.IncludeWhy {
-					clause := raiseWhy(s.basis.Engram.ID, s.truncated)
+					clause := raiseWhy(s.basis.Engram.ID)
 					if results[idx].Why != "" {
 						results[idx].Why += "; " + clause
 					} else {
@@ -232,11 +209,10 @@ func (e *Engine) applyVersionHeadSubstitution(
 			// bands on real measurement, not on the zero value an unmeasured
 			// injector would leave here.
 			Admission:         activation.AdmissionScored,
-			ChainTruncated:    s.truncated,
 			HeadNotIndexedYet: e.headLacksEmbedding(ctx, ws, s.head),
 		}
 		if req.IncludeWhy {
-			row.Why = substitutionWhy(s.basis.Engram.ID, row.HeadNotIndexedYet, s.truncated)
+			row.Why = substitutionWhy(s.basis.Engram.ID, row.HeadNotIndexedYet)
 		}
 		results = append(results, row)
 		seen[headID] = len(results) - 1
@@ -272,14 +248,11 @@ func (e *Engine) headLacksEmbedding(ctx context.Context, ws [8]byte, head *stora
 // substitutionWhy is the include_why clause. It leads, in plain language, with
 // the one thing a reader cannot infer from the score card: this row's OWN
 // wording did not match.
-func substitutionWhy(predecessor storage.ULID, notIndexed, truncated bool) string {
+func substitutionWhy(predecessor storage.ULID, notIndexed bool) string {
 	why := fmt.Sprintf("returned because your query matched the earlier version %s, which this replaces — "+
 		"this memory's own wording did not match", predecessor.String())
 	if notIndexed {
 		why += "; this memory has no embedding yet (indexing pending), so it could not match semantically on its own"
-	}
-	if truncated {
-		why += "; the version chain was longer than the walk limit, so this may not be the very latest version"
 	}
 	return why
 }
@@ -288,12 +261,9 @@ func substitutionWhy(predecessor storage.ULID, notIndexed, truncated bool) strin
 // merit but whose score was raised to the predecessor's stronger match. It
 // differs from substitutionWhy on the one fact that matters: this row's own
 // wording DID match — just more weakly than the version it replaces.
-func raiseWhy(predecessor storage.ULID, truncated bool) string {
+func raiseWhy(predecessor storage.ULID) string {
 	why := fmt.Sprintf("score raised to the match of the earlier version %s, which this replaces — "+
 		"your query matched that superseded version more strongly than this memory's own wording", predecessor.String())
-	if truncated {
-		why += "; the version chain was longer than the walk limit, so this may not be the very latest version"
-	}
 	return why
 }
 
@@ -303,20 +273,12 @@ func raiseWhy(predecessor storage.ULID, truncated bool) string {
 // current" is more actionable than "no current version exists", and a caller
 // that sees it knows to read the predecessor and resolve the fork. Returns ""
 // when there is nothing to say.
-//
-// Every other block — retracted, hidden, no_current_version and CYCLE — folds
-// into superseded_only, deliberately: what the caller can act on is identical
-// ("your evidence is in a declared chain with no reachable current head; read
-// the predecessor"), and a per-block wire value would expand the AbstainedReason
-// contract for conditions the caller cannot handle differently. A cycle in
-// particular is a pathological authoring error the walk's WARN log already
-// names precisely; pinned by TestVersionHead_SupersessionCycleAbstainsSupersededOnly.
 func versionHeadAbstainReason(blocked []substitutionBlock) string {
 	if len(blocked) == 0 {
 		return ""
 	}
 	for _, b := range blocked {
-		if b.Reason == supersessionBlockAmbiguous {
+		if b.Reason == supersessionBlockAmbiguous || b.Reason == supersessionBlockCycle {
 			return activation.AbstainAmbiguousVersion
 		}
 	}

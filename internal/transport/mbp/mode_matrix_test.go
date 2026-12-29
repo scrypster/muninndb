@@ -40,8 +40,7 @@ const (
 	// classMutate creates, changes or deletes stored memory.
 	classMutate = "mutate"
 	// classMutateAndRead does both, so it is refused to an observe key as a
-	// mutation and to an ingest-only key as a read. No MBP frame has this
-	// class today; gRPC's AdjustConfidence is the in-tree example.
+	// mutation and to an ingest-only key as a read.
 	classMutateAndRead = "mutate+read"
 )
 
@@ -68,15 +67,16 @@ const (
 // does anything over MBP now: SUBSCRIBE is refused by name, because nothing is
 // delivered over this protocol, and UNSUB has nothing to end (SEC-26).
 var wantFrameClasses = map[uint8]string{
-	mbp.TypeWrite:     classMutate,
-	mbp.TypeRead:      classRead,
-	mbp.TypeActivate:  classRead,
-	mbp.TypeSubscribe: classRead,
-	mbp.TypeUnsub:     classRead,
-	mbp.TypeLink:      classMutate,
-	mbp.TypeForget:    classMutate,
-	mbp.TypeStat:      classRead,
-	mbp.TypePing:      classControl,
+	mbp.TypeWrite:       classMutate,
+	mbp.TypeRead:        classRead,
+	mbp.TypeActivate:    classRead,
+	mbp.TypeSubscribe:   classRead,
+	mbp.TypeUnsub:       classRead,
+	mbp.TypeLink:        classMutate,
+	mbp.TypeResolveFork: classMutateAndRead,
+	mbp.TypeForget:      classMutate,
+	mbp.TypeStat:        classRead,
+	mbp.TypePing:        classControl,
 }
 
 // subscribeNotServed is what SUBSCRIBE is answered with.
@@ -157,6 +157,11 @@ func (r *recordingEngine) Unsubscribe(ctx context.Context, subID string) error {
 func (r *recordingEngine) Link(ctx context.Context, req *mbp.LinkRequest) (*mbp.LinkResponse, error) {
 	r.note("Link")
 	return r.EngineAPI.Link(ctx, req)
+}
+
+func (r *recordingEngine) ResolveFork(ctx context.Context, req *mbp.ResolveForkRequest) (*mbp.ResolveForkResponse, error) {
+	r.note("ResolveFork")
+	return r.EngineAPI.ResolveFork(ctx, req)
 }
 
 func (r *recordingEngine) Forget(ctx context.Context, req *mbp.ForgetRequest) (*mbp.ForgetResponse, error) {
@@ -636,6 +641,31 @@ var matrixOps = []matrixOp{
 			}
 			if linked != went {
 				c.t.Errorf("contradicts link stored = %v; want %v", linked, went)
+			}
+		},
+	},
+	{
+		name: "RESOLVE_FORK", frame: mbp.TypeResolveFork, okFrame: mbp.TypeResolveForkOK, engineCall: "ResolveFork", modifiesExisting: true,
+		request: func(c *cell) any {
+			c.seedPair()
+			keep, err := c.env.eng.Evolve(fullCtx(), c.vault, c.memory, "Berth reopened after repairs "+strconv.Itoa(c.n), "", nil, "")
+			if err != nil {
+				c.t.Fatal(err)
+			}
+			c.env.eng.WaitWriteTimeIdle()
+			ws := c.env.pstore.ResolveVaultPrefix(c.vault)
+			src, _ := storage.ParseULID(c.other)
+			dst, _ := storage.ParseULID(c.memory)
+			if err := c.env.pstore.WriteAssociation(fullCtx(), ws, src, dst, &storage.Association{TargetID: dst, RelType: storage.RelSupersedes, Weight: 0.9}); err != nil {
+				c.t.Fatal(err)
+			}
+			return &mbp.ResolveForkRequest{Vault: c.vault, LineageID: c.memory, KeepID: keep.String(), Action: "retire_other", RetireIDs: []string{c.other}}
+		},
+		check: func(c *cell, r reply, went bool) {
+			id, _ := storage.ParseULID(c.other)
+			eng, err := c.env.pstore.GetEngram(fullCtx(), c.env.pstore.ResolveVaultPrefix(c.vault), id)
+			if err != nil || (eng.State == storage.StateSoftDeleted) != went || (!eng.ValidUntil.IsZero()) != went {
+				c.t.Fatalf("retirement expected %v, got %+v, %v", went, eng, err)
 			}
 		},
 	},

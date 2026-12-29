@@ -71,13 +71,13 @@ const contentMarkupTip = " TIP: wrap entity names in [[double brackets]] — \"M
 // pays for it.
 const inlineRelationshipsDescription = "Relationships to existing memories. Creates associations at write time. " +
 	"A `supersedes` relationship on a new memory does exactly what muninn_link(relation=\"supersedes\") does: it retires the target from present-tense recall, atomically with this write. " +
-	"If the target is missing, forgotten, or already has a successor, the write is REFUSED and nothing is stored (the error names the target's current version). Append-mode keys are refused. " +
+	"If the target is missing, forgotten, or already has a successor, the write is REFUSED and nothing is stored (the error names the target's current version only if visible). Append-mode keys are refused. " +
 	"It is not applied when the write returns `duplicate_content` or uses upsert_mode — link those explicitly."
 
 // inlineSupersedesBatchNote is the same rule for one item of
 // muninn_remember_batch, where a refusal is per item.
 const inlineSupersedesBatchNote = "A `supersedes` relationship on a new memory retires its target as muninn_link(relation=\"supersedes\") does; " +
-	"an item whose target is missing, forgotten, or already superseded fails alone (the error names the current version) and the rest of the batch is stored."
+	"an item whose target is missing, forgotten, or already superseded fails alone (the error names the current version only if visible) and the rest of the batch is stored."
 
 var relationshipChoices = strings.Join(storage.RelationNames(), ", ")
 
@@ -433,7 +433,7 @@ func allToolDefinitions() []ToolDefinition {
 		{
 			Name: "muninn_evolve",
 			Description: "Update a memory with new information. Creates a new version linked to the old one by a supersedes association, and soft-deletes the old version so it drops out of present-tense recall (never destroyed — as_of still sees it). Use this — not a repeated muninn_remember — whenever a new call is re-asserting or replacing a fact you already stored; otherwise every stale copy stays fully active and crowds recall with near-duplicates. " +
-				"Evolve the CURRENT version: a memory that already has a successor is refused with an error naming its current version, because a second successor would fork its history. " +
+				"Evolve the CURRENT version: a memory that already has a successor is refused with an error naming its current version only if visible, because a second successor would fork its history. " +
 				"`content` is accepted as an alias for `new_content` when `new_content` is absent (the response notes it).",
 			InputSchema: map[string]any{
 				"type": "object",
@@ -473,6 +473,22 @@ func allToolDefinitions() []ToolDefinition {
 					},
 				},
 				"required": []string{"id", "new_content", "reason"},
+			},
+		},
+		{
+			Name:        "muninn_resolve_fork",
+			Description: "Resolve a version fork in full mode. Name the predecessor and one direct successor to keep. Unlink detaches the other branches without deleting them. Retire_other also soft-deletes the listed versions. Both actions record provenance.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"vault":      vaultProp,
+					"action":     map[string]any{"type": "string", "enum": []string{"unlink", "retire_other"}},
+					"lineage_id": map[string]any{"type": "string", "description": "ID of the predecessor with competing successors."},
+					"keep_id":    map[string]any{"type": "string", "description": "Direct successor to retain."},
+					"unlink_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "For unlink, list every other direct successor."},
+					"retire_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "For retire_other, list every other direct successor and all their descendants."},
+				},
+				"required": []string{"lineage_id", "keep_id", "action"},
 			},
 		},
 		{

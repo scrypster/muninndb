@@ -23,19 +23,6 @@ const (
 	// unrelated result.
 	supersessionEpsilon = 0.01
 
-	// supersessionMaxDepth was the supersedes-chain walk's depth cap. It is now
-	// only the SLACK the walk allows beyond the vault's retired count (see
-	// supersessionWalkLimit): every intermediate an evolve or a consolidation
-	// leaves behind is retired, so a chain of retired intermediates can never
-	// reach the limit. It still binds on chains through ACTIVE nodes — and a
-	// Link(relation=supersedes) target is one: Link stamps the target's
-	// ValidUntil but leaves it active, so a chain built only by supersedes
-	// links keeps the old 8-hop reach (no worse than before). It also
-	// still bounds the writer's fork-guard walk (evolve_guard.go). A cycle or an
-	// ambiguous (multi-superseder) node is still unresolvable and refused —
-	// degrade loudly, never silently pick an arbitrary head.
-	supersessionMaxDepth = 8
-
 	// supersessionMargin is added to MaxResults to decide how many top (already
 	// score-sorted) candidates to examine. Candidates below this cannot survive
 	// truncation, so scanning them (a Pebble reverse-assoc iterator each) is wasted
@@ -54,11 +41,6 @@ const (
 	supersessionBlockHidden        = "hidden"             // successors exist, none is nameable by this caller
 )
 
-// supersessionWalk is the result of resolveSupersessionHead. It replaced a
-// three-value return so the walk can report WHY it refused (Reason) and
-// WHETHER the depth cap cut it short (Truncated) — two facts the ranking
-// caller may ignore but the COG-28 substitution caller must surface, because
-// there the injected head is the only row the caller sees.
 type supersessionWalk struct {
 	// Head is the deepest chain node both nameable and valid for the caller's
 	// view. nil iff OK is false.
@@ -68,9 +50,6 @@ type supersessionWalk struct {
 	Immediate storage.ULID
 	// OK reports that a view-valid head exists.
 	OK bool
-	// Truncated reports that the walk exhausted supersessionMaxDepth: Head is
-	// the deepest admitted node WITHIN the cap and may not be the terminus.
-	Truncated bool
 	// Reason names the refusal when OK is false; empty when OK.
 	Reason string
 }
@@ -185,7 +164,7 @@ func (e *Engine) applySupersessionWithGate(ctx context.Context, ws [8]byte, resu
 		return a
 	}
 
-	memo := newChainReads()
+	memo := e.newChainReads(ctx)
 	for i := 0; i < orig; i++ {
 		if err := ctx.Err(); err != nil {
 			break
@@ -194,11 +173,6 @@ func (e *Engine) applySupersessionWithGate(ctx context.Context, ws [8]byte, resu
 		// nameable, view-known nodes can be returned, only a view-valid node
 		// can be the head, and !superseded covers both "not superseded at
 		// all" and "no substitutable successor" — the atomic abstention branch.
-		// Truncation is ignored HERE (and only here): on this path the stale row
-		// stays visible and annotated beside the head, so a non-terminal
-		// intermediate presented as current is still accompanied by the record
-		// it replaced. The COG-28 substitution path, where the injected head is
-		// the ONLY row the caller sees, propagates it loudly instead.
 		walk := e.resolveSupersessionHeadCached(ctx, ws, results[i].Engram.ID, gate, nameable, memo)
 		if !walk.OK {
 			continue
@@ -312,17 +286,6 @@ func supersederRetracted(eng *storage.Engram) bool {
 // cycle (WARN, leave un-demoted). Reason names which of those it was, so the
 // COG-28 substitution caller can report an actionable abstention instead of a
 // generic empty response; the ranking caller ignores it.
-//
-// The depth cap is different: it TRUNCATES the walk, so on a chain longer than
-// supersessionMaxDepth the head is the deepest admitted node within the cap —
-// possibly a non-terminal intermediate presented as current. Long chains are
-// rare (evolve chains heal at startup; the cap exists for pathological manual
-// graphs) and a cap-abstain would regress every long legacy chain, so the walk
-// still substitutes — but it now REPORTS the truncation (Truncated) rather than
-// swallowing it. That was tolerable while the stale row was always visible
-// beside the head; on the substitution path the injected head is the only row
-// the caller sees, and presenting a non-terminal intermediate as "current"
-// without saying so is silently-wrong.
 func (e *Engine) resolveSupersessionHead(ctx context.Context, ws [8]byte, startID storage.ULID, gate *visibilityGate, nameable func(*storage.Engram) bool) supersessionWalk {
 	return e.resolveSupersessionHeadCached(ctx, ws, startID, gate, nameable, nil)
 }
@@ -335,59 +298,42 @@ func (e *Engine) resolveSupersessionHead(ctx context.Context, ws [8]byte, startI
 // it can never serve a read across a write: there is no invalidation to get
 // wrong. nil disables memoisation.
 type chainReads struct {
-	limit int // walk limit for this vault, computed once (supersessionWalkLimit)
-	hops  supersederCache
-	engs  map[storage.ULID]*storage.Engram
+	version   uint64
+	cacheable bool
+	hops      supersederCache
+	engs      map[storage.ULID]*storage.Engram
 }
 
-func newChainReads() *chainReads {
-	return &chainReads{limit: -1, hops: make(supersederCache), engs: map[storage.ULID]*storage.Engram{}}
+func (e *Engine) newChainReads(ctx context.Context) *chainReads {
+	version, cacheable := e.store.LineageReadVersion(ctx)
+	return &chainReads{version: version, cacheable: cacheable, hops: make(supersederCache), engs: map[storage.ULID]*storage.Engram{}}
 }
 
 type supersederCache map[storage.ULID][]storage.ULID
 
-func (e *Engine) cachedSuperseders(ctx context.Context, ws [8]byte, id storage.ULID, cache supersederCache) []storage.ULID {
+func (e *Engine) cachedSuperseders(ctx context.Context, ws [8]byte, id storage.ULID, cache supersederCache) ([]storage.ULID, error) {
 	if ids, ok := cache[id]; ok {
-		return ids
+		return ids, nil
 	}
 	ids, err := e.store.SupersedersOf(ctx, ws, id)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	if cache != nil {
 		cache[id] = ids
 	}
-	return ids
+	return ids, nil
 }
 
 func (e *Engine) hasSupersessionBetween(ctx context.Context, ws [8]byte, a, b storage.ULID, cache supersederCache) bool {
-	return slices.Contains(e.cachedSuperseders(ctx, ws, a, cache), b) ||
-		slices.Contains(e.cachedSuperseders(ctx, ws, b, cache), a)
-}
-
-// supersessionWalkLimit is how many hops a chain walk may take in vault ws:
-// the vault's retired count plus supersessionMaxDepth of slack. Every
-// intermediate an evolve or a consolidation leaves behind is retired, and the
-// walk refuses a cycle, so such a chain is always walked to its terminus —
-// the 495-version chains real vaults grow are resolved in full. The slack is
-// what remains of the old cap, for chains through ACTIVE nodes: a hand-made
-// RelSupersedes graph, or a Link(relation=supersedes) target, which Link
-// stamps but leaves active. It is also the whole limit when the retired set
-// is unavailable.
-func (e *Engine) supersessionWalkLimit(ctx context.Context, ws [8]byte) int {
-	view, err := e.store.RetiredIDs(ctx, ws)
-	if err != nil {
-		return supersessionMaxDepth
+	first, _ := e.cachedSuperseders(ctx, ws, a, cache)
+	if slices.Contains(first, b) {
+		return true
 	}
-	return view.Len() + supersessionMaxDepth
+	second, _ := e.cachedSuperseders(ctx, ws, b, cache)
+	return slices.Contains(second, a)
 }
 
-// warnChainOnce logs a chain-walk WARN at most once per (vault, node, kind)
-// per process. Each of these conditions is a property of the STORED chain, not
-// of the query, so repeating it on every recall that touches the chain was a
-// flood — a production server logged thousands of depth-cap warnings — and a
-// flood is functionally silent. Once is enough to name the node; the
-// per-recall signal (the abstention reason, chain_truncated) is unchanged.
 var chainWarned sync.Map
 
 func warnChainOnce(ws [8]byte, node storage.ULID, kind, msg string, args ...any) {
@@ -399,8 +345,6 @@ func warnChainOnce(ws [8]byte, node storage.ULID, kind, msg string, args ...any)
 		key[24] = 1
 	case "cycle":
 		key[24] = 2
-	case "truncated":
-		key[24] = 3
 	default:
 		key[24] = 4
 	}
@@ -415,17 +359,9 @@ func (e *Engine) resolveSupersessionHeadCached(ctx context.Context, ws [8]byte, 
 	visited := map[storage.ULID]bool{startID: true}
 
 	var hops supersederCache
-	limit := -1
 	if memo != nil {
 		hops = memo.hops
-		if memo.limit < 0 {
-			memo.limit = e.supersessionWalkLimit(ctx, ws)
-		}
-		limit = memo.limit
-	} else {
-		limit = e.supersessionWalkLimit(ctx, ws)
 	}
-
 	engramOf := func(id storage.ULID) *storage.Engram {
 		if memo != nil {
 			if eng, ok := memo.engs[id]; ok {
@@ -444,12 +380,34 @@ func (e *Engine) resolveSupersessionHeadCached(ctx context.Context, ws [8]byte, 
 
 	var head *storage.Engram
 	var immediate storage.ULID
-	sawSuccessor, sawRetracted, sawHidden, truncated := false, false, false, false
-	depth := 0
-	for ; depth < limit; depth++ {
-		successors := e.cachedSuperseders(ctx, ws, cur, hops)
+	sawSuccessor, sawRetracted, sawHidden := false, false, false
+	version, cacheable := e.store.LineageReadVersion(ctx)
+	cacheable = cacheable && (memo == nil || memo.cacheable && memo.version == version) && gate.req.AsOf == nil && !gate.req.IncludeInvalid
+	if cacheable {
+		if id, ok := e.lineageHeads.lookup(ws, startID, version); ok {
+			if eng := engramOf(id); eng != nil && nameable(eng) && gate.ValidForView(eng) {
+				return supersessionWalk{Head: eng, Immediate: id, OK: true}
+			}
+		}
+	}
+
+	retiredIntermediate := false
+	for {
+		if ctx.Err() != nil {
+			return supersessionWalk{Reason: supersessionBlockNoCurrent}
+		}
+		successors, err := e.cachedSuperseders(ctx, ws, cur, hops)
+		if err != nil {
+			return supersessionWalk{Reason: supersessionBlockNoCurrent}
+		}
 		if len(successors) == 0 {
+			if cacheable && head != nil && head.ID == cur && immediate == cur {
+				e.lineageHeads.remember(ws, visited, cur, version)
+			}
 			break
+		}
+		if cur != startID && !retiredIntermediate {
+			cacheable = false
 		}
 		if len(successors) > 1 {
 			warnChainOnce(ws, cur, "ambiguous", "recall: engram has multiple superseders, leaving un-demoted (logged once per engram per process)", "id", cur.String())
@@ -493,6 +451,8 @@ func (e *Engine) resolveSupersessionHeadCached(ctx context.Context, ws [8]byte, 
 			sawRetracted = true
 			break // superseder retracted → supersession voided at this hop, for every caller
 		}
+
+		retiredIntermediate = eng.State == storage.StateSoftDeleted
 		cur = next
 		if !nameable(eng) {
 			// Hidden from this caller, not yet in this view, or — the ordinary
@@ -515,15 +475,6 @@ func (e *Engine) resolveSupersessionHeadCached(ctx context.Context, ws [8]byte, 
 			head = eng // deepest nameable node valid under the caller's view
 		}
 	}
-	// The walk ran the cap out without reaching a terminus. Deliberately
-	// OVER-reports by one: a chain whose terminus sits at exactly
-	// supersessionMaxDepth hops is flagged truncated because the loop never
-	// gets the iteration that would prove it terminal. Over-warning that a
-	// "current" answer might not be the last word is the safe direction.
-	if depth >= limit {
-		truncated = true
-	}
-
 	if head == nil {
 		// No view-valid successor: not superseded, or nothing this caller's
 		// view can substitute toward — either way, abstain whole.
@@ -533,10 +484,10 @@ func (e *Engine) resolveSupersessionHeadCached(ctx context.Context, ws [8]byte, 
 		case sawRetracted:
 			return supersessionWalk{Reason: supersessionBlockRetracted}
 		case sawHidden:
-			return supersessionWalk{Reason: supersessionBlockHidden, Truncated: truncated}
+			return supersessionWalk{Reason: supersessionBlockHidden}
 		default:
-			return supersessionWalk{Reason: supersessionBlockNoCurrent, Truncated: truncated}
+			return supersessionWalk{Reason: supersessionBlockNoCurrent}
 		}
 	}
-	return supersessionWalk{Head: head, Immediate: immediate, OK: true, Truncated: truncated}
+	return supersessionWalk{Head: head, Immediate: immediate, OK: true}
 }

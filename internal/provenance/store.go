@@ -33,6 +33,14 @@ func NewStore(db *pebble.DB) *Store {
 // No read is required — this is a single O(1) Pebble Set, safe for concurrent
 // goroutines appending to the same or different engram IDs simultaneously.
 func (s *Store) Append(ctx context.Context, ws [8]byte, id [16]byte, entry ProvenanceEntry) error {
+	return appendEntry(s.db, ws, id, entry, pebble.Sync)
+}
+
+func AppendToBatch(batch *pebble.Batch, ws [8]byte, id [16]byte, entry ProvenanceEntry) error {
+	return appendEntry(batch, ws, id, entry, nil)
+}
+
+func appendEntry(writer pebble.Writer, ws [8]byte, id [16]byte, entry ProvenanceEntry, opts *pebble.WriteOptions) error {
 	ts := uint64(entry.Timestamp.UnixNano())
 	seq := globalProvenanceSeq.Add(1)
 	key := keys.ProvenanceSuffixKey(ws, id, ts, seq)
@@ -41,7 +49,7 @@ func (s *Store) Append(ctx context.Context, ws [8]byte, id [16]byte, entry Prove
 	if err != nil {
 		return err
 	}
-	return s.db.Set(key, data, pebble.Sync)
+	return writer.Set(key, data, opts)
 }
 
 // originOperations are the operations that bring an engram into being: a

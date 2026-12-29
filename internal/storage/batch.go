@@ -367,9 +367,10 @@ func (b *pebbleStoreBatch) applyMutationsLocked(ctx context.Context) (unlock fun
 		id ULID
 	}
 	type working struct {
-		eng      *Engram
-		oldState LifecycleState
-		op       string
+		eng         *Engram
+		originalRaw []byte
+		oldState    LifecycleState
+		op          string
 		// dirty: some mutation changed the record, so it is rewritten.
 		// touched: some mutation was an UPDATE of the record (not a quiet
 		// patch), so UpdatedAt moves.
@@ -381,12 +382,12 @@ func (b *pebbleStoreBatch) applyMutationsLocked(ctx context.Context) (unlock fun
 		k := wkey{m.ws, m.id}
 		w, ok := work[k]
 		if !ok {
-			eng, rerr := b.ps.GetEngramUncached(ctx, m.ws, m.id)
+			eng, raw, rerr := b.ps.readEngramWithRaw(ctx, m.ws, m.id)
 			if rerr != nil {
 				unlock()
 				return nil, fmt.Errorf("%s: read engram: %w", m.op, rerr)
 			}
-			w = &working{eng: eng, oldState: eng.State, op: m.op}
+			w = &working{eng: eng, originalRaw: raw, oldState: eng.State, op: m.op}
 			work[k] = w
 			order = append(order, k)
 		}
@@ -413,7 +414,7 @@ func (b *pebbleStoreBatch) applyMutationsLocked(ctx context.Context) (unlock fun
 		if w.touched {
 			w.eng.UpdatedAt = now
 		}
-		erfBytes, eerr := encodeRecordV2(w.eng)
+		erfBytes, eerr := encodeRecordPreservingInline(w.eng, w.originalRaw)
 		if eerr != nil {
 			unlock()
 			return nil, fmt.Errorf("%s: encode: %w", w.op, eerr)

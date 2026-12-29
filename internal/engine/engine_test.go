@@ -45,9 +45,14 @@ func openMemPebble(t testing.TB) *pebble.DB {
 // can build the same environment tests do.
 func testEnv(t testing.TB) (*Engine, func()) {
 	t.Helper()
+	return testEnvWithStoreConfig(t, storage.PebbleStoreConfig{CacheSize: 1000})
+}
+
+func testEnvWithStoreConfig(t testing.TB, cfg storage.PebbleStoreConfig) (*Engine, func()) {
+	t.Helper()
 	db := openMemPebble(t)
 
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
+	store := storage.NewPebbleStore(db, cfg)
 	ftsIdx := fts.New(db)
 
 	// Minimal no-op embedder and adapters

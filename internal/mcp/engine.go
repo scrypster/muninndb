@@ -20,6 +20,7 @@ type EngineInterface interface {
 	Activate(ctx context.Context, req *mbp.ActivateRequest) (*mbp.ActivateResponse, error)
 	Read(ctx context.Context, req *mbp.ReadRequest) (*mbp.ReadResponse, error)
 	Forget(ctx context.Context, req *mbp.ForgetRequest) (*mbp.ForgetResponse, error)
+	ResolveFork(ctx context.Context, req *mbp.ResolveForkRequest) (*mbp.ResolveForkResponse, error)
 	Link(ctx context.Context, req *mbp.LinkRequest) (*mbp.LinkResponse, error)
 	Stat(ctx context.Context, req *mbp.StatRequest) (*mbp.StatResponse, error)
 

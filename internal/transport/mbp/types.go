@@ -457,8 +457,7 @@ type ActivationItem struct {
 	// matched harder) only Score is the predecessor's Final — ScoreComponents
 	// remain this memory's own. SubstitutionBasis repeats the predecessor's
 	// load-bearing measurements in both cases so the score's origin is
-	// unmissable. ChainTruncated: the chain was longer than the walk limit, so
-	// this may not be the very latest version. HeadNotIndexedYet: this memory
+	// unmissable. HeadNotIndexedYet: this memory
 	// has no stored embedding yet (indexing pending) — "not indexed" rather
 	// than "not relevant". All empty on a row that earned its own place at its
 	// own score.
@@ -732,4 +731,19 @@ type PingRequest struct {
 // PongResponse is a keepalive response.
 type PongResponse struct {
 	Data string `msgpack:"data,omitempty" json:"data,omitempty"`
+}
+
+type ResolveForkRequest struct {
+	Vault     string   `json:"vault" msgpack:"vault"`
+	LineageID string   `json:"lineage_id" msgpack:"lineage_id"`
+	KeepID    string   `json:"keep_id" msgpack:"keep_id"`
+	Action    string   `json:"action" msgpack:"action"`
+	UnlinkIDs []string `json:"unlink_ids,omitempty" msgpack:"unlink_ids,omitempty"`
+	RetireIDs []string `json:"retire_ids,omitempty" msgpack:"retire_ids,omitempty"`
+}
+
+type ResolveForkResponse struct {
+	LineageID string `json:"lineage_id" msgpack:"lineage_id"`
+	KeepID    string `json:"keep_id" msgpack:"keep_id"`
+	Action    string `json:"action" msgpack:"action"`
 }

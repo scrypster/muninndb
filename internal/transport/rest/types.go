@@ -34,6 +34,8 @@ type LinkRequest struct {
 	Vault    string  `json:"vault,omitempty"`
 }
 type LinkResponse = mbp.LinkResponse
+type ResolveForkRequest = mbp.ResolveForkRequest
+type ResolveForkResponse = mbp.ResolveForkResponse
 type ForgetRequest = mbp.ForgetRequest
 type ForgetResponse = mbp.ForgetResponse
 type StatRequest = mbp.StatRequest

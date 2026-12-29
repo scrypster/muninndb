@@ -360,7 +360,8 @@ type Engine struct {
 	// several stripes at once, always taken in ascending stripe order
 	// (lockSupersedeTargets); evolve and Link hold exactly one and wait for no
 	// other evolve stripe while they do.
-	evolveLocks [upsertKeyStripes]sync.Mutex
+	evolveLocks  [upsertKeyStripes]sync.Mutex
+	lineageHeads lineageHeadCache
 
 	// dedupReinforceTimes tracks, per engram ID, the last time the content-hash
 	// dedup channel (#682) reinforced it via TouchAccess — keyed separately
@@ -1360,6 +1361,10 @@ func observeWriteFloor(vaultName, inlineMode string, eng *storage.Engram) {
 
 // Write implements mbp.EngineAPI.Write.
 func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteResponse, error) {
+	return e.writeWithPreflight(ctx, req, nil)
+}
+
+func (e *Engine) writeWithPreflight(ctx context.Context, req *mbp.WriteRequest, preflight func([8]byte) error) (*mbp.WriteResponse, error) {
 	// Label pipeline: create/evolve provenance records the writer's hashed
 	// session and credential, so a later label can tell self-labelling.
 	ctx = e.withWriterIdentity(ctx)
@@ -1408,6 +1413,11 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 	key := contentKey{wsPrefix, storage.ContentHash(req.Content)}
 	unlock := sync.OnceFunc(e.contentLocks.Lock(key))
 	defer unlock()
+	if preflight != nil {
+		if err := preflight(wsPrefix); err != nil {
+			return nil, err
+		}
+	}
 	existing, err := e.store.FindDuplicate(ctx, key.ws, key.hash, req.Content, time.Now())
 	if err != nil {
 		return nil, err
@@ -1433,7 +1443,7 @@ func (e *Engine) Write(ctx context.Context, req *mbp.WriteRequest) (*mbp.WriteRe
 			return nil, splitErr
 		}
 		eng.Associations = ordinary
-		err = e.commitNewEngramSuperseding(ctx, wsPrefix, eng, declared)
+		err = e.commitNewEngramSuperseding(ctx, vaultName, wsPrefix, eng, declared)
 		eng.Associations = edges
 	} else {
 		err = e.commitAndIndex(wsPrefix, func() error {
@@ -2211,7 +2221,6 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 		// keeps them honest.
 		if (scored.SubstitutedFor != storage.ULID{}) {
 			items[i].SubstitutedFor = scored.SubstitutedFor.String()
-			items[i].ChainTruncated = scored.ChainTruncated
 			items[i].HeadNotIndexedYet = scored.HeadNotIndexedYet
 			if b := scored.SubstitutionBasis; b != nil {
 				items[i].SubstitutionBasis = &mbp.SubstitutionBasis{
@@ -2660,7 +2669,7 @@ func (e *Engine) Link(ctx context.Context, req *mbp.LinkRequest) (*mbp.LinkRespo
 		mu := e.evolveLock(wsPrefix, targetID)
 		mu.Lock()
 		defer mu.Unlock()
-		if err := e.refuseSupersededEvolveTarget(ctx, wsPrefix, targetID, sourceID); err != nil {
+		if err := e.refuseSupersededEvolveTarget(ctx, req.Vault, wsPrefix, targetID, sourceID); err != nil {
 			return nil, err
 		}
 	}
@@ -3320,7 +3329,7 @@ func (e *Engine) SetTrust(ctx context.Context, vault, id, trust string) error {
 	mu := e.evolveLock(ws, ulid)
 	mu.Lock()
 	defer mu.Unlock()
-	if err := e.refuseSupersededTrustTarget(ctx, ws, ulid); err != nil {
+	if err := e.refuseSupersededTrustTarget(ctx, vault, ws, ulid); err != nil {
 		return err
 	}
 	if err := e.store.UpdateTrust(ctx, ws, ulid, level); err != nil {
@@ -3498,7 +3507,7 @@ func (e *Engine) evolveAtInternal(ctx context.Context, vault, oldID, newContent,
 
 	// Refuse to fork: a target that already has a successor gets an error
 	// naming the current head instead of a second, rival successor.
-	if err := e.refuseSupersededEvolveTarget(ctx, wsPrefix, oldULID, storage.ULID{}); err != nil {
+	if err := e.refuseSupersededEvolveTarget(ctx, vault, wsPrefix, oldULID, storage.ULID{}); err != nil {
 		return nil, err
 	}
 
@@ -3880,11 +3889,54 @@ func (e *Engine) Consolidate(ctx context.Context, vault string, ids []string, me
 	if len(ids) > 50 {
 		return nil, fmt.Errorf("consolidate: too many ids (max 50, got %d)", len(ids))
 	}
-	wsPrefix := e.store.ResolveVaultPrefix(vault)
-	mergedResp, err := e.Write(ctx, &mbp.WriteRequest{
+	wsPrefix, release, err := e.vaults.BeginWrite(vault)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	var warnings []string
+	var targets []storage.ULID
+	names := make(map[storage.ULID]string, len(ids))
+	for _, id := range ids {
+		parsed, err := storage.ParseULID(id)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("failed to supersede %s: %v", id, err))
+			continue
+		}
+		if _, seen := names[parsed]; !seen {
+			targets = append(targets, parsed)
+			names[parsed] = id
+		}
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("%w: consolidate requires a valid source id", ErrInvalidID)
+	}
+	var eligible []storage.ULID
+	var unlock func()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	mergedResp, err := e.writeWithPreflight(ctx, &mbp.WriteRequest{
 		Vault:   vault,
 		Concept: "Consolidated memory",
 		Content: mergedContent,
+	}, func(ws [8]byte) error {
+		unlock = e.lockSupersedeTargets(ws, targets)
+		var refused []error
+		for _, id := range targets {
+			if err := e.checkSupersedeTarget(ctx, vault, ws, id, storage.ULID{}); err != nil {
+				refused = append(refused, err)
+				warnings = append(warnings, fmt.Sprintf("failed to supersede %s: %v", names[id], err))
+				continue
+			}
+			eligible = append(eligible, id)
+		}
+		if len(eligible) == 0 {
+			return fmt.Errorf("no eligible consolidation sources: %w", errors.Join(refused...))
+		}
+		return ctx.Err()
 	})
 	if err != nil {
 		return nil, fmt.Errorf("consolidate: write merged: %w", err)
@@ -3894,57 +3946,13 @@ func (e *Engine) Consolidate(ctx context.Context, vault string, ids []string, me
 		return nil, fmt.Errorf("consolidate: parse merged id: %w", err)
 	}
 
-	// NEVER archive the merged result itself. Write is exact-content deduplicated,
-	// so when mergedContent matches an input byte-for-byte — the NATURAL case,
-	// because the obvious merged text for a set of near-duplicates is usually one
-	// of them verbatim — Write returns THAT input's existing id rather than
-	// creating a new engram. Archiving every input then soft-deletes the very
-	// engram just returned as the survivor, and the fact disappears from recall
-	// while the response still reports success and names the (now dead) id.
-	//
-	// Verified before this guard: consolidate(ids=[A,B], merged=<A's content>)
-	// returned {"id": A, "archived": [A, B]} and left BOTH soft-deleted, so a
-	// caller using the merge tool exactly as documented lost the memory.
 	var archived []string
-	var warnings []string
-	// Compare PARSED ULIDs, not raw strings: ULID parsing is case-insensitive
-	// and Forget accepts lowercase ids, so a lowercase input whose content
-	// matched the merge text slipped past a string comparison and the survivor
-	// was archived anyway — the same data loss through a one-character-class
-	// gap (adversarial review of #754, finding 7).
 	now := time.Now()
-	for _, id := range ids {
-		inputULID, parseErr := storage.ParseULID(id)
-		if parseErr == nil {
-			if inputULID == mergedULID {
-				// This input IS the merged result (dedup hit). Keep it alive; it
-				// is the consolidated memory the caller is being handed.
-				continue
-			}
-		} else {
-			// An unparseable input can be neither compared to the merged id nor
-			// superseded. Say so instead of silently dropping it.
-			warnings = append(warnings, fmt.Sprintf("failed to supersede %s: %v", id, parseErr))
+	for _, inputULID := range eligible {
+		if inputULID == mergedULID {
 			continue
 		}
-
-		// Supersede = declared edge + soft-delete + closed ValidUntil stamp, in
-		// ONE atomic batch per source. Per-source rather than one batch for all
-		// of them so a single unreadable id degrades to a warning (the previous
-		// per-id Forget behaviour) instead of failing the whole merge — and a
-		// crash mid-loop leaves each already-processed source fully declared,
-		// never archived-without-an-edge. The remaining sources stay live beside
-		// the merged engram, which is exactly what a crash between the merged
-		// Write and the old archive loop already produced.
-		//
-		// A source that was ALREADY superseded gains a SECOND superseder, which
-		// the chain walk reports as a fork and refuses to resolve — the designed
-		// response to two rival replacements, and reachable only by a caller who
-		// consolidates a memory they have already evolved away. Deliberately not
-		// pre-screened: skipping such a source would report it as archived while
-		// leaving it live and unlinked, which is the response-asserts-something-
-		// untrue class the survivor guard above exists to prevent. Pinned by
-		// TestConsolidate_AlreadySupersededSourceForksAndRefuses.
+		id := names[inputULID]
 		supersedes := &storage.Association{
 			TargetID:      inputULID,
 			RelType:       storage.RelSupersedes,
@@ -4188,6 +4196,9 @@ func (e *Engine) VaultPlasticityConfig(vaultName string) *auth.PlasticityConfig 
 	if e.authStore == nil {
 		return nil
 	}
+	if vaultName == "" {
+		vaultName = "default"
+	}
 	vaultCfg, err := e.authStore.GetVaultConfig(vaultName)
 	if err != nil {
 		return nil
@@ -4196,13 +4207,7 @@ func (e *Engine) VaultPlasticityConfig(vaultName string) *auth.PlasticityConfig 
 }
 
 func (e *Engine) ResolveVaultPlasticity(vaultName string) auth.ResolvedPlasticity {
-	if e.authStore != nil {
-		vaultCfg, err := e.authStore.GetVaultConfig(vaultName)
-		if err == nil {
-			return auth.ResolvePlasticity(vaultCfg.Plasticity)
-		}
-	}
-	return auth.ResolvePlasticity(nil)
+	return auth.ResolvePlasticity(e.VaultPlasticityConfig(vaultName))
 }
 
 // resolveSemanticBaseline resolves the COG-26 semantic-abstention baseline b

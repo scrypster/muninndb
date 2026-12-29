@@ -25,6 +25,7 @@ var allMCPTools = []string{
 	"muninn_contradictions",
 	"muninn_status",
 	"muninn_evolve",
+	"muninn_resolve_fork",
 	"muninn_consolidate",
 	"muninn_session",
 	"muninn_decide",
@@ -504,6 +505,15 @@ func TestSmoke_AllMCPTools(t *testing.T) {
 		})
 		if errVal, hasErr := result["error"]; hasErr {
 			t.Errorf("muninn_evolve returned error field: %v", errVal)
+		}
+	})
+
+	t.Run("muninn_resolve_fork", func(t *testing.T) {
+		_, err := mcpToolNoFail(t, tok, "muninn_resolve_fork", map[string]any{
+			"vault": vault, "lineage_id": idA, "keep_id": idB, "action": "retire_other",
+		})
+		if err == nil || !strings.Contains(err.Error(), "-32602") || !strings.Contains(err.Error(), "retire_ids") {
+			t.Fatalf("missing retirement consent: %v", err)
 		}
 	})
 

@@ -185,7 +185,7 @@ components:
             $ref: "#/components/schemas/InlineEntity"
         relationships:
           type: array
-          description: "Inline edges from this engram to existing engrams, by relation name. On a write that creates an engram, a `supersedes` relationship is a declaration with the same meaning and effect as POST /api/link with the supersedes relation: the target is retired (its valid_until is stamped if it was open; it stays readable as history) in the same atomic commit as the write. The write is refused and nothing is stored when the target cannot be superseded — 400 if it does not exist in this vault, 409 if it is forgotten or already has a successor (the message names the current version), 403 for an append-mode credential, 422 if the vault's inline_enrichment is background_only (which ignores caller relationships) or the request also declares another relation to the same target at the same weight. Not applied when the write resolves to an engram that already exists: identical content (the response carries hint duplicate_content) or upsert_mode. Other relations are stored as plain edges."
+          description: "Inline edges from this engram to existing engrams, by relation name. On a write that creates an engram, a `supersedes` relationship is a declaration with the same meaning and effect as POST /api/link with the supersedes relation: the target is retired (its valid_until is stamped if it was open; it stays readable as history) in the same atomic commit as the write. The write is refused and nothing is stored when the target cannot be superseded — 400 if it does not exist in this vault, 409 if it is forgotten or already has a successor (the message names the current version only if visible), 403 for an append-mode credential, 422 if the vault's inline_enrichment is background_only (which ignores caller relationships) or the request also declares another relation to the same target at the same weight. Not applied when the write resolves to an engram that already exists: identical content (the response carries hint duplicate_content) or upsert_mode. Other relations are stored as plain edges."
           items:
             $ref: "#/components/schemas/InlineRelationship"
         associations:
@@ -813,8 +813,8 @@ components:
         chain_truncated:
           type: boolean
           description: >-
-            COG-28: the declared version chain was longer than the walk limit, so the
-            returned memory may not be the very latest version.
+            Reserved for compatibility. The server follows the chain without a depth limit
+            and omits this field.
         head_not_indexed_yet:
           type: boolean
           description: >-
@@ -1407,6 +1407,68 @@ components:
           type: array
           items:
             type: string
+
+    ResolveForkRequest:
+      type: object
+      required: [lineage_id, keep_id, action]
+      description: >
+        The selected IDs must match the entire fork. A changed branch set,
+        a cycle or an unresolved nested fork causes a conflict.
+      properties:
+        vault:
+          type: string
+        lineage_id:
+          type: string
+          description: ID of the predecessor with competing successors.
+        keep_id:
+          type: string
+          description: ID of the direct successor to keep.
+        action:
+          type: string
+          enum: [unlink, retire_other]
+        unlink_ids:
+          type: array
+          description: For unlink only. List every other direct successor to detach without deleting its branch.
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: string
+        retire_ids:
+          type: array
+          description: For retire_other only. Consent to soft-delete every rival successor and all its descendants by listing each ID.
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: string
+      oneOf:
+        - required: [unlink_ids]
+          properties:
+            action:
+              enum: [unlink]
+          not:
+            required: [retire_ids]
+            properties:
+              retire_ids: {}
+        - required: [retire_ids]
+          properties:
+            action:
+              enum: [retire_other]
+          not:
+            required: [unlink_ids]
+            properties:
+              unlink_ids: {}
+
+    ResolveForkResponse:
+      type: object
+      required: [lineage_id, keep_id, action]
+      properties:
+        lineage_id:
+          type: string
+        keep_id:
+          type: string
+        action:
+          type: string
+          enum: [unlink, retire_other]
 
     ConsolidateRequest:
       type: object
@@ -2589,7 +2651,7 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
         "409":
-          description: "Idempotency key collision; or the write declares an inline supersedes whose target is forgotten or already has a successor (the message says what was and was not stored and names the current version)."
+          description: "Idempotency key collision; or the write declares an inline supersedes whose target is forgotten or already has a successor (the message says what was and was not stored and names the current version only if visible)."
           content:
             application/json:
               schema:
@@ -3340,6 +3402,42 @@ paths:
           $ref: "#/components/responses/InternalServerError"
 
   # ── Cognitive ─────────────────────────────────────────────────────────────
+
+  /api/engrams/resolve-fork:
+    post:
+      tags: [cognitive]
+      operationId: resolveFork
+      summary: Resolve a version fork and record the decision in provenance.
+      description: Requires full mode. Withdraw competing supersession links and optionally retire those branches.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResolveForkRequest"
+      responses:
+        "200":
+          description: The fork resolution committed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResolveForkResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "421":
+          $ref: "#/components/responses/NotCortex"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
 
   /api/consolidate:
     post:

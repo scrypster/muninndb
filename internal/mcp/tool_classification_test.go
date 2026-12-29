@@ -99,6 +99,7 @@ var expectedToolClassification = map[string]toolClass{
 	// muninn_state, with expect_state optional — see
 	// TestDispatch_WriteMode_AllowsCompareAndSetArchive.
 	"muninn_compare_and_set": classMutating,
+	"muninn_resolve_fork":    classMutating,
 	"muninn_consolidate":     classMutating,
 	// Privileged on top of being mutating: dispatchToolCall additionally
 	// requires a full-mode mk_ key and the MUNINN_AGENT_VAULT_CREATE opt-in,

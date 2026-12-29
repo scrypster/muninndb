@@ -299,6 +299,12 @@ func (s *MCPServer) dispatchToolCall(ctx context.Context, w http.ResponseWriter,
 	// types, so only the guard condition needed to include capabilities.
 	if a.IsAPIKey || a.IsCapability {
 		toolName := req.Params.Name
+		if spec, ok := app.DefaultCatalog().LookupMCP(toolName); ok && spec.FullOnly {
+			if err := app.DefaultCatalog().Authorize(spec, a.Mode, false); err != nil {
+				sendMappedError(w, req.ID, err)
+				return
+			}
+		}
 		switch a.Mode {
 		case auth.ModeObserve:
 			if !isReadOnlyTool(toolName) {
@@ -485,6 +491,7 @@ func (s *MCPServer) toolHandlers() map[string]toolHandlerFunc {
 		"muninn_contradictions": s.handleContradictions,
 		"muninn_status":         s.handleStatus,
 		"muninn_evolve":         s.handleEvolve,
+		"muninn_resolve_fork":   s.handleResolveFork,
 		"muninn_consolidate":    s.handleConsolidate,
 		"muninn_session":        s.handleSession,
 		"muninn_decide":         s.handleDecide,

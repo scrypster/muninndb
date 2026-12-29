@@ -210,6 +210,10 @@ func (a *mcpEngineAdapter) Evolve(ctx context.Context, vault, oldID, newContent,
 	}
 	return res, nil
 }
+func (a *mcpEngineAdapter) ResolveFork(ctx context.Context, req *mbp.ResolveForkRequest) (*mbp.ResolveForkResponse, error) {
+	return a.eng.ResolveFork(ctx, req)
+}
+
 func (a *mcpEngineAdapter) Consolidate(ctx context.Context, vault string, ids []string, merged string) (*ConsolidateResult, error) {
 	res, err := a.eng.Consolidate(ctx, vault, ids, merged)
 	if err != nil {

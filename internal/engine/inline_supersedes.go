@@ -151,11 +151,11 @@ func splitInlineSupersedes(edges []storage.Association) (ordinary, declared []st
 // are 256 stripes, so a write naming hundreds of targets holds most of them for
 // its commit — about 220 for 500 targets — and every evolve and supersedes link
 // on those stripes waits for it.)
-func (e *Engine) lockSupersedeTargets(ws [8]byte, declared []storage.Association) (unlock func()) {
+func (e *Engine) lockSupersedeTargets(ws [8]byte, targets []storage.ULID) (unlock func()) {
 	var seen [len(e.evolveLocks)]bool
-	stripes := make([]uint32, 0, min(len(declared), len(seen)))
-	for i := range declared {
-		s := evolveStripe(ws, declared[i].TargetID)
+	stripes := make([]uint32, 0, min(len(targets), len(seen)))
+	for _, id := range targets {
+		s := evolveStripe(ws, id)
 		if !seen[s] {
 			seen[s] = true
 			stripes = append(stripes, s)
@@ -176,13 +176,13 @@ func (e *Engine) lockSupersedeTargets(ws [8]byte, declared []storage.Association
 // target, under the target's evolveLock, before anything is written. It is
 // Link's own sequence for relation=supersedes, in Link's order: the fork guard
 // first — so a target that already has a successor is refused with the error
-// that names its current version, even when that target is itself soft-deleted
+// that names its visible current version, even when the target is soft-deleted
 // (an evolved predecessor is) — then the endpoint rule.
 //
 // source, when non-zero, is the declaring memory when it already exists:
 // re-declaring the supersession it already holds is not a fork.
-func (e *Engine) checkSupersedeTarget(ctx context.Context, ws [8]byte, target, source storage.ULID) error {
-	if err := e.refuseSupersededEvolveTarget(ctx, ws, target, source); err != nil {
+func (e *Engine) checkSupersedeTarget(ctx context.Context, vault string, ws [8]byte, target, source storage.ULID) error {
+	if err := e.refuseSupersededEvolveTarget(ctx, vault, ws, target, source); err != nil {
 		return err
 	}
 	eng, err := e.store.GetEngram(ctx, ws, target)
@@ -234,12 +234,16 @@ func linkEndpointStateErr(state storage.LifecycleState) error {
 // the moment of the write and never moves a window that is already closed —
 // so a target whose valid_until was already set, including one set in the
 // future, keeps it (and, in the future case, stays current until then).
-func (e *Engine) commitNewEngramSuperseding(ctx context.Context, ws [8]byte, eng *storage.Engram, declared []storage.Association) error {
-	unlock := e.lockSupersedeTargets(ws, declared)
+func (e *Engine) commitNewEngramSuperseding(ctx context.Context, vault string, ws [8]byte, eng *storage.Engram, declared []storage.Association) error {
+	targets := make([]storage.ULID, len(declared))
+	for i := range declared {
+		targets[i] = declared[i].TargetID
+	}
+	unlock := e.lockSupersedeTargets(ws, targets)
 	defer unlock()
 
 	for i := range declared {
-		if err := e.checkSupersedeTarget(ctx, ws, declared[i].TargetID, storage.ULID{}); err != nil {
+		if err := e.checkSupersedeTarget(ctx, vault, ws, declared[i].TargetID, storage.ULID{}); err != nil {
 			return inlineSupersedesRefused(declared[i].TargetID, err)
 		}
 	}

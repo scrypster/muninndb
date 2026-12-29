@@ -53,6 +53,9 @@ func (e *stubEngine) Link(_ context.Context, _ *LinkRequest) (*LinkResponse, err
 	return &LinkResponse{OK: true}, nil
 }
 
+func (e *stubEngine) ResolveFork(_ context.Context, req *ResolveForkRequest) (*ResolveForkResponse, error) {
+	return &ResolveForkResponse{LineageID: req.LineageID, KeepID: req.KeepID, Action: req.Action}, nil
+}
 func (e *stubEngine) Forget(_ context.Context, _ *ForgetRequest) (*ForgetResponse, error) {
 	return &ForgetResponse{OK: true}, nil
 }

@@ -27,6 +27,7 @@ type EngineAPI interface {
 	Subscribe(ctx context.Context, req *SubscribeRequest) (*SubscribeResponse, error)
 	Unsubscribe(ctx context.Context, subID string) error
 	Link(ctx context.Context, req *LinkRequest) (*LinkResponse, error)
+	ResolveFork(ctx context.Context, req *ResolveForkRequest) (*ResolveForkResponse, error)
 	Forget(ctx context.Context, req *ForgetRequest) (*ForgetResponse, error)
 	Stat(ctx context.Context, req *StatRequest) (*StatResponse, error)
 }
@@ -753,6 +754,27 @@ func (s *Server) handleLink(ctx context.Context, corrID uint64, payload []byte, 
 	}
 
 	s.queueFrame(ctx, writeCh, TypeLinkOK, corrID, resp, caps)
+}
+
+func (s *Server) handleResolveFork(ctx context.Context, corrID uint64, payload []byte, writeCh chan *Frame, caps []string) {
+	var req ResolveForkRequest
+	if err := DecodeMsgpack(payload, &req); err != nil {
+		s.queueErrorFrame(ctx, writeCh, corrID, ErrInvalidEngram, "invalid fork resolution request")
+		return
+	}
+	vault, err := s.scopeVault(ctx, req.Vault)
+	if err != nil {
+		s.queueErrorFrame(ctx, writeCh, corrID, ErrAuthFailed, err.Error())
+		return
+	}
+	req.Vault = vault
+	resp, err := s.engine.ResolveFork(ctx, &req)
+	if err != nil {
+		code, msg := app.ToMBP(err)
+		s.queueErrorFrame(ctx, writeCh, corrID, ErrorCode(code), msg)
+		return
+	}
+	s.queueFrame(ctx, writeCh, TypeResolveForkOK, corrID, resp, caps)
 }
 
 func (s *Server) handleForget(ctx context.Context, corrID uint64, payload []byte, writeCh chan *Frame, caps []string) {

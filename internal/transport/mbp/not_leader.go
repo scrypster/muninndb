@@ -1,14 +1,12 @@
 package mbp
 
 import (
-	"errors"
 	"fmt"
+
+	"github.com/scrypster/muninndb/internal/app"
 )
 
-// ErrNotLeader is the sentinel every transport matches with errors.Is to turn a
-// refused write into its own "you are on the wrong node" response. The concrete
-// error is always a *NotLeaderError, which carries the leader hint.
-var ErrNotLeader = errors.New("this node is not the cluster's Cortex; writes are accepted only on the Cortex")
+var ErrNotLeader = app.ErrNotLeader
 
 // NotLeaderError is returned when a client write reaches a node that is not the
 // current Cortex. It carries where to go instead, so a caller can retry against
@@ -36,13 +34,6 @@ var ErrNotLeader = errors.New("this node is not the cluster's Cortex; writes are
 //  4. The precedent is in-tree (principle #7): HandleJoinRequest already rejects
 //     a non-leader join with RejectReason "not cortex" plus CortexID/CortexAddr.
 //     This is the same redirect shape, applied to client writes.
-//
-// RESIDUAL, stated rather than hidden: the gate is evaluated once, at the top of
-// the operation. A node demoted between the check and the commit still commits
-// that one write. Closing that needs the fencing token to be validated on the
-// write path — ValidateFencingToken exists in internal/replication and has no
-// production caller today. Tracked separately; the window is one operation wide
-// and cannot grow with load, whereas the bug being fixed here was unbounded.
 type NotLeaderError struct {
 	// Role is this node's current cluster role ("lobe", "sentinel", "observer",
 	// or "" while a role is being established).

@@ -228,6 +228,7 @@ var mutatingTools = map[string]bool{
 	// misclassification survived, letting an observe-mode credential write
 	// (#731).
 	"muninn_state":                 true,
+	"muninn_resolve_fork":          true,
 	"muninn_consolidate":           true,
 	"muninn_decide":                true,
 	"muninn_restore":               true,

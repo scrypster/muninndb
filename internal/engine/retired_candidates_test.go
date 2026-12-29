@@ -7,6 +7,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"reflect"
@@ -203,7 +204,7 @@ const oldWordingQuery = "smoker fuel pine needles"
 // head surfaced only through an incidental weak match) and every such recall
 // logged depth-cap WARNs — ~15 per recall on a 500-version chain.
 func TestVersionHead_OldVersionEvidenceSurvivesChainPastCap(t *testing.T) {
-	for _, n := range []int{10, 50, 500} {
+	for _, n := range []int{101, 501, 1001} {
 		t.Run(strconv.Itoa(n), func(t *testing.T) {
 			env := openRCEnv(t, vfs.NewMem())
 			defer env.stop()
@@ -235,6 +236,19 @@ func TestVersionHead_OldVersionEvidenceSurvivesChainPastCap(t *testing.T) {
 			}
 			if w := buf.String(); strings.Contains(w, "depth cap") || strings.Contains(w, "walk limit") {
 				t.Errorf("chain of %d: walk-limit WARN logged: %q", n, w)
+			}
+			stale := func() error {
+				_, err := env.eng.Evolve(env.ctx, "default", ids[0], "Stale update", "", nil, "")
+				return err
+			}
+			if err := stale(); !errors.Is(err, ErrEvolveTargetSuperseded) || !strings.Contains(err.Error(), head) {
+				t.Errorf("stale evolve must name %s: %v", head, err)
+			}
+			if _, err := env.eng.Claim(env.ctx, "default", head, "another-crew", 300); err != nil {
+				t.Fatal(err)
+			}
+			if err := stale(); !errors.Is(err, ErrEvolveTargetSuperseded) || strings.Contains(err.Error(), head) {
+				t.Errorf("stale evolve must redact leased head: %v", err)
 			}
 		})
 	}
@@ -755,12 +769,7 @@ func TestRecall_VaultWithoutRetiredUsesPlainSearch(t *testing.T) {
 	}
 }
 
-// A walk that genuinely runs out of its limit — only possible through ACTIVE
-// nodes joined by hand-written RelSupersedes edges, since every evolve
-// intermediate is retired and counted into the limit — still substitutes,
-// still flags chain_truncated on every recall, but WARNs once per chain per
-// process instead of once per recall (the flood a production server showed).
-func TestVersionHead_WalkLimitWarnsOncePerChain(t *testing.T) {
+func TestVersionHead_ActiveChainResolvesToTerminus(t *testing.T) {
 	env := openRCEnv(t, vfs.NewMem())
 	defer env.stop()
 	ids := oldWordingChain(env, 2) // v0 retired by a real evolve; ids[1] active
@@ -790,23 +799,14 @@ func TestVersionHead_WalkLimitWarnsOncePerChain(t *testing.T) {
 	}
 	env.eng.waitWriteTimeIdle()
 
-	buf := captureWarn(t)
 	for round := 0; round < 3; round++ {
 		resp, err := env.eng.Activate(env.ctx, &mbp.ActivateRequest{Vault: "default", Context: []string{oldWordingQuery}, MaxResults: 10, ReadOnly: true})
 		if err != nil {
 			t.Fatal(err)
 		}
-		truncated := false
-		for _, a := range resp.Activations {
-			if a.SubstitutedFor == ids[0] && a.ChainTruncated {
-				truncated = true
-			}
+		sub := substitutedItem(resp)
+		if sub == nil || sub.ID != prev || sub.SubstitutedFor != ids[0] || sub.ChainTruncated {
+			t.Fatalf("round %d: want untruncated substitution to %s, got %+v", round, prev, sub)
 		}
-		if !truncated {
-			t.Fatalf("round %d: expected a truncated substitution for %s, got %+v (abstained=%q)", round, ids[0], resp.Activations, resp.AbstainedReason)
-		}
-	}
-	if n := strings.Count(buf.String(), "chain walk limit"); n != 1 {
-		t.Errorf("walk-limit WARN logged %d times over 3 recalls of one chain, want exactly 1", n)
 	}
 }

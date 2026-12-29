@@ -33,28 +33,30 @@ const (
 
 // Message type constants
 const (
-	TypeHello        uint8 = 0x01
-	TypeHelloOK      uint8 = 0x02
-	TypeWrite        uint8 = 0x03
-	TypeWriteOK      uint8 = 0x04
-	TypeRead         uint8 = 0x05
-	TypeReadResp     uint8 = 0x06
-	TypeActivate     uint8 = 0x07
-	TypeActivateResp uint8 = 0x08
-	TypeSubscribe    uint8 = 0x09
-	TypeSubOK        uint8 = 0x0A
-	TypeActivation   uint8 = 0x0B
-	TypeLink         uint8 = 0x0C
-	TypeLinkOK       uint8 = 0x0D
-	TypeForget       uint8 = 0x0E
-	TypeForgetOK     uint8 = 0x0F
-	TypeUnsub        uint8 = 0x10
-	TypeUnsubOK      uint8 = 0x11
-	TypeStat         uint8 = 0x12
-	TypeStatResp     uint8 = 0x13
-	TypePing         uint8 = 0x14
-	TypePong         uint8 = 0x15
-	TypeError        uint8 = 0xFF
+	TypeHello         uint8 = 0x01
+	TypeHelloOK       uint8 = 0x02
+	TypeWrite         uint8 = 0x03
+	TypeWriteOK       uint8 = 0x04
+	TypeRead          uint8 = 0x05
+	TypeReadResp      uint8 = 0x06
+	TypeActivate      uint8 = 0x07
+	TypeActivateResp  uint8 = 0x08
+	TypeSubscribe     uint8 = 0x09
+	TypeSubOK         uint8 = 0x0A
+	TypeActivation    uint8 = 0x0B
+	TypeLink          uint8 = 0x0C
+	TypeLinkOK        uint8 = 0x0D
+	TypeForget        uint8 = 0x0E
+	TypeForgetOK      uint8 = 0x0F
+	TypeUnsub         uint8 = 0x10
+	TypeUnsubOK       uint8 = 0x11
+	TypeStat          uint8 = 0x12
+	TypeStatResp      uint8 = 0x13
+	TypePing          uint8 = 0x14
+	TypePong          uint8 = 0x15
+	TypeResolveFork   uint8 = 0x16
+	TypeResolveForkOK uint8 = 0x17
+	TypeError         uint8 = 0xFF
 
 	// Cluster: replication stream
 	TypeReplEntry uint8 = 0x20 // single replication log entry

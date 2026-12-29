@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -150,39 +151,36 @@ func TestConsolidate_ManySourcesOneHeadIsNotAmbiguous(t *testing.T) {
 	}
 }
 
-// A source that was ALREADY superseded gains a second superseder, which the
-// walk correctly reports as a FORK: two rival replacements for one record, and
-// nothing in the data says which is authoritative. Recall refuses and names the
-// refusal rather than guessing — the designed response, and reachable only by a
-// caller who consolidates a memory they have already evolved away.
-//
-// Pinned so the behaviour is a recorded decision rather than a surprise. The
-// alternative — silently skipping such a source — was rejected: consolidate
-// would then report it as archived while leaving it live and unlinked, which is
-// the response-asserts-something-untrue class the survivor guard exists to
-// prevent.
-func TestConsolidate_AlreadySupersededSourceForksAndRefuses(t *testing.T) {
+func TestConsolidate_SkipsAlreadySupersededSourceWithWarning(t *testing.T) {
 	h, cleanup := newVersionHeadHarness(t)
 	defer cleanup()
 
 	original := h.write("sweeper cadence",
 		"Telemetry rows older than ninety days are purged nightly by the vacuum sweeper.")
-	h.evolve(original, "sweeper cadence", "Telemetry rows are purged weekly instead.")
+	head := h.evolve(original, "sweeper cadence", "Telemetry rows are purged weekly instead.")
 
 	other := h.write("sweeper owner", "The vacuum sweeper purge job is owned by the platform rota.")
-	if _, err := h.eng.Consolidate(h.ctx, "default", []string{original, other},
-		"Aged instrumentation records are compacted into cold shards each quarter."); err != nil {
+	result, err := h.eng.Consolidate(h.ctx, "default", []string{original, other},
+		"Aged instrumentation records are compacted into cold shards each quarter.")
+	if err != nil {
 		t.Fatalf("consolidate: %v", err)
 	}
 
-	gate := newVisibilityGate(&activation.ActivateRequest{}, time.Now())
-	walk := h.eng.resolveSupersessionHead(h.ctx, h.ws, h.mustParse(original), gate,
-		func(*storage.Engram) bool { return true })
-	if walk.OK {
-		t.Errorf("a source with two rival superseders resolved to %s — the walk must refuse a fork, not pick one", walk.Head.ID)
+	if len(result.Warnings) != 1 || len(result.Archived) != 1 || result.Archived[0] != other {
+		t.Fatalf("unexpected consolidation result: %+v", result)
 	}
-	if walk.Reason != supersessionBlockAmbiguous {
-		t.Errorf("refusal reason = %q, want %q — the abstention must name the fork so an agent can act on it",
-			walk.Reason, supersessionBlockAmbiguous)
+	if got := supersedersOf(t, h, original); len(got) != 1 || got[0] != head {
+		t.Fatalf("a stale source acquired a rival successor: %v", got)
+	}
+}
+
+func TestConsolidateAllSupersededLeavesNoOrphan(t *testing.T) {
+	h, cleanup := newVersionHeadHarness(t)
+	defer cleanup()
+	a, b, _ := seedConsolidation(h)
+	before := h.countEngrams()
+	_, err := h.eng.Consolidate(h.ctx, "default", []string{a, b}, "This stale merge must never be stored.")
+	if !errors.Is(err, ErrEvolveTargetSuperseded) || h.countEngrams() != before {
+		t.Fatalf("records before %d after %d, error %v", before, h.countEngrams(), err)
 	}
 }

@@ -884,7 +884,7 @@ func TestDispatch_ObserveMode_AllMutatingToolsBlocked(t *testing.T) {
 	}
 }
 
-func TestDispatch_WriteMode_AllMutatingToolsAllowed(t *testing.T) {
+func TestDispatch_WriteMode_MutatingToolPermissions(t *testing.T) {
 	store := newMockKeyStore(auth.APIKey{
 		ID: "wrt-all", Vault: "v", Mode: auth.ModeWrite,
 	})
@@ -894,12 +894,6 @@ func TestDispatch_WriteMode_AllMutatingToolsAllowed(t *testing.T) {
 		if expectedToolClassification[name] == classRead {
 			continue
 		}
-		// muninn_create_workflow_vault is a privileged mutating tool: although
-		// classified mutating (so observe-mode keys are blocked by mode
-		// enforcement), it additionally requires a full-mode mk_ key via the
-		// recursion guard. Write-mode is correctly rejected. See
-		// TestCreateWorkflowVault_NonFullKeyRejected. This is why "write mode
-		// admits every mutating tool" is true of all but this one.
 		if name == "muninn_create_workflow_vault" {
 			continue
 		}
@@ -907,6 +901,12 @@ func TestDispatch_WriteMode_AllMutatingToolsAllowed(t *testing.T) {
 		w := doAuthenticatedPost(srv, "mk_wrt-all", body)
 		var resp JSONRPCResponse
 		json.NewDecoder(w.Body).Decode(&resp)
+		if name == "muninn_resolve_fork" {
+			if resp.Error == nil || resp.Error.Code != -32001 {
+				t.Errorf("write mode may not resolve forks: %+v", resp.Error)
+			}
+			continue
+		}
 		if resp.Error != nil && strings.Contains(resp.Error.Message, "forbidden") {
 			t.Errorf("write-mode key should be allowed to call mutating tool %s, got: %s", name, resp.Error.Message)
 		}

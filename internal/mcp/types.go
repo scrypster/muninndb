@@ -315,9 +315,6 @@ type MemoryAnnotations struct {
 	// only the score is the predecessor's — the components remain this
 	// memory's own. SubstitutionBasis repeats the predecessor's load-bearing
 	// measurements in both cases so the score's origin is unmissable.
-	// ChainTruncated: the version chain was longer than the walk limit, so this
-	// may not be the very latest version. HeadNotIndexedYet: this memory has no
-	// embedding yet (indexing pending) — "not indexed", not "not relevant".
 	SubstitutedFor    string             `json:"substituted_for,omitempty"`
 	SubstitutionBasis *SubstitutionBasis `json:"substitution_basis,omitempty"`
 	ChainTruncated    bool               `json:"chain_truncated,omitempty"`

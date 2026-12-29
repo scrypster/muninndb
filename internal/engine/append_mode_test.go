@@ -164,6 +164,7 @@ func guardedOps(eng *Engine, ap context.Context) map[string]func() error {
 		"AdjustConfidence":     func() error { _, e := eng.AdjustConfidence(ap, v, z, 0.1, z, false, "r", "c"); return e },
 		"UpdateLifecycleState": func() error { return eng.UpdateLifecycleState(ap, v, id, "archived") },
 		"SetTrust":             func() error { return eng.SetTrust(ap, v, id, "verified") },
+		"ResolveFork":          func() error { _, e := eng.ResolveFork(ap, &mbp.ResolveForkRequest{Vault: v, LineageID: id}); return e },
 		"Consolidate":          func() error { _, e := eng.Consolidate(ap, v, []string{id}, "m"); return e },
 		"MergeDuplicates":      func() error { _, e := eng.MergeDuplicates(ap, v, [8]byte{}, storage.DuplicateCluster{}); return e },
 		"Decide":               func() error { _, e := eng.Decide(ap, v, "d", "r", nil, nil); return e },

@@ -270,7 +270,7 @@ type ScoredEngram struct {
 	NewestOfCluster      bool
 	PossiblySupersededBy storage.ULID
 
-	// SubstitutedFor / SubstitutionBasis / ChainTruncated / HeadNotIndexedYet
+	// SubstitutedFor / SubstitutionBasis / HeadNotIndexedYet
 	// are set by COG-28 version-head substitution (#763,
 	// engine_version_head.go) on a row that was INJECTED because the query's
 	// evidence reached a superseded predecessor of this engram's declared
@@ -290,16 +290,8 @@ type ScoredEngram struct {
 	// which is why the attribution is mandatory rather than optional (design
 	// §5.4). nil on non-substituted rows.
 	//
-	// ChainTruncated marks a walk that hit the chain walk limit (the vault's
-	// retired count + supersessionMaxDepth, engine_supersession.go): the
-	// injected row is the deepest node within the limit and may not be the
-	// chain's true terminus. A chain of retired (evolve/consolidate)
-	// intermediates cannot reach it; a chain through active nodes can. HeadNotIndexedYet marks an injected head with no stored
-	// embedding — "not indexed yet" rather than "not relevant", the
-	// loud-degradation doctrine applied to the fresh-evolve window.
 	SubstitutedFor    storage.ULID
 	SubstitutionBasis *ScoreComponents
-	ChainTruncated    bool
 	HeadNotIndexedYet bool
 
 	// Admission records HOW this row entered the response — see the Admission

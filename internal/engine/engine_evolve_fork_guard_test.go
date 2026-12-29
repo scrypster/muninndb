@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
@@ -76,8 +77,8 @@ func TestEvolve_ForgottenHeadIsAClearErrorNotAFork(t *testing.T) {
 	if err == nil {
 		t.Fatal("evolve of a memory whose successor was forgotten succeeded — that forks the chain")
 	}
-	if !errors.Is(err, ErrEvolveTargetSuperseded) || !strings.Contains(err.Error(), b) || !strings.Contains(err.Error(), "forgotten") {
-		t.Errorf("want a superseded-target error naming forgotten successor %s, got: %v", b, err)
+	if !errors.Is(err, ErrEvolveTargetSuperseded) || strings.Contains(err.Error(), b) || !strings.Contains(err.Error(), "forgotten") {
+		t.Errorf("want a superseded-target error redacting forgotten successor %s, got: %v", b, err)
 	}
 	if got := supersedersOf(t, h, a); len(got) != 1 {
 		t.Errorf("%s superseders = %v, want only the original successor", a, got)
@@ -149,12 +150,6 @@ func TestEvolve_GuardIsNotStarvedByOtherIncomingLinks(t *testing.T) {
 	}
 }
 
-// TestEvolve_ForkRepairAdviceWorks follows the fork error's own advice end to
-// end. A SOFT forget does not repair a fork: the forgotten branch keeps its
-// supersedes link, and recall's head walk still sees two successors and
-// abstains as ambiguous — so the guard keeps refusing, consistently with
-// recall, and the advice says hard-forget. A hard forget removes the branch
-// and its link; then the guard names the surviving head and recall resolves.
 func TestEvolve_ForkRepairAdviceWorks(t *testing.T) {
 	h, cleanup := newVersionHeadHarness(t)
 	defer cleanup()
@@ -172,8 +167,8 @@ func TestEvolve_ForkRepairAdviceWorks(t *testing.T) {
 		return err
 	}
 	err := evolveRoot()
-	if err == nil || !strings.Contains(err.Error(), "forked") || !strings.Contains(err.Error(), "hard=true") {
-		t.Fatalf("want the fork error with hard-forget advice, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "forked") || !strings.Contains(err.Error(), "muninn_resolve_fork") {
+		t.Fatalf("want the fork error with repair advice, got %v", err)
 	}
 	// Soft forget: not a repair (recall would still abstain), so still refused.
 	if _, err := h.eng.Forget(h.ctx, &mbp.ForgetRequest{Vault: "default", ID: b2}); err != nil {
@@ -182,13 +177,12 @@ func TestEvolve_ForkRepairAdviceWorks(t *testing.T) {
 	if err := evolveRoot(); err == nil || !strings.Contains(err.Error(), "forked") {
 		t.Fatalf("after a soft forget the fork still exists for recall; want the fork error, got %v", err)
 	}
-	// The advice: hard-forget one branch.
-	if _, err := h.eng.Forget(h.ctx, &mbp.ForgetRequest{Vault: "default", ID: b2, Hard: true}); err != nil {
+	if _, err := h.eng.ResolveFork(withMode(auth.ModeFull), &mbp.ResolveForkRequest{Vault: "default", LineageID: root, KeepID: b1, Action: "unlink", UnlinkIDs: []string{b2}}); err != nil {
 		t.Fatal(err)
 	}
 	err = evolveRoot()
 	if !errors.Is(err, ErrEvolveTargetSuperseded) || strings.Contains(err.Error(), "forked") || !strings.Contains(err.Error(), b1) {
-		t.Fatalf("after hard-forgetting one branch: err = %v, want the ordinary superseded error naming %s", err, b1)
+		t.Fatalf("after unlinking one branch: err = %v, want the ordinary superseded error naming %s", err, b1)
 	}
 	gate := newVisibilityGate(&activation.ActivateRequest{}, time.Now())
 	walk := h.eng.resolveSupersessionHead(h.ctx, h.ws, h.mustParse(root), gate, func(*storage.Engram) bool { return true })
@@ -246,5 +240,84 @@ func TestLinkSupersedes_RacingAnEvolveNeverForks(t *testing.T) {
 		if (evErr == nil) == (linkErr == nil) {
 			t.Fatalf("trial %d: want exactly one winner, got evolve=%v link=%v", trial, evErr, linkErr)
 		}
+	}
+}
+
+func TestEvolve_StaleTargetRespectsVaultTrustFilter(t *testing.T) {
+	eng, config, _, cleanup := testEnvWithAuth(t)
+	defer cleanup()
+	h := &versionHeadHarness{t: t, eng: eng, ctx: t.Context(), ws: eng.store.ResolveVaultPrefix("default")}
+	root, head := seedRetentionChain(h)
+	if err := eng.SetTrust(h.ctx, "default", head, "untrusted"); err != nil {
+		t.Fatal(err)
+	}
+	for _, hide := range []bool{false, true} {
+		if err := config.SetVaultConfig(auth.VaultConfig{Name: "default", Public: true, Plasticity: &auth.PlasticityConfig{ExcludeUntrusted: &hide}}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := eng.Evolve(h.ctx, "default", root, "Stale update", "", nil, "")
+		if !errors.Is(err, ErrEvolveTargetSuperseded) || strings.Contains(err.Error(), head) == hide {
+			t.Fatalf("exclude untrusted %v: %v", hide, err)
+		}
+	}
+}
+
+func TestStaleWritesRespectDefaultVaultVisibility(t *testing.T) {
+	eng, config, _, cleanup := testEnvWithAuth(t)
+	defer cleanup()
+	h := &versionHeadHarness{t: t, eng: eng, ctx: t.Context(), ws: eng.store.ResolveVaultPrefix("default")}
+	root, head := seedRetentionChain(h)
+	other := h.write("other", "Another source of information.")
+	hide := true
+	if err := config.SetVaultConfig(auth.VaultConfig{Name: "default", Public: true, Plasticity: &auth.PlasticityConfig{ExcludeUntrusted: &hide}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.SetTrust(h.ctx, "default", head, "untrusted"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := eng.Evolve(h.ctx, "", root, "Old information.", "", nil, "")
+	if !errors.Is(err, ErrEvolveTargetSuperseded) || strings.Contains(err.Error(), head) {
+		t.Errorf("evolve: %v", err)
+	}
+	_, err = eng.Link(h.ctx, &mbp.LinkRequest{SourceID: other, TargetID: root, RelType: uint16(storage.RelSupersedes), Weight: 1})
+	if !errors.Is(err, ErrEvolveTargetSuperseded) || strings.Contains(err.Error(), head) {
+		t.Errorf("link: %v", err)
+	}
+	err = eng.SetTrust(h.ctx, "", root, "inferred")
+	if !errors.Is(err, ErrTrustTargetSuperseded) || strings.Contains(err.Error(), head) {
+		t.Errorf("trust: %v", err)
+	}
+	result, err := eng.Consolidate(h.ctx, "", []string{root, other}, "Combined information.")
+	if err != nil || len(result.Warnings) != 1 || strings.Contains(result.Warnings[0], head) {
+		t.Errorf("consolidate: %+v, %v", result, err)
+	}
+}
+
+func TestSetTrustRedactsHiddenSuccessors(t *testing.T) {
+	for _, kind := range []string{"lease", "fork", "cycle", "write"} {
+		t.Run(kind, func(t *testing.T) {
+			h, cleanup := newVersionHeadHarness(t)
+			defer cleanup()
+			root, head := seedRetentionChain(h)
+			ctx := withMode(auth.ModeWrite)
+			switch kind {
+			case "lease":
+				ctx = withMode(auth.ModeFull)
+				if _, err := h.eng.Claim(h.ctx, "default", head, "another-crew", 300); err != nil {
+					t.Fatal(err)
+				}
+			case "fork", "cycle":
+				next := h.evolve(head, "retention policy", "Cold storage policy for spring.")
+				if kind == "fork" {
+					h.addForkEdge(h.write("alternate", "Separate policy for summer."), head)
+				} else {
+					h.addForkEdge(head, next)
+				}
+			}
+			err := h.eng.SetTrust(ctx, "default", root, "inferred")
+			if !errors.Is(err, ErrTrustTargetSuperseded) || strings.Contains(err.Error(), head) {
+				t.Fatalf("trust refusal: %v", err)
+			}
+		})
 	}
 }

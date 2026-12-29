@@ -337,6 +337,10 @@ func (w *RESTEngineWrapper) Evolve(ctx context.Context, vault, engramID, newCont
 	return &EvolveResponse{ID: newID.String()}, nil
 }
 
+func (w *RESTEngineWrapper) ResolveFork(ctx context.Context, req *ResolveForkRequest) (*ResolveForkResponse, error) {
+	return w.engine.ResolveFork(ctx, req)
+}
+
 func (w *RESTEngineWrapper) Consolidate(ctx context.Context, vault string, ids []string, mergedContent string) (*ConsolidateResponse, error) {
 	res, err := w.engine.Consolidate(ctx, vault, ids, mergedContent)
 	if err != nil {

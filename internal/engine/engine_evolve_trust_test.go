@@ -1029,12 +1029,11 @@ func TestSetTrust_VerifiedNeedsTheStampGate(t *testing.T) {
 // retired version changes nothing a reader sees. The write used to succeed
 // against the dead version while the live head kept its level, so a revocation
 // aimed at a stale id was silently lost. It is now refused the way an evolve of
-// a superseded target is, naming the current version — across a chain longer
-// than the 8-hop slack other walks keep.
+// a superseded target is, naming the current version.
 func TestSetTrust_SupersededTargetIsRefusedAndNamesTheHead(t *testing.T) {
 	eng, cleanup := testEnv(t)
 	defer cleanup()
-	ctx := withMode(auth.ModeWrite)
+	ctx := withMode(auth.ModeFull)
 	const vault = "trailwork"
 
 	first, err := eng.Write(ctx, &mbp.WriteRequest{
@@ -1095,7 +1094,7 @@ func TestSetTrust_SupersededTargetIsRefusedAndNamesTheHead(t *testing.T) {
 func TestSetTrust_AfterAnUndoneEvolve_SetsTheServedVersion(t *testing.T) {
 	eng, cleanup := testEnv(t)
 	defer cleanup()
-	ctx := withMode(auth.ModeWrite)
+	ctx := withMode(auth.ModeFull)
 	const vault = "trailwork"
 
 	a, err := eng.Write(ctx, &mbp.WriteRequest{
@@ -1191,7 +1190,7 @@ func TestSetTrust_AfterAnUndoneEvolve_SetsTheServedVersion(t *testing.T) {
 func TestSetTrust_RacingAnEvolve_NeverLandsOnARetiredVersion(t *testing.T) {
 	eng, cleanup := testEnv(t)
 	defer cleanup()
-	ctx := withMode(auth.ModeWrite)
+	ctx := withMode(auth.ModeFull)
 	const vault = "trailwork"
 	const rounds = 200
 

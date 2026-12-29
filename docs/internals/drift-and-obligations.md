@@ -30,11 +30,12 @@ and remain the reviewer's job.
 
    **Recall supersession/currency annotations are MCP + MBP only, deliberately** (COG-22,
    COG-25, COG-28). `SupersededBy`/`CurrentVersion` and `substituted_for`/
-   `substitution_basis`/`chain_truncated`/`head_not_indexed_yet` (all ASSERTED — the last
-   four are COG-28 version-head substitution, #763) and `possibly_superseded_by`/
+   `substitution_basis`/`head_not_indexed_yet` (all ASSERTED — the last
+   three are COG-28 version-head substitution, #763) and `possibly_superseded_by`/
    `version_cluster`/`newest_of_cluster`/`cluster_size` (advisory, COG-25) live on
    `mbp.ActivationItem` + `mcp.MemoryAnnotations`; REST inherits them via the
    `rest.ActivateResponse = mbp.ActivateResponse` type alias, so it is automatically in sync.
+   Supersession walks have no depth limit. The optional `chain_truncated` field stays unset.
    Since #764 the same list carries `unresolved_contradiction` (per-row, ASSERTED, COG-29)
    and the RESPONSE-level `conflict` block. Since #773 it also carries `relevance_band` /
    `relevance_band_basis` (per-row, absolute relevance) plus `absolute_score` and

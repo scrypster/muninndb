@@ -1126,6 +1126,22 @@ func (s *MCPServer) handleEvolve(ctx context.Context, w http.ResponseWriter, id 
 	sendResult(w, id, textContent(mustJSON(result)))
 }
 
+func (s *MCPServer) handleResolveFork(ctx context.Context, w http.ResponseWriter, id json.RawMessage, vault string, args map[string]any) {
+	var req mbp.ResolveForkRequest
+	raw, err := json.Marshal(args)
+	if err != nil || json.Unmarshal(raw, &req) != nil {
+		sendMappedError(w, id, app.InvalidArgument("invalid fork resolution parameters"))
+		return
+	}
+	req.Vault = vault
+	result, err := s.engine.ResolveFork(ctx, &req)
+	if err != nil {
+		sendMappedError(w, id, err)
+		return
+	}
+	sendResult(w, id, textContent(mustJSON(result)))
+}
+
 func (s *MCPServer) handleConsolidate(ctx context.Context, w http.ResponseWriter, id json.RawMessage, vault string, args map[string]any) {
 	idsAny, ok := args["ids"].([]any)
 	if !ok || len(idsAny) == 0 {

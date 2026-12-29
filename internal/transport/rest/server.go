@@ -267,6 +267,7 @@ func NewServer(addr string, engine EngineAPI, authStore *auth.Store, sessionSecr
 	// their response body — write-only keys must not be able to extract vault
 	// data via any response path.
 	mux.HandleFunc("POST /api/engrams/{id}/evolve", s.withMiddleware(auth.ReadOnlyGuard(auth.WriteOnlyGuard(s.withCortexWrite(s.handleEvolve)))))
+	mux.HandleFunc("POST /api/engrams/resolve-fork", s.withMiddleware(auth.ReadOnlyGuard(auth.WriteOnlyGuard(s.withCortexWrite(s.handleResolveFork)))))
 	mux.HandleFunc("POST /api/consolidate", s.withMiddleware(auth.ReadOnlyGuard(auth.WriteOnlyGuard(s.withCortexWrite(s.handleConsolidateEngrams)))))
 	mux.HandleFunc("POST /api/decide", s.withMiddleware(auth.ReadOnlyGuard(auth.WriteOnlyGuard(s.withCortexWrite(s.handleDecide)))))
 	mux.HandleFunc("POST /api/engrams/{id}/restore", s.withMiddleware(auth.ReadOnlyGuard(auth.WriteOnlyGuard(s.withCortexWrite(s.handleRestore)))))
@@ -2076,6 +2077,45 @@ func (s *Server) handleEvolve(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(ncRes.Notes) > 0 {
 		resp.Notes = append(resp.Notes, ncRes.Notes...)
+	}
+	s.sendJSON(w, http.StatusOK, resp)
+}
+
+type forkResolver interface {
+	ResolveFork(context.Context, *ResolveForkRequest) (*ResolveForkResponse, error)
+}
+
+func (s *Server) handleResolveFork(w http.ResponseWriter, r *http.Request) {
+	if s.authStore != nil {
+		mode, _ := r.Context().Value(auth.ContextMode).(string)
+		spec, _ := app.DefaultCatalog().Lookup("resolve_fork")
+		if err := app.DefaultCatalog().Authorize(spec, mode, false); err != nil {
+			s.sendAppError(r, w, err)
+			return
+		}
+	} else {
+		r = r.WithContext(context.WithValue(r.Context(), auth.ContextMode, auth.ModeFull))
+	}
+	var req ResolveForkRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		s.sendAppError(r, w, app.InvalidArgument("invalid request body"))
+		return
+	}
+	vault, err := resolveHandlerVault(r, req.Vault)
+	if err != nil {
+		s.sendAppError(r, w, app.InvalidArgument(err.Error()))
+		return
+	}
+	req.Vault = vault
+	resolver, ok := s.engine.(forkResolver)
+	if !ok {
+		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, "fork resolution unavailable")
+		return
+	}
+	resp, err := resolver.ResolveFork(r.Context(), &req)
+	if err != nil {
+		s.sendAppError(r, w, err)
+		return
 	}
 	s.sendJSON(w, http.StatusOK, resp)
 }

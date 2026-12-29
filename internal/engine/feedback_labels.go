@@ -604,7 +604,10 @@ func (e *Engine) labelLive(ctx context.Context, ws [8]byte, m storage.ULID, now 
 func (e *Engine) labelHead(ctx context.Context, ws [8]byte, m storage.ULID) storage.ULID {
 	cur := m
 	seen := map[storage.ULID]bool{m: true}
-	for depth := 0; depth < supersessionMaxDepth; depth++ {
+	for {
+		if ctx.Err() != nil {
+			return m
+		}
 		succ, err := e.store.SupersedersOf(ctx, ws, cur)
 		if err != nil || len(succ) != 1 || seen[succ[0]] {
 			return cur
@@ -612,7 +615,6 @@ func (e *Engine) labelHead(ctx context.Context, ws [8]byte, m storage.ULID) stor
 		cur = succ[0]
 		seen[cur] = true
 	}
-	return cur
 }
 
 // probeEventVault finds the vault a normal query id's event belongs to, for

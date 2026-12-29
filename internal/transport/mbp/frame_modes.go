@@ -27,9 +27,7 @@ const (
 	// observe-mode (read-only) credential.
 	frameMutate
 	// frameMutateAndRead does both, so it is refused to an observe credential
-	// as a mutation and to an ingest-only one as a read. No frame has this
-	// class today; it exists so that one that needs it (gRPC's
-	// AdjustConfidence is the in-tree example) is not squeezed into one half.
+	// as a mutation and to an ingest-only one as a read.
 	frameMutateAndRead
 )
 
@@ -83,15 +81,16 @@ type frameRoute struct {
 // transport, and a WRITE can be either a create or, with upsert_mode, a
 // rewrite, which only the engine can tell apart.
 var frameRoutes = map[uint8]frameRoute{
-	TypeWrite:     {frameMutate, (*Server).handleWrite},
-	TypeRead:      {frameRead, (*Server).handleRead},
-	TypeActivate:  {frameRead, (*Server).handleActivate},
-	TypeSubscribe: {frameRead, (*Server).handleSubscribe},
-	TypeUnsub:     {frameRead, (*Server).handleUnsub},
-	TypeLink:      {frameMutate, (*Server).handleLink},
-	TypeForget:    {frameMutate, (*Server).handleForget},
-	TypeStat:      {frameRead, (*Server).handleStat},
-	TypePing:      {frameControl, (*Server).handlePing},
+	TypeWrite:       {frameMutate, (*Server).handleWrite},
+	TypeRead:        {frameRead, (*Server).handleRead},
+	TypeActivate:    {frameRead, (*Server).handleActivate},
+	TypeSubscribe:   {frameRead, (*Server).handleSubscribe},
+	TypeUnsub:       {frameRead, (*Server).handleUnsub},
+	TypeLink:        {frameMutate, (*Server).handleLink},
+	TypeResolveFork: {frameMutateAndRead, (*Server).handleResolveFork},
+	TypeForget:      {frameMutate, (*Server).handleForget},
+	TypeStat:        {frameRead, (*Server).handleStat},
+	TypePing:        {frameControl, (*Server).handlePing},
 }
 
 // The refusal messages are the ones REST and gRPC give for the same refusal.

@@ -17,8 +17,8 @@ import (
 
 func TestOpCatalog_AuthAndEnumeration(t *testing.T) {
 	cat := DefaultCatalog()
-	if len(cat.MCPTools()) != 45 {
-		t.Fatalf("MCPTools count = %d, want 45", len(cat.MCPTools()))
+	if len(cat.MCPTools()) != 46 {
+		t.Fatalf("MCPTools count = %d, want 46", len(cat.MCPTools()))
 	}
 	readSpec, ok := cat.Lookup("session")
 	if !ok || readSpec.Class != ClassRead {

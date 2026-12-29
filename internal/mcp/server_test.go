@@ -43,6 +43,9 @@ func (f *fakeEngine) Read(ctx context.Context, req *mbp.ReadRequest) (*mbp.ReadR
 func (f *fakeEngine) Forget(ctx context.Context, req *mbp.ForgetRequest) (*mbp.ForgetResponse, error) {
 	return &mbp.ForgetResponse{}, nil
 }
+func (f *fakeEngine) ResolveFork(ctx context.Context, req *mbp.ResolveForkRequest) (*mbp.ResolveForkResponse, error) {
+	return &mbp.ResolveForkResponse{LineageID: req.LineageID, KeepID: req.KeepID, Action: req.Action}, nil
+}
 func (f *fakeEngine) Link(ctx context.Context, req *mbp.LinkRequest) (*mbp.LinkResponse, error) {
 	return &mbp.LinkResponse{}, nil
 }
@@ -301,8 +304,8 @@ func TestListTools(t *testing.T) {
 	var result map[string]any
 	json.NewDecoder(w.Body).Decode(&result)
 	tools, _ := result["tools"].([]any)
-	if len(tools) != 45 {
-		t.Errorf("expected 45 tools, got %d", len(tools))
+	if len(tools) != 46 {
+		t.Errorf("expected 46 tools, got %d", len(tools))
 	}
 }
 

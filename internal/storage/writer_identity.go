@@ -72,16 +72,21 @@ func (ps *PebbleStore) FlushCounters() {
 // That fill race is general and pre-existing; this read simply does not take
 // part in it.
 func (ps *PebbleStore) GetEngramUncached(ctx context.Context, wsPrefix [8]byte, id ULID) (*Engram, error) {
+	eng, _, err := ps.readEngramWithRaw(ctx, wsPrefix, id)
+	return eng, err
+}
+
+func (ps *PebbleStore) readEngramWithRaw(ctx context.Context, wsPrefix [8]byte, id ULID) (*Engram, []byte, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	val, err := ps.readEngramBytes(wsPrefix, id)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	erfEng, err := erf.Decode(val)
 	if err != nil {
-		return nil, fmt.Errorf("decode engram: %w", err)
+		return nil, nil, fmt.Errorf("decode engram: %w", err)
 	}
-	return fromERFEngram(erfEng), nil
+	return fromERFEngram(erfEng), val, nil
 }

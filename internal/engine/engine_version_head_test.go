@@ -367,36 +367,6 @@ func substitutedItem(resp *mbp.ActivateResponse) *mbp.ActivationItem {
 	return nil
 }
 
-// A chain whose head sits at what used to be the depth cap (8 hops) resolves
-// to its terminus and is NOT flagged truncated: every intermediate an evolve
-// leaves behind is retired, so the walk limit (retired count + slack) is never
-// reached on a declared evolve chain. Before the retired-candidates change the
-// same chain was flagged chain_truncated on every recall.
-func TestVersionHead_FormerCapDepthChainResolvesWithoutTruncation(t *testing.T) {
-	h, cleanup := newVersionHeadHarness(t)
-	defer cleanup()
-
-	a := h.write("retention policy", "Telemetry rows older than ninety days are purged nightly by the vacuum sweeper.")
-	head := evolveChain(h, a, supersessionMaxDepth)
-
-	resp := h.recall(retentionQuery)
-	sub := substitutedItem(resp)
-	if sub == nil {
-		t.Fatalf("a %d-hop chain produced no substitution at all: got %v", supersessionMaxDepth, ids(resp))
-	}
-	if sub.ID != head {
-		t.Errorf("substituted row = %s, want the chain head %s", sub.ID, head)
-	}
-	if sub.ChainTruncated {
-		t.Errorf("chain_truncated is true on a %d-hop evolve chain — the walk reaches the terminus, so nothing was truncated", supersessionMaxDepth)
-	}
-}
-
-// PAST the former cap, an evolve chain used to have no reachable current
-// version at all (the walk stopped inside the chain, where every node is a
-// retired intermediate) and recall abstained superseded_only while the current
-// fact sat one hop beyond. It now resolves to the head, attributed, with no
-// truncation and no depth-cap WARN.
 func TestVersionHead_ChainPastFormerCapResolvesToHead(t *testing.T) {
 	h, cleanup := newVersionHeadHarness(t)
 	defer cleanup()
@@ -404,13 +374,13 @@ func TestVersionHead_ChainPastFormerCapResolvesToHead(t *testing.T) {
 	buf := captureWarn(t)
 
 	a := h.write("retention policy", "Telemetry rows older than ninety days are purged nightly by the vacuum sweeper.")
-	head := evolveChain(h, a, supersessionMaxDepth+1)
+	head := evolveChain(h, a, 9)
 
 	resp := h.recall(retentionQuery)
 	sub := substitutedItem(resp)
 	if sub == nil {
 		t.Fatalf("a %d-hop chain substituted nothing (abstained=%q, got %v) — the current head is reachable and must be returned",
-			supersessionMaxDepth+1, resp.AbstainedReason, ids(resp))
+			9, resp.AbstainedReason, ids(resp))
 	}
 	if sub.ID != head {
 		t.Errorf("substituted row = %s, want the chain head %s", sub.ID, head)
@@ -848,18 +818,7 @@ func TestVersionHead_HeadInPoolScoreRaiseIsAttributed(t *testing.T) {
 	}
 }
 
-// --- Cycle pinning (refute finding 6) ---------------------------------------
-//
-// A declared A<->B supersession loop must neither substitute nor hang, and an
-// empty response over it abstains superseded_only. DECISION, recorded here so
-// the fold is deliberate rather than accidental: a cycle does NOT get its own
-// wire reason. What the caller can act on is identical to the retracted/
-// unreachable cases — "your evidence is in a declared chain with no reachable
-// current head; read the predecessor" — and a third value would expand the
-// wire contract for a pathological authoring error the WARN log already names
-// precisely. If cycles ever need programmatic discrimination, that is the
-// moment to add the value (and the mbp/types.go doc line with it).
-func TestVersionHead_SupersessionCycleAbstainsSupersededOnly(t *testing.T) {
+func TestVersionHead_SupersessionCycleIsAmbiguous(t *testing.T) {
 	h, cleanup := newVersionHeadHarness(t)
 	defer cleanup()
 
@@ -875,9 +834,9 @@ func TestVersionHead_SupersessionCycleAbstainsSupersededOnly(t *testing.T) {
 		}
 	}
 	if len(resp.Activations) == 0 {
-		if !resp.Abstained || resp.AbstainedReason != activation.AbstainSupersededOnly {
-			t.Errorf("abstained=%v reason=%q, want true/%q — a cycle folds into superseded_only (see the decision above)",
-				resp.Abstained, resp.AbstainedReason, activation.AbstainSupersededOnly)
+		if !resp.Abstained || resp.AbstainedReason != activation.AbstainAmbiguousVersion {
+			t.Errorf("abstained=%v reason=%q, want true/%q",
+				resp.Abstained, resp.AbstainedReason, activation.AbstainAmbiguousVersion)
 		}
 	}
 }
