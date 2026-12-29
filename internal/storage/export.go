@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/scrypster/muninndb/internal/prefix"
 	"github.com/scrypster/muninndb/internal/storage/erf"
@@ -88,9 +89,13 @@ func (ps *PebbleStore) ExportVaultData(
 	if len(model) > 0 {
 		opts.EmbedderModel = string(model)
 	}
+	return WriteVaultArchive(vaultName, opts, ps.now(), w, scan)
+}
+
+func WriteVaultArchive(vaultName string, opts ExportOpts, at time.Time, w io.Writer, scan func(func([]byte, []byte) error) error) (*ExportResult, error) {
 	var result ExportResult
 	var size int64
-	err = scan(func(key, value []byte) error {
+	err := scan(func(key, value []byte) error {
 		strippedKeySize := len(key) - 8
 		size += int64(4 + strippedKeySize + 4 + len(value))
 		result.TotalKeys++
@@ -109,7 +114,7 @@ func (ps *PebbleStore) ExportVaultData(
 		EmbedderModel: opts.EmbedderModel,
 		Dimension:     opts.Dimension,
 		EngramCount:   result.EngramCount,
-		CreatedAt:     ps.now().UTC(),
+		CreatedAt:     at.UTC(),
 		ResetMetadata: opts.ResetMetadata,
 	}
 	encoded, err := json.Marshal(manifest)
@@ -193,4 +198,13 @@ func observeArchiveDimension(width *int, p byte, value []byte) error {
 	}
 	*width = n
 	return nil
+}
+
+func EncodeArchiveEngram(e *Engram) ([]byte, error) { return encodeRecordV2(e) }
+func EncodeArchiveAssociation(a Association) [30]byte {
+	base := encodeAssocValue(a.RelType, a.Confidence, a.CreatedAt, a.LastActivated, a.PeakWeight, a.CoActivationCount)
+	var raw [30]byte
+	copy(raw[:], base[:])
+	binary.BigEndian.PutUint32(raw[26:], uint32(a.RestoredAt))
+	return raw
 }

@@ -18,6 +18,7 @@ import (
 // It implements both activation.HNSWIndex and trigger.HNSWIndex (both have the
 // same Search signature: Search(ctx, ws [8]byte, vec []float32, topK int) ([]ScoredID, error)).
 type Registry struct {
+	v2             *vectorRegistry
 	mu             sync.RWMutex
 	indexes        map[[8]byte]*Index
 	loading        map[[8]byte]chan struct{}
@@ -128,6 +129,9 @@ func (r *Registry) getOrCreate(ws [8]byte) *Index {
 var ErrRebuildInProgress = errors.New("hnsw: a rebuild of this vault's vector graph is already in progress")
 
 func (r *Registry) RebuildVault(ws [8]byte) error {
+	if r.v2 != nil {
+		return r.withGraph(context.Background(), ws, true, nil)
+	}
 	idx := r.getOrCreate(ws)
 	if err := idx.LoadError(); err != nil {
 		return err
@@ -149,6 +153,15 @@ func (r *Registry) WaitRepairs() {
 func (r *Registry) Close() {
 	r.mu.Lock()
 	r.closed = true
+	if r.v2 != nil {
+		vaults := r.v2.vaults
+		r.v2.vaults = nil
+		r.mu.Unlock()
+		for _, v := range vaults {
+			v.close()
+		}
+		return
+	}
 	var pending []chan struct{}
 	for _, done := range r.loading {
 		pending = append(pending, done)
@@ -165,6 +178,9 @@ func (r *Registry) Close() {
 // RebuildStatus returns the vault's graph-repair status when its index is
 // loaded and a repair has been needed since; nil otherwise. Never loads.
 func (r *Registry) RebuildStatus(ws [8]byte) *RebuildStatus {
+	if r.v2 != nil {
+		return r.statusV2(ws)
+	}
 	if idx := r.get(ws); idx != nil {
 		return idx.RebuildStatus()
 	}
@@ -187,6 +203,10 @@ func (r *Registry) snapshotIndexes() []*Index {
 // dimension returns a *types.DimMismatchError instead of silently scoring 0 against
 // every node (issue #582); callers already degrade to FTS on search errors.
 func (r *Registry) Search(ctx context.Context, ws [8]byte, vec []float32, topK int) ([]ScoredID, error) {
+	if r.v2 != nil {
+		hits, _, _, err := r.searchV2(ctx, ws, vec, topK, false, nil, 0)
+		return hits, err
+	}
 	idx := r.getOrCreate(ws)
 	if err := types.CheckDim(idx.Dim(), len(vec)); err != nil {
 		return nil, err
@@ -197,6 +217,9 @@ func (r *Registry) Search(ctx context.Context, ws [8]byte, vec []float32, topK i
 // SearchLive is Search with retired nodes routed through but never counted as
 // results; see Index.SearchLive. Same dimension guard as Search.
 func (r *Registry) SearchLive(ctx context.Context, ws [8]byte, vec []float32, topK int, retired func([16]byte) bool, shadowBudget int) (live, shadows []ScoredID, stats LiveSearchStats, err error) {
+	if r.v2 != nil {
+		return r.searchV2(ctx, ws, vec, topK, true, retired, shadowBudget)
+	}
 	idx := r.getOrCreate(ws)
 	if err := types.CheckDim(idx.Dim(), len(vec)); err != nil {
 		return nil, nil, stats, err
@@ -206,6 +229,10 @@ func (r *Registry) SearchLive(ctx context.Context, ws [8]byte, vec []float32, to
 
 // TotalVectors returns the total number of indexed vectors across all vaults.
 func (r *Registry) TotalVectors() int {
+	if r.v2 != nil {
+		n, _ := r.totalV2()
+		return n
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	total := 0
@@ -219,12 +246,20 @@ func (r *Registry) TotalVectors() int {
 // Uses getOrCreate to ensure the index is loaded from Pebble if it hasn't
 // been accessed since startup.
 func (r *Registry) VaultVectors(ws [8]byte) int {
+	if r.v2 != nil {
+		n, _ := r.sizeV2(ws)
+		return n
+	}
 	return r.getOrCreate(ws).Len()
 }
 
 // VaultEmbedDim returns the vector dimension for the given vault's HNSW index.
 // Returns 0 if the vault has no indexed vectors yet (dimension not yet established).
 func (r *Registry) VaultEmbedDim(ws [8]byte) int {
+	if r.v2 != nil {
+		_, dim := r.sizeV2(ws)
+		return dim
+	}
 	return r.getOrCreate(ws).Dim()
 }
 
@@ -234,6 +269,10 @@ func (r *Registry) VaultEmbedDim(ws [8]byte) int {
 // write-side dimension guard) don't pull a whole vault into memory just to
 // refuse a vector.
 func (r *Registry) CachedVaultDim(ws [8]byte) int {
+	if r.v2 != nil {
+		_, dim := r.cachedV2(ws)
+		return dim
+	}
 	if idx := r.get(ws); idx != nil {
 		return idx.Dim()
 	}
@@ -242,6 +281,10 @@ func (r *Registry) CachedVaultDim(ws [8]byte) int {
 
 // TotalVectorBytes returns the total in-memory vector size across all vaults.
 func (r *Registry) TotalVectorBytes() int64 {
+	if r.v2 != nil {
+		_, size := r.totalV2()
+		return size
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var total int64
@@ -253,6 +296,10 @@ func (r *Registry) TotalVectorBytes() int64 {
 
 // VaultVectorBytes returns the in-memory vector size for a single vault.
 func (r *Registry) VaultVectorBytes(ws [8]byte) int64 {
+	if r.v2 != nil {
+		n, dim := r.sizeV2(ws)
+		return int64(n) * int64(dim) * 4
+	}
 	return r.getOrCreate(ws).VectorBytes()
 }
 
@@ -262,6 +309,15 @@ func (r *Registry) BeginClear(ws [8]byte) {
 		r.clearing = map[[8]byte]int{}
 	}
 	r.clearing[ws]++
+	if r.v2 != nil {
+		v := r.v2.vaults[ws]
+		delete(r.v2.vaults, ws)
+		r.mu.Unlock()
+		if v != nil {
+			v.close()
+		}
+		return
+	}
 	wait := r.loading[ws]
 	idx := r.indexes[ws]
 	delete(r.indexes, ws)
@@ -312,6 +368,10 @@ func (r *Registry) get(ws [8]byte) *Index {
 // in future Search results. If the vault index has not been loaded yet this is a
 // no-op — the node will never appear in results anyway.
 func (r *Registry) TombstoneNode(ws [8]byte, id [16]byte) {
+	if r.v2 != nil {
+		r.ResetVault(ws)
+		return
+	}
 	if idx := r.get(ws); idx != nil {
 		idx.Tombstone(id)
 	}
@@ -322,6 +382,15 @@ func (r *Registry) TombstoneNode(ws [8]byte, id [16]byte) {
 // appear in results from an index that does not exist, so "not tombstoned" and
 // "not present" are the same answer to a caller asking about search visibility.
 func (r *Registry) IsTombstoned(ws [8]byte, id [16]byte) bool {
+	if r.v2 != nil {
+		v, err := r.v2.backend.Pin(context.Background(), ws)
+		if err != nil {
+			return false
+		}
+		defer v.Close()
+		retired, err := v.Memories().IsRetired(id)
+		return err == nil && retired
+	}
 	if idx := r.get(ws); idx != nil {
 		return idx.IsTombstoned(id)
 	}
@@ -337,6 +406,9 @@ func (r *Registry) Insert(ctx context.Context, ws [8]byte, id [16]byte, vec []fl
 }
 
 func (r *Registry) insert(ctx context.Context, ws [8]byte, id [16]byte, vec []float32, missingOnly bool) error {
+	if r.v2 != nil {
+		return r.insertV2(ctx, ws, id, vec, missingOnly)
+	}
 	idx := r.getOrCreate(ws)
 	if err := idx.LoadError(); err != nil {
 		return fmt.Errorf("hnsw: refusing insert, vault graph failed to load: %w", err)

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"time"
@@ -73,12 +74,32 @@ type weightSlot struct {
 	complement uint32
 }
 
-type weightMoves map[weightSlot]codec.RelType
+type weightMoves map[weightSlot]map[codec.RelType]bool
+
+func (moves weightMoves) add(slot weightSlot, rel codec.RelType) {
+	if moves[slot] == nil {
+		moves[slot] = make(map[codec.RelType]bool)
+	}
+	moves[slot][rel] = true
+}
+
+func stagedWeights(w *cmdScratch, scope prefix.Scope) weightMoves {
+	moves := make(weightMoves)
+	for k := range w.sets {
+		s, src, weight, rel, dst, err := prefix.ParseAssocFwdSortedKey([]byte(k))
+		if err == nil && s == scope {
+			moves.add(weightSlot{src, dst, weight}, codec.RelType(rel))
+		}
+	}
+	return moves
+}
 
 func (moves weightMoves) collides(w *cmdScratch, s prefix.Scope, k AssociationKey, weight float32) (bool, error) {
 	slot := weightSlot{k.Src, k.Dst, prefix.WeightComplement(weight)}
-	if rel, ok := moves[slot]; ok && rel != k.RelType {
-		return true, nil
+	for rel := range moves[slot] {
+		if rel != k.RelType {
+			return true, nil
+		}
 	}
 	key := prefix.AssocFwdSortedKey(s, k.Src, weight, 0, k.Dst)
 	lo := key[:len(key)-2-prefix.ID16Len]
@@ -103,16 +124,14 @@ func (moves weightMoves) collides(w *cmdScratch, s prefix.Scope, k AssociationKe
 
 func (moves weightMoves) write(w *cmdScratch, s prefix.Scope, k AssociationKey, old float32, e codec.AssocEdge) error {
 	previous := weightSlot{k.Src, k.Dst, prefix.WeightComplement(old)}
-	if moves[previous] == k.RelType {
-		delete(moves, previous)
-	}
-	moves[weightSlot{k.Src, k.Dst, prefix.WeightComplement(e.Weight)}] = k.RelType
+	delete(moves[previous], k.RelType)
+	moves.add(weightSlot{k.Src, k.Dst, prefix.WeightComplement(e.Weight)}, k.RelType)
 	return writeAssocScratch(w, s, k.Src, k.Dst, e)
 }
 
 func updateWeights(w *cmdScratch, s prefix.Scope, now int64, updates []AssocWeightUpdate) (any, error) {
 	var result AssocUpdateResult
-	moves := make(weightMoves)
+	moves := stagedWeights(w, s)
 	for i, u := range updates {
 		live := true
 		for _, id := range [][16]byte{u.Src, u.Dst} {
@@ -227,21 +246,21 @@ func decayWeights(w *cmdScratch, s prefix.Scope, now int64, p AssocDecay) (any, 
 	if p.After != (AssociationKey{}) {
 		r.Lower = prefix.PrefixUpperBound(prefix.AssocEdgeKey(s, p.After.Src, uint16(p.After.RelType), p.After.Dst))
 	}
-	it, err := w.base.NewIter(&pebble.IterOptions{LowerBound: r.Lower, UpperBound: r.Upper})
+	rows, err := w.scanWindow(r.Lower, r.Upper, p.Limit+1)
 	if err != nil {
 		return nil, err
 	}
-	defer it.Close()
+
 	var result AssocDecayResult
-	moves := make(weightMoves)
+	moves := stagedWeights(w, s)
 	var last AssociationKey
-	for it.First(); it.Valid(); it.Next() {
+	for _, row := range rows {
 		if p.Limit == 0 {
 			result.Next = last
 			break
 		}
 		p.Limit--
-		_, src, rel, dst, err := prefix.ParseAssocEdgeKey(it.Key())
+		_, src, rel, dst, err := prefix.ParseAssocEdgeKey(row.Key)
 		if err != nil {
 			return nil, err
 		}
@@ -249,7 +268,7 @@ func decayWeights(w *cmdScratch, s prefix.Scope, now int64, p AssocDecay) (any, 
 		if last.RelType == codec.RelSupersedes {
 			continue
 		}
-		e, err := codec.DecodeAssocEdge(it.Value())
+		e, err := codec.DecodeAssocEdge(row.Value)
 		if err != nil {
 			return nil, err
 		}
@@ -310,24 +329,118 @@ func decayWeights(w *cmdScratch, s prefix.Scope, now int64, p AssocDecay) (any, 
 		}
 		result.Updated++
 	}
-	return result, it.Error()
+	return result, nil
 }
 
 func deleteArchivedAssociationsScratch(w *cmdScratch, s prefix.Scope, id [16]byte) error {
 	r := prefix.VaultKindRange(prefix.VaultAuthoritative, s, prefix.KindAuthArchiveAssoc)
-	it, err := w.base.NewIter(&pebble.IterOptions{LowerBound: r.Lower, UpperBound: r.Upper})
+	rows, err := w.ScanRange(r.Lower, r.Upper)
 	if err != nil {
 		return err
 	}
-	defer it.Close()
-	for it.First(); it.Valid(); it.Next() {
-		_, src, _, dst, err := prefix.ParseArchiveAssocKey(it.Key())
+
+	for _, row := range rows {
+		_, src, _, dst, err := prefix.ParseArchiveAssocKey(row.Key)
 		if err != nil {
 			return err
 		}
 		if src == id || dst == id {
-			w.Delete(it.Key())
+			w.Delete(row.Key)
 		}
 	}
-	return it.Error()
+	return nil
+}
+
+type restoreEdges struct {
+	src   [16]byte
+	limit int
+}
+type PreparedRestoreArchivedEdges = mutation[restoreEdges]
+
+func PrepareRestoreArchivedEdges(src [16]byte, limit int) (*PreparedRestoreArchivedEdges, error) {
+	if src == [16]byte{} {
+		return nil, ErrInvalidRequest
+	}
+	if limit <= 0 || limit > 10 {
+		limit = 10
+	}
+	return newMutation(cmdDomain, restoreEdges{src, limit}, 0, restoreArchivedEdges), nil
+}
+func restoreArchivedEdges(w *cmdScratch, s prefix.Scope, now int64, req restoreEdges) (any, error) {
+	lo := prefix.ArchiveAssocKey(s, req.src, 0, [16]byte{})
+	lo = lo[:len(lo)-18]
+	rows, err := w.ScanRange(lo, prefix.PrefixUpperBound(lo))
+	if err != nil {
+		return nil, err
+	}
+	type candidate struct {
+		key   AssociationKey
+		edge  codec.AssocEdge
+		score float64
+	}
+	var options []candidate
+	for _, row := range rows {
+		_, src, rel, dst, err := prefix.ParseArchiveAssocKey(row.Key)
+		if err != nil {
+			return nil, err
+		}
+		if codec.RelType(rel) == codec.RelSupersedes {
+			continue
+		}
+		e, err := codec.DecodeAssocEdge(row.Value)
+		if err != nil {
+			return nil, err
+		}
+		days := max(1., time.Unix(0, now).Sub(time.Unix(0, e.LastActivatedAtNs)).Hours()/24)
+		options = append(options, candidate{AssociationKey{src, dst, e.RelType}, e, float64(e.PeakWeight) * float64(e.CoActivationCount) / days})
+	}
+	slices.SortStableFunc(options, func(a, b candidate) int { return cmp.Compare(b.score, a.score) })
+	var restored [][16]byte
+	moves := stagedWeights(w, s)
+	for _, opt := range options {
+		if len(restored) >= req.limit {
+			break
+		}
+		k, e := opt.key, opt.edge
+		if _, found, err := readHeaderScratch(w, s, k.Dst); err != nil {
+			return nil, err
+		} else if !found {
+			continue
+		}
+		if _, found, err := w.Get(prefix.AssocEdgeKey(s, k.Src, uint16(k.RelType), k.Dst)); err != nil {
+			return nil, err
+		} else if found {
+			continue
+		}
+		e.Weight = e.PeakWeight * 0.25
+		collision, err := moves.collides(w, s, k, e.Weight)
+		if err != nil {
+			return nil, err
+		}
+		if collision {
+			continue
+		}
+		e.TimePresenceMask |= codec.AssocTimeRestored
+		e.RestoredAtNs = now
+		if err := moves.write(w, s, k, 0, e); err != nil {
+			return nil, err
+		}
+		for _, key := range k.archiveKeys(s) {
+			w.Delete(key)
+		}
+		restored = append(restored, k.Dst)
+	}
+	return restored, nil
+}
+
+func HasArchivedEdges(v View, src [16]byte) (bool, error) {
+	p, ok := v.(*pinnedView)
+	if !ok {
+		return false, ErrInvalidRequest
+	}
+	lo := prefix.ArchiveAssocKey(p.scope, src, 0, [16]byte{})
+	lo = lo[:len(lo)-2-prefix.ID16Len]
+	found := false
+	err := scanView(p, lo, prefix.PrefixUpperBound(lo), false, func(_, _ []byte) (bool, error) { found = true; return true, nil })
+	return found, err
 }

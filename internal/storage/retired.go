@@ -400,3 +400,11 @@ func (ps *PebbleStore) noteMeta(ws [8]byte, id [16]byte, committed []byte, set b
 func (ps *PebbleStore) resetRetired(ws [8]byte) {
 	ps.retired.Delete(ws)
 }
+
+func NewRetiredView(ids [][16]byte) RetiredView {
+	set := &retiredSet{built: true, ids: make(map[[16]byte]struct{}, len(ids))}
+	for _, id := range ids {
+		set.ids[id] = struct{}{}
+	}
+	return RetiredView{s: set}
+}

@@ -920,8 +920,10 @@ func (v *viewVectors) ListChangedDeltas(spaceID [32]byte) ([]VectorDeltaRecord, 
 
 func (v *viewVectors) ScanOrderedDeltas(spaceID [32]byte, afterVecSeq uint64) ([]VectorDeltaRecord, error) {
 	lo := prefix.OrderedVectorDeltaSpacePrefix(v.scope, spaceID)
+	after := prefix.OrderedVectorDeltaKey(v.scope, spaceID, afterVecSeq, [16]byte{})
+	start := prefix.PrefixUpperBound(after[:len(after)-prefix.ID16Len])
 	it, err := v.root.snap.NewIter(&pebble.IterOptions{
-		LowerBound: lo,
+		LowerBound: start,
 		UpperBound: prefix.PrefixUpperBound(lo),
 	})
 	if err != nil {
@@ -1170,4 +1172,20 @@ func cosineWithNormalizedQuery(qNorm, v []float32) (float64, bool) {
 		return 0, false
 	}
 	return dot / math.Sqrt(normSq), true
+}
+
+func SearchKeywordsLive(v View, query string, topK, shadowBudget int, retired func([16]byte) bool) ([]ScoredID, []ScoredID, error) {
+	if retired == nil {
+		return v.Keywords().SearchLive(query, topK, shadowBudget)
+	}
+	p, ok := v.(*pinnedView)
+	if !ok {
+		return nil, nil, ErrInvalidRequest
+	}
+	return searchFTS(p.root.snap, p.scope, query, topK, func(key [16]byte) (bool, error) {
+		if retired(key) {
+			return true, nil
+		}
+		return p.isRetiredByID(key)
+	}, shadowBudget)
 }

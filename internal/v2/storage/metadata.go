@@ -45,6 +45,8 @@ type MetaUpdate struct {
 	Confidence, Relevance, Stability *float32
 	Trust                            *codec.TrustLevel
 	State                            *codec.LifecycleState
+	AccessCount                      *uint32
+	LastAccessNs, UpdatedAtNs        *int64
 }
 
 type PreparedUpdateMeta = mutation[MetaUpdate]
@@ -73,7 +75,10 @@ func PrepareUpdateMeta(u MetaUpdate) (*PreparedUpdateMeta, error) {
 	u.Confidence = copyOptional(u.Confidence)
 	u.Relevance = copyOptional(u.Relevance)
 	u.Stability = copyOptional(u.Stability)
-	return newMutation(cmdDomain, u, 16, updateMeta), nil
+	u.AccessCount = copyOptional(u.AccessCount)
+	u.LastAccessNs = copyOptional(u.LastAccessNs)
+	u.UpdatedAtNs = copyOptional(u.UpdatedAtNs)
+	return newMutation(cmdDomain, u, 36, updateMeta), nil
 }
 
 func updateMeta(w *cmdScratch, s prefix.Scope, now int64, u MetaUpdate) (any, error) {
@@ -83,6 +88,16 @@ func updateMeta(w *cmdScratch, s prefix.Scope, now int64, u MetaUpdate) (any, er
 	}
 	if !ok {
 		return nil, ErrNotFound
+	}
+	if u.AccessCount != nil {
+		h.AccessCount = *u.AccessCount
+	}
+	if u.LastAccessNs != nil {
+		if h.HasLastAccess() {
+			w.Delete(prefix.LastAccessIdxKey(s, h.LastAccessNs, h.ID))
+		}
+		h.SetLastAccess(*u.LastAccessNs)
+		w.Set(prefix.LastAccessIdxKey(s, h.LastAccessNs, h.ID), codec.EncodeMarker())
 	}
 	if u.Confidence != nil {
 		h.Confidence = *u.Confidence
@@ -97,6 +112,11 @@ func updateMeta(w *cmdScratch, s prefix.Scope, now int64, u MetaUpdate) (any, er
 		w.Delete(relevanceKey(s, h))
 		h.Relevance = *u.Relevance
 		w.Set(relevanceKey(s, h), codec.EncodeMarker())
+	}
+	if u.UpdatedAtNs != nil {
+		h.SetUpdatedAt(*u.UpdatedAtNs)
+	} else {
+		h.SetUpdatedAt(now)
 	}
 	if u.State != nil && *u.State != h.State {
 		if h.State == codec.StateSoftDeleted {
@@ -141,7 +161,6 @@ func updateMeta(w *cmdScratch, s prefix.Scope, now int64, u MetaUpdate) (any, er
 		}
 	}
 	h.RecordRev++
-	h.SetUpdatedAt(now)
 	return h.RecordRev, writeHeaderScratch(w, s, h)
 }
 

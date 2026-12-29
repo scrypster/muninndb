@@ -130,6 +130,10 @@ func (s *cmdScratch) Get(key []byte) ([]byte, bool, error) {
 }
 
 func (s *cmdScratch) ScanRange(lower, upper []byte) ([]KV, error) {
+	return s.scanWindow(lower, upper, 0)
+}
+
+func (s *cmdScratch) scanWindow(lower, upper []byte, limit int) ([]KV, error) {
 	merged := make(map[string][]byte)
 	it, err := s.base.NewIter(&pebble.IterOptions{
 		LowerBound: lower,
@@ -150,6 +154,9 @@ func (s *cmdScratch) ScanRange(lower, upper []byte) ([]KV, error) {
 		vCopy := make([]byte, len(it.Value()))
 		copy(vCopy, it.Value())
 		merged[ks] = vCopy
+		if limit > 0 && len(merged) == limit {
+			break
+		}
 	}
 	iterErr := it.Error()
 	closeErr := it.Close()
@@ -172,6 +179,9 @@ func (s *cmdScratch) ScanRange(lower, upper []byte) ([]KV, error) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	if limit > 0 && len(keys) > limit {
+		keys = keys[:limit]
+	}
 	out := make([]KV, len(keys))
 	for i, k := range keys {
 		out[i] = KV{Key: []byte(k), Value: merged[k]}

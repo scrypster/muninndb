@@ -155,6 +155,10 @@ func ActiveManifest(active spaces.Space, spec spaces.SpaceSpec, configured space
 }
 
 func portableManifest(raw []byte, model string, width int) (*SpaceManifest, error) {
+	return readManifest(raw, model, width, spaces.SpaceSpec.ID)
+}
+
+func readManifest(raw []byte, model string, width int, identify func(spaces.SpaceSpec) (spaces.SpaceID, error)) (*SpaceManifest, error) {
 	if raw == nil {
 		return nil, nil
 	}
@@ -167,7 +171,7 @@ func portableManifest(raw []byte, model string, width int) (*SpaceManifest, erro
 		return nil, nil
 	}
 	spec := m.Specs[active.ID]
-	id, err := spec.ID()
+	id, err := identify(spec)
 	config := m.Configured[active.ID]
 	if err != nil || id != active.ID || config == (spaces.SpaceID{}) || spec.Dim != active.Dim || width != 0 && width != spec.Dim || model != "" && model != spec.Model {
 		return nil, errors.New("incompatible active embedding space")

@@ -2,6 +2,9 @@ package storage
 
 import "errors"
 
+var ErrConflict = errors.New("storage write conflict")
+var ErrNotLeader = errors.New("storage write requires an active leader")
+
 // ErrNotFound is the sentinel wrapped by storage "not found" errors (missing
 // engram, metadata, etc.). Callers should test for it with errors.Is rather
 // than matching on the error string.

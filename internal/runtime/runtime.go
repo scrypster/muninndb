@@ -158,7 +158,7 @@ func (r *Runtime) Submit(ctx context.Context, g policy.Grant, req storage.Prepar
 }
 
 func (r *Runtime) submit(ctx context.Context, g policy.Grant, req storage.Prepared) (storage.Commit, error) {
-	if r.Replication != nil {
+	if r.Replication != nil && !storage.IsNodeLocal(req) {
 		return r.Replication.submit(ctx, g, req)
 	}
 	if err := ctx.Err(); err != nil {

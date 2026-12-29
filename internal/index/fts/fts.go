@@ -76,6 +76,7 @@ type PostingValue struct {
 // their half of that: a document's postings, document frequencies and corpus
 // statistics commit in one batch.
 type Index struct {
+	v2     V2Backend
 	db     *pebble.DB
 	writes indexWrites
 	// mu serializes the read-modify-write of the document-frequency and corpus
@@ -261,6 +262,9 @@ func (idx *Index) hasPostings(ws [8]byte, id [16]byte, terms iter.Seq2[string, u
 // batch per engram, so any one of them stands for all. A document with no
 // indexable terms reports true (there is nothing to be missing).
 func (idx *Index) HasPostings(ws [8]byte, id [16]byte, doc Document) (bool, error) {
+	if idx.v2 != nil {
+		return idx.hasV2Postings(ws, id, doc)
+	}
 	return idx.hasPostings(ws, id, doc.tokens)
 }
 
@@ -328,6 +332,9 @@ func (idx *Index) indexDocuments(jobs []*IndexJob) error {
 }
 
 func (idx *Index) IndexBatch(ws [8]byte, entries []BatchEntry, sync bool) error {
+	if idx.v2 != nil {
+		return nil
+	}
 	if len(entries) == 0 {
 		return nil
 	}
@@ -369,6 +376,9 @@ func (idx *Index) IndexBatch(ws [8]byte, entries []BatchEntry, sync bool) error 
 // Called from SoftDelete to prevent soft-deleted engrams from appearing in search results.
 // Does NOT update global stats (stats are approximate; no need to recount on soft delete).
 func (idx *Index) DeleteEngram(ws [8]byte, id [16]byte, concept, createdBy, content string, tags []string) error {
+	if idx.v2 != nil {
+		return nil
+	}
 	idx.writes.waitForDocument(ws, id)
 	doc := Document{Concept: concept, CreatedBy: createdBy, Content: content, Tags: tags}
 	termSet := maps.Collect(doc.tokens)
@@ -444,6 +454,9 @@ func (idx *Index) DeleteEngram(ws [8]byte, id [16]byte, concept, createdBy, cont
 // to avoid; a correct AvgDocLen maintenance would need a delta-aware stats update
 // (deferred, #720).
 func (idx *Index) ReindexEngram(ws [8]byte, id [16]byte, prev, next Document) error {
+	if idx.v2 != nil {
+		return nil
+	}
 	idx.writes.waitForDocument(ws, id)
 	oldTerms := maps.Collect(prev.tokens)
 	newCounts, docLen := next.termCounts()
@@ -613,6 +626,10 @@ func (idx *Index) adjustDF(batch *pebble.Batch, ws [8]byte, term string, delta i
 // That silent skip + tanh saturation is what let a nonsense query with one
 // coincidental common-word hit report full_text_relevance ≈ 0.9999.
 func (idx *Index) Search(ctx context.Context, ws [8]byte, query string, topK int) ([]ScoredID, error) {
+	if idx.v2 != nil {
+		hits, _, err := idx.searchV2(ctx, ws, query, topK, 0, false, nil)
+		return hits, err
+	}
 	start := time.Now()
 	defer func() { metrics.FTSSearchDuration.Observe(time.Since(start).Seconds()) }()
 
@@ -641,6 +658,9 @@ func (idx *Index) Search(ctx context.Context, ws [8]byte, query string, topK int
 // changes no live score. Corpus statistics (N, df) still include retired
 // documents, exactly as before — a separate question from slot consumption.
 func (idx *Index) SearchLive(ctx context.Context, ws [8]byte, query string, topK int, retired func([16]byte) bool, shadowBudget int) (live, shadows []ScoredID, err error) {
+	if idx.v2 != nil {
+		return idx.searchV2(ctx, ws, query, topK, shadowBudget, true, retired)
+	}
 	start := time.Now()
 	defer func() { metrics.FTSSearchDuration.Observe(time.Since(start).Seconds()) }()
 
@@ -1093,6 +1113,9 @@ func (idx *Index) statsWithDocuments(ws [8]byte, lengths []int) (FTSStats, error
 // update inside its posting batch — so this is for a caller adding to the count
 // without indexing through IndexEngram.
 func (idx *Index) UpdateStats(ws [8]byte, docLen int) error {
+	if idx.v2 != nil {
+		return nil
+	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 

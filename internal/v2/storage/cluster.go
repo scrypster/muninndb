@@ -290,6 +290,9 @@ func clusterError(err error) error {
 }
 
 func (c ClusterStore) Submit(ctx context.Context, g policy.Grant, req Prepared, state replication.State, auth replication.AuthoritySnapshot, valid func() bool) (Commit, replication.Position, error) {
+	if req == nil || !req.isPrepared() || localCommand(req.preparedKind()) {
+		return Commit{}, replication.Position{}, ErrInvalidRequest
+	}
 	ret, err := c.Retention()
 	if err != nil {
 		return Commit{}, replication.Position{}, err

@@ -433,6 +433,7 @@ type RememberInput struct {
 }
 
 type PreparedRemember struct {
+	initial        *RecordMetadata
 	frozen         bool
 	id             [16]byte
 	hasOpID        bool
@@ -479,6 +480,9 @@ type PreparedRemember struct {
 func (p *PreparedRemember) isPrepared() bool          { return p != nil && p.frozen }
 func (p *PreparedRemember) preparedKind() commandKind { return cmdRemember }
 func (p *PreparedRemember) requiredOpClass() policy.OpClass {
+	if p.initial != nil {
+		return policy.OpMutate
+	}
 	if p.trust == codec.TrustVerified {
 		return policy.OpMutate
 	}
@@ -1115,16 +1119,17 @@ type LinkInput struct {
 }
 
 type PreparedLink struct {
-	frozen       bool
-	sourceID     [16]byte
-	targetID     [16]byte
-	relType      codec.RelType
-	weight       float32
-	confidence   float32
-	reason       string
-	viewPolicy   frozenViewPolicy
-	newLineageID [16]byte
-	estBytes     int64
+	effectiveAtNs *int64
+	frozen        bool
+	sourceID      [16]byte
+	targetID      [16]byte
+	relType       codec.RelType
+	weight        float32
+	confidence    float32
+	reason        string
+	viewPolicy    frozenViewPolicy
+	newLineageID  [16]byte
+	estBytes      int64
 }
 
 func (p *PreparedLink) isPrepared() bool                { return p != nil && p.frozen }

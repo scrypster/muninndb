@@ -490,3 +490,11 @@ func prefixUpperBound(prefix []byte) []byte {
 	}
 	return nil // prefix was all 0xFF — no upper bound
 }
+
+func AuthorizeRecallRead(action string, purpose RecallEventPurpose) error {
+	if err := checkRecallPurpose(action, purpose); err != nil {
+		return err
+	}
+	slog.Info("storage: recall event read", "action", action, "purpose", string(purpose))
+	return nil
+}

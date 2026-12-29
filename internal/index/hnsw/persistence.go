@@ -61,35 +61,14 @@ func (idx *Index) persistGraph(ctx context.Context, g *GraphImage) error {
 	}
 	old := idx.manifest(idx.db)
 	m := manifest{Version: 1, Generation: old.Generation + 1, Sequence: g.sequence, Count: uint32(len(g.ids)), Dim: uint32(g.dim), Entry: g.entry, Construction: uint32(idx.efConstruction), Legacy: idx.legacy}
-	buf := make([]byte, 0, min(chunkLimit, 256*len(g.ids)+16))
-	flush := func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := idx.db.Set(idx.chunkKey(m.Generation, m.Chunks), checksum(buf), pebble.NoSync); err != nil {
+	err := g.pack(ctx, func(chunk []byte) error {
+		if err := idx.db.Set(idx.chunkKey(m.Generation, m.Chunks), chunk, pebble.NoSync); err != nil {
 			return err
 		}
 		m.Chunks++
-		buf = buf[:0]
 		return nil
-	}
-	for i, id := range g.ids {
-		if len(buf)+24+1+4*M0+int(g.levels[i])*(1+4*M)+4 > chunkLimit {
-			if err := flush(); err != nil {
-				return err
-			}
-		}
-		buf = append(buf, id[:]...)
-		buf = binary.BigEndian.AppendUint64(buf, vecHash(g.vector(uint32(i))))
-		for l := 0; l <= int(g.levels[i]); l++ {
-			adj := g.neighbors(uint32(i), l)
-			buf = append(buf, byte(len(adj)))
-			for _, j := range adj {
-				buf = binary.BigEndian.AppendUint32(buf, j)
-			}
-		}
-	}
-	if err := flush(); err != nil {
+	})
+	if err != nil {
 		return err
 	}
 	idx.stage("chunks")
@@ -135,7 +114,7 @@ func loadGraphBytes(count, n, d, edges int) int64 {
 
 func (idx *Index) readGraph(r pebble.Reader, src *GraphImage, m manifest, edgeCount int) (*GraphImage, overlay, error) {
 	var delta overlay
-	invalid := errors.New("hnsw: invalid generation")
+	invalid := errInvalidGeneration
 	if m.Count == 0 || m.Chunks == 0 || uint64(m.Count) > uint64(len(src.ids)) || m.Entry >= m.Count || m.Dim != uint32(src.dim) || m.Chunks > m.Count || constructionWidth(int(m.Construction)) != idx.efConstruction || m.Legacy != idx.legacy {
 		return nil, delta, invalid
 	}
@@ -172,24 +151,11 @@ func (idx *Index) readGraph(r pebble.Reader, src *GraphImage, m manifest, edgeCo
 			level := levelFor(p, id)
 			g.levels[row] = level
 			g.offsets[row] = offset
-			for l := 0; l <= int(level); l++ {
-				if len(buf) == 0 || int(buf[0]) > maxConnections(l) || len(buf) < 1+4*int(buf[0]) {
-					return nil, delta, invalid
-				}
-				n := int(buf[0])
-				buf = buf[1:]
-				block := g.layer(row, l)
-				offset += len(block)
-				block[0] = uint32(n)
-				for j := 0; j < n; j++ {
-					v := binary.BigEndian.Uint32(buf)
-					if v >= m.Count || v == row {
-						return nil, delta, invalid
-					}
-					block[j+1] = v
-					buf = buf[4:]
-				}
+			buf, err = g.decodeLayers(row, level, buf)
+			if err != nil {
+				return nil, delta, err
 			}
+			offset += 1 + M0 + int(level)*(M+1)
 			row++
 		}
 	}
@@ -197,22 +163,8 @@ func (idx *Index) readGraph(r pebble.Reader, src *GraphImage, m manifest, edgeCo
 		return nil, delta, invalid
 	}
 	g.edges = g.edges[:offset]
-	for i, l := range g.levels {
-		if l > g.levels[g.entry] {
-			return nil, delta, invalid
-		}
-		for j := 1; j <= int(l); j++ {
-			for _, to := range g.neighbors(uint32(i), j) {
-				if int(g.levels[to]) < j {
-					return nil, delta, invalid
-				}
-			}
-		}
-	}
-	if !idx.legacy {
-		if out, in := g.disconnected(); out+in != 0 {
-			return nil, delta, invalid
-		}
+	if err := g.validateLayers(idx.legacy); err != nil {
+		return nil, delta, err
 	}
 	for i, id := range src.ids {
 		if _, ok := g.slots[id]; !ok {
@@ -228,4 +180,84 @@ func decodeInto(dst []float32, buf []byte) {
 		dst[i] = math.Float32frombits(binary.BigEndian.Uint32(buf[i*4:]))
 	}
 	normalize(dst, dst)
+}
+
+func (g *GraphImage) pack(ctx context.Context, write func([]byte) error) error {
+	buf := make([]byte, 0, min(chunkLimit, 256*len(g.ids)+16))
+	flush := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := write(checksum(buf)); err != nil {
+			return err
+		}
+		buf = buf[:0]
+		return nil
+	}
+	for i, id := range g.ids {
+		level := -1
+		if len(g.levels) > 0 {
+			level = int(g.levels[i])
+		}
+		if len(buf)+24+1+4*M0+max(0, level)*(1+4*M)+4 > chunkLimit {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		buf = append(buf, id[:]...)
+		buf = binary.BigEndian.AppendUint64(buf, vecHash(g.vector(uint32(i))))
+		for l := 0; l <= level; l++ {
+			adj := g.neighbors(uint32(i), l)
+			buf = append(buf, byte(len(adj)))
+			for _, j := range adj {
+				buf = binary.BigEndian.AppendUint32(buf, j)
+			}
+		}
+	}
+	return flush()
+}
+
+var errInvalidGeneration = errors.New("hnsw: invalid generation")
+
+func (g *GraphImage) decodeLayers(row uint32, level uint8, buf []byte) ([]byte, error) {
+	for l := 0; l <= int(level); l++ {
+		if len(buf) == 0 || int(buf[0]) > maxConnections(l) || len(buf) < 1+4*int(buf[0]) {
+			return nil, errInvalidGeneration
+		}
+		n := int(buf[0])
+		buf = buf[1:]
+		block := g.layer(row, l)
+
+		block[0] = uint32(n)
+		for j := 0; j < n; j++ {
+			v := binary.BigEndian.Uint32(buf)
+			if int(v) >= len(g.ids) || v == row {
+				return nil, errInvalidGeneration
+			}
+			block[j+1] = v
+			buf = buf[4:]
+		}
+	}
+	return buf, nil
+}
+func (g *GraphImage) validateLayers(legacy bool) error {
+	for i, l := range g.levels {
+		if l > g.levels[g.entry] {
+			return errInvalidGeneration
+		}
+		for j := 1; j <= int(l); j++ {
+			for _, to := range g.neighbors(uint32(i), j) {
+				if int(g.levels[to]) < j {
+					return errInvalidGeneration
+				}
+			}
+		}
+	}
+	if !legacy && len(g.levels) > 0 {
+		if out, in := g.disconnected(); out+in != 0 {
+			return errInvalidGeneration
+		}
+	}
+
+	return nil
 }

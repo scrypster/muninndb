@@ -257,3 +257,7 @@ func (tc *TransitionCache) Close() {
 	tc.stop.Do(func() { close(tc.stopCh) })
 	<-tc.doneCh
 }
+
+func (tc *TransitionCache) InvalidateVault(ws [8]byte) {
+	tc.invalidate(ws, true)
+}

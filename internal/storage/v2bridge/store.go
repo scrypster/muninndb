@@ -1,0 +1,371 @@
+package v2bridge
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/keys"
+	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/replication"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
+)
+
+type Backend interface {
+	v2.Publisher
+	DatasetID() [16]byte
+	LookupVault(string) ([16]byte, [16]byte, bool)
+}
+
+type Store struct {
+	transitions *storage.TransitionCache
+	backend     Backend
+	clock       policy.Clock
+	mu          sync.RWMutex
+	names       map[[8]byte]string
+}
+
+var _ storage.EngineStore = (*Store)(nil)
+var _ storage.TransitionStore = (*Store)(nil)
+
+func New(backend Backend, clock policy.Clock) *Store {
+	return &Store{backend: backend, clock: clock, names: make(map[[8]byte]string)}
+}
+
+func (s *Store) now() time.Time { return time.Unix(0, s.clock.NowUnixNano()).UTC() }
+func (s *Store) Close() error {
+	s.mu.Lock()
+	cache := s.transitions
+	s.transitions = nil
+	s.mu.Unlock()
+	if cache != nil {
+		cache.Close()
+	}
+	switch b := s.backend.(type) {
+	case interface{ Close(context.Context) error }:
+		return b.Close(context.Background())
+	case interface{ Close() error }:
+		return b.Close()
+	}
+	return nil
+}
+
+func (s *Store) grant(id, inc [16]byte, op policy.OpClass) (policy.Grant, error) {
+	mode := policy.ModeFull
+	if op == policy.OpAdmin {
+		mode = policy.ModeAdmin
+	}
+	return policy.IssueGrant(policy.GrantSpec{Principal: "engine", DatasetID: s.backend.DatasetID(), VaultID: id, Incarnation: inc, Mode: mode, OpClass: op})
+}
+
+func (s *Store) catalog(ctx context.Context) (v2.View, error) {
+	g, err := s.grant([16]byte{}, [16]byte{}, policy.OpAdmin)
+	if err != nil {
+		return nil, err
+	}
+	return s.backend.Pin(ctx, g)
+}
+
+func (s *Store) DiskSize() int64 {
+	v, err := s.catalog(context.Background())
+	if err != nil {
+		return 0
+	}
+	defer v.Close()
+	return v2.DiskSize(v)
+}
+
+func (s *Store) VaultPrefix(name string) [8]byte {
+	ws := keys.VaultPrefix(name)
+	s.mu.Lock()
+	if existing, ok := s.names[ws]; ok && existing != name {
+		s.names[ws] = ""
+	} else {
+		s.names[ws] = name
+	}
+	s.mu.Unlock()
+	return ws
+}
+
+func (s *Store) ResolveVaultPrefix(name string) [8]byte {
+	if name == "" {
+		name = "default"
+	}
+	return s.VaultPrefix(name)
+}
+
+func (s *Store) ResolveVault(name string) ([8]byte, bool, error) {
+	ws := s.ResolveVaultPrefix(name)
+	registered, err := s.name(context.Background(), ws)
+	if err != nil {
+		return [8]byte{}, false, err
+	}
+	_, _, found := s.backend.LookupVault(registered)
+	return ws, found, nil
+}
+
+func (s *Store) list(ctx context.Context) ([]string, error) {
+	view, err := s.catalog(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer view.Close()
+	rows, err := view.ListVaults()
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(rows))
+	for _, row := range rows {
+		s.VaultPrefix(row.Name)
+		names = append(names, row.Name)
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
+func (s *Store) ListVaultNames() ([]string, error) { return s.list(context.Background()) }
+func (s *Store) name(ctx context.Context, ws [8]byte) (string, error) {
+	s.mu.RLock()
+	name, ok := s.names[ws]
+	s.mu.RUnlock()
+	if !ok {
+		if _, err := s.list(ctx); err != nil {
+			return "", err
+		}
+		s.mu.RLock()
+		name, ok = s.names[ws]
+		s.mu.RUnlock()
+	}
+	if !ok {
+		return "", v2.ErrVaultNotFound
+	}
+	if name == "" {
+		return "", storage.ErrVaultNameCollision
+	}
+	return name, nil
+}
+
+func (s *Store) CreateVault(ctx context.Context, name string) error {
+	p, err := v2.PrepareCreateVault(name, s.clock)
+	if err != nil {
+		return err
+	}
+	g, err := s.grant([16]byte{}, [16]byte{}, policy.OpAdmin)
+	if err != nil {
+		return err
+	}
+	_, err = s.commit(ctx, g, p)
+	if err == nil {
+		s.VaultPrefix(name)
+	}
+	return err
+}
+
+func (s *Store) WriteVaultName(ws [8]byte, name string) error {
+	if keys.VaultPrefix(name) != ws {
+		return storage.ErrVaultNameCollision
+	}
+	s.VaultPrefix(name)
+	_, err := s.resolve(context.Background(), ws, policy.OpMutate, true)
+	return err
+}
+
+func (s *Store) resolve(ctx context.Context, ws [8]byte, op policy.OpClass, create bool) (policy.Grant, error) {
+	name, err := s.name(ctx, ws)
+	if err != nil {
+		return policy.Grant{}, err
+	}
+	id, inc, ok := s.backend.LookupVault(name)
+	if !ok && create {
+		if err := s.CreateVault(ctx, name); err != nil && !errors.Is(err, v2.ErrVaultExists) {
+			return policy.Grant{}, err
+		}
+		id, inc, ok = s.backend.LookupVault(name)
+	}
+	if !ok {
+		return policy.Grant{}, v2.ErrVaultNotFound
+	}
+	return s.grant(id, inc, op)
+}
+
+func (s *Store) Pin(ctx context.Context, ws [8]byte) (v2.View, error) {
+	g, err := s.resolve(ctx, ws, policy.OpRead, false)
+	if err != nil {
+		return nil, err
+	}
+	return s.backend.Pin(ctx, g)
+}
+
+func (s *Store) Submit(ctx context.Context, ws [8]byte, p v2.Prepared) (v2.Commit, error) {
+	g, err := s.resolve(ctx, ws, policy.OpMutate, true)
+	if err != nil {
+		return v2.Commit{}, err
+	}
+	return s.commit(ctx, g, p)
+}
+
+func (s *Store) SubmitPinned(ctx context.Context, stamp v2.Stamp, p v2.Prepared) (v2.Commit, error) {
+	if s.backend.DatasetID() != stamp.DatasetID {
+		return v2.Commit{}, v2.ErrIncarnationMismatch
+	}
+	g, err := s.grant(stamp.VaultID, stamp.IncarnationID, policy.OpMutate)
+	if err != nil {
+		return v2.Commit{}, err
+	}
+	return s.commit(ctx, g, p)
+}
+
+func (s *Store) commit(ctx context.Context, g policy.Grant, p v2.Prepared) (v2.Commit, error) {
+	c, err := s.backend.Submit(ctx, g, p)
+	return c, writeError(err)
+}
+
+func writeError(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, v2.ErrNotFound):
+		return errors.Join(err, storage.ErrNotFound)
+	case errors.Is(err, v2.ErrRestoreRequired):
+		return errors.Join(err, storage.ErrRestoreRequired)
+	case errors.Is(err, v2.ErrDanglingEndpoint):
+		return errors.Join(err, storage.ErrDanglingEndpoint)
+	case errors.Is(err, v2.ErrConflict):
+		return errors.Join(err, storage.ErrConflict)
+	case errors.Is(err, v2.ErrNotLeader), errors.Is(err, replication.ErrFenced):
+		return errors.Join(err, storage.ErrNotLeader)
+	}
+	return err
+}
+
+func emptyVaultError(err error) error {
+	if errors.Is(err, v2.ErrVaultNotFound) {
+		return nil
+	}
+	return err
+}
+
+func (s *Store) admin(ctx context.Context, ws [8]byte, p v2.Prepared) (int64, error) {
+	s.mu.RLock()
+	cache := s.transitions
+	s.mu.RUnlock()
+	if cache != nil {
+		if _, rename := p.(*v2.PreparedRenameVault); rename {
+			if err := cache.Flush(ctx); err != nil {
+				return 0, err
+			}
+		}
+		guard := cache.FlushGuard()
+		guard.Lock()
+		defer guard.Unlock()
+	}
+	g, err := s.resolve(ctx, ws, policy.OpAdmin, false)
+	if err != nil {
+		return 0, err
+	}
+	v, err := s.backend.Pin(ctx, g)
+	if err != nil {
+		return 0, err
+	}
+	stats, err := v.Stats()
+	v.Close()
+	if err != nil {
+		return 0, err
+	}
+	if _, err = s.commit(ctx, g, p); err != nil {
+		return 0, err
+	}
+	if cache != nil {
+		cache.InvalidateVault(ws)
+	}
+	return int64(stats.Total), nil
+}
+
+func (s *Store) ClearVault(ctx context.Context, ws [8]byte) (int64, error) {
+	return s.admin(ctx, ws, v2.PrepareClearVault(s.clock))
+}
+
+func (s *Store) RenameVault(ctx context.Context, from, to string) error {
+	p, err := v2.PrepareRenameVault(from, to)
+	if err != nil {
+		return err
+	}
+	ws := keys.VaultPrefix(from)
+	if _, err = s.admin(ctx, ws, p); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.names, ws)
+	s.mu.Unlock()
+	s.VaultPrefix(to)
+	return nil
+}
+
+func (s *Store) DeleteVault(ctx context.Context, name string) (int64, error) {
+	p, err := v2.PrepareDeleteVault(name)
+	if err != nil {
+		return 0, err
+	}
+	ws := keys.VaultPrefix(name)
+	n, err := s.admin(ctx, ws, p)
+	if err == nil {
+		s.mu.Lock()
+		delete(s.names, ws)
+		s.mu.Unlock()
+	}
+	return n, err
+}
+
+func (s *Store) VaultStats(ctx context.Context, ws [8]byte) (codec.VaultStats, error) {
+	v, err := s.Pin(ctx, ws)
+	if err != nil {
+		return codec.VaultStats{}, emptyVaultError(err)
+	}
+	defer v.Close()
+	return v.Stats()
+}
+
+func (s *Store) GetVaultCount(ctx context.Context, ws [8]byte) int64 {
+	stats, _ := s.VaultStats(ctx, ws)
+	return int64(stats.Total)
+}
+
+func (s *Store) TotalEngramCount(ctx context.Context) (int64, error) {
+	var total int64
+	names, err := s.list(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, name := range names {
+		stats, err := s.VaultStats(ctx, keys.VaultPrefix(name))
+		if err != nil {
+			return 0, err
+		}
+		total += int64(stats.Total)
+	}
+	return total, nil
+}
+
+func (s *Store) write(ctx context.Context, ws [8]byte, p v2.Prepared, err error) error {
+	if err != nil {
+		return err
+	}
+	_, err = s.Submit(ctx, ws, p)
+	return err
+}
+
+func submit[T any](s *Store, ctx context.Context, ws [8]byte, p v2.Prepared, err error) (T, error) {
+	var zero T
+	if err != nil {
+		return zero, err
+	}
+	c, err := s.Submit(ctx, ws, p)
+	if err != nil {
+		return zero, err
+	}
+	return c.Result.(T), nil
+}

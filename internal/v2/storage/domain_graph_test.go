@@ -111,7 +111,7 @@ func TestDomainMemoryIndexesAndTimeline(t *testing.T) {
 	if stats, err := live.Stats(); err != nil || stats.Retired != 0 {
 		t.Fatal(stats, err)
 	}
-	if rows, err := live.RecentActive(3); err != nil || !slices.Equal(rows, [][16]byte{b, a, c}) {
+	if rows, err := live.RecentActive(3); err != nil || !slices.Equal(rows, [][16]byte{b, c, a}) {
 		t.Fatal(rows, err)
 	}
 }

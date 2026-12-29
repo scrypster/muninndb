@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/rankorder"
 	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/prefix"
@@ -368,20 +369,26 @@ func (v *pinnedView) ListByCreatedDesc(limit int, beforeID [16]byte) ([][16]byte
 }
 
 func (v *pinnedView) RecentActive(topK int) ([][16]byte, error) {
-	r := prefix.VaultKindRange(prefix.VaultDerivedIndex, v.scope, prefix.KindIdxRelevanceBucket)
 	var ids [][16]byte
-	err := scanView(v, r.Lower, r.Upper, false, func(k, _ []byte) (bool, error) {
-		id := [16]byte(k[len(k)-16:])
-		h, ok, err := v.Memories().GetHeader(id)
-		if err != nil {
-			return false, err
+	for bucket := byte(0); bucket < 10; bucket++ {
+		lo := prefix.RelevanceBucketIdxKey(v.scope, bucket, [16]byte{})
+		hi := prefix.RelevanceBucketIdxKey(v.scope, bucket+1, [16]byte{})
+		err := scanView(v, lo, hi, rankorder.NewestFirst(), func(k, _ []byte) (bool, error) {
+			id := [16]byte(k[len(k)-16:])
+			h, ok, err := v.Memories().GetHeader(id)
+			if err != nil {
+				return false, err
+			}
+			if ok && !h.State.IsRetired() {
+				ids = append(ids, id)
+			}
+			return topK > 0 && len(ids) >= topK, nil
+		})
+		if err != nil || topK > 0 && len(ids) >= topK {
+			return ids, err
 		}
-		if ok && !h.State.IsRetired() {
-			ids = append(ids, id)
-		}
-		return topK > 0 && len(ids) >= topK, nil
-	})
-	return ids, err
+	}
+	return ids, nil
 }
 
 func (v *pinnedView) GetAssociations(srcIDs [][16]byte, maxPerNode int) (map[[16]byte][]AssocRecord, error) {

@@ -9,6 +9,11 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/prefix"
 )
 
+func IsNodeLocal(req Prepared) bool {
+	_, batch := req.(*PreparedBatch)
+	return !batch && req != nil && req.isPrepared() && localCommand(req.preparedKind())
+}
+
 func localCommand(k commandKind) bool { return k == cmdProvider || k == cmdHNSW }
 func datasetCommand(k commandKind) bool {
 	return k == cmdCreateVault || k == cmdDatasetAdmin || k == cmdProvider
