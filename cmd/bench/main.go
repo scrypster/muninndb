@@ -20,7 +20,12 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/index/fts"
+	"github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/runtime"
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/upgrade"
 )
 
 func main() {
@@ -58,12 +63,22 @@ func main() {
 	defer os.RemoveAll(tmpDir)
 
 	// Initialize storage and engine
-	db, err := storage.OpenPebble(tmpDir, storage.DefaultOptions())
+	session, err := upgrade.EnsureV2(tmpDir, upgrade.Options{Target: upgrade.NewTarget()})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer session.Close()
+	clock := policy.NewSystemClock()
+	opts, err := session.StorageOptions(clock)
+	if err != nil {
+		log.Fatal(err)
+	}
+	db, err := runtime.Open(context.Background(), runtime.Config{Storage: opts, GraphBudget: hnsw.NewMemoryBudget(0)})
 	if err != nil {
 		log.Fatalf("open pebble: %v", err)
 	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 100_000})
-	ftsIdx := fts.New(db)
+	store := v2bridge.New(db, clock)
+	ftsIdx := fts.NewV2Index(store)
 
 	// hashEmbedder: deterministic word-hash vectors — distinct per text, no external calls.
 	// Enables accurate retrieval quality metrics while keeping throughput/latency unaffected.
@@ -98,8 +113,8 @@ func main() {
 	})
 	defer func() {
 		benchCancel()
-		hebbianWorker.Stop()
 		eng.Stop()
+		hebbianWorker.Stop()
 		store.Close()
 	}()
 

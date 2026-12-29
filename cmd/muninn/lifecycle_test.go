@@ -3,13 +3,18 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/v2/upgrade"
+	"github.com/stretchr/testify/require"
 )
 
 func TestBuildDaemonArgs(t *testing.T) {
@@ -389,6 +394,47 @@ func TestChildExitDuringHealthRequest(t *testing.T) {
 	if !errors.Is(err, errDaemonExitedEarly) || !strings.Contains(err.Error(), "17") || ctx.Err() != nil {
 		t.Fatalf("late or missing child exit: %v (%v)", err, ctx.Err())
 	}
+}
+
+func TestStartupMigrationProgress(t *testing.T) {
+	type update struct{ status, phase string }
+	var updates []update
+	session, err := ensureStartupDatabase(t.TempDir(), upgrade.NewTarget(), func(status, phase string) {
+		if phase == "import" || phase == "verify" {
+			updates = append(updates, update{status, phase})
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, session.Close())
+	updates = slices.Compact(updates)
+	require.Len(t, updates, 2)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	setPhase, stop := startMigrationHealthProbes(listener, nil, nil, 123, "child", 0)
+	defer stop(t.Context())
+	setPhase(updates[0].status, updates[0].phase)
+	var output strings.Builder
+	report := migrationReporter(&output)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err = waitForDaemonReady(ctx, daemonReadyOptions{
+		healthURL:     "http://" + listener.Addr().String() + "/mcp/health",
+		expectedPID:   123,
+		expectedNonce: "child",
+		pollInterval:  time.Millisecond,
+		onMigrating: func(phase string) {
+			report(phase)
+			if phase == "import" {
+				setPhase(updates[1].status, updates[1].phase)
+			} else {
+				setPhase("ok", "")
+			}
+		},
+	}, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, "muninn migrating database (phase: import)...\nmuninn migrating database (phase: verify)...\n", output.String())
 }
 
 func TestChildMigrationDeadline(t *testing.T) {

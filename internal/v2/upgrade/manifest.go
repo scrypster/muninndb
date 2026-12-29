@@ -1,6 +1,7 @@
 package upgrade
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -36,6 +37,16 @@ type step struct {
 
 var manifest = []step{
 	{Migration{1, "initial"}, func(pebble.Reader, *pebble.Batch) error { return nil }},
+}
+
+func ManifestDigest() [32]byte {
+	h := sha256.New()
+	for _, m := range manifest {
+		h.Write(binary.BigEndian.AppendUint64(nil, m.ID))
+		h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(m.Name))))
+		h.Write([]byte(m.Name))
+	}
+	return [32]byte(h.Sum(nil))
 }
 
 func BuildMigrationHead() uint64 { return manifest[len(manifest)-1].ID }

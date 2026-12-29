@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+var ErrClusterUnavailable = errors.New("cluster has no healthy write authority")
 var ErrNotLeader = errors.New("this node is not the cluster's Cortex; writes are accepted only on the Cortex")
 
 type ErrorCode string
@@ -26,6 +27,7 @@ const (
 	CodeNotFound            ErrorCode = "not_found"
 	CodeConflict            ErrorCode = "conflict"
 	CodeIdempotencyConflict ErrorCode = "idempotency_conflict"
+	CodeClusterUnavailable  ErrorCode = "cluster_unavailable"
 	CodeNotLeader           ErrorCode = "not_leader"
 	CodeOverloaded          ErrorCode = "overloaded"
 	CodeTooLarge            ErrorCode = "too_large"
@@ -46,6 +48,7 @@ const (
 	MBPCodeNotCortex            uint16 = 4015
 	MBPCodeCASConflict          uint16 = 4016
 	MBPCodeStorageError         uint16 = 5001
+	MBPCodeShardUnavailable     uint16 = 5004
 	MBPCodeInternal             uint16 = 5005
 )
 
@@ -161,6 +164,9 @@ func Classify(err error) *Error {
 			RetryAfter: stream.DefaultRetryAfter,
 		}
 	}
+	if errors.Is(err, ErrClusterUnavailable) {
+		return WrapError(CodeClusterUnavailable, ErrClusterUnavailable.Error(), err)
+	}
 	var leader leaderInfoProvider
 	if errors.As(err, &leader) {
 		_, leaderID, leaderAddr := leader.LeaderInfo()
@@ -233,6 +239,8 @@ func ToREST(err error) RESTErrorMapping {
 		return RESTErrorMapping{HTTPStatus: http.StatusConflict, WireCode: MBPCodeIdempotencyViolation, Message: ae.Error(), Headers: headers}
 	case CodeConflict:
 		return RESTErrorMapping{HTTPStatus: http.StatusConflict, WireCode: MBPCodeInvalidAssociation, Message: ae.Error(), Headers: headers}
+	case CodeClusterUnavailable:
+		return RESTErrorMapping{HTTPStatus: http.StatusServiceUnavailable, WireCode: MBPCodeShardUnavailable, Message: ErrClusterUnavailable.Error(), Headers: headers}
 	case CodeNotLeader:
 		if ae.LeaderID != "" {
 			headers.Set("X-Muninn-Cortex-Id", ae.LeaderID)
@@ -272,7 +280,7 @@ func ToMCP(err error) (int, string) {
 		return MCPCodeNotFound, ae.Error()
 	case CodeConflict, CodeIdempotencyConflict:
 		return MCPCodeConflict, ae.Error()
-	case CodeNotLeader:
+	case CodeClusterUnavailable, CodeNotLeader:
 		return MCPCodeNotLeader, ae.Error()
 	case CodeOverloaded:
 		return MCPCodeOverloaded, ae.Error()
@@ -299,6 +307,8 @@ func ToGRPC(err error) error {
 		return status.Error(codes.NotFound, ae.Error())
 	case CodeConflict, CodeIdempotencyConflict:
 		return status.Error(codes.Aborted, ae.Error())
+	case CodeClusterUnavailable:
+		return status.Error(codes.Unavailable, ErrClusterUnavailable.Error())
 	case CodeNotLeader:
 		return status.Error(codes.FailedPrecondition, ae.Error())
 	case CodeOverloaded, CodeTooLarge:
@@ -326,6 +336,8 @@ func ToMBP(err error) (uint16, string) {
 		return MBPCodeIdempotencyViolation, ae.Error()
 	case CodeConflict:
 		return MBPCodeCASConflict, ae.Error()
+	case CodeClusterUnavailable:
+		return MBPCodeShardUnavailable, ErrClusterUnavailable.Error()
 	case CodeNotLeader:
 		return MBPCodeNotCortex, ae.Error()
 	case CodeOverloaded:

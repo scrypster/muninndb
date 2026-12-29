@@ -302,6 +302,8 @@ type EntityReader interface {
 type GrantVerifier func(g policy.Grant, nowNs int64) error
 
 type Options struct {
+	MustExist             bool
+	ReadOnly              bool
 	Lock                  *pebble.Lock
 	Path                  string
 	FS                    vfs.FS

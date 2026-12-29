@@ -13,10 +13,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/auth"
 	embedpkg "github.com/scrypster/muninndb/internal/plugin/embed"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/storage"
 	"github.com/scrypster/muninndb/internal/writetwin"
 )
 
@@ -26,28 +27,29 @@ import (
 // server holds the Pebble lock. Both print ids and counts only; memory text
 // is written solely to the judging file the operator asks for with --out.
 
-// openReadOnlyStore opens dataDir/pebble read-only, refusing a directory a
+// openReadOnlyStore opens dataDir/pebble-v2 read-only, refusing a directory a
 // live server owns.
-func openReadOnlyStore(dataDir string) (*pebble.DB, *storage.PebbleStore, error) {
+func openReadOnlyStore(dataDir string) (*auth.Store, *v2bridge.Store, error) {
 	if pid, err := readPID(filepath.Join(dataDir, "muninn.pid")); err == nil && isProcessRunning(pid) {
 		return nil, nil, fmt.Errorf("muninn is running (pid %d) on %s — take a `muninn backup` and point --data-dir at the backup", pid, dataDir)
 	}
-	db, err := pebble.Open(filepath.Join(dataDir, "pebble"), &pebble.Options{ReadOnly: true})
+	clock := policy.NewSystemClock()
+	db, err := storage.Open(storage.Options{Path: filepath.Join(dataDir, "pebble-v2"), Clock: clock, ReadOnly: true})
 	if err != nil {
-		return nil, nil, fmt.Errorf("open pebble read-only: %w", err)
+		return nil, nil, fmt.Errorf("open pebble-v2 read-only: %w", err)
 	}
-	return db, storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000}), nil
+	return auth.NewV2Store(db, clock), v2bridge.New(db, clock), nil
 }
 
 // resolveReplayThreshold applies the live rule offline: --threshold, else the
 // vault's plasticity override, else the hint for --model or the vault's
 // recorded embed model. No hint → an error naming the two ways out.
-func resolveReplayThreshold(db *pebble.DB, store *storage.PebbleStore, vault string, flagT float64, flagModel string) (writetwin.Threshold, error) {
+func resolveReplayThreshold(authStore *auth.Store, store *v2bridge.Store, vault string, flagT float64, flagModel string) (writetwin.Threshold, error) {
 	if flagT > 0 {
 		v := flagT
 		return writetwin.ResolveThreshold(&v, "", nil), nil
 	}
-	if cfg, err := auth.NewStore(db).GetVaultConfig(vault); err == nil {
+	if cfg, err := authStore.GetVaultConfig(vault); err == nil {
 		if r := auth.ResolvePlasticity(cfg.Plasticity); r.WriteTwinThresholdOverride != nil {
 			return writetwin.ResolveThreshold(r.WriteTwinThresholdOverride, "", nil), nil
 		}
@@ -91,7 +93,7 @@ func runTwinReplay(args []string) {
 		osExit(2)
 		return
 	}
-	db, store, err := openReadOnlyStore(*dataDir)
+	authStore, store, err := openReadOnlyStore(*dataDir)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		osExit(1)
@@ -103,7 +105,7 @@ func runTwinReplay(args []string) {
 		osExit(1)
 		return
 	}
-	thr, err := resolveReplayThreshold(db, store, *vault, *threshold, *model)
+	thr, err := resolveReplayThreshold(authStore, store, *vault, *threshold, *model)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		osExit(1)

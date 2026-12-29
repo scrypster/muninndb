@@ -7,12 +7,14 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/storage"
 )
 
 func TestBackupCommand_OfflineCheckpoint(t *testing.T) {
 	dataDir := t.TempDir()
-	pebbleDir := filepath.Join(dataDir, "pebble")
+	pebbleDir := filepath.Join(dataDir, "pebble-v2")
 	walDir := filepath.Join(dataDir, "wal")
 
 	if err := os.MkdirAll(walDir, 0700); err != nil {
@@ -27,11 +29,14 @@ func TestBackupCommand_OfflineCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := storage.OpenPebble(pebbleDir, storage.DefaultOptions())
+	db, err := storage.Open(storage.Options{Clock: policy.NewSystemClock(), Path: pebbleDir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Set([]byte("test-key"), []byte("test-value"), pebble.Sync); err != nil {
+	if err := v2bridge.New(db, policy.NewSystemClock()).CreateVault(t.Context(), "orchard"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "plugin_config.json"), []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
@@ -46,22 +51,17 @@ func TestBackupCommand_OfflineCheckpoint(t *testing.T) {
 		t.Fatalf("expected success message, got: %q", out)
 	}
 
-	// Verify checkpoint is openable and contains the written key.
-	checkpointDB, err := storage.OpenPebble(filepath.Join(outputDir, "pebble"), storage.DefaultOptions())
+	_, checkpoint, err := openReadOnlyStore(outputDir)
 	if err != nil {
-		t.Fatalf("failed to open checkpoint: %v", err)
+		t.Fatal(err)
 	}
-	defer checkpointDB.Close()
-
-	val, closer, err := checkpointDB.Get([]byte("test-key"))
-	if err != nil {
-		t.Fatalf("key not found in checkpoint: %v", err)
+	defer checkpoint.Close()
+	if !checkpoint.VaultNameExists("orchard") {
+		t.Fatal("missing vault")
 	}
-	if string(val) != "test-value" {
-		t.Fatalf("expected test-value, got %q", string(val))
+	if b, err := os.ReadFile(filepath.Join(outputDir, "plugin_config.json")); err != nil || string(b) != "{}" {
+		t.Fatalf("missing plugin configuration: %v", err)
 	}
-	closer.Close()
-
 	// Verify WAL was copied.
 	walCopy := filepath.Join(outputDir, "wal", "segment-001")
 	data, err := os.ReadFile(walCopy)
@@ -126,9 +126,9 @@ func TestBackupCommand_OutputDirRequired(t *testing.T) {
 
 func TestBackupCommand_OutputDirExists(t *testing.T) {
 	dataDir := t.TempDir()
-	pebbleDir := filepath.Join(dataDir, "pebble")
+	pebbleDir := filepath.Join(dataDir, "pebble-v2")
 
-	db, err := storage.OpenPebble(pebbleDir, storage.DefaultOptions())
+	db, err := storage.Open(storage.Options{Clock: policy.NewSystemClock(), Path: pebbleDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,5 +150,26 @@ func TestBackupCommand_OutputDirExists(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "already exists") {
 		t.Fatalf("expected 'already exists' error, got: %q", stderr)
+	}
+}
+
+func TestBackupLegacyOnlyDoesNotCreateV2(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "pebble"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "backup")
+	oldExit := osExit
+	defer func() { osExit = oldExit }()
+	code := 0
+	osExit = func(rc int) { code = rc }
+	message := captureStderr(func() { runBackup([]string{"--data-dir", dir, "--output", dst}) })
+	if code != 1 || !strings.Contains(message, "upgrade a legacy database") {
+		t.Fatalf("legacy backup: exit %d, %s", code, message)
+	}
+	for _, path := range []string{dst, filepath.Join(dir, "pebble-v2")} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("unexpected backup side effect at %s: %v", path, err)
+		}
 	}
 }

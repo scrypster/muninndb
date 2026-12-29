@@ -888,11 +888,12 @@ func (s *Server) queueActivateResponse(ctx context.Context, writeCh chan *Frame,
 // message, never the generic storage/association code — a client cannot retry
 // against the right node if the wire says "storage error" (#596).
 func (s *Server) queueEngineError(ctx context.Context, writeCh chan *Frame, corrID uint64, err error, fallback ErrorCode) {
-	code := fallback
-	if errors.Is(err, ErrNotLeader) {
-		code = ErrNotCortex
+	if errors.Is(err, app.ErrClusterUnavailable) || errors.Is(err, ErrNotLeader) {
+		code, message := app.ToMBP(err)
+		s.queueErrorFrame(ctx, writeCh, corrID, ErrorCode(code), message)
+		return
 	}
-	s.queueErrorFrame(ctx, writeCh, corrID, code, err.Error())
+	s.queueErrorFrame(ctx, writeCh, corrID, fallback, err.Error())
 }
 
 func (s *Server) queueErrorFrame(ctx context.Context, writeCh chan *Frame, corrID uint64, code ErrorCode, message string) {

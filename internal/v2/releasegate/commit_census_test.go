@@ -174,7 +174,7 @@ func TestNoRawPebbleCommitsInV2(t *testing.T) {
 	require.NoError(t, err)
 	var legacy int
 	for _, site := range sites {
-		if !strings.HasPrefix(site.File, "internal/v2/") && !strings.HasPrefix(site.File, "internal/runtime/") {
+		if !strings.HasPrefix(site.File, "internal/v2/") && !strings.HasPrefix(site.File, "internal/runtime/") && !strings.HasPrefix(site.File, "cmd/muninn/") {
 			t.Logf("legacy %s line %d", site.owner(), site.Line)
 			legacy++
 			continue

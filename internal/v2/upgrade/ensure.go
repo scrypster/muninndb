@@ -12,7 +12,9 @@ import (
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/prefix"
 	"github.com/scrypster/muninndb/internal/v2/storage"
 )
 
@@ -45,11 +47,19 @@ func (s *Session) Close() error {
 
 func (s *Session) StorageOptions(clock policy.Clock) (storage.Options, error) {
 	db := s.DB
+	raw, err := get(db, prefix.NodeRootKey())
+	if err != nil {
+		return storage.Options{}, err
+	}
+	root, err := codec.DecodeNodeRoot(raw)
+	if err != nil {
+		return storage.Options{}, err
+	}
 	s.DB = nil
 	if err := db.Close(); err != nil {
 		return storage.Options{}, err
 	}
-	return storage.Options{FS: vfs.Default, Path: s.guard.target.path, Lock: s.guard.target.lock, Clock: clock}, nil
+	return storage.Options{DatasetID: root.ActiveDataset, HistoryID: root.HistoryID, FS: vfs.Default, Path: s.guard.target.path, Lock: s.guard.target.lock, Clock: clock}, nil
 }
 
 type cutover struct {
@@ -148,11 +158,11 @@ func EnsureV2(dir string, opt Options) (*Session, error) {
 
 func startupSidecar(entry os.DirEntry) bool {
 	switch entry.Name() {
-	case "models":
+	case "models", "cluster-tls":
 		return entry.IsDir()
-	case outer, "muninn.log", "muninn.pid", "muninn.logdest", "muninn.addrs",
+	case outer, "auth_secret", "muninn.log", "muninn.pid", "muninn.logdest", "muninn.addrs",
 		"muninn.yaml", "muninn.yml", "config.yaml", "config.yml",
-		"cluster.yaml", "cluster.yml", "plugin_config.json", ".DS_Store":
+		"node-identity", "cluster.yaml", "cluster.yml", "plugin_config.json", ".DS_Store":
 		return entry.Type().IsRegular()
 	}
 	return false

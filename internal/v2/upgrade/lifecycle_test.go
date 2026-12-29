@@ -413,11 +413,12 @@ func TestFreshStartupSidecars(t *testing.T) {
 	for _, name := range []string{
 		"muninn.log", "muninn.pid", "muninn.logdest", "muninn.addrs",
 		"muninn.yaml", "muninn.yml", "config.yaml", "config.yml",
-		"cluster.yaml", "cluster.yml", "plugin_config.json", ".DS_Store",
+		"cluster.yaml", "cluster.yml", "plugin_config.json", ".DS_Store", "auth_secret",
 	} {
 		must(t, os.WriteFile(filepath.Join(dir, name), []byte("keep"), 0600))
 	}
 	must(t, os.Mkdir(filepath.Join(dir, "models"), 0700))
+	must(t, os.Mkdir(filepath.Join(dir, "cluster-tls"), 0700))
 	openClose(t, dir)
 	data, err := os.ReadFile(filepath.Join(dir, "muninn.log"))
 	must(t, err)
@@ -427,11 +428,11 @@ func TestFreshStartupSidecars(t *testing.T) {
 }
 
 func TestFreshStartupRemnants(t *testing.T) {
-	for _, name := range []string{"auth_secret", "CURRENT", "LOCK", "MANIFEST-000001", "000001.sst", "000001.log", "000001.ldb", "unknown", "models", backupRoot, "config.yaml"} {
+	for _, name := range []string{"cluster-tls", "auth_secret", "CURRENT", "LOCK", "MANIFEST-000001", "000001.sst", "000001.log", "000001.ldb", "unknown", "models", backupRoot, "config.yaml"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, name)
-			if name == backupRoot || name == "config.yaml" {
+			if name == backupRoot || name == "config.yaml" || name == "auth_secret" {
 				must(t, os.Mkdir(path, 0700))
 			} else {
 				must(t, os.WriteFile(path, nil, 0600))

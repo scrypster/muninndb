@@ -26,13 +26,14 @@ const (
 var errDaemonExitedEarly = errors.New("daemon exited before becoming ready")
 
 type healthProbeResult struct {
-	ready     bool
-	migrating bool
-	status    string
-	phase     string
-	pid       int
-	bootNonce string
-	validJSON bool
+	ready            bool
+	migrating        bool
+	status           string
+	phase            string
+	pid              int
+	bootNonce        string
+	validJSON        bool
+	formationTimeout time.Duration
 }
 
 type daemonReadyOptions struct {
@@ -71,10 +72,11 @@ func probeDaemonHealthOnce(ctx context.Context, u string, insecure bool) (health
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	var payload struct {
-		Status    string `json:"status"`
-		Phase     string `json:"phase"`
-		PID       int    `json:"pid"`
-		BootNonce string `json:"boot_nonce"`
+		Status           string `json:"status"`
+		Phase            string `json:"phase"`
+		PID              int    `json:"pid"`
+		BootNonce        string `json:"boot_nonce"`
+		FormationSeconds int64  `json:"formation_timeout_seconds"`
 	}
 	if len(body) == 0 || json.Unmarshal(body, &payload) != nil || strings.TrimSpace(payload.Status) == "" {
 		return healthProbeResult{}, nil
@@ -84,11 +86,12 @@ func probeDaemonHealthOnce(ctx context.Context, u string, insecure bool) (health
 		return healthProbeResult{}, nil
 	}
 	res := healthProbeResult{
-		status:    status,
-		phase:     payload.Phase,
-		pid:       payload.PID,
-		bootNonce: payload.BootNonce,
-		validJSON: true,
+		status:           status,
+		phase:            payload.Phase,
+		pid:              payload.PID,
+		bootNonce:        payload.BootNonce,
+		validJSON:        true,
+		formationTimeout: time.Duration(payload.FormationSeconds) * time.Second,
 	}
 	switch status {
 	case "migrating":
@@ -118,6 +121,16 @@ func probeDaemonHealth(ctx context.Context, u string) healthProbeResult {
 	}
 }
 
+func migrationReporter(out io.Writer) func(string) {
+	return func(phase string) {
+		if phase != "" {
+			fmt.Fprintf(out, "muninn migrating database (phase: %s)...\n", phase)
+		} else {
+			fmt.Fprintln(out, "muninn migrating database...")
+		}
+	}
+}
+
 func waitForDaemonReady(ctx context.Context, opts daemonReadyOptions, exitCh <-chan error, isAlive func() bool) error {
 	if opts.startupTimeout <= 0 {
 		opts.startupTimeout = defaultDaemonStartupTimeout
@@ -130,6 +143,7 @@ func waitForDaemonReady(ctx context.Context, opts daemonReadyOptions, exitCh <-c
 	}
 	deadline := time.Now().Add(opts.startupTimeout)
 	migrating := false
+	forming := false
 	lastPhase := ""
 	exited := func(err error) error {
 		if err != nil {
@@ -183,6 +197,11 @@ func waitForDaemonReady(ctx context.Context, opts daemonReadyOptions, exitCh <-c
 			}
 			if res.status == "failed" || res.status == "error" {
 				return fmt.Errorf("daemon reported %s during startup", res.status)
+			}
+			if res.phase == "cluster_formation" && !forming {
+				forming = true
+				migrating = false
+				deadline = time.Now().Add(max(35*time.Second, res.formationTimeout+10*time.Second))
 			}
 			if res.migrating {
 				if !migrating {
@@ -367,8 +386,8 @@ func launchDaemon(webEnabled bool, candidate string) error {
 		fmt.Fprintln(os.Stderr, "  systemctl start  muninndb")
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, "If no daemon should be running, find and stop the process holding the lock:")
-		fmt.Fprintf(os.Stderr, "  fuser %s/pebble/LOCK\n", dataDir)
-		fmt.Fprintf(os.Stderr, "  lsof  %s/pebble/LOCK\n", dataDir)
+		fmt.Fprintf(os.Stderr, "  fuser %s/pebble-v2/LOCK\n", dataDir)
+		fmt.Fprintf(os.Stderr, "  lsof  %s/pebble-v2/LOCK\n", dataDir)
 		return errors.New("database lock held by another process")
 	}
 
@@ -439,7 +458,11 @@ func launchDaemon(webEnabled bool, candidate string) error {
 		close(exitCh)
 	}()
 
-	mcpHealthURL := healthURL("MUNINNDB_MCP_URL", "http", mcpPortFromArgs(args)) + "/mcp/health"
+	mcpPort := mcpPortFromArgs(args)
+	if parseExplicitFlag("mcp-addr", args) == "" {
+		mcpPort = portFromAddr(os.Getenv("MUNINN_MCP_ADDR"), mcpPort)
+	}
+	mcpHealthURL := healthURL("MUNINNDB_MCP_URL", "http", mcpPort) + "/mcp/health"
 	readyErr := waitForDaemonReady(context.Background(), daemonReadyOptions{
 		healthURL:        mcpHealthURL,
 		expectedPID:      cmd.Process.Pid,
@@ -447,13 +470,7 @@ func launchDaemon(webEnabled bool, candidate string) error {
 		startupTimeout:   defaultDaemonStartupTimeout,
 		migratingTimeout: daemonMigratingTimeout(),
 		pollInterval:     defaultDaemonPollInterval,
-		onMigrating: func(phase string) {
-			if phase != "" {
-				fmt.Printf("muninn migrating database (phase: %s)...\n", phase)
-			} else {
-				fmt.Println("muninn migrating database...")
-			}
-		},
+		onMigrating:      migrationReporter(os.Stdout),
 	}, exitCh, func() bool {
 		return probeProcess(cmd.Process.Pid) != processDead
 	})

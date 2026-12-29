@@ -105,7 +105,8 @@ func Open(ctx context.Context, c Config) (*Runtime, error) {
 	return r, nil
 }
 
-func (r *Runtime) DatasetID() [16]byte { return r.store.DatasetID() }
+func (r *Runtime) Store() *storage.Store { return r.store }
+func (r *Runtime) DatasetID() [16]byte   { return r.store.DatasetID() }
 func (r *Runtime) LookupVault(name string) ([16]byte, [16]byte, bool) {
 	return r.store.LookupVault(name)
 }
@@ -194,7 +195,9 @@ func (r *Runtime) shutdown() {
 	for m := range r.managers {
 		wg.Go(m.Stop)
 	}
+	var wireErr error
 	if r.Replication != nil {
+		wg.Go(func() { wireErr = r.Replication.StopWire() })
 		if stop := r.Replication.sink.config.Stop; stop != nil {
 			wg.Go(stop)
 		}
@@ -206,7 +209,7 @@ func (r *Runtime) shutdown() {
 		r.Replication.sink.stopped.Store(true)
 	}
 	r.HNSW.invalidate(nil)
-	r.closeErr = errors.Join(err, r.store.Close(), r.store.WaitDBClosed(ctx))
+	r.closeErr = errors.Join(wireErr, err, r.store.Close(), r.store.WaitDBClosed(ctx))
 }
 
 func scopeOf(g policy.Grant) prefix.Scope {

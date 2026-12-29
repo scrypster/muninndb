@@ -3,6 +3,7 @@ package runtime_test
 import (
 	"bytes"
 	"context"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -10,11 +11,14 @@ import (
 
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/scrypster/muninndb/internal/index/hnsw"
+	"github.com/scrypster/muninndb/internal/provider"
 	rt "github.com/scrypster/muninndb/internal/runtime"
 	"github.com/scrypster/muninndb/internal/v2/calibration"
+	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/replication"
 	"github.com/scrypster/muninndb/internal/v2/storage"
+	"github.com/scrypster/muninndb/internal/v2/upgrade"
 	"github.com/stretchr/testify/require"
 )
 
@@ -544,4 +548,103 @@ func TestLeaseExpiresDuringSync(t *testing.T) {
 			require.ErrorIs(t, reopened.Replication.Promote(ctx, 3), replication.ErrFenced)
 		})
 	}
+}
+
+func TestClusterOnExistingStore(t *testing.T) {
+	cfg := config()
+	clock := cfg.Storage.Clock.(*policy.ManualClock)
+	standalone := openRuntime(t, cfg)
+	g := vault(t, standalone, cfg, "orchard")
+	first := remember(t, standalone, cfg, g, [32]byte{}, 1, nil)
+	require.NoError(t, standalone.Close(t.Context()))
+	secret := bytes.Repeat([]byte{37}, 32)
+	auth, err := storage.NewHMACSnapshotAuthenticator(secret)
+	require.NoError(t, err)
+	cfg.Storage.SnapshotAuth = auth
+	cfg.Cluster = &rt.ClusterConfig{Node: replication.Config{ID: "a", Secret: secret, Policy: replication.Policy{ClusterID: "cluster", MembershipGen: 1, ManifestDigest: replication.Digest{7}, Members: []replication.Member{{ID: "a", Role: replication.Cortex}}, GrantDuration: time.Second}}, Transport: transport{}, Wait: func(ctx context.Context, d time.Duration) error { clock.Advance(d); return ctx.Err() }}
+	for i := range 2 {
+		r := openRuntime(t, cfg)
+		state, _ := r.Replication.Status()
+		clock.Advance(2 * time.Second)
+		require.NoError(t, r.Replication.Promote(t.Context(), state.Term+1))
+		require.Equal(t, first, resolve(t, r, g, first).ResolvedID)
+		remember(t, r, cfg, g, [32]byte{}, i+2, nil)
+		require.NoError(t, r.Close(t.Context()))
+	}
+}
+
+func TestFollowerHealthPersistsWithoutLogTraffic(t *testing.T) {
+	n, _, clock := cluster(t)
+	ctx := t.Context()
+	leader, follower := n.nodes["a"], n.nodes["b"]
+	require.NoError(t, leader.Replication.Promote(ctx, 1))
+	require.NoError(t, follower.Replication.CatchUp(ctx, "a"))
+	before, code := follower.Replication.Status()
+	require.Equal(t, 200, code)
+	backend := provider.BackendID{Endpoint: "endpoint", Model: "test", Purpose: "embed"}
+	health := provider.NewV2StateStore(follower.Store(), clock)
+	require.NoError(t, health.Save(backend, provider.PersistedState{State: provider.StatePausedOperatorAction, UpdatedAt: time.Unix(1700000000, 0).UTC()}))
+	_, found, err := health.Load(backend)
+	require.NoError(t, err)
+	require.True(t, found)
+	_, found, err = provider.NewV2StateStore(leader.Store(), clock).Load(backend)
+	require.NoError(t, err)
+	require.False(t, found)
+	after, _ := follower.Replication.Status()
+	require.Equal(t, before.Head, after.Head)
+}
+
+func TestClusterBootstrapAfterLastVaultDeleted(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	n, cfg, clock := configuredCluster(t, func(id string, c *rt.Config) {
+		path := dir
+		if id != "a" {
+			path = t.TempDir()
+		}
+		c.Storage.FS = vfs.Default
+		c.Storage.Path = filepath.Join(path, "pebble-v2")
+		session, err := upgrade.EnsureV2(path, upgrade.Options{Target: upgrade.NewClusterTarget(c.Storage.DatasetID, c.Storage.HistoryID)})
+		require.NoError(t, err)
+		require.NoError(t, session.Close())
+		standalone := *c
+		standalone.Cluster = nil
+		r := openRuntime(t, standalone)
+		g := vault(t, r, standalone, "temporary")
+		remember(t, r, standalone, g, [32]byte{}, 1, nil)
+		del, err := storage.PrepareDeleteVault("temporary")
+		require.NoError(t, err)
+		submit(t, r, g, del)
+		require.NoError(t, r.Close(ctx))
+	})
+	a, b := n.nodes["a"], n.nodes["b"]
+	clock.Advance(cfg["a"].Cluster.Node.GrantDuration)
+	state, _ := a.Replication.Status()
+	require.Equal(t, uint64(3), state.Head.Seq)
+	require.NoError(t, a.Replication.Promote(ctx, state.Term+1))
+	g := vault(t, a, cfg["a"], "after")
+	id := remember(t, a, cfg["a"], g, [32]byte{}, 2, nil)
+	require.NoError(t, b.Replication.CatchUp(ctx, "a"))
+	require.Equal(t, id, resolve(t, b, g, id).ResolvedID)
+	require.NoError(t, a.Close(ctx))
+	session, err := upgrade.EnsureV2(dir, upgrade.Options{Target: upgrade.NewTarget()})
+	require.NoError(t, err)
+	require.NoError(t, upgrade.NewTarget().CheckIndexes(dir, session.DB))
+	require.NoError(t, session.Close())
+	reopened := openRuntime(t, cfg["a"])
+	require.Equal(t, id, resolve(t, reopened, g, id).ResolvedID)
+}
+
+func TestSentinelLocalProviderHealth(t *testing.T) {
+	n, _, clock := configuredCluster(t, func(_ string, c *rt.Config) { c.Cluster.Node.Members[2].Role = replication.Sentinel })
+	sentinel := n.nodes["c"]
+	health, err := storage.PrepareSetProviderHealth(codec.ProviderHealth{BackendID: [32]byte{1}, Generation: 1, StatusCode: 429})
+	require.NoError(t, err)
+	admin := grant(t, sentinel, "")
+	_, err = sentinel.Submit(t.Context(), admin, health)
+	require.NoError(t, err)
+	create, err := storage.PrepareCreateVault("denied", clock)
+	require.NoError(t, err)
+	_, err = sentinel.Submit(t.Context(), admin, create)
+	require.ErrorIs(t, err, replication.ErrFenced)
 }

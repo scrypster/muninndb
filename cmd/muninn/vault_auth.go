@@ -266,15 +266,19 @@ func setHostPorts(hostPort string) {
 //  4. If auto-auth failed or was not tried and no -p flag, prompt
 //     interactively.
 func authenticateAdmin(username, password string, prompted bool) error {
+	return authenticateAdminAt(vaultUIBase, username, password, prompted)
+}
+
+func authenticateAdminAt(base, username, password string, prompted bool) error {
 	if password != "" {
-		return loginAdmin(username, password)
+		return loginAdminAt(base, username, password)
 	}
 
 	// Try default credentials first, on this machine only. Another machine is
 	// sent no credential the user did not supply (defaultCredentialsAllowed):
 	// the one rule for every command.
-	if defaultCredentialsAllowed(vaultUIBase) {
-		if err := loginAdmin("root", "password"); err == nil {
+	if defaultCredentialsAllowed(base) {
+		if err := loginAdminAt(base, "root", "password"); err == nil {
 			return nil
 		}
 	}
@@ -291,16 +295,20 @@ func authenticateAdmin(username, password string, prompted bool) error {
 	if err != nil {
 		return fmt.Errorf("read password: %w", err)
 	}
-	return loginAdmin(username, string(passBytes))
+	return loginAdminAt(base, username, string(passBytes))
 }
 
 // loginAdmin POSTs to the UI login endpoint and captures the session cookie.
 func loginAdmin(username, password string) error {
+	return loginAdminAt(vaultUIBase, username, password)
+}
+
+func loginAdminAt(base, username, password string) error {
 	body, _ := json.Marshal(map[string]string{
 		"username": username,
 		"password": password,
 	})
-	loginURL := vaultUIBase + "/api/auth/login"
+	loginURL := base + "/api/auth/login"
 	client := httpClientForURL(loginURL, 5*time.Second)
 	resp, err := client.Post(loginURL, "application/json",
 		strings.NewReader(string(body)))
@@ -314,7 +322,7 @@ func loginAdmin(username, password string) error {
 	for _, c := range resp.Cookies() {
 		if c.Name == "muninn_session" || c.Name == "session" {
 			vaultCookie = c.Value
-			vaultCookieHost = hostOf(vaultUIBase)
+			vaultCookieHost = hostOf(base)
 			return nil
 		}
 	}

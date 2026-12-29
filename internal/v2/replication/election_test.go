@@ -394,6 +394,78 @@ func TestTieIgnoresIneligiblePeerButRequiresAppliedProof(t *testing.T) {
 	}
 }
 
+func TestShouldCampaignStaggeredRestart(t *testing.T) {
+	net := newNetwork(t, Member{"alpha", Lobe}, Member{"beta", Lobe}, Member{"gamma", Cortex})
+	leader := net.nodes["gamma"]
+	must(t, leader.Promote(t.Context(), 1))
+	write(t, leader, "prefix")
+	must(t, net.nodes["alpha"].CatchUp(t.Context(), "gamma"))
+	tail := write(t, leader, "tail")
+	must(t, net.nodes["beta"].CatchUp(t.Context(), "gamma"))
+
+	net.restart(t, "alpha")
+	net.advance(9 * time.Second)
+	net.restart(t, "beta")
+	net.restart(t, "gamma")
+	net.advance(grant)
+	for id, node := range net.nodes {
+		peers := make(map[string]State)
+		for other, peer := range net.nodes {
+			if other != id {
+				peers[other], _ = peer.Status()
+			}
+		}
+		if got := node.ShouldCampaign(peers); got != (id == "beta") {
+			t.Errorf("%s ShouldCampaign = %v, only beta should campaign", id, got)
+		}
+	}
+	must(t, net.nodes["beta"].Promote(t.Context(), 2))
+	must(t, net.nodes["alpha"].CatchUp(t.Context(), "beta"))
+	if s, _ := net.nodes["alpha"].Status(); s.Head != tail {
+		t.Fatalf("alpha head = %v, want %v", s.Head, tail)
+	}
+}
+
+func TestShouldCampaignPrefersNewerLeaderTermOverLongerHead(t *testing.T) {
+	net := cluster(t, Member{"s", Sentinel})
+	net.start(t)
+	a, c := net.nodes["a"], net.nodes["c"]
+	write(t, c, "unreplicated")
+	net.isolated["c"] = true
+	net.advance(grant)
+	must(t, a.Promote(t.Context(), 2))
+	delete(net.isolated, "c")
+	newer, _ := a.Status()
+	longer, _ := c.Status()
+	if c.ShouldCampaign(map[string]State{"a": newer}) || !a.ShouldCampaign(map[string]State{"c": longer}) {
+		t.Fatal("only the newer leader term should campaign")
+	}
+}
+
+func TestShouldCampaignIgnoresUnavailableCandidatesAndNonCandidates(t *testing.T) {
+	net := cluster(t, Member{"s", Sentinel}, Member{"o", Observer})
+	net.start(t)
+	write(t, net.nodes["c"], "tail")
+	a := net.nodes["a"]
+	ahead, _ := net.nodes["c"].Status()
+	for _, id := range []string{"s", "o"} {
+		if !a.ShouldCampaign(map[string]State{id: ahead}) {
+			t.Errorf("non-candidate %s suppressed campaign", id)
+		}
+	}
+	for _, change := range []func(*State){
+		func(s *State) { s.Halted = true },
+		func(s *State) { s.Incomplete = true },
+		func(s *State) { s.Pending.ID = "handoff" },
+	} {
+		peer := ahead
+		change(&peer)
+		if !a.ShouldCampaign(map[string]State{"c": peer}) {
+			t.Errorf("unavailable peer suppressed campaign: %+v", peer)
+		}
+	}
+}
+
 func TestEqualHeadPrefersLatestLeaderAfterRestart(t *testing.T) {
 	net := newNetwork(t, Member{"primary-1", Cortex}, Member{"replica-1", Lobe}, Member{"sentinel-1", Sentinel})
 	c, a := net.nodes["primary-1"], net.nodes["replica-1"]

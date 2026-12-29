@@ -354,7 +354,7 @@ func TestMigrationHealthProbes_ServeMigratingAnd503ReadyThenHandoff(t *testing.T
 	mcpAddr := bound.Addr("mcp")
 	restAddr := bound.Addr("rest")
 	const nonce = "test-migration-nonce-01"
-	setPhase, stopProbes := startMigrationHealthProbes(bound.Peek("mcp"), bound.Peek("rest"), nil, os.Getpid(), nonce)
+	setPhase, stopProbes := startMigrationHealthProbes(bound.Peek("mcp"), bound.Peek("rest"), nil, os.Getpid(), nonce, 90*time.Second)
 	setPhase("migrating", "schema_v2")
 
 	client := &http.Client{Timeout: time.Second}
@@ -398,6 +398,11 @@ func TestMigrationHealthProbes_ServeMigratingAnd503ReadyThenHandoff(t *testing.T
 		t.Fatalf("GET /api/ready during migration = %d, want 503", readyResp.StatusCode)
 	}
 
+	setPhase("initializing", "cluster_formation")
+	formation, err := probeDaemonHealthOnce(t.Context(), "http://"+mcpAddr+"/mcp/health", false)
+	if err != nil || formation.ready || formation.formationTimeout != 90*time.Second {
+		t.Fatalf("cluster formation probe = %+v, %v", formation, err)
+	}
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
 	stopProbes(stopCtx)
 	stopCancel()

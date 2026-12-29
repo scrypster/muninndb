@@ -6,23 +6,26 @@ import (
 	"os"
 
 	"github.com/scrypster/muninndb/internal/index/fts"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/storage"
 )
 
 func main() {
-	dataPath := "/tmp/muninndb-e2e/pebble"
+	dataPath := "/tmp/muninndb-e2e/pebble-v2"
 	if len(os.Args) > 1 {
 		dataPath = os.Args[1]
 	}
 
-	db, err := storage.OpenPebble(dataPath, storage.DefaultOptions())
+	clock := policy.NewSystemClock()
+	db, err := storage.Open(storage.Options{Path: dataPath, Clock: clock, ReadOnly: true})
 	if err != nil {
 		fmt.Printf("ERROR opening pebble: %v\n", err)
 		os.Exit(1)
 	}
 	defer db.Close()
 
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
+	store := v2bridge.New(db, clock)
 	ws := store.VaultPrefix("test")
 	fmt.Printf("vault prefix for 'test': %x\n", ws)
 
@@ -36,7 +39,7 @@ func main() {
 	}
 
 	// Check FTS search
-	ftsIdx := fts.New(db)
+	ftsIdx := fts.NewV2Index(store)
 	queries := []string{"golang fast compiled", "test", "test content"}
 	for _, q := range queries {
 		results, err := ftsIdx.Search(ctx, ws, q, 10)

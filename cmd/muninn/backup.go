@@ -10,7 +10,10 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
-	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/backup"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	"github.com/scrypster/muninndb/internal/v2/storage"
 )
 
 // osExit is os.Exit by default; tests override it to avoid killing the test process.
@@ -87,6 +90,12 @@ func runBackup(args []string) {
 		return
 	}
 
+	source := filepath.Join(dataDir, "pebble-v2")
+	if _, err := os.Stat(source); err != nil {
+		fmt.Fprintf(os.Stderr, "error: cannot access pebble-v2 (start muninn to upgrade a legacy database): %v\n", err)
+		osExit(1)
+		return
+	}
 	start := time.Now()
 	slog.Info("starting backup", "data_dir", dataDir, "output", outputDir)
 
@@ -97,18 +106,17 @@ func runBackup(args []string) {
 	}
 
 	// 1. Checkpoint the Pebble database.
-	pebbleDir := filepath.Join(dataDir, "pebble")
-	checkpointDir := filepath.Join(outputDir, "pebble")
-
-	db, err := storage.OpenPebble(pebbleDir, storage.DefaultOptions())
+	checkpointDir := filepath.Join(outputDir, "pebble-v2")
+	clock := policy.NewSystemClock()
+	db, err := storage.Open(storage.Options{Path: source, Clock: clock, MustExist: true, InitialRole: storage.RoleFence{Role: storage.RoleUnknown}})
 	if err != nil {
 		os.RemoveAll(outputDir)
-		fmt.Fprintf(os.Stderr, "error: failed to open pebble database: %v\n", err)
+		fmt.Fprintf(os.Stderr, "error: failed to open pebble-v2: %v\n", err)
 		osExit(1)
 		return
 	}
 
-	if err := db.Checkpoint(checkpointDir); err != nil {
+	if err := v2bridge.New(db, clock).Checkpoint(checkpointDir); err != nil {
 		db.Close()
 		os.RemoveAll(outputDir)
 		fmt.Fprintf(os.Stderr, "error: pebble checkpoint failed: %v\n", err)
@@ -137,17 +145,12 @@ func runBackup(args []string) {
 		}
 	}
 
-	// Copy auth_secret if it exists.
-	secretSrc := filepath.Join(dataDir, "auth_secret")
-	secretDst := filepath.Join(outputDir, "auth_secret")
-	if _, err := os.Stat(secretSrc); err == nil {
-		if err := copyFile(secretSrc, secretDst); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: failed to copy auth_secret: %v\n", err)
-		} else {
-			slog.Info("auth_secret copied")
-		}
+	if err := backup.CopySettings(dataDir, outputDir); err != nil {
+		os.RemoveAll(outputDir)
+		fmt.Fprintln(os.Stderr, "error: copy backup settings:", err)
+		osExit(1)
+		return
 	}
-
 	elapsed := time.Since(start)
 	size := dirSizeBytes(outputDir)
 	fmt.Printf("Backup complete: %s (%s, %s)\n", outputDir, formatBytes(size), elapsed.Round(time.Millisecond))

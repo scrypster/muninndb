@@ -159,7 +159,9 @@ sequence MaxUint64), `0x19 0x02 "last_app"`, `0x19 0x03 "schema_v" /
 
 `0x35` through `0x3F` are free for v1 storage, auth and provider keys.
 Capabilities occupy `0x40` and `0x41`, auth uses `0x42` through `0x45`, and
-v2 reserves `0x46` through `0x53`. The wire opcodes in
+v2 reserves `0x46` through `0x53`. Within replication metadata,
+`[0x53, 0x03, 0x01]` stores the node’s protocol-3 cluster state and retention
+positions (`clusterKey` in `internal/v2/storage/cluster.go`). The wire opcodes in
 `internal/transport/mbp/frame.go` use a separate keyspace.
 
 ## Live hazards a reviewer must know

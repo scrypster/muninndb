@@ -68,6 +68,22 @@ type Admission struct {
 	done      atomic.Bool
 }
 
+func (n *Node) DrainWrites(ctx context.Context) error {
+	n.enter()
+	n.paused = true
+	drained := n.drained
+	n.leave()
+	if drained == nil {
+		return nil
+	}
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (n *Node) Admit() (*Admission, error) {
 	n.enter()
 	defer n.leave()

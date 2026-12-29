@@ -2,6 +2,8 @@ package rest
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,11 +20,15 @@ import (
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 type enableClusterRequest struct {
-	Role          string `json:"role"`
-	BindAddr      string `json:"bind_addr"`
-	ClusterSecret string `json:"cluster_secret"`
-	Secret        string `json:"secret"` // alias for cluster_secret
-	CortexAddr    string `json:"cortex_addr"`
+	NodeID        string                 `json:"node_id"`
+	Members       []config.ClusterMember `json:"members"`
+	Seeds         []string               `json:"seeds"`
+	TLS           config.TLSConfig       `json:"tls"`
+	Role          string                 `json:"role"`
+	BindAddr      string                 `json:"bind_addr"`
+	ClusterSecret string                 `json:"cluster_secret"`
+	Secret        string                 `json:"secret"` // alias for cluster_secret
+	CortexAddr    string                 `json:"cortex_addr"`
 }
 
 type clusterTokenResponse struct {
@@ -116,7 +122,7 @@ func (s *Server) handleAdminClusterEnable(w http.ResponseWriter, r *http.Request
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidClusterRequest, "bind_addr is required")
 		return
 	}
-	if req.Role != "primary" && req.CortexAddr == "" {
+	if req.Role != "primary" && req.CortexAddr == "" && len(req.Seeds) == 0 && len(req.Members) == 0 {
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidClusterRequest, "cortex_addr is required for non-primary roles")
 		return
 	}
@@ -131,9 +137,28 @@ func (s *Server) handleAdminClusterEnable(w http.ResponseWriter, r *http.Request
 	cfg.Enabled = true
 	cfg.Role = req.Role
 	cfg.BindAddr = req.BindAddr
+	cfg.AdvertiseAddr = req.BindAddr
 	cfg.ClusterSecret = req.ClusterSecret
+	cfg.NodeID = req.NodeID
+	cfg.Members = req.Members
+	cfg.TLS = req.TLS
+	cfg.Seeds = req.Seeds
 	if req.CortexAddr != "" {
-		cfg.Seeds = []string{req.CortexAddr}
+		cfg.Seeds = append([]string{req.CortexAddr}, cfg.Seeds...)
+	}
+	if len(cfg.Members) == 0 && len(cfg.Seeds) == 0 {
+		if cfg.NodeID == "" {
+			cfg.NodeID = "nid-" + rand.Text()
+		}
+		if cfg.ClusterSecret == "" {
+			var secret [32]byte
+			rand.Read(secret[:])
+			cfg.ClusterSecret = hex.EncodeToString(secret[:])
+		}
+	}
+	if _, err := cfg.Protocol3Members(); err != nil {
+		s.sendError(r, w, http.StatusBadRequest, ErrInvalidClusterRequest, err.Error())
+		return
 	}
 	if err := s.enableClusterRuntime(r.Context(), cfg); err != nil {
 		s.sendError(r, w, http.StatusInternalServerError, ErrInternal, fmt.Sprintf("enable cluster: %v", err))
@@ -158,6 +183,10 @@ func (s *Server) handleAdminClusterEnable(w http.ResponseWriter, r *http.Request
 func (s *Server) handleAdminClusterDisable(w http.ResponseWriter, r *http.Request) {
 	if s.coordinator == nil {
 		s.sendJSON(w, http.StatusOK, map[string]any{"enabled": false})
+		return
+	}
+	if _, ok := s.coordinator.(dynamicMembership); !ok {
+		s.sendError(r, w, http.StatusConflict, ErrInvalidClusterRequest, fixedMembershipMessage)
 		return
 	}
 	s.DisableCluster()
@@ -186,6 +215,11 @@ func (s *Server) handleAdminClusterAddNode(w http.ResponseWriter, r *http.Reques
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidClusterRequest, "addr is required")
 		return
 	}
+	members, ok := s.coordinator.(dynamicMembership)
+	if !ok {
+		s.sendError(r, w, http.StatusConflict, ErrInvalidClusterRequest, fixedMembershipMessage)
+		return
+	}
 	tm := s.joinTokenManager()
 	if tm != nil {
 		if err := tm.Validate(req.Token); err != nil {
@@ -193,7 +227,7 @@ func (s *Server) handleAdminClusterAddNode(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	s.coordinator.ConnManager().AddPeer("pending-"+req.Addr, req.Addr)
+	members.ConnManager().AddPeer("pending-"+req.Addr, req.Addr)
 	s.EmitAudit(r, "cluster.node_add", "system", req.Addr, "ok", nil)
 	s.sendJSON(w, http.StatusAccepted, map[string]any{
 		"addr":    req.Addr,
@@ -211,16 +245,21 @@ func (s *Server) handleAdminClusterRemoveNode(w http.ResponseWriter, r *http.Req
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidClusterRequest, "node id is required in path")
 		return
 	}
+	members, ok := s.coordinator.(dynamicMembership)
+	if !ok {
+		s.sendError(r, w, http.StatusConflict, ErrInvalidClusterRequest, fixedMembershipMessage)
+		return
+	}
 	if r.URL.Query().Get("drain") == "true" {
 		deadline := time.Now().Add(30 * time.Second)
 		for time.Now().Before(deadline) {
-			if s.coordinator.ReplicaLag(nodeID) == 0 {
+			if members.ReplicaLag(nodeID) == 0 {
 				break
 			}
 			time.Sleep(500 * time.Millisecond)
 		}
 	}
-	if err := s.coordinator.RemoveNode(nodeID); err != nil {
+	if err := members.RemoveNode(nodeID); err != nil {
 		if errors.Is(err, replication.ErrSelfRemoval) {
 			s.sendError(r, w, http.StatusBadRequest, ErrInvalidClusterRequest, "cannot remove self from cluster")
 			return
@@ -319,19 +358,22 @@ func (s *Server) handleAdminClusterSettings(w http.ResponseWriter, r *http.Reque
 		s.sendError(r, w, http.StatusBadRequest, ErrInvalidClusterRequest, "ccs_interval_seconds must be >= 5")
 		return
 	}
-	if s.coordinator != nil {
+	if members, ok := s.coordinator.(dynamicMembership); ok {
 		if req.HeartbeatMS != nil {
-			s.coordinator.MSP().SetHeartbeatInterval(time.Duration(*req.HeartbeatMS) * time.Millisecond)
+			members.MSP().SetHeartbeatInterval(time.Duration(*req.HeartbeatMS) * time.Millisecond)
 		}
 		if req.SDOWNBeats != nil {
-			s.coordinator.MSP().SetMissedThreshold(*req.SDOWNBeats)
+			members.MSP().SetMissedThreshold(*req.SDOWNBeats)
 		}
-		if req.CCSIntervalS != nil && s.coordinator.CCSProbe() != nil {
-			s.coordinator.CCSProbe().SetInterval(time.Duration(*req.CCSIntervalS) * time.Second)
+		if req.CCSIntervalS != nil && members.CCSProbe() != nil {
+			members.CCSProbe().SetInterval(time.Duration(*req.CCSIntervalS) * time.Second)
 		}
 		if req.ReconcileHeal != nil {
-			s.coordinator.SetReconcileOnHeal(*req.ReconcileHeal)
+			members.SetReconcileOnHeal(*req.ReconcileHeal)
 		}
+	} else if s.coordinator != nil {
+		s.sendError(r, w, http.StatusConflict, ErrInvalidClusterRequest, "protocol 3 does not support live settings changes")
+		return
 	}
 	if err := s.applyAndPersistSettings(req); err != nil {
 		s.sendError(r, w, http.StatusInternalServerError, ErrInternal, fmt.Sprintf("persist settings: %v", err))
@@ -483,7 +525,7 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
 
-	ch, unsub := s.coordinator.RepLog().Subscribe()
+	ch, unsub := s.coordinator.Subscribe()
 	defer unsub()
 
 	w.WriteHeader(http.StatusOK)
@@ -540,7 +582,7 @@ func (s *Server) handleAdminClusterEvents(w http.ResponseWriter, r *http.Request
 				emitTerminal(err)
 				return
 			}
-			entries, err := s.coordinator.RepLog().ReadSince(lastSeq, 50)
+			entries, err := s.coordinator.ReadSince(lastSeq, 50)
 			if err != nil {
 				continue
 			}

@@ -19,7 +19,7 @@ import (
 // via environment variable without a first-run wipe.
 // secretPath is where the session signing secret is persisted (e.g. dataDir/auth_secret).
 func Bootstrap(store *Store, secretPath string) (secret []byte, err error) {
-	secret, err = loadOrCreateSessionSecret(secretPath)
+	secret, err = SessionSecret(secretPath)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +90,7 @@ func Bootstrap(store *Store, secretPath string) (secret []byte, err error) {
 	return secret, nil
 }
 
-// loadOrCreateSessionSecret returns the persisted session signing secret,
+// SessionSecret returns the persisted session signing secret,
 // creating it on first run. It never returns an empty secret with a nil error:
 // the REST and UI servers treat an empty secret as "admin auth not configured"
 // and serve admin routes without it, so an empty secret must not leave here.
@@ -106,7 +106,7 @@ func Bootstrap(store *Store, secretPath string) (secret []byte, err error) {
 // A non-blank file is returned byte for byte, whatever its length: an operator
 // may have provisioned it, and existing sessions are signed with exactly those
 // bytes.
-func loadOrCreateSessionSecret(path string) ([]byte, error) {
+func SessionSecret(path string) ([]byte, error) {
 	secret, err := os.ReadFile(path)
 	switch {
 	case err == nil && !isBlankSecret(secret):

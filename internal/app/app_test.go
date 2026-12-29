@@ -188,6 +188,14 @@ func TestSurfaceErrorMapping(t *testing.T) {
 		t.Fatalf("admin not found REST = %+v", rm)
 	}
 
+	unavailable := errors.Join(errors.New("private detail"), ErrClusterUnavailable)
+	refusal := ToREST(unavailable)
+	if refusal.HTTPStatus != http.StatusServiceUnavailable || refusal.WireCode != 5004 || refusal.Message != ErrClusterUnavailable.Error() {
+		t.Fatalf("cluster unavailable REST = %+v", refusal)
+	}
+	if code, _ := ToMCP(unavailable); code != -32002 {
+		t.Fatalf("cluster unavailable MCP = %d", code)
+	}
 	lm := ToREST(testLeaderErr{})
 	if lm.HTTPStatus != http.StatusMisdirectedRequest || lm.WireCode != MBPCodeNotCortex || lm.Headers.Get("X-Muninn-Cortex") != "10.0.0.1:8475" {
 		t.Fatalf("not leader REST = %+v", lm)

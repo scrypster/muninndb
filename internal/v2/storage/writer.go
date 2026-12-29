@@ -111,8 +111,10 @@ func Open(opts Options) (*Store, error) {
 
 	fenceState := &storeFenceSink{}
 	pebbleOpts := &pebble.Options{
-		Lock:   opts.Lock,
-		Logger: fenceState,
+		ReadOnly:         opts.ReadOnly,
+		ErrorIfNotExists: opts.ReadOnly || opts.MustExist,
+		Lock:             opts.Lock,
+		Logger:           fenceState,
 		EventListener: &pebble.EventListener{
 			BackgroundError: func(err error) {
 				fenceState.record(err)
@@ -131,7 +133,7 @@ func Open(opts Options) (*Store, error) {
 		return nil, err
 	}
 
-	rootRec, err := loadOrInitNodeRoot(db, datasetID, historyID)
+	rootRec, err := loadOrInitNodeRoot(db, datasetID, historyID, opts.ReadOnly || opts.MustExist)
 	if err != nil {
 		_ = db.Close()
 		if fErr := fenceState.err(); fErr != nil {
@@ -154,33 +156,34 @@ func Open(opts Options) (*Store, error) {
 		return nil, err
 	}
 
-	durableHeadSeq, _ := durableHeadPosition(replMeta)
-	if err := sweepOrphanDatasets(db, physDataset); err != nil || fenceState.err() != nil {
-		_ = db.Close()
-		return nil, joinFenceErr(err, fenceState.err())
-	}
-	if err := sweepOrphanProofGens(db, replMeta.ProofGen, durableHeadSeq); err != nil || fenceState.err() != nil {
-		_ = db.Close()
-		return nil, joinFenceErr(err, fenceState.err())
-	}
+	role := opts.InitialRole
+	if !opts.ReadOnly {
+		durableHeadSeq, _ := durableHeadPosition(replMeta)
+		if err := sweepOrphanDatasets(db, physDataset); err != nil || fenceState.err() != nil {
+			_ = db.Close()
+			return nil, joinFenceErr(err, fenceState.err())
+		}
+		if err := sweepOrphanProofGens(db, replMeta.ProofGen, durableHeadSeq); err != nil || fenceState.err() != nil {
+			_ = db.Close()
+			return nil, joinFenceErr(err, fenceState.err())
+		}
 
-	role, nextMeta, _, err := applyRoleTransition(
-		db,
-		opts.Clock,
-		rootRec.HistoryID,
-		rootRec.ActiveSeq,
-		RoleUnknown,
-		replMeta,
-		opts.InitialRole,
-		true,
-		fenceState.err,
-	)
-	if err != nil {
-		_ = db.Close()
-		return nil, err
+		role, replMeta, _, err = applyRoleTransition(
+			db,
+			opts.Clock,
+			rootRec.HistoryID,
+			rootRec.ActiveSeq,
+			RoleUnknown,
+			replMeta,
+			opts.InitialRole,
+			true,
+			fenceState.err,
+		)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
-	replMeta = nextMeta
-
 	snap := db.NewSnapshot()
 	incarnations, names, err := scanVaultRegistrations(snap, physDataset)
 	if err != nil {
@@ -252,7 +255,12 @@ func Open(opts Options) (*Store, error) {
 		return nil, s.fencedError()
 	}
 
-	go s.writerLoop(writerCtx)
+	if opts.ReadOnly {
+		s.queue.Close()
+		close(s.writerDone)
+	} else {
+		go s.writerLoop(writerCtx)
+	}
 	return s, nil
 }
 
@@ -519,13 +527,17 @@ func (s *Store) AnchorStandaloneBaseline(ctx context.Context, fence RoleFence) (
 	}
 	fence.LeaderID = strings.Clone(fence.LeaderID)
 
+	return s.stageBaseline(ctx, fence)
+}
+
+func (s *Store) stageBaseline(ctx context.Context, fence RoleFence) (ReplicationPosition, error) {
 	pinnedRoot := s.pinCurrentRoot()
 	if pinnedRoot == nil {
 		return ReplicationPosition{}, ErrStoreClosed
 	}
 	defer s.releaseRoot(pinnedRoot)
 
-	if pinnedRoot.seq == 0 {
+	if pinnedRoot.seq == 0 && fence.Role == RoleLeader {
 		return ReplicationPosition{}, ErrInvalidRequest
 	}
 	if halted, err := dbHasReplicationHalt(pinnedRoot.snap); err != nil {
@@ -589,7 +601,10 @@ func (s *Store) AnchorStandaloneBaseline(ctx context.Context, fence RoleFence) (
 			return ReplicationPosition{}, closeErr
 		}
 	}
-	if entryCount == 0 {
+	if entryCount == 0 && fence.Role == RoleUnknown && pinnedRoot.seq == 0 {
+		return ReplicationPosition{}, nil
+	}
+	if entryCount == 0 && fence.Role != RoleUnknown {
 		return ReplicationPosition{}, ErrInvalidRequest
 	}
 	var kvSum [32]byte
@@ -1728,7 +1743,7 @@ func (s *Store) anchorStandaloneBaseline(fence RoleFence, staged *stagedAnchorCo
 	s.pubMu.Lock()
 	baseRoot := s.currentRoot
 	s.pubMu.Unlock()
-	if baseRoot == nil || baseRoot.seq == 0 {
+	if baseRoot == nil || baseRoot.seq == 0 && fence.Role == RoleLeader {
 		return ReplicationPosition{}, ErrInvalidRequest
 	}
 	if baseRoot.seq != staged.pinnedActiveSeq ||
@@ -1738,7 +1753,8 @@ func (s *Store) anchorStandaloneBaseline(fence RoleFence, staged *stagedAnchorCo
 	}
 
 	var zeroID [16]byte
-	if fence.Role != RoleLeader {
+	cluster := fence.Role == RoleUnknown && s.roleFence.Role == RoleUnknown
+	if !cluster && fence.Role != RoleLeader {
 		return ReplicationPosition{}, ErrInvalidRequest
 	}
 	if fence.HistoryID == zeroID {
@@ -1746,12 +1762,15 @@ func (s *Store) anchorStandaloneBaseline(fence RoleFence, staged *stagedAnchorCo
 	} else if fence.HistoryID != s.historyID {
 		return ReplicationPosition{}, ErrReplicationDigest
 	}
-	if !fence.LeaderActive(s.clock.MonotonicNano()) {
+	if !cluster && !fence.LeaderActive(s.clock.MonotonicNano()) {
 		return ReplicationPosition{}, ErrNotLeader
 	}
 
 	anchorDigest := staged.anchorDigest
-	const anchorSeq uint64 = 1
+	anchorSeq := uint64(1)
+	if cluster {
+		anchorSeq = max(anchorSeq, baseRoot.seq)
+	}
 	nextMeta := s.replMeta
 	nextMeta.Term = fence.Term
 	nextMeta.LeaderID = fence.LeaderID
@@ -1769,28 +1788,43 @@ func (s *Store) anchorStandaloneBaseline(fence RoleFence, staged *stagedAnchorCo
 	if err != nil {
 		return ReplicationPosition{}, err
 	}
-	encMeta, err := codec.EncodeReplicationMeta(nextMeta)
-	if err != nil {
-		return ReplicationPosition{}, err
-	}
-
 	batch := s.db.NewBatch()
 	defer batch.Close()
 	if err := batch.Set(prefix.ReplicationChainProofKey(nextMeta.ProofGen, anchorSeq), encProof, nil); err != nil {
 		return ReplicationPosition{}, err
 	}
-	if err := batch.Set(prefix.ReplicationMetaKey(), encMeta, nil); err != nil {
+	if cluster {
+		pos := replication.Position{Seq: anchorSeq, Digest: anchorDigest}
+		data := clusterData{State: replication.State{Term: fence.Term, Head: pos, Applied: pos, Baseline: pos}, Retention: replication.Retention{Floor: pos}}
+		if err := writeClusterData(batch, &nextMeta, data); err != nil {
+			return ReplicationPosition{}, err
+		}
+		if baseRoot.seq == 0 {
+			root, err := loadOrInitNodeRoot(s.db, s.datasetID, s.historyID, true)
+			if err != nil {
+				return ReplicationPosition{}, err
+			}
+			root.ActiveSeq, root.RootRev = anchorSeq, anchorSeq
+			raw, err := codec.EncodeNodeRoot(root)
+			if err != nil {
+				return ReplicationPosition{}, err
+			}
+			if err := batch.Set(prefix.NodeRootKey(), raw, nil); err != nil {
+				return ReplicationPosition{}, err
+			}
+		}
+	} else if err := writeMeta(batch, nextMeta); err != nil {
 		return ReplicationPosition{}, err
 	}
 
-	if !fence.LeaderActive(s.clock.MonotonicNano()) {
+	if !cluster && !fence.LeaderActive(s.clock.MonotonicNano()) {
 		return ReplicationPosition{}, ErrNotLeader
 	}
 	if err := batch.Commit(pebble.Sync); err != nil || s.fenced.Load() {
 		s.recordFatal(err)
 		return ReplicationPosition{}, s.fencedError()
 	}
-	if !fence.LeaderActive(s.clock.MonotonicNano()) {
+	if !cluster && !fence.LeaderActive(s.clock.MonotonicNano()) {
 		s.fenced.Store(true)
 		return ReplicationPosition{}, errors.Join(ErrNotLeader, ErrStoreFenced)
 	}
@@ -1799,7 +1833,7 @@ func (s *Store) anchorStandaloneBaseline(fence RoleFence, staged *stagedAnchorCo
 	fence.ProvenHeadDigest = anchorDigest
 	s.replMeta = nextMeta
 	s.roleFence = fence
-	s.publishRefreshedRoot()
+	s.publishAtSequence(anchorSeq)
 	return ReplicationPosition{Seq: anchorSeq, Digest: anchorDigest}, nil
 }
 
@@ -1935,7 +1969,7 @@ func (s *Store) handleClientBatchChunk(envelopes []*writeEnvelope) int {
 		return len(envelopes)
 	}
 	auth := s.roleFence
-	if auth.Role == RoleUnknown || !local && auth.Role != RoleStandalone && !s.leaderAuthorityValid(auth) {
+	if !local && auth.Role != RoleStandalone && !s.leaderAuthorityValid(auth) {
 		s.failBatch(envelopes, ErrNotLeader)
 		return len(envelopes)
 	}
@@ -3060,7 +3094,8 @@ func (s *Store) pinCurrentRoot() *snapshotRoot {
 	return root
 }
 
-func (s *Store) publishRefreshedRoot() {
+func (s *Store) publishRefreshedRoot() { s.publishAtSequence(0) }
+func (s *Store) publishAtSequence(seq uint64) {
 	s.pubMu.Lock()
 	base := s.currentRoot
 	s.pubMu.Unlock()
@@ -3072,7 +3107,7 @@ func (s *Store) publishRefreshedRoot() {
 		cacheGen:          base.cacheGen,
 		datasetID:         base.datasetID,
 		physicalDataset:   base.physicalDataset,
-		seq:               base.seq,
+		seq:               max(seq, base.seq),
 		policyRev:         base.policyRev,
 		spaceRev:          base.spaceRev,
 		vaultIncarnations: base.vaultIncarnations,
@@ -3319,14 +3354,14 @@ func applyIncrementalDeleteRange(
 	}
 }
 
-func loadOrInitNodeRoot(db *pebble.DB, datasetID, historyID [16]byte) (codec.NodeRoot, error) {
+func loadOrInitNodeRoot(db *pebble.DB, datasetID, historyID [16]byte, mustExist bool) (codec.NodeRoot, error) {
 	raw, closer, err := db.Get(prefix.NodeRootKey())
 	if err == nil {
 		rec, decErr := codec.DecodeNodeRoot(raw)
 		closer.Close()
 		return rec, decErr
 	}
-	if !errors.Is(err, pebble.ErrNotFound) {
+	if mustExist || !errors.Is(err, pebble.ErrNotFound) {
 		return codec.NodeRoot{}, err
 	}
 	rec := codec.NodeRoot{

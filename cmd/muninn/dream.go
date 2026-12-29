@@ -48,7 +48,7 @@ func runDream(args []string) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		if isExecLockError(err) {
-			fmt.Fprintf(os.Stderr, "Hint: if the daemon crashed, run 'muninn status' or remove %s/pebble/LOCK\n", *dataDir)
+			fmt.Fprintf(os.Stderr, "Hint: if the daemon crashed, run 'muninn status' or remove %s/pebble-v2/LOCK\n", *dataDir)
 		}
 		osExit(1)
 		return

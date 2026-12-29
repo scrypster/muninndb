@@ -147,7 +147,7 @@ func (t *Transport) rpc(w http.ResponseWriter, r *http.Request, data, signature 
 		pos, err = t.Node.Apply(ctx, q.Peer, key, q.RPC.Term, *q.Append)
 		out.Reply.State.Applied = pos
 	default:
-		out.Reply, err = t.Node.Handle(ctx, q.Peer, key, q.RPC)
+		out.Reply, err = t.Handle(ctx, q.Peer, key, q.RPC)
 	}
 	out.Error = errorCode(err)
 	switch out.Error {

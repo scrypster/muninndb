@@ -511,7 +511,7 @@ func TestClusterDisable_ServerError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	rc := runClusterDisable([]string{"--addr", server.URL, "--yes"})
+	rc := runClusterDisable([]string{"--addr", server.URL, "--yes"}, func(string) error { return nil })
 	if rc != 1 {
 		t.Errorf("expected exit code 1 on server error, got %d", rc)
 	}
@@ -736,7 +736,7 @@ func TestRunClusterFailover_Success(t *testing.T) {
 	defer server.Close()
 
 	out := captureStdout(func() {
-		runClusterFailover([]string{"--addr", server.URL, "--yes"})
+		runClusterFailover([]string{"--addr", server.URL, "--yes"}, nil)
 	})
 	if !strings.Contains(out, "triggered") {
 		t.Logf("failover output: %s", out)
@@ -756,7 +756,7 @@ func TestRunClusterFailover_ServerError(t *testing.T) {
 	defer server.Close()
 
 	captureStderr(func() {
-		runClusterFailover([]string{"--addr", server.URL, "--yes"})
+		runClusterFailover([]string{"--addr", server.URL, "--yes"}, nil)
 	})
 
 	if exitCode != 1 {
@@ -777,7 +777,7 @@ func TestRunClusterFailover_NotTriggered(t *testing.T) {
 	defer server.Close()
 
 	captureStdout(func() {
-		runClusterFailover([]string{"--addr", server.URL, "--yes"})
+		runClusterFailover([]string{"--addr", server.URL, "--yes"}, nil)
 	})
 
 	if exitCode != 1 {

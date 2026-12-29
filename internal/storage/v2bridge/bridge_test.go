@@ -862,3 +862,13 @@ func TestReclaimImportedLegacySpace(t *testing.T) {
 	require.False(t, ok)
 	f.check(t)
 }
+
+func TestRepairSpaceEmbeddingAfterHardDelete(t *testing.T) {
+	f := open(t, t.TempDir())
+	key := f.write(t, "pear", 1, 0)
+	_, err := f.DeleteEngram(t.Context(), f.ws, key)
+	require.NoError(t, err)
+	applied, err := f.RepairSpaceEmbedding(t.Context(), f.ws, key, []float32{1, 0}, [32]byte{}, nil)
+	require.ErrorIs(t, err, storage.ErrSupersededDeleted)
+	require.False(t, applied)
+}

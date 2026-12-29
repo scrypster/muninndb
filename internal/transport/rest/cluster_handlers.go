@@ -1,10 +1,43 @@
 package rest
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/scrypster/muninndb/internal/replication"
 )
+
+type Coordinator interface {
+	Role() replication.NodeRole
+	IsLeader() bool
+	CurrentEpoch() uint64
+	FencingToken() uint64
+	CortexID() string
+	ClusterSecret() string
+	KnownNodes() []replication.NodeInfo
+	ReconciledMembers() []replication.NodeInfo
+	ReplicationLag() uint64
+	ReplicationHalt() (string, bool)
+	UnknownLoss() bool
+	CognitiveConsistency() replication.CCSResult
+	GracefulFailover(context.Context, string) error
+	Promote(context.Context) error
+	TLSManager() *replication.ClusterTLS
+	JoinTokenManager() *replication.JoinTokenManager
+	Subscribe() (<-chan struct{}, func())
+	ReadSince(uint64, int) ([]replication.ReplicationEntry, error)
+}
+
+type dynamicMembership interface {
+	ConnManager() *replication.ConnManager
+	RemoveNode(string) error
+	ReplicaLag(string) uint64
+	MSP() *replication.MSP
+	CCSProbe() *replication.CCSProbe
+	SetReconcileOnHeal(bool)
+}
+
+const fixedMembershipMessage = "protocol 3 fixes membership at the first election and does not support live reconfiguration"
 
 // clusterInfoResponse is the response for GET /v1/cluster/info.
 type clusterInfoResponse struct {
@@ -32,6 +65,7 @@ type clusterMemberInfo struct {
 
 // clusterHealthResponse is the response for GET /v1/cluster/health.
 type clusterHealthResponse struct {
+	UnknownLoss    bool   `json:"unknown_loss,omitempty"`
 	Status         string `json:"status"`
 	Role           string `json:"role,omitempty"`
 	IsLeader       bool   `json:"is_leader,omitempty"`
@@ -108,7 +142,8 @@ func (s *Server) clusterHealth() clusterHealthResponse {
 	return clusterHealthResponse{
 		Status:         status,
 		Role:           role.String(),
-		IsLeader:       role == replication.RolePrimary,
+		IsLeader:       s.coordinator.IsLeader(),
+		UnknownLoss:    s.coordinator.UnknownLoss(),
 		Epoch:          s.coordinator.CurrentEpoch(),
 		ReplicationLag: lag,
 		Reason:         reason,
@@ -128,7 +163,7 @@ func (s *Server) handleClusterNodes(w http.ResponseWriter, r *http.Request) {
 }
 
 // membersFromCoordinator converts coordinator node info into clusterMemberInfo slices.
-func membersFromCoordinator(coord *replication.ClusterCoordinator) []clusterMemberInfo {
+func membersFromCoordinator(coord Coordinator) []clusterMemberInfo {
 	nodes := coord.ReconciledMembers()
 	members := make([]clusterMemberInfo, 0, len(nodes))
 	for _, n := range nodes {

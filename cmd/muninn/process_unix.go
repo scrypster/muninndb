@@ -72,7 +72,7 @@ func daemonExtraSetup(cmd *exec.Cmd) {}
 // process; that is acceptable — this is a best-effort guard, and Pebble's own
 // lock will cause the losing process to fail fast.
 func isPebbleLockHeld(dataDir string) bool {
-	lockPath := filepath.Join(dataDir, "pebble", "LOCK")
+	lockPath := filepath.Join(dataDir, "pebble-v2", "LOCK")
 	f, err := os.OpenFile(lockPath, os.O_RDWR, 0600)
 	if err != nil {
 		// File does not exist or is otherwise inaccessible — not held.

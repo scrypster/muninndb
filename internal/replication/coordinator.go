@@ -2769,3 +2769,13 @@ func (c *ClusterCoordinator) HandleHandoffAck(fromNodeID string, payload []byte)
 	}
 	return nil
 }
+
+func (c *ClusterCoordinator) UnknownLoss() bool { return false }
+
+func (c *ClusterCoordinator) Promote(ctx context.Context) error {
+	return c.Election().StartElection(ctx)
+}
+func (c *ClusterCoordinator) Subscribe() (<-chan struct{}, func()) { return c.RepLog().Subscribe() }
+func (c *ClusterCoordinator) ReadSince(after uint64, limit int) ([]ReplicationEntry, error) {
+	return c.RepLog().ReadSince(after, limit)
+}

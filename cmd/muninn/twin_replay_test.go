@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"github.com/scrypster/muninndb/internal/storage"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
+	"github.com/scrypster/muninndb/internal/v2/policy"
+	v2 "github.com/scrypster/muninndb/internal/v2/storage"
 )
 
 // TestTwinReplayCLI_ReadOnlyEndToEnd drives `muninn twin-replay` against a
@@ -19,11 +22,12 @@ import (
 // Invented fixture domain: beekeeping.
 func TestTwinReplayCLI_ReadOnlyEndToEnd(t *testing.T) {
 	dataDir := t.TempDir()
-	db, err := storage.OpenPebble(filepath.Join(dataDir, "pebble"), storage.DefaultOptions())
+	clock := policy.NewSystemClock()
+	db, err := v2.Open(v2.Options{Path: filepath.Join(dataDir, "pebble-v2"), Clock: clock})
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 64})
+	store := v2bridge.New(db, clock)
 	ws := store.ResolveVaultPrefix("apiary")
 	if err := store.WriteVaultName(ws, "apiary"); err != nil {
 		t.Fatal(err)

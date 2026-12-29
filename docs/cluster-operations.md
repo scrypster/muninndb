@@ -1,6 +1,58 @@
 # MuninnDB Cluster Operations Runbook
 
-Operational guide for running and maintaining MuninnDB clusters. For architecture details, see [architecture.md](architecture.md) and [internal/replication/INTEGRATION.md](../internal/replication/INTEGRATION.md).
+## Protocol 3 and storage schema 3
+
+**Stop all peers together for the upgrade.** Back up each data directory first.
+The first election requires every member online, with matching history and
+replicated data on the data nodes. Incompatible HELLO or JOIN requests receive
+HTTP 426. The daemon imports `pebble/` into `pebble-v2/` and keeps the original
+directory intact. During import, `/mcp/health` reports `migrating` and
+`/api/ready` returns 503. Restart normally to resume an interrupted upgrade.
+
+### Configure the initial roster
+
+Use the same `members` list on every node. Set `MUNINN_CLUSTER_SECRET` to
+the same randomly generated secret of at least 32 bytes on all peers. For
+two local nodes, put the following in the first node's `cluster.yaml`. If
+`muninn.yaml` exists, put these fields under its `cluster` key instead.
+
+```yaml
+enabled: true
+node_id: alpha
+bind_addr: "127.0.0.1:8479"
+members:
+  - { id: alpha, addr: "127.0.0.1:8479", role: primary }
+  - { id: beta, addr: "127.0.0.1:8480", role: replica }
+```
+
+On the second node, change `node_id` to `beta` and `bind_addr` to
+`127.0.0.1:8480`. Give each daemon a separate data directory and distinct
+client ports. Outside loopback, enable mutual TLS with `tls.enabled`,
+`tls.ca_file`, `tls.cert_file` and `tls.key_file`. Use a shared CA and a
+separate certificate and key for each node.
+
+Start both peers together. Run `muninn cluster info` and `muninn cluster status`
+against each REST address with `--addr`. Confirm they agree on one Cortex.
+Send writes to that node. A healthy Lobe returns HTTP 421 with the Cortex
+identity and peer address. Use the identity to select its client endpoint.
+Run `muninn cluster failover --target beta` on the Cortex to transfer leadership
+after the target catches up. Leave the initial roles unchanged after handoff.
+
+Both voters must be online to maintain a lease in this example. Loss of
+quorum fences writes and readiness returns 503. For automatic recovery after
+leader loss, start with three data voters. If health reports `unknown_loss`,
+compare acknowledged writes against the new leader before resuming work.
+Preserve any divergent history for reconciliation. A peer behind the retention
+floor can catch up from a snapshot and replay the remaining entries.
+
+The first election fixes membership. Live add, remove and disable requests
+return HTTP 409. Editing the saved roster invalidates the election policy.
+
+## Legacy deployments only
+
+The remaining sections describe the earlier MBP replication service. Its
+join procedure, rolling upgrades, migration flags and recovery commands do
+not apply to protocol 3.
 
 ---
 
@@ -15,12 +67,12 @@ MuninnDB uses a **Cortex/Lobe** model (internally: leader/replica terminology):
 
 ### Node Roles
 
-| Role | Data | Voting | Purpose |
-|------|------|--------|---------|
-| **Primary** | Yes | Yes | Leader (Cortex). Single writer. |
-| **Replica** | Yes | Yes | Follower (Lobe). Receives replication. |
-| **Sentinel** | No | Yes | Quorum voter only. Improves fault detection. No data storage. |
-| **Observer** | Yes | No | Receives replication but does not vote. Read scaling without affecting quorum. |
+| Role         | Data | Voting | Purpose                                                                        |
+| ------------ | ---- | ------ | ------------------------------------------------------------------------------ |
+| **Primary**  | Yes  | Yes    | Leader (Cortex). Single writer.                                                |
+| **Replica**  | Yes  | Yes    | Follower (Lobe). Receives replication.                                         |
+| **Sentinel** | No   | Yes    | Quorum voter only. Improves fault detection. No data storage.                  |
+| **Observer** | Yes  | No     | Receives replication but does not vote. Read scaling without affecting quorum. |
 
 ### WAL Streaming Replication
 
@@ -36,19 +88,19 @@ reaches a Lobe, Sentinel or Observer — via a load balancer without leader
 affinity, a stale DNS record, or a VIP that failed over — is **refused with the
 Cortex named**, not silently committed locally and not transparently forwarded.
 
-| Surface | Refusal |
-|---|---|
-| REST | `421 Misdirected Request`, error code `4015`, headers `X-Muninn-Cortex-Id` / `X-Muninn-Cortex-Addr` |
-| MCP | JSON-RPC error `-32002`; the message names the Cortex |
-| gRPC | `FAILED_PRECONDITION` |
-| MBP | error frame, code `4015` |
+| Surface | Refusal                                                                                             |
+| ------- | --------------------------------------------------------------------------------------------------- |
+| REST    | `421 Misdirected Request`, error code `4015`, headers `X-Muninn-Cortex-Id` / `X-Muninn-Cortex-Addr` |
+| MCP     | JSON-RPC error `-32002`; the message names the Cortex                                               |
+| gRPC    | `FAILED_PRECONDITION`                                                                               |
+| MBP     | error frame, code `4015`                                                                            |
 
 Clients should treat this as "retry against the named node", not as a transient
 failure — retrying the same node will keep failing until it is promoted.
 
 **Reads are unaffected** on every surface: serving reads is what a Lobe is for.
 So is the cluster-administration API (`/api/admin/cluster/*`,
-`/v1/replication/promote`) — those must work *on* a Lobe so an operator can
+`/v1/replication/promote`) — those must work _on_ a Lobe so an operator can
 recover from a lost Cortex.
 
 This covers configuration too: vault config and per-vault plasticity, `mk_` API
@@ -57,7 +109,7 @@ node and replicated from the Cortex like any engram write.
 
 A **standalone (non-cluster) server** installs no such gate and is unaffected.
 
-*Why refuse rather than forward:* there is no node-to-node write RPC to forward
+_Why refuse rather than forward:_ there is no node-to-node write RPC to forward
 over (the cluster wire is one-directional log shipping plus join/heartbeat/vote),
 forwarding would have correctly-following nodes pump traffic into the wrong side
 of a split brain, and refusing adds no timeout. See invariant SEC-13.
@@ -66,14 +118,14 @@ of a split brain, and refusing adds no timeout. See invariant SEC-13.
 
 - Every leadership change increments the **epoch** (stored in EpochStore).
 - The epoch is **monotonic**: `EpochStore.Advance` refuses any value at or below
-  the current one and *reports* that it refused. The one path that may lower it
+  the current one and _reports_ that it refused. The one path that may lower it
   is `AdoptForSnapshot`, reachable only after a full snapshot has replaced the
   node's entire local state — i.e. after the Cortex was rebuilt or restored.
 - A node that joins a Cortex whose epoch is **behind** its own and that is offered
   **no** resnapshot **refuses the join**. Keep the node out of service, compare
   the histories and [re-seed from the authoritative copy](#what-a-failover-does-to-replication).
   The daemon does not send automatic snapshots.
-- **Known gap:** the epoch is *published* as a fencing token
+- **Known gap:** the epoch is _published_ as a fencing token
   (`GET /v1/cluster/status` → `fencing_token`) and `ValidateFencingToken` exists,
   but **nothing calls it on the write path today**. Split-brain writes are bounded
   by the pre-emptive quorum-loss demotion below and by the Cortex-only write gate,
@@ -324,11 +376,11 @@ cluster: replication sequence continues from this node's applied position node=<
 What that does for a Lobe depends on where it stood when the old Cortex went away. Only the
 first of these three cases is repaired by the numbering:
 
-| Where the Lobe stood | What happens | Visible? |
-|---|---|---|
-| **Level** with the node that won | It receives every write the new Cortex makes. | Nothing to see. |
-| **Ahead** of the node that won | It holds entries the new Cortex never received, and the new Cortex's first writes reuse those sequence numbers. The new Cortex refuses it, and the refusal stays until an operator acts. See [A replica the leader refuses](#a-replica-the-leader-refuses), including what is still admitted. | Yes, when refused: `503` from its `/v1/cluster/health`, `ERROR` lines on both nodes. |
-| **Behind** the node that won | It receives every write the new Cortex makes from then on, but not the entries between its own position and the new Cortex's position at promotion. The new Cortex applied those as a Lobe and has no log of them to send. | **No.** Its health reads `ok`, lag 0. This is an open defect. |
+| Where the Lobe stood             | What happens                                                                                                                                                                                                                                                                                  | Visible?                                                                             |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| **Level** with the node that won | It receives every write the new Cortex makes.                                                                                                                                                                                                                                                 | Nothing to see.                                                                      |
+| **Ahead** of the node that won   | It holds entries the new Cortex never received, and the new Cortex's first writes reuse those sequence numbers. The new Cortex refuses it, and the refusal stays until an operator acts. See [A replica the leader refuses](#a-replica-the-leader-refuses), including what is still admitted. | Yes, when refused: `503` from its `/v1/cluster/health`, `ERROR` lines on both nodes. |
+| **Behind** the node that won     | It receives every write the new Cortex makes from then on, but not the entries between its own position and the new Cortex's position at promotion. The new Cortex applied those as a Lobe and has no log of them to send.                                                                    | **No.** Its health reads `ok`, lag 0. This is an open defect.                        |
 
 The followers of a healthy, idle cluster are level. They stop being level when one of them is
 slow, disconnected or restarting at the moment the Cortex goes away, or when the old Cortex is
@@ -434,11 +486,11 @@ different leaders. There are three ways to get here:
 
 **What to do.** Decide which history is the cluster's. There are two choices.
 
-- *Keep the Cortex's.* This is the usual choice, because the Cortex is the one taking writes.
+- _Keep the Cortex's._ This is the usual choice, because the Cortex is the one taking writes.
   The Lobe's extra entries are discarded. If any of them matter, read them off the Lobe first,
   while it still serves reads. Then re-seed the Lobe from the Cortex with the copy procedure in
   [What a failover does to replication](#what-a-failover-does-to-replication).
-- *Keep the Lobe's.* Only sensible when the Cortex is the node that is wrong, for example
+- _Keep the Lobe's._ Only sensible when the Cortex is the node that is wrong, for example
   rebuilt or restored by mistake. Everything the Cortex accepted that the Lobe does not hold
   is given up. Stop writes to the cluster. Make the Lobe the Cortex with
   `POST /v1/replication/promote` on the Lobe, and confirm it with `is_leader` in its health.
@@ -469,32 +521,32 @@ This is why the re-seed procedure stops the refused Lobe before it stops the Cor
 prove the difference, because a wrong refusal takes a healthy replica out of service until it
 is re-seeded. Each of these is silent: health `ok`, lag 0.
 
-- *The entry was pruned before the Lobe first asked.* The Cortex has already deleted the entry
+- _The entry was pruned before the Lobe first asked._ The Cortex has already deleted the entry
   at the Lobe's position, so there is nothing to compare, and this Lobe has no refusal on
   record. Pruning takes another replica having acknowledged past that position, or the Cortex
   being more than `max_log_backlog` entries (default 5000) past it, and a prune interval
   passing. Once a Lobe has been refused, pruning no longer matters.
-- *The Lobe has no checksum yet.* It runs a version from before this check, or it has applied
+- _The Lobe has no checksum yet._ It runs a version from before this check, or it has applied
   nothing since it was upgraded. Only the position is compared then, and that comparison stops
   failing once the Cortex has written past the Lobe.
-- *The Cortex runs a version from before this check.* It compares nothing. It does not release
+- _The Cortex runs a version from before this check._ It compares nothing. It does not release
   a Lobe that already holds a refusal.
-- *The difference is below the Cortex's own applied position.* The Lobe's position lies in the
+- _The difference is below the Cortex's own applied position._ The Lobe's position lies in the
   range the Cortex applied while it was itself a Lobe. The Cortex kept no log of that range.
-- *After one wrong admission.* A Lobe admitted in one of the cases above applies the Cortex's
+- _After one wrong admission._ A Lobe admitted in one of the cases above applies the Cortex's
   later entries. Its last entry is then the Cortex's own, every later comparison matches, and
   the entries it skipped are never looked at again.
-- *An entry the deposed Cortex sent after the new one took the role.* The new Cortex applies
+- _An entry the deposed Cortex sent after the new one took the role._ The new Cortex applies
   it, and its own first write then gets the same number. A Lobe that holds the deposed
   Cortex's entry at that number is compared with the entry the new Cortex applied there, which
   is the same entry, and is admitted. It never receives the new Cortex's own entry at that
   number.
-- *A Cortex that was deposed.* When it rejoins it asks from the position it had applied up to
+- _A Cortex that was deposed._ When it rejoins it asks from the position it had applied up to
   when it was promoted, not from the end of the log it wrote as Cortex. Nothing it wrote in its
   term is compared with anything. This is how the previous Cortex gets back in after a refused
   Lobe is elected, and it is equally true of any Cortex that returns after an ordinary
   failover.
-- *A checksum collision.* One in four billion.
+- _A checksum collision._ One in four billion.
 
 **Upgrading and downgrading with a refused Lobe in the cluster.** Re-seed or stop a refused
 Lobe before you restart the Cortex. Restarting the Cortex starts an election, and a refused
@@ -789,12 +841,12 @@ checked the restored data and [verified replication](#upgrade-order).
 
 ### Node Won't Join
 
-| Symptom | Check |
-|---------|-------|
-| "invalid cluster secret" | Ensure `cluster_secret` matches on all nodes. Join token must be valid when token auth is enabled. |
-| "protocol version not supported" | Upgrade the Cortex first if Lobe binary is newer. Upgrade the Lobe if it's older than `MinSupportedProtocolVersion`. |
-| Connection refused | Ensure `bind_addr` is reachable (firewall, security groups). Seeds must use the same port as cluster traffic (typically 8474). |
-| "epoch 0" rejections | Cortex has not completed bootstrap. Wait for Cortex to elect itself, then retry join. |
+| Symptom                                                                                            | Check                                                                                                                                                                      |
+| -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| "invalid cluster secret"                                                                           | Ensure `cluster_secret` matches on all nodes. Join token must be valid when token auth is enabled.                                                                         |
+| "protocol version not supported"                                                                   | Upgrade the Cortex first if Lobe binary is newer. Upgrade the Lobe if it's older than `MinSupportedProtocolVersion`.                                                       |
+| Connection refused                                                                                 | Ensure `bind_addr` is reachable (firewall, security groups). Seeds must use the same port as cluster traffic (typically 8474).                                             |
+| "epoch 0" rejections                                                                               | Cortex has not completed bootstrap. Wait for Cortex to elect itself, then retry join.                                                                                      |
 | "lobe cannot follow this cortex", or `join: REFUSED: this node holds an entry the Cortex does not` | The Lobe holds entries the Cortex never received. It will not join until an operator chooses a history. See [A replica the leader refuses](#a-replica-the-leader-refuses). |
 
 ### Replica Falling Behind
@@ -819,24 +871,24 @@ When connectivity is restored, reconciliation triggers automatically after ~2s (
 
 ### ClusterConfig Fields
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `enabled` | bool | false | Enable cluster mode |
-| `node_id` | string | auto | Unique node ID. Auto: `{hostname}-{hash}` |
-| `bind_addr` | string | — | Address for cluster traffic (e.g. `0.0.0.0:8474`) |
-| `seeds` | []string | [] | Seed addresses for replicas/sentinels/observers |
-| `cluster_secret` | string | "" | Shared secret; enables join tokens. Empty = insecure dev |
-| `role` | string | "auto" | `primary` \| `replica` \| `sentinel` \| `observer` \| `auto` |
-| `lease_ttl` | int | 10 | Lease TTL in seconds |
-| `heartbeat_ms` | int | 1000 | MSP heartbeat interval |
-| `quorum_loss_timeout_sec` | int | 5 | How long Cortex tolerates lost quorum before self-demoting |
-| `join_token_ttl_min` | int | 15 | Lifetime of join tokens in minutes |
-| `failover_convergence_timeout_sec` | int | 30 | How long graceful failover waits for Lobes to catch up |
-| `handoff_ack_timeout_sec` | int | 5 | Timeout for HANDOFF_ACK during graceful failover |
-| `prune_interval_sec` | int | 60 | How often Cortex prunes fully-replicated WAL segments and replication-log entries |
-| `max_log_backlog` | int | 5000 | Hard ceiling on replication-log entries retained behind the head, regardless of replica acks. A Lobe missing pruned entries requires a manual re-seed. `0` disables the ceiling (unbounded retention) |
-| `recon_delay_ms` | int | 2000 | Delay before reconciliation after Lobe reconnects |
-| `tls` | TLSConfig | — | Read but **not applied** in this release. Inter-node traffic is not encrypted. See [Network security](#network-security) |
+| Field                              | Type      | Default | Description                                                                                                                                                                                           |
+| ---------------------------------- | --------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`                          | bool      | false   | Enable cluster mode                                                                                                                                                                                   |
+| `node_id`                          | string    | auto    | Unique node ID. Auto: `{hostname}-{hash}`                                                                                                                                                             |
+| `bind_addr`                        | string    | —       | Address for cluster traffic (e.g. `0.0.0.0:8474`)                                                                                                                                                     |
+| `seeds`                            | []string  | []      | Seed addresses for replicas/sentinels/observers                                                                                                                                                       |
+| `cluster_secret`                   | string    | ""      | Shared secret; enables join tokens. Empty = insecure dev                                                                                                                                              |
+| `role`                             | string    | "auto"  | `primary` \| `replica` \| `sentinel` \| `observer` \| `auto`                                                                                                                                          |
+| `lease_ttl`                        | int       | 10      | Lease TTL in seconds                                                                                                                                                                                  |
+| `heartbeat_ms`                     | int       | 1000    | MSP heartbeat interval                                                                                                                                                                                |
+| `quorum_loss_timeout_sec`          | int       | 5       | How long Cortex tolerates lost quorum before self-demoting                                                                                                                                            |
+| `join_token_ttl_min`               | int       | 15      | Lifetime of join tokens in minutes                                                                                                                                                                    |
+| `failover_convergence_timeout_sec` | int       | 30      | How long graceful failover waits for Lobes to catch up                                                                                                                                                |
+| `handoff_ack_timeout_sec`          | int       | 5       | Timeout for HANDOFF_ACK during graceful failover                                                                                                                                                      |
+| `prune_interval_sec`               | int       | 60      | How often Cortex prunes fully-replicated WAL segments and replication-log entries                                                                                                                     |
+| `max_log_backlog`                  | int       | 5000    | Hard ceiling on replication-log entries retained behind the head, regardless of replica acks. A Lobe missing pruned entries requires a manual re-seed. `0` disables the ceiling (unbounded retention) |
+| `recon_delay_ms`                   | int       | 2000    | Delay before reconciliation after Lobe reconnects                                                                                                                                                     |
+| `tls`                              | TLSConfig | —       | Read but **not applied** in this release. Inter-node traffic is not encrypted. See [Network security](#network-security)                                                                              |
 
 Config files: `{dataDir}/muninn.yaml` (cluster: section) or `{dataDir}/cluster.yaml`.
 
@@ -854,25 +906,25 @@ So treat the cluster `bind_addr` like a database port: run the nodes on a privat
 
 ### Environment Variables
 
-| Variable | Overrides |
-|----------|-----------|
-| `MUNINN_CLUSTER_ENABLED` | `enabled` |
-| `MUNINN_CLUSTER_NODE_ID` | `node_id` |
-| `MUNINN_CLUSTER_BIND_ADDR` | `bind_addr` |
-| `MUNINN_CLUSTER_SEEDS` | `seeds` (comma-separated) |
-| `MUNINN_CLUSTER_SECRET` | `cluster_secret` |
-| `MUNINN_CLUSTER_ROLE` | `role` |
-| `MUNINN_CLUSTER_LEASE_TTL` | `lease_ttl` |
-| `MUNINN_CLUSTER_HEARTBEAT_MS` | `heartbeat_ms` |
+| Variable                      | Overrides                 |
+| ----------------------------- | ------------------------- |
+| `MUNINN_CLUSTER_ENABLED`      | `enabled`                 |
+| `MUNINN_CLUSTER_NODE_ID`      | `node_id`                 |
+| `MUNINN_CLUSTER_BIND_ADDR`    | `bind_addr`               |
+| `MUNINN_CLUSTER_SEEDS`        | `seeds` (comma-separated) |
+| `MUNINN_CLUSTER_SECRET`       | `cluster_secret`          |
+| `MUNINN_CLUSTER_ROLE`         | `role`                    |
+| `MUNINN_CLUSTER_LEASE_TTL`    | `lease_ttl`               |
+| `MUNINN_CLUSTER_HEARTBEAT_MS` | `heartbeat_ms`            |
 
 ### Port Requirements
 
-| Port | Protocol | Purpose |
-|------|----------|---------|
-| 8474 | TCP | MBP + cluster inter-node (typical `bind_addr`) |
-| 8475 | HTTP | REST API |
-| 8476 | HTTP | Web UI |
-| 8477 | HTTP/2 | gRPC |
-| 8750 | HTTP | MCP |
+| Port | Protocol | Purpose                                        |
+| ---- | -------- | ---------------------------------------------- |
+| 8474 | TCP      | MBP + cluster inter-node (typical `bind_addr`) |
+| 8475 | HTTP     | REST API                                       |
+| 8476 | HTTP     | Web UI                                         |
+| 8477 | HTTP/2   | gRPC                                           |
+| 8750 | HTTP     | MCP                                            |
 
 Ensure `bind_addr` (cluster traffic) is open between all nodes; other ports are for client access.

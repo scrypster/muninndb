@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -44,15 +43,15 @@ import (
 	embedpkg "github.com/scrypster/muninndb/internal/plugin/embed"
 	enrichpkg "github.com/scrypster/muninndb/internal/plugin/enrich"
 	"github.com/scrypster/muninndb/internal/provider"
-	"github.com/scrypster/muninndb/internal/replication"
-	"github.com/scrypster/muninndb/internal/storage"
-	"github.com/scrypster/muninndb/internal/storage/migrate"
+	"github.com/scrypster/muninndb/internal/runtime"
+	"github.com/scrypster/muninndb/internal/storage/v2bridge"
 	"github.com/scrypster/muninndb/internal/stream"
 	"github.com/scrypster/muninndb/internal/tlsutil"
 	grpcpkg "github.com/scrypster/muninndb/internal/transport/grpc"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/transport/rest"
 	"github.com/scrypster/muninndb/internal/ui"
+	"github.com/scrypster/muninndb/internal/v2/policy"
 	"github.com/scrypster/muninndb/internal/v2/upgrade"
 	"github.com/scrypster/muninndb/internal/writetwin"
 	webui "github.com/scrypster/muninndb/web"
@@ -989,58 +988,6 @@ func applyMemoryLimits() {
 	)
 }
 
-// runStartupMigrations runs all idempotent storage migrations on startup.
-// It enumerates every known vault and calls MigrateBuckets for each one.
-// Migration errors are non-fatal: a warning is logged and startup continues.
-func runStartupMigrations(ctx context.Context, store *storage.PebbleStore) {
-	names, err := store.ListVaultNames()
-	if err != nil {
-		slog.Warn("startup migration: failed to list vault names", "err", err)
-		return
-	}
-	for _, name := range names {
-		prefix := store.ResolveVaultPrefix(name)
-		if err := store.MigrateBuckets(ctx, prefix); err != nil {
-			slog.Warn("startup migration: MigrateBuckets failed", "vault", name, "err", err)
-		}
-	}
-	slog.Info("startup migration complete", "vaults", len(names))
-}
-
-// warnVaultDimMismatches compares the active embedder's dimension against each
-// vault's stored embedding dimension (read from the first persisted embedding,
-// without loading any HNSW graph) and prints a prominent warning per mismatch.
-// Advisory only: the per-operation guards in the HNSW registry and the plugin
-// store adapter do the actual refusing (issue #582).
-func warnVaultDimMismatches(store *storage.PebbleStore, embedderDim int) {
-	if embedderDim <= 0 {
-		return
-	}
-	names, err := store.ListVaultNames()
-	if err != nil {
-		slog.Warn("vault dimension check: failed to list vault names", "err", err)
-		return
-	}
-	for _, name := range names {
-		dim, err := store.VaultEmbedDimOnDisk(store.ResolveVaultPrefix(name))
-		if err != nil {
-			slog.Warn("vault dimension check failed", "vault", name, "err", err)
-			continue
-		}
-		if dim == 0 || dim == embedderDim {
-			continue
-		}
-		slog.Error("vault embedding dimension does not match active embedder — new embeddings for this vault will be refused until it is re-embedded",
-			"vault", name, "vault_dim", dim, "embedder_dim", embedderDim)
-		fmt.Fprintln(os.Stderr, "")
-		fmt.Fprintf(os.Stderr, "  ⚠  Vault %q holds %d-dimensional embeddings but the active embedder produces %d dimensions.\n", name, dim, embedderDim)
-		fmt.Fprintln(os.Stderr, "     New memories in this vault will NOT be semantically searchable, and semantic")
-		fmt.Fprintln(os.Stderr, "     queries against it degrade to full-text search only.")
-		fmt.Fprintf(os.Stderr, "     Run `muninn vault reembed %s` to re-embed it with the active model.\n", name)
-		fmt.Fprintln(os.Stderr, "")
-	}
-}
-
 // validateServerFlags checks that each addr is a valid host:port pair with a
 // port number in the range 1-65535. Returns the first validation error found.
 func validateServerFlags(addrs ...string) error {
@@ -1107,6 +1054,15 @@ func shouldWarnDefaultPasswordExposure(listenHost string, defaultPasswordInUse b
 	return defaultPasswordInUse && !isLoopbackHost(listenHost)
 }
 
+func ensureStartupDatabase(dir string, target upgrade.Target, setPhase func(string, string)) (*upgrade.Session, error) {
+	return upgrade.EnsureV2(dir, upgrade.Options{
+		Target: target,
+		Progress: func(p upgrade.Progress) {
+			setPhase("migrating", p.Phase)
+		},
+	})
+}
+
 func runServer() {
 	loadEnvFile()
 
@@ -1120,10 +1076,10 @@ func runServer() {
 	// Flags
 	dataDir := flag.String("data", "./muninn-data", "data directory")
 	_ = flag.String("listen-host", listenHost, `host to bind all servers to (default "127.0.0.1"; use 0.0.0.0 for LAN/remote access)`)
-	mbpAddr := flag.String("mbp-addr", listenHost+":8474", "MBP TCP listen address")
-	restAddr := flag.String("rest-addr", listenHost+":8475", "REST HTTP listen address")
-	mcpAddr := flag.String("mcp-addr", listenHost+":"+defaultMCPPort, "MCP JSON-RPC listen address")
-	grpcAddr := flag.String("grpc-addr", listenHost+":8477", "gRPC listen address")
+	mbpAddr := flag.String("mbp-addr", cmp.Or(os.Getenv("MUNINN_MBP_ADDR"), listenHost+":8474"), "MBP TCP listen address")
+	restAddr := flag.String("rest-addr", cmp.Or(os.Getenv("MUNINN_REST_ADDR"), listenHost+":8475"), "REST HTTP listen address")
+	mcpAddr := flag.String("mcp-addr", cmp.Or(os.Getenv("MUNINN_MCP_ADDR"), listenHost+":"+defaultMCPPort), "MCP JSON-RPC listen address")
+	grpcAddr := flag.String("grpc-addr", cmp.Or(os.Getenv("MUNINN_GRPC_ADDR"), listenHost+":8477"), "gRPC listen address")
 	metricsAddr := flag.String("metrics-addr", "", "Prometheus /metrics listen address (empty = disabled)")
 	uiAddrDefault := listenHost + ":8476"
 	if v := os.Getenv("MUNINN_UI_ADDR"); v != "" {
@@ -1132,7 +1088,7 @@ func runServer() {
 	uiAddr := flag.String("ui-addr", uiAddrDefault, "Web UI HTTP listen address")
 	mcpToken := flag.String("mcp-token", "", "Bearer token override for MCP auth (leave empty to read from MUNINN_MCP_TOKEN env var or ~/.muninn/mcp.token)")
 	dev := flag.Bool("dev", false, "serve web assets from ./web directory (development mode)")
-	forceMigrationRerun := flag.Bool("force-migration-rerun", false, "Reset the stored migration version to 0 and exit without starting the server. The next normal start re-applies every registered migration. Re-running only re-applies migrations THIS binary knows about — if the DB was last written by a NEWER binary, do NOT use this flag; upgrade instead (the helper refuses a stored version newer than this binary's max). Operator recovery path for a wedged/partial migration (#611). Always back up the DB before a migration-bearing upgrade; use this flag to recover from a wedged/partial migration — not to downgrade.")
+	forceMigrationRerun := flag.Bool("force-migration-rerun", false, "Unsupported on v2. Normal startup resumes interrupted upgrades automatically.")
 	backupInterval := flag.String("backup-interval", "", "Automated backup interval (e.g. 6h, 30m); empty = disabled")
 	backupDir := flag.String("backup-dir", "", "Directory to write automated backups into")
 	backupRetain := flag.Int("backup-retain", 5, "Number of automated backups to keep")
@@ -1348,83 +1304,31 @@ func runServer() {
 		slog.Info("dev mode: serving web assets from filesystem", "dir", webDir)
 	}
 
-	// Open Pebble
-	// Use 0700 so other local users cannot list or access the database directory.
-	if err := upgrade.ResumePending(*dataDir); err != nil {
-		slog.Error("recover interrupted database upgrade", "err", err)
-		os.Exit(1)
-	}
-	dbPath := filepath.Join(*dataDir, "pebble")
-	if _, err := os.Lstat(filepath.Join(*dataDir, "pebble-v2")); err == nil {
-		if _, err := os.Stat(dbPath); err != nil {
-			slog.Error("v2 database present, refusing to initialize an empty legacy database")
-			os.Exit(1)
-		}
-		slog.Warn("legacy daemon is opening a coexisting v1 database, writes will diverge from v2")
-	}
-	if err := os.MkdirAll(dbPath, 0700); err != nil {
-		slog.Error("create data dir", "err", err)
-		os.Exit(1)
-	}
-
-	// Verify the data directory is writable before opening the DB.
-	testFile := filepath.Join(dbPath, ".write-test")
-	if err := os.WriteFile(testFile, []byte("ok"), 0600); err != nil {
-		slog.Error("data directory is not writable", "path", dbPath, "err", err)
-		os.Exit(1)
-	}
-	os.Remove(testFile)
-
-	db, err := storage.OpenPebble(dbPath, storage.DefaultOptions())
-	if err != nil {
-		slog.Error("open pebble", "err", err)
-		os.Exit(1)
-	}
-	// NOTE: db.Close() is NOT deferred here because store.Close() (called
-	// during the ordered shutdown sequence) internally closes the Pebble DB
-	// after flushing its own background workers.
-
-	// --force-migration-rerun: reset the stored migration version to 0 and
-	// exit. The next normal start re-applies every registered migration.
-	// This is the operator recovery path for a wedged/partial migration
-	// (#611, Task 7b / RT5): if a version was stamped but the operator needs
-	// to force a re-run (e.g. recover from a partial state), this resets
-	// the marker so the existing Runner re-applies the migrations on the
-	// next Open. It does NOT run migrations itself — that keeps the path
-	// simple and reuses the hardened Runner's fail-loud semantics.
-	//
-	// Refuse-newer guard (RT6): ForceRerunMigrations reads the stored version
-	// and refuses if it exceeds this binary's MaxRegisteredVersion — resetting
-	// to 0 would let an older binary re-apply only its own (smaller) migration
-	// set against a newer schema, a downgrade-bypass surface. The operator
-	// must upgrade the binary, not recover with an older one.
 	if *forceMigrationRerun {
-		_, err := replication.CheckSchemaVersion(db)
-		if err == nil {
-			err = migrate.ForceRerunMigrations(db)
-		}
-		if err != nil {
-			slog.Error("force-migration-rerun failed", "err", err)
-			_ = db.Close()
-			os.Exit(1)
-		}
-		slog.Info("migration version reset to 0; all registered migrations will re-run on next start",
-			"data_dir", *dataDir)
-		fmt.Fprintln(os.Stderr, "migration version reset to 0; re-run on next start. Re-run `muninn start` (without this flag) to apply.")
-		_ = db.Close()
-		os.Exit(0)
+		slog.Error("--force-migration-rerun cannot reset the v2 migration ledger; start normally to resume an interrupted upgrade")
+		os.Exit(1)
 	}
-
-	// Load cluster config (disabled by default; enabled via muninn.yaml or cluster.yaml).
+	if err := os.MkdirAll(*dataDir, 0700); err != nil {
+		slog.Error("create data directory", "err", err)
+		os.Exit(1)
+	}
+	probe, err := os.CreateTemp(*dataDir, ".write-test-*")
+	if err != nil {
+		slog.Error("data directory is not writable", "path", *dataDir, "err", err)
+		os.Exit(1)
+	}
+	if err := errors.Join(probe.Close(), os.Remove(probe.Name())); err != nil {
+		slog.Error("check data directory", "err", err)
+		os.Exit(1)
+	}
 	clusterCfg, err := plugincfg.LoadClusterConfig(*dataDir)
 	if err != nil {
 		slog.Error("load cluster config", "err", err)
-		_ = db.Close()
 		os.Exit(1)
 	}
-	if err := clusterCfg.Validate(); err != nil {
+	coordinator, err := configureCluster(clusterCfg)
+	if err != nil {
 		slog.Error("invalid cluster config", "err", err)
-		_ = db.Close()
 		os.Exit(1)
 	}
 
@@ -1444,60 +1348,67 @@ func runServer() {
 	bound, err := preBindListeners(context.Background(), listenerSpecs, defaultListenerBindRetries, defaultListenerBindDelay, nil)
 	if err != nil {
 		slog.Error("failed to pre-bind server listeners", "err", err)
-		_ = db.Close()
 		os.Exit(1)
 	}
 	defer bound.CloseAll()
 
 	bootNonce := os.Getenv("MUNINN_BOOT_NONCE")
-	setStartupPhase, stopStartupProbes := startMigrationHealthProbes(bound.Peek("mcp"), bound.Peek("rest"), clientTLS, os.Getpid(), bootNonce)
+	setStartupPhase, stopStartupProbes := startMigrationHealthProbes(bound.Peek("mcp"), bound.Peek("rest"), clientTLS, os.Getpid(), bootNonce, coordinator.formationTimeout())
 	defer func() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
 		stopStartupProbes(stopCtx)
 		stopCancel()
 	}()
 
-	if err := replication.CheckAndSetSchemaVersion(db); err != nil {
-		slog.Error("schema version check", "err", err)
+	target := upgrade.NewTarget()
+	if coordinator != nil {
+		target = upgrade.NewClusterTarget(coordinator.dataset, coordinator.history)
+	}
+	session, err := ensureStartupDatabase(*dataDir, target, setStartupPhase)
+	if err != nil {
+		slog.Error("upgrade database", "err", err)
 		os.Exit(1)
 	}
-
-	// Run versioned schema migrations before the storage layer is built.
-	migRunner := migrate.NewRunner(db)
-	migrate.RegisterMigrations(migRunner)
-	if applied, err := migRunner.Run(); err != nil {
-		slog.Error("migration failed", "err", err)
-		db.Close()
-		os.Exit(1)
-	} else if applied > 0 {
-		slog.Info("migrations applied", "count", applied)
+	if session.Coexists {
+		slog.Info("legacy database retained; after verification run muninn doctor remove-legacy-db")
 	}
 	setStartupPhase("initializing", "subsystems")
-
-	// Wire ClusterCoordinator when cluster mode is enabled.
-	var coordinator *replication.ClusterCoordinator
-	var repLog *replication.ReplicationLog
-	var applier *replication.Applier
-	if clusterCfg.Enabled {
-		repLog = replication.NewReplicationLog(db)
-		if _, err := repLog.Head(); err != nil {
-			slog.Error("read replication log head", "err", err)
-			os.Exit(1)
-		}
-		applier = replication.NewApplier(db)
-		epochStore, err := replication.NewEpochStore(db)
-		if err != nil {
-			slog.Error("create epoch store", "err", err)
-			os.Exit(1)
-		}
-		coordinator = replication.NewClusterCoordinator(&clusterCfg, repLog, applier, epochStore)
-
-		// Role change callbacks are wired after engine creation (below).
+	clock := policy.NewSystemClock()
+	opts, err := session.StorageOptions(clock)
+	if err != nil {
+		slog.Error("prepare v2 storage", "err", err)
+		os.Exit(1)
 	}
-
-	authStore := auth.NewStore(db)
+	graphBudget := hnswpkg.NewMemoryBudget(0)
+	runtimeCfg := runtime.Config{Storage: opts, GraphBudget: graphBudget, Streams: stream.DefaultConfig()}
+	if coordinator != nil {
+		if err := coordinator.configureRuntime(&runtimeCfg, *dataDir); err != nil {
+			slog.Error("configure peer transport", "err", err)
+			os.Exit(1)
+		}
+	}
+	rt, err := runtime.Open(context.Background(), runtimeCfg)
+	if err != nil {
+		slog.Error("open v2 runtime", "err", err)
+		os.Exit(1)
+	}
+	store := v2bridge.New(rt, clock)
+	authStore := auth.NewV2Store(rt, clock)
+	if coordinator != nil {
+		setStartupPhase("initializing", "cluster_formation")
+		if err := coordinator.start(rt, bound.Take("cluster")); err != nil {
+			slog.Error("start cluster", "err", err)
+			os.Exit(1)
+		}
+		setStartupPhase("initializing", "subsystems")
+	}
 	secretPath := filepath.Join(*dataDir, "auth_secret")
-	sessionSecret, err := auth.Bootstrap(authStore, secretPath)
+	var sessionSecret []byte
+	if coordinator == nil || coordinator.IsLeader() {
+		sessionSecret, err = auth.Bootstrap(authStore, secretPath)
+	} else {
+		sessionSecret, err = auth.SessionSecret(secretPath)
+	}
 	if err != nil {
 		slog.Error("auth bootstrap failed", "err", err)
 		os.Exit(1)
@@ -1528,22 +1439,7 @@ func runServer() {
 		fmt.Fprintln(os.Stderr, "")
 	}
 
-	// Build storage layer
-	storeCfg := storage.PebbleStoreConfig{CacheSize: 10000}
-	if clusterCfg.Enabled {
-		// #826: LocalAppendFunc suppresses the append on a node that has
-		// positively established itself as a Lobe/Observer — nothing reads a
-		// follower's log and nothing prunes it. Fail-open on RoleUnknown.
-		storeCfg.RepLogAppend = replication.LocalAppendFunc(coordinator, repLog)
-		storeCfg.RepLogCommit = replication.LocalCommitFunc(coordinator, repLog)
-	}
-	store := storage.NewPebbleStore(db, storeCfg)
-
-	// Run startup migrations before the engine is built.
-	runStartupMigrations(context.Background(), store)
-
-	// Build indexes
-	ftsIndex := fts.New(db)
+	ftsIndex := fts.NewV2Index(store)
 
 	// Load saved plugin config (env vars always override these values).
 	savedPluginCfg, err := plugincfg.LoadPluginConfig(*dataDir)
@@ -1551,7 +1447,7 @@ func runServer() {
 		slog.Warn("failed to load plugin config, using defaults", "err", err)
 	}
 
-	providerStateStore := provider.NewPebbleStateStore(db)
+	providerStateStore := provider.NewV2StateStore(rt.Store(), clock)
 
 	initCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	providers, err := initServerProviders(initCtx, savedPluginCfg, *dataDir, providerStateStore)
@@ -1575,7 +1471,7 @@ func runServer() {
 		}
 	}
 
-	spaceConfig, err := serverSpaceConfig(db, savedPluginCfg, embedInfo, embedPlugin)
+	spaceConfig, err := serverSpaceConfig(savedPluginCfg, embedInfo, embedPlugin)
 	if err != nil {
 		slog.Error("invalid embedding space", "error", err)
 		os.Exit(1)
@@ -1586,7 +1482,7 @@ func runServer() {
 	}
 
 	// Build HNSW registry (multi-vault, lazy-loading)
-	hnswRegistry := hnswpkg.NewRegistry(db)
+	hnswRegistry := hnswpkg.NewV2Registry(store, graphBudget)
 
 	// Apply optional memory thresholds from environment variables.
 	//
@@ -1622,13 +1518,6 @@ func runServer() {
 	// Signal handling context — created early so workers can inherit it for graceful shutdown.
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// Create cognitive workers with storage adapters
-	hebbianWorkerImpl := cognitive.NewHebbianWorker(cognitive.NewHebbianStoreAdapter(store))
-	contradictWorkerImpl := cognitive.NewContradictWorker(cognitive.NewContradictStoreAdapter(store))
-	confidenceWorkerImpl := cognitive.NewConfidenceWorker(cognitive.NewConfidenceStoreAdapter(store))
-
-	// Create PAS transition worker, wiring it to the TransitionCache.
-	transitionWorkerImpl := cognitive.NewTransitionWorker(ctx)
 	actEngine.SetTransitionStore(store.TransitionCache())
 
 	// Write-time twin check (COG-36): off | shadow | 1, default off. An
@@ -1648,26 +1537,7 @@ func runServer() {
 	var clusterWriteGate engine.WriteGate
 	if coordinator != nil {
 		replicaProbe = coordinator.IsFollower
-		clusterWriteGate = func() error {
-			if coordinator.IsLeader() {
-				return nil
-			}
-			leaderID := coordinator.CortexID()
-			var leaderAddr string
-			if leaderID != "" && leaderID != clusterCfg.NodeID {
-				for _, n := range coordinator.KnownNodes() {
-					if n.NodeID == leaderID {
-						leaderAddr = n.Addr
-						break
-					}
-				}
-			}
-			return &mbp.NotLeaderError{
-				Role:       string(coordinator.Role()),
-				LeaderID:   leaderID,
-				LeaderAddr: leaderAddr,
-			}
-		}
+		clusterWriteGate = coordinator.writeGate
 	}
 
 	// Build engine API - pass the full worker implementations
@@ -1678,9 +1548,6 @@ func runServer() {
 		FTSIndex:         ftsIndex,
 		ActivationEngine: actEngine,
 		TriggerSystem:    trigSystem,
-		HebbianWorker:    hebbianWorkerImpl,
-		ContradictWorker: contradictWorkerImpl.Worker,
-		ConfidenceWorker: confidenceWorkerImpl.Worker,
 		Embedder:         embedder,
 		HNSWRegistry:     hnswRegistry,
 		EmbedModelName:   embedInfo.Model,
@@ -1692,94 +1559,8 @@ func runServer() {
 		WriteGate:     clusterWriteGate,
 	})
 
-	if applier != nil {
-		wireApplierToStore(applier, store, eng)
-	}
-	eng.SetTransitionWorker(transitionWorkerImpl)
-
 	latTracker := latency.New()
 	eng.SetLatencyTracker(latTracker)
-
-	var clusterCogMu sync.Mutex
-	var clusterCogCancel context.CancelFunc
-	var clusterCogHeb *cognitive.HebbianWorker
-	var clusterCogTransition *cognitive.TransitionWorker
-	var clusterCogWG sync.WaitGroup
-	stopClusterCognitive := func() error {
-		clusterCogMu.Lock()
-		if clusterCogCancel != nil {
-			clusterCogCancel()
-			clusterCogCancel = nil
-		}
-		heb := clusterCogHeb
-		clusterCogHeb = nil
-		trans := clusterCogTransition
-		clusterCogTransition = nil
-		clusterCogMu.Unlock()
-		if heb != nil {
-			heb.Stop()
-		}
-		if trans != nil {
-			trans.Stop()
-		}
-		clusterCogWG.Wait()
-		return nil
-	}
-	var retroProcsMu sync.RWMutex
-	var retroProcs []*plugin.RetroactiveProcessor
-
-	// Wire cluster role change callbacks now that the engine exists.
-	if coordinator != nil {
-		// The COG-29 debt scan cache is bypassed on a positively-established
-		// follower: replicated writes land below the store, so the cache's
-		// invalidation counter never moves there (see
-		// declaredContradictionsCached and #869).
-		eng.SetReplicaProbe(coordinator.IsFollower)
-
-		hebbianStore := cognitive.NewHebbianStoreAdapter(store)
-		contradictStore := cognitive.NewContradictStoreAdapter(store)
-		confidenceStore := cognitive.NewConfidenceStoreAdapter(store)
-
-		coordinator.BeforeBecomingCortex = vaultCountResetAtPromotion(store)
-		coordinator.OnBecameCortex = func(epoch uint64) {
-			slog.Info("[cluster] node promoted to Cortex — starting cognitive workers", "epoch", epoch)
-			_ = stopClusterCognitive()
-			cogHeb := cognitive.NewHebbianWorker(hebbianStore)
-			contra := cognitive.NewContradictWorker(contradictStore)
-			conf := cognitive.NewConfidenceWorker(confidenceStore)
-			eng.SetCognitiveWorkers(cogHeb, contra.Worker, conf.Worker)
-
-			cogTransition := cognitive.NewTransitionWorker(ctx)
-			eng.SetTransitionWorker(cogTransition)
-
-			cogCtx, cogCancel := context.WithCancel(context.Background())
-			clusterCogMu.Lock()
-			clusterCogCancel = cogCancel
-			clusterCogHeb = cogHeb
-			clusterCogTransition = cogTransition
-			clusterCogWG.Add(2)
-			clusterCogMu.Unlock()
-			go func() {
-				defer clusterCogWG.Done()
-				_ = contra.Worker.Run(cogCtx)
-			}()
-			go func() {
-				defer clusterCogWG.Done()
-				_ = conf.Worker.Run(cogCtx)
-			}()
-
-			retroProcsMu.RLock()
-			for _, proc := range retroProcs {
-				proc.Notify()
-			}
-			retroProcsMu.RUnlock()
-		}
-		coordinator.OnBecameLobe = func() {
-			slog.Info("[cluster] node demoted to Lobe — stopping cognitive workers")
-			_ = stopClusterCognitive()
-			eng.ClearCognitiveWorkers()
-		}
-	}
 
 	// Create wrapper for REST that handles the context
 	restWrapper := rest.NewEngineWrapper(eng, hnswRegistry)
@@ -1809,7 +1590,7 @@ func runServer() {
 		}
 	}
 
-	streamRegistry := stream.NewRegistry(stream.DefaultConfig())
+	streamRegistry := rt.Streams
 	authStore.RegisterRevocationHook(streamRegistry, func(principalKey, reason string) {
 		streamRegistry.CancelByPrincipal(principalKey, reason)
 	})
@@ -1894,101 +1675,13 @@ func runServer() {
 		slog.Info("metrics server starting", "addr", metricsLn.Addr().String())
 	}
 
-	startCoordinator := func(coord *replication.ClusterCoordinator, ln net.Listener) {
-		go func() {
-			defer ln.Close()
-			go func() {
-				<-ctx.Done()
-				_ = ln.Close()
-			}()
-			slog.Info("[cluster] TCP listener started", "addr", ln.Addr().String())
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					select {
-					case <-ctx.Done():
-						return
-					default:
-						log.Printf("[cluster] accept error: %v", err)
-						time.Sleep(10 * time.Millisecond)
-						continue
-					}
-				}
-				go coord.ServeConn(conn)
-			}
-		}()
-		go func() {
-			if err := coord.Run(ctx); err != nil && err != context.Canceled {
-				slog.Error("[cluster] coordinator exited", "err", err)
-			}
-		}()
-	}
-
-	if coordinator != nil {
-		if clusterLn := bound.Take("cluster"); clusterLn != nil {
-			startCoordinator(coordinator, clusterLn)
-		}
-	}
-
-	// Wire coordinator to REST server so admin cluster endpoints work.
 	if coordinator != nil {
 		restServer.SetCoordinator(coordinator)
+		authStore.SetWriteGate(clusterWriteGate)
+		restServer.SetWriteGate(clusterWriteGate)
+		mcpServer.SetWriteGate(clusterWriteGate)
 	}
-
-	// Cluster single-writer gate (#596). Installed only in cluster mode: a
-	// standalone server keeps a nil gate everywhere and is completely unaffected.
-	//
-	// One gate function, four surfaces. The engine and the auth store hold it as
-	// the transport-agnostic backstop (so the embedded Go library and any future
-	// transport inherit it); REST and MCP additionally hold it at the request
-	// boundary so they can answer with a precise status/JSON-RPC error and the
-	// leader hint instead of a generic failure. gRPC and MBP map the engine's
-	// error at their own error boundaries.
-	if coordinator != nil {
-		gate := clusterWriteGate
-		eng.SetWriteGate(gate)
-		authStore.SetWriteGate(gate)
-		restServer.SetWriteGate(gate)
-		mcpServer.SetWriteGate(gate)
-
-		// Configuration must travel the same replication path as engrams
-		// (#596 issue 2 / #631 claim 2): vault configs carry per-vault
-		// plasticity, and API keys minted on the Cortex have to exist on the
-		// Lobes or they return 401 there.
-		authStore.SetReplicator(func(op uint8, key, value []byte) error {
-			_, err := repLog.Append(replication.WALOp(op), key, value)
-			return err
-		})
-
-		// Forward cognitive side effects from Lobe to Cortex. This seam existed
-		// (Engine.SetCoordinator / ForwardCognitiveEffects) but was never called
-		// from the server, so it was dead in the shipped binary.
-		eng.SetCoordinator(coordinator, clusterCfg.NodeID)
-	}
-
-	// There is deliberately no runtime coordinator factory (#628). The storage
-	// layer's replication hook is captured in storeCfg.RepLogAppend above, and
-	// only when clustering was already enabled at boot. A coordinator created
-	// later would be attached to a replication log that nothing appends to —
-	// enabled-looking and unable to replicate a single write. POST
-	// /api/admin/cluster/enable persists the config and answers 202
-	// restart_required; the coordinator is built here, at boot, or not at all.
-
-	// Start trigger system event loop (must start before engines begin writing).
 	trigSystem.Start(ctx)
-
-	// Start cognitive workers.
-	// HebbianWorker auto-starts its own goroutine in NewHebbianWorker; do NOT call Run again.
-	contradictDone := make(chan struct{})
-	go func() {
-		defer close(contradictDone)
-		_ = contradictWorkerImpl.Worker.Run(ctx)
-	}()
-	confidenceDone := make(chan struct{})
-	go func() {
-		defer close(confidenceDone)
-		_ = confidenceWorkerImpl.Worker.Run(ctx)
-	}()
 
 	// Start retroactive embed processor if a real embedder is configured.
 	// It runs continuously, picking up newly written engrams via Notify() or its poll ticker.
@@ -2007,13 +1700,8 @@ func runServer() {
 			retroProcessor.SetOnEmbedded(eng.WriteTwinOnEmbedded)
 			eng.SetWriteTwinFeed(retroProcessor)
 		}
-		retroProcsMu.Lock()
-		retroProcs = append(retroProcs, retroProcessor)
-		retroProcsMu.Unlock()
+
 		retroProcessor.Start(ctx)
-		if coordinator != nil && coordinator.IsLeader() {
-			retroProcessor.Notify()
-		}
 		slog.Info("retroactive embed processor started")
 	}
 
@@ -2025,26 +1713,9 @@ func runServer() {
 		if coordinator != nil {
 			enrichProcessor.SetReplicaProbe(coordinator.IsFollower)
 		}
-		retroProcsMu.Lock()
-		retroProcs = append(retroProcs, enrichProcessor)
-		retroProcsMu.Unlock()
-		enrichProcessor.Start(ctx)
-		if coordinator != nil && coordinator.IsLeader() {
-			enrichProcessor.Notify()
-		}
-		slog.Info("retroactive enrich processor started")
-	}
 
-	// Wire engine → processors: chain Notify calls so every Write wakes all active workers.
-	switch {
-	case retroProcessor != nil && enrichProcessor != nil:
-		embedNotify := retroProcessor.Notify
-		enrichNotify := enrichProcessor.Notify
-		eng.SetOnWrite(func() { embedNotify(); enrichNotify() })
-	case retroProcessor != nil:
-		eng.SetOnWrite(retroProcessor.Notify)
-	case enrichProcessor != nil:
-		eng.SetOnWrite(enrichProcessor.Notify)
+		enrichProcessor.Start(ctx)
+		slog.Info("retroactive enrich processor started")
 	}
 
 	// Register every active processor with the engine. ClearVault uses this
@@ -2058,6 +1729,26 @@ func runServer() {
 		activeRetroProcs = append(activeRetroProcs, enrichProcessor)
 	}
 	eng.SetRetroactiveProcessors(activeRetroProcs...)
+	cognition := daemonCognition{engine: eng, store: store, processors: activeRetroProcs}
+	if len(activeRetroProcs) > 0 {
+		eng.SetOnWrite(cognition.notify)
+	}
+	if coordinator == nil {
+		cognition.setLeader(true)
+	} else {
+		coordinator.setCognition(&cognition)
+	}
+
+	uiSrv, err := ui.NewServer(webFS, restWrapper, restServer.Handler(), authStore, sessionSecret, ring, clientTLS, corsOrigins)
+	if err != nil {
+		slog.Error("create ui server", "err", err)
+		os.Exit(1)
+	}
+	uiSrv.SetStreamRegistry(streamRegistry)
+	if auditLogger != nil {
+		uiSrv.SetAuditLogger(auditLogger)
+	}
+	restServer.SetAdminLoginHandler(uiSrv.ServeHTTP)
 
 	probeStopCtx, probeStopCancel := context.WithTimeout(context.Background(), time.Second)
 	stopStartupProbes(probeStopCtx)
@@ -2098,15 +1789,6 @@ func runServer() {
 		}
 	}()
 
-	uiSrv, err := ui.NewServer(webFS, restWrapper, restServer.Handler(), authStore, sessionSecret, ring, clientTLS, corsOrigins)
-	if err != nil {
-		slog.Error("create ui server", "err", err)
-		os.Exit(1)
-	}
-	uiSrv.SetStreamRegistry(streamRegistry)
-	if auditLogger != nil {
-		uiSrv.SetAuditLogger(auditLogger)
-	}
 	if err := uiSrv.StartListener(ctx, uiLn); err != nil {
 		slog.Error("start ui server", "err", err)
 		os.Exit(1)
@@ -2152,6 +1834,9 @@ func runServer() {
 	}
 
 	slog.Info("shutting down")
+	if coordinator != nil {
+		coordinator.setCognition(nil)
+	}
 	transports := []transportShutdown{
 		{name: "mbp", shutdown: mbpServer.Shutdown, forceClose: mbpServer.Close},
 		{name: "rest", shutdown: restServer.Shutdown, forceClose: restServer.Close},
@@ -2168,18 +1853,16 @@ func runServer() {
 	}
 	var bgWorkers []namedStop
 	if retroProcessor != nil {
-		bgWorkers = append(bgWorkers, namedStop{name: "retro_embed", stop: func() error { retroProcessor.Stop(); return nil }})
+		bgWorkers = append(bgWorkers, namedStop{name: "retro_embed", stop: func() error { retroProcessor.Stop(); return embedPlugin.Close() }})
 	}
 	if enrichProcessor != nil {
-		bgWorkers = append(bgWorkers, namedStop{name: "retro_enrich", stop: func() error { enrichProcessor.Stop(); return nil }})
-	}
-	if enrichPlugin != nil {
-		if closer, ok := enrichPlugin.(interface{ Close() error }); ok {
-			bgWorkers = append(bgWorkers, namedStop{name: "enrich_plugin", stop: closer.Close})
-		}
-	}
-	if coordinator != nil {
-		bgWorkers = append(bgWorkers, namedStop{name: "cluster_coordinator", stop: coordinator.Stop})
+		bgWorkers = append(bgWorkers, namedStop{name: "retro_enrich", stop: func() error {
+			enrichProcessor.Stop()
+			if closer, ok := enrichPlugin.(interface{ Close() error }); ok {
+				return closer.Close()
+			}
+			return nil
+		}})
 	}
 	if backupDone != nil {
 		bgWorkers = append(bgWorkers, namedStop{
@@ -2197,14 +1880,18 @@ func runServer() {
 		transports:        transports,
 		backgroundWorkers: bgWorkers,
 		stopEngine:        eng.Stop,
-		cognitiveWorkers: []namedStop{
-			{name: "hebbian", stop: func() error { hebbianWorkerImpl.Stop(); return nil }},
-			{name: "transition", stop: func() error { transitionWorkerImpl.Stop(); return nil }},
-			{name: "contradict", stop: func() error { <-contradictDone; return nil }},
-			{name: "confidence", stop: func() error { <-confidenceDone; return nil }},
-			{name: "cluster_cognitive", stop: stopClusterCognitive},
+		cognitiveWorkers: []namedStop{{name: "cognition", stop: func() error {
+			cognition.setLeader(false)
+			return nil
+		}}},
+		closeStore: func() error {
+			var clusterErr error
+			if coordinator != nil {
+				store.TransitionCache().Close()
+				clusterErr = coordinator.Stop()
+			}
+			return errors.Join(clusterErr, store.Close(), session.Close())
 		},
-		closeStore: store.Close,
 	}
 	if auditLogger != nil {
 		plan.closeAudit = auditLogger.Close
@@ -2218,4 +1905,47 @@ func runServer() {
 	} else {
 		slog.Info("shutdown complete")
 	}
+}
+
+type daemonCognition struct {
+	engine     *engine.Engine
+	store      *v2bridge.Store
+	processors []*plugin.RetroactiveProcessor
+	stop       func()
+}
+
+func (d *daemonCognition) notify() {
+	for _, p := range d.processors {
+		p.Notify()
+	}
+}
+
+func (d *daemonCognition) setLeader(leader bool) {
+	if leader == (d.stop != nil) {
+		return
+	}
+	if !leader {
+		d.stop()
+		d.stop = nil
+		return
+	}
+	eng, store := d.engine, d.store
+	ctx, cancel := context.WithCancel(context.Background())
+	hebbian := cognitive.NewHebbianWorker(cognitive.NewHebbianStoreAdapter(store))
+	contradict := cognitive.NewContradictWorker(cognitive.NewContradictStoreAdapter(store))
+	confidence := cognitive.NewConfidenceWorker(cognitive.NewConfidenceStoreAdapter(store))
+	transition := cognitive.NewTransitionWorker(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { _ = contradict.Worker.Run(ctx) })
+	wg.Go(func() { _ = confidence.Worker.Run(ctx) })
+	eng.SetTransitionWorker(transition)
+	eng.SetCognitiveWorkers(hebbian, contradict.Worker, confidence.Worker)
+	d.stop = func() {
+		eng.ClearCognitiveWorkers()
+		cancel()
+		hebbian.Stop()
+		transition.Stop()
+		wg.Wait()
+	}
+	d.notify()
 }

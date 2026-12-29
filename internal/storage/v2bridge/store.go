@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/episodic"
 	"github.com/scrypster/muninndb/internal/scoring"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/storage/keys"
@@ -23,6 +24,7 @@ type Backend interface {
 }
 
 type Store struct {
+	episodic.EpisodicStore
 	locks       [256]sync.Mutex
 	feedbackMu  sync.Mutex
 	throttle    *scoring.FeedbackThrottle
@@ -37,7 +39,12 @@ var _ storage.EngineStore = (*Store)(nil)
 var _ storage.TransitionStore = (*Store)(nil)
 
 func New(backend Backend, clock policy.Clock) *Store {
-	return &Store{throttle: scoring.NewFeedbackThrottle(), backend: backend, clock: clock, names: make(map[[8]byte]string)}
+	s := &Store{throttle: scoring.NewFeedbackThrottle(), backend: backend, clock: clock, names: make(map[[8]byte]string)}
+	s.EpisodicStore = episodic.NewV2EpisodicStore(backend, clock, func(ws [8]byte) (string, bool) {
+		name, err := s.VaultOwner(ws)
+		return name, err == nil
+	})
+	return s
 }
 
 func (s *Store) now() time.Time { return time.Unix(0, s.clock.NowUnixNano()).UTC() }

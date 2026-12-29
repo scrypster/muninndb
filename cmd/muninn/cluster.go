@@ -21,10 +21,6 @@ func runCluster(args []string) {
 		return
 	}
 
-	// Parse MySQL-style admin auth flags (-u, -p, -h) up front, exactly like
-	// `muninn vault` does — the remaining args go to the subcommand's own
-	// flag set (#632). info/status/failover don't use these; they attach the
-	// cluster shared-secret bearer token instead (see httpGet/httpPost).
 	remaining, username, password, prompted := parseAdminFlags(args)
 	if len(remaining) == 0 {
 		printClusterHelp()
@@ -35,33 +31,24 @@ func runCluster(args []string) {
 	sub := remaining[0]
 	subArgs := remaining[1:]
 
+	login := func(addr string) error {
+		return authenticateAdminAt(addr, username, password, prompted)
+	}
 	switch sub {
 	case "info":
 		runClusterInfo(subArgs)
 	case "status":
 		runClusterStatus(subArgs)
 	case "failover":
-		runClusterFailover(subArgs)
+		runClusterFailover(subArgs, login)
 	case "add-node":
 		runClusterAddNode(subArgs)
 	case "remove-node":
 		runClusterRemoveNode(subArgs)
 	case "enable":
-		if err := authenticateAdmin(username, password, prompted); err != nil {
-			fmt.Fprintf(os.Stderr, "Authentication failed: %v\n", err)
-			fmt.Fprintln(os.Stderr, "Is muninn running? Try: muninn status")
-			osExit(1)
-			return
-		}
-		osExit(runClusterEnable(subArgs))
+		osExit(runClusterEnable(subArgs, login))
 	case "disable":
-		if err := authenticateAdmin(username, password, prompted); err != nil {
-			fmt.Fprintf(os.Stderr, "Authentication failed: %v\n", err)
-			fmt.Fprintln(os.Stderr, "Is muninn running? Try: muninn status")
-			osExit(1)
-			return
-		}
-		osExit(runClusterDisable(subArgs))
+		osExit(runClusterDisable(subArgs, login))
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown cluster subcommand: %q\n", sub)
 		printClusterHelp()
@@ -75,7 +62,7 @@ func printClusterHelp() {
 	fmt.Println("Commands:")
 	fmt.Println("  info          Show cluster state (members, roles, epoch, cortex)")
 	fmt.Println("  status        Show health + replication lag per node")
-	fmt.Println("  failover      Trigger manual failover/election")
+	fmt.Println("  failover      Trigger an election or hand off with --target <node_id>")
 	fmt.Println("  add-node      Show instructions for adding a node to the cluster")
 	fmt.Println("  remove-node   Show instructions for removing a node from the cluster")
 	fmt.Println("  enable        Enable cluster mode on the running node")
@@ -202,6 +189,9 @@ func runClusterStatus(args []string) {
 	}
 
 	// Table output
+	if getBool(health, "unknown_loss") {
+		fmt.Println("  Warning: the previous leader may have acknowledged writes that did not replicate.")
+	}
 	status := getString(health, "status")
 	role := getString(health, "role")
 	isLeader := getBool(health, "is_leader")
@@ -236,14 +226,18 @@ func runClusterStatus(args []string) {
 }
 
 // runClusterFailover triggers a manual failover/election.
-func runClusterFailover(args []string) {
+func runClusterFailover(args []string, login func(string) error) {
 	fs := flag.NewFlagSet("cluster failover", flag.ContinueOnError)
 	addr := fs.String("addr", clusterAddrDefault(), "Server address")
 	yes := fs.Bool("yes", false, "Skip confirmation prompt")
-	fs.Parse(args)
+	target := fs.String("target", "", "Transfer leadership to this node")
+	if err := fs.Parse(args); err != nil {
+		osExit(1)
+		return
+	}
 
 	if !*yes {
-		fmt.Print("  ⚠  This will trigger a new election. Continue? (y/N): ")
+		fmt.Print("  ⚠  This will change cluster leadership. Continue? (y/N): ")
 		var confirm string
 		fmt.Scanln(&confirm)
 		if strings.ToLower(confirm) != "y" {
@@ -252,6 +246,21 @@ func runClusterFailover(args []string) {
 		}
 	}
 
+	if *target != "" {
+		if err := login(*addr); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			osExit(1)
+			return
+		}
+		body, _ := json.Marshal(map[string]string{"target_node_id": *target})
+		if _, err := httpPostJSON(*addr+"/api/admin/cluster/failover", body); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			osExit(1)
+			return
+		}
+		fmt.Printf("Leadership transferred to %s.\n", *target)
+		return
+	}
 	resp, err := httpPost(*addr + "/v1/replication/promote")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: failed to reach server at %s: %v\n", *addr, err)
@@ -280,29 +289,14 @@ func runClusterAddNode(args []string) {
 	fs.Parse(args)
 
 	fmt.Println()
-	fmt.Println("  ──────────────────────────────────────────────────────────────")
-	fmt.Println("  Adding a New Node to the Cluster")
-	fmt.Println("  ──────────────────────────────────────────────────────────────")
-	fmt.Println()
-	fmt.Println("  1. On the new machine, create a cluster.yaml file pointing to")
-	fmt.Println("     one or more existing nodes as seed nodes:")
-	fmt.Println()
-	fmt.Println("     cluster.yaml:")
-	fmt.Println("     ├── enabled: true")
-	fmt.Println("     ├── node_id: \"my-new-node\"")
-	fmt.Println("     ├── bind_addr: \":8474\"")
-	fmt.Println("     └── seed_nodes:")
-	fmt.Println("         └── - \"10.0.1.5:8474\"  # existing node")
-	fmt.Println()
-	fmt.Println("  2. Start muninn on the new machine:")
-	fmt.Println()
-	fmt.Println("     muninn start")
-	fmt.Println()
-	fmt.Println("  3. The node will auto-join the cluster, discover its role")
-	fmt.Println("     (Cortex/Lobe/Sentinel/Observer), and begin replicating.")
-	fmt.Println()
-	fmt.Println("  ──────────────────────────────────────────────────────────────")
-	fmt.Println()
+	fmt.Println("Adding a New Node to a protocol 3 cluster")
+	fmt.Println("Define every member before the first election. Use the same members and cluster_secret on all peers.")
+	fmt.Println("In cluster.yaml set enabled: true, a unique node_id and bind_addr, and a shared secret of at least 32 bytes.")
+	fmt.Println("Configure mutual TLS for non-loopback addresses. Example members for two local nodes")
+	fmt.Println("members:")
+	fmt.Println("  - {id: alpha, addr: '127.0.0.1:8479', role: primary}")
+	fmt.Println("  - {id: beta, addr: '127.0.0.1:8480', role: replica}")
+	fmt.Println("Protocol 3 fixes membership at the first election. Editing an established roster invalidates its saved policy.")
 }
 
 // runClusterRemoveNode shows instructions for removing a node (not yet implemented).
@@ -317,34 +311,19 @@ func runClusterRemoveNode(args []string) {
 	}
 
 	fmt.Println()
-	fmt.Println("  ──────────────────────────────────────────────────────────────")
-	fmt.Println("  Removing a Node from the Cluster")
-	fmt.Println("  ──────────────────────────────────────────────────────────────")
-	fmt.Println()
-	fmt.Println("  ⚠  Node removal is not yet supported in the REST API.")
-	fmt.Println()
-	fmt.Println("  Workaround:")
-	fmt.Println()
-	fmt.Println("  1. Stop the target node:")
-	fmt.Println("     ssh <node> muninn stop")
-	fmt.Println()
-	fmt.Println("  2. On the Cortex (leader), the node will be marked as down")
-	fmt.Println("     after the heartbeat timeout (~30 seconds).")
-	fmt.Println()
-	fmt.Println("  3. To force removal, manually delete the node entry from the")
-	fmt.Println("     coordinator's member list (internal implementation pending).")
-	fmt.Println()
-	fmt.Println("  ──────────────────────────────────────────────────────────────")
-	fmt.Println()
+	fmt.Printf("Removing %s from a running cluster is not yet supported. Protocol 3 fixes membership at the first election.\n", *nodeID)
+	fmt.Println("Stopping a node leaves its vote in the quorum. Keep a majority online.")
 }
 
 // runClusterEnable enables cluster mode on a running node via the admin API.
-func runClusterEnable(args []string) int {
+func runClusterEnable(args []string, login func(string) error) int {
 	fs := flag.NewFlagSet("cluster enable", flag.ContinueOnError)
 	addr := fs.String("addr", clusterAddrDefault(), "MuninnDB admin address")
 	role := fs.String("role", "primary", "Node role: primary|replica|sentinel|observer")
 	bindAddr := fs.String("bind-addr", "", "Cluster bind address (IP:port)")
-	cortexAddr := fs.String("cortex-addr", "", "Cortex address (required for replica/sentinel/observer)")
+	nodeID := fs.String("node-id", "", "Stable ID for this node")
+	seeds := fs.String("seeds", "", "Comma-separated replica IDs and addresses (id@host:port)")
+	cortexAddr := fs.String("cortex-addr", "", "Initial primary in id@host:port form for non-primary roles")
 	secret := fs.String("secret", "", "Cluster secret")
 	yes := fs.Bool("yes", false, "Skip confirmation prompt")
 
@@ -371,7 +350,13 @@ func runClusterEnable(args []string) int {
 		}
 	}
 
+	var peers []string
+	if *seeds != "" {
+		peers = strings.Split(*seeds, ",")
+	}
 	payload := map[string]any{
+		"node_id":        *nodeID,
+		"seeds":          peers,
 		"role":           *role,
 		"bind_addr":      *bindAddr,
 		"cluster_secret": *secret,
@@ -383,6 +368,10 @@ func runClusterEnable(args []string) int {
 		return 1
 	}
 
+	if err := login(*addr); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	body, err := httpPostJSON(*addr+"/api/admin/cluster/enable", data)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -391,6 +380,10 @@ func runClusterEnable(args []string) int {
 
 	var result map[string]any
 	if err := json.Unmarshal(body, &result); err == nil {
+		if getBool(result, "restart_required") {
+			fmt.Println("Cluster configuration saved. Restart muninn to enable clustering.")
+			return 0
+		}
 		if respRole, ok := result["role"].(string); ok {
 			fmt.Printf("Cluster mode enabled (role=%s).\n", respRole)
 			return 0
@@ -401,7 +394,7 @@ func runClusterEnable(args []string) int {
 }
 
 // runClusterDisable disables cluster mode on a running node via the admin API.
-func runClusterDisable(args []string) int {
+func runClusterDisable(args []string, login func(string) error) int {
 	fs := flag.NewFlagSet("cluster disable", flag.ContinueOnError)
 	addr := fs.String("addr", clusterAddrDefault(), "MuninnDB admin address")
 	yes := fs.Bool("yes", false, "Skip confirmation prompt")
@@ -419,6 +412,10 @@ func runClusterDisable(args []string) int {
 		}
 	}
 
+	if err := login(*addr); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	if _, err := httpPostJSON(*addr+"/api/admin/cluster/disable", nil); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
@@ -551,7 +548,7 @@ func httpPost(url string) ([]byte, error) {
 // cookie obtained by authenticateAdmin (mirrors doVaultRequestForce's use of
 // addSessionCookie for `muninn vault` — #632).
 func httpPostJSON(url string, body []byte) ([]byte, error) {
-	client := httpClientForURL(url, 10*time.Second)
+	client := httpClientForURL(url, 35*time.Second)
 	var bodyReader *bytes.Reader
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
@@ -575,7 +572,7 @@ func httpPostJSON(url string, body []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
 	}
 

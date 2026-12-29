@@ -29,7 +29,6 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/metrics"
 	"github.com/scrypster/muninndb/internal/plugin"
-	"github.com/scrypster/muninndb/internal/replication"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/stream"
 	mbp "github.com/scrypster/muninndb/internal/transport/mbp"
@@ -118,7 +117,7 @@ type Server struct {
 
 	// coordinator is the optional cluster coordinator; nil when cluster is disabled.
 	writeGate   func() error // cluster single-writer gate (#596); nil = standalone
-	coordinator *replication.ClusterCoordinator
+	coordinator Coordinator
 
 	auditLog *audit.Logger
 
@@ -407,9 +406,13 @@ func (s *Server) Handler() http.Handler {
 	return s.server.Handler
 }
 
+func (s *Server) SetAdminLoginHandler(login http.HandlerFunc) {
+	s.mux.HandleFunc("POST /api/auth/login", s.withPublicMiddleware(login))
+}
+
 // SetCoordinator wires in the cluster coordinator. Pass nil to disable cluster endpoints.
 // Must be called before Serve.
-func (s *Server) SetCoordinator(coord *replication.ClusterCoordinator) {
+func (s *Server) SetCoordinator(coord Coordinator) {
 	s.coordinator = coord
 }
 
@@ -420,7 +423,7 @@ func (s *Server) DisableCluster() {
 }
 
 // ActiveCoordinator returns the current coordinator, or nil if cluster mode is off.
-func (s *Server) ActiveCoordinator() *replication.ClusterCoordinator {
+func (s *Server) ActiveCoordinator() Coordinator {
 	return s.coordinator
 }
 
@@ -1154,6 +1157,13 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if s.coordinator != nil {
+		if _, halted := s.coordinator.ReplicationHalt(); halted {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			json.NewEncoder(w).Encode(ReadyResponse{Status: "unavailable"})
+			return
+		}
+	}
 	json.NewEncoder(w).Encode(ReadyResponse{Status: "ready"})
 }
 
@@ -1226,7 +1236,7 @@ func (s *Server) sendError(r *http.Request, w http.ResponseWriter, statusCode in
 	w.WriteHeader(statusCode)
 
 	displayMsg := message
-	if statusCode >= 500 {
+	if statusCode >= 500 && !(statusCode == http.StatusServiceUnavailable && code == ErrShardUnavailable && message == ErrClusterUnavailable.Error()) {
 		slog.Error("rest: internal error", "code", code, "message", message, "status", statusCode)
 		displayMsg = "an internal error occurred"
 	}

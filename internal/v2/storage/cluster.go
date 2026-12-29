@@ -74,6 +74,21 @@ func (c ClusterStore) read() (clusterData, error) {
 	return data, err
 }
 
+func (c ClusterStore) Bootstrap(ctx context.Context) (replication.Position, error) {
+	meta, err := c.store.ReplicationMeta()
+	if err != nil {
+		return replication.Position{}, err
+	}
+	if meta.Term == 0 && meta.HeadSeq == 0 && meta.AppliedSeq == 0 && meta.LeaderID == "" {
+		_, err = c.store.stageBaseline(ctx, RoleFence{Role: RoleUnknown, Term: 1, HistoryID: c.store.HistoryID()})
+		if err != nil {
+			return replication.Position{}, err
+		}
+	}
+	state, err := c.Load()
+	return state.Baseline, err
+}
+
 func (c ClusterStore) Load() (replication.State, error) {
 	data, err := c.read()
 	return data.State, err

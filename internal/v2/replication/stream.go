@@ -69,10 +69,15 @@ func (n *Node) fetch(ctx context.Context, peer string, p Position) (Reply, error
 }
 
 func (n *Node) CatchUp(ctx context.Context, leader string) error {
-	if n.members[n.cfg.ID] == Sentinel || !n.members[leader].candidate() || leader == n.cfg.ID || !n.pulling.CompareAndSwap(false, true) {
+	if n.members[n.cfg.ID] == Sentinel || !n.members[leader].candidate() || leader == n.cfg.ID {
 		return ErrFenced
 	}
-	defer n.pulling.Store(false)
+	select {
+	case n.pulling <- struct{}{}:
+		defer func() { <-n.pulling }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err

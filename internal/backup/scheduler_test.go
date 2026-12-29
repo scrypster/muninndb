@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // stubCheckpointer is a test double for Checkpointer.
@@ -90,7 +92,7 @@ func TestRunOnce_CreatesCheckpoint(t *testing.T) {
 	}
 
 	// Verify the pebble sub-directory and marker exist.
-	markerPath := filepath.Join(dir, name, "pebble", "checkpoint.marker")
+	markerPath := filepath.Join(dir, name, "pebble-v2", "checkpoint.marker")
 	if _, err := os.Stat(markerPath); err != nil {
 		t.Fatalf("marker file missing at %s: %v", markerPath, err)
 	}
@@ -545,4 +547,32 @@ func TestRunOnce_CopiesAuxFiles(t *testing.T) {
 	if !st.LastRunOK {
 		t.Errorf("expected LastRunOK=true, got false: %s", st.LastError)
 	}
+}
+
+func TestCopySettingsClusterTLS(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	dir := filepath.Join("cluster-tls", "peer")
+	key := filepath.Join(dir, "peer.key")
+	require.NoError(t, os.MkdirAll(filepath.Join(src, dir), 0700))
+	require.NoError(t, os.Chmod(filepath.Join(src, dir), 0750))
+	require.NoError(t, os.WriteFile(filepath.Join(src, key), []byte("key material"), 0400))
+	require.NoError(t, CopySettings(src, dst))
+	data, err := os.ReadFile(filepath.Join(dst, key))
+	require.NoError(t, err)
+	require.Equal(t, "key material", string(data))
+	for _, name := range []string{dir, key} {
+		original, err := os.Stat(filepath.Join(src, name))
+		require.NoError(t, err)
+		copied, err := os.Stat(filepath.Join(dst, name))
+		require.NoError(t, err)
+		require.Equal(t, original.Mode(), copied.Mode())
+	}
+	outside := t.TempDir()
+	linked := t.TempDir()
+	require.NoError(t, os.Symlink(outside, filepath.Join(linked, "cluster-tls")))
+	require.Error(t, CopySettings(src, linked))
+	require.NoDirExists(t, filepath.Join(outside, "peer"))
+	require.Error(t, CopySettings(linked, t.TempDir()))
+	require.NoError(t, os.Symlink("../../auth_secret", filepath.Join(src, dir, "alias")))
+	require.Error(t, CopySettings(src, t.TempDir()))
 }

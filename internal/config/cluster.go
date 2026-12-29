@@ -5,10 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/oklog/ulid/v2"
 	"gopkg.in/yaml.v3"
@@ -16,9 +20,10 @@ import (
 
 // ClusterConfig holds configuration for multi-node cluster mode.
 type ClusterConfig struct {
-	Enabled  bool   `yaml:"enabled" json:"enabled"`
-	NodeID   string `yaml:"node_id" json:"node_id"`
-	BindAddr string `yaml:"bind_addr" json:"bind_addr"`
+	Members  []ClusterMember `yaml:"members,omitempty" json:"members,omitempty"`
+	Enabled  bool            `yaml:"enabled" json:"enabled"`
+	NodeID   string          `yaml:"node_id" json:"node_id"`
+	BindAddr string          `yaml:"bind_addr" json:"bind_addr"`
 	// AdvertiseAddr is the host:port other nodes use to reach this one. Defaults
 	// to BindAddr; set it explicitly when BindAddr is a wildcard (e.g.
 	// 0.0.0.0:8479 in containers) so peer-identity reconciliation and dials use a
@@ -78,7 +83,12 @@ type ClusterConfig struct {
 	MaxLogBacklog int `yaml:"max_log_backlog" json:"max_log_backlog"`
 }
 
-// muninnYAML is the shape of muninn.yaml — only the cluster section is used here.
+type ClusterMember struct {
+	ID   string `yaml:"id" json:"id"`
+	Addr string `yaml:"addr" json:"addr"`
+	Role string `yaml:"role" json:"role"`
+}
+
 type muninnYAML struct {
 	Cluster ClusterConfig `yaml:"cluster"`
 }
@@ -373,7 +383,7 @@ func (c ClusterConfig) Validate() error {
 		return errors.New("cluster: node_id must not be empty when cluster is enabled")
 	}
 	// Seeds are only required for non-primary roles; a primary starting fresh doesn't need seeds
-	if len(c.Seeds) == 0 && c.Role != "primary" {
+	if len(c.Members) == 0 && len(c.Seeds) == 0 && c.Role != "primary" {
 		return errors.New("cluster: seeds must have at least one entry when cluster is enabled and role is not primary")
 	}
 	if !validRoles[c.Role] {
@@ -403,8 +413,69 @@ func (c ClusterConfig) Validate() error {
 	if c.ReconDelayMs < 0 {
 		return errors.New("cluster: recon_delay_ms must not be negative")
 	}
-	if c.ClusterSecret == "" {
-		slog.Warn("cluster: cluster_secret is empty — running in insecure dev mode")
-	}
 	return nil
+}
+
+func (cfg ClusterConfig) Protocol3Members() ([]ClusterMember, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.LeaseTTL > math.MaxInt64/2000000/int(time.Second) {
+		return nil, errors.New("cluster lease_ttl exceeds protocol 3 clock bounds")
+	}
+	if len(cfg.ClusterSecret) < 32 {
+		return nil, errors.New("protocol 3 requires a cluster_secret of at least 32 bytes")
+	}
+	host, _, err := net.SplitHostPort(cfg.BindAddr)
+	if err != nil {
+		return nil, fmt.Errorf("cluster bind_addr: %w", err)
+	}
+	if !cfg.TLS.Enabled && !net.ParseIP(host).IsLoopback() {
+		return nil, errors.New("cluster TLS is required outside loopback")
+	}
+	members := slices.Clone(cfg.Members)
+	if len(members) == 0 {
+		members = append(members, ClusterMember{ID: cfg.NodeID, Addr: cfg.AdvertiseAddr, Role: cfg.Role})
+		for i, seed := range cfg.Seeds {
+			id, addr, ok := strings.Cut(seed, "@")
+			if !ok {
+				return nil, errors.New("protocol 3 requires fixed members or seeds in node_id@host:port form")
+			}
+			role := "replica"
+			if i == 0 && cfg.Role != "primary" {
+				role = "primary"
+			}
+			members = append(members, ClusterMember{ID: id, Addr: addr, Role: role})
+		}
+	}
+	slices.SortFunc(members, func(a, b ClusterMember) int { return strings.Compare(a.ID, b.ID) })
+	seen := make(map[string]bool)
+	primary, local := 0, false
+	for _, m := range members {
+		host, port, err := net.SplitHostPort(m.Addr)
+		number, numErr := strconv.ParseUint(port, 10, 16)
+		if err != nil || host == "" || numErr != nil || number == 0 || net.ParseIP(host).IsUnspecified() {
+			return nil, fmt.Errorf("invalid cluster member address %q", m.Addr)
+		}
+		if !cfg.TLS.Enabled && !net.ParseIP(host).IsLoopback() {
+			return nil, errors.New("cluster TLS is required outside loopback")
+		}
+		if strings.TrimSpace(m.ID) == "" || seen["id:"+m.ID] || seen["addr:"+m.Addr] {
+			return nil, errors.New("cluster members require unique IDs and addresses")
+		}
+		seen["id:"+m.ID], seen["addr:"+m.Addr] = true, true
+		if !validRoles[m.Role] {
+			return nil, fmt.Errorf("unknown member role %q", m.Role)
+		}
+		if m.Role == "primary" {
+			primary++
+		}
+		if m.ID == cfg.NodeID {
+			local = true
+		}
+	}
+	if primary != 1 || !local {
+		return nil, errors.New("cluster membership must include this node and exactly one initial primary")
+	}
+	return members, nil
 }

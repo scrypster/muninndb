@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/auth"
 	"github.com/scrypster/muninndb/internal/engine/trigger"
 	"github.com/scrypster/muninndb/internal/storage"
@@ -89,10 +90,10 @@ func notCortexStreamInterceptor(srv any, ss grpc.ServerStream, _ *grpc.StreamSer
 }
 
 func mapNotCortex(err error) error {
-	if err == nil || !errors.Is(err, mbp.ErrNotLeader) {
-		return err
+	if errors.Is(err, app.ErrClusterUnavailable) || errors.Is(err, mbp.ErrNotLeader) {
+		return app.ToGRPC(err)
 	}
-	return status.Error(codes.FailedPrecondition, err.Error())
+	return err
 }
 
 func denyReadOnlyMutation(ctx context.Context) error {

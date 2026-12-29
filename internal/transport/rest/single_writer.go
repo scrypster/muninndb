@@ -4,8 +4,11 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/scrypster/muninndb/internal/app"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 )
+
+var ErrClusterUnavailable = app.ErrClusterUnavailable
 
 // StatusNotCortex is the HTTP status for a write that reached a node which is
 // not the cluster Cortex.
@@ -59,6 +62,10 @@ func (s *Server) withCortexWrite(h http.HandlerFunc) http.HandlerFunc {
 // sendNotCortex writes the 421 response, including the leader hint as headers
 // when the error carries one.
 func (s *Server) sendNotCortex(r *http.Request, w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrClusterUnavailable) {
+		s.sendAppError(r, w, ErrClusterUnavailable)
+		return
+	}
 	var nle *mbp.NotLeaderError
 	if errors.As(err, &nle) {
 		if nle.LeaderID != "" {

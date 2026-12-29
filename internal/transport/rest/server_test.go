@@ -1000,7 +1000,7 @@ func TestOnlineBackupEndpoint(t *testing.T) {
 	}
 
 	// Verify the checkpoint directory exists and is readable.
-	checkpointDir := filepath.Join(outputDir, "pebble")
+	checkpointDir := filepath.Join(outputDir, "pebble-v2")
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
 		t.Fatal("checkpoint directory does not exist")
 	}

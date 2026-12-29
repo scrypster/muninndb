@@ -33,6 +33,36 @@ func (n *Node) vote(candidate string, q Request) error {
 	return nil
 }
 
+func (n *Node) preferPeer(id string, peer State) bool {
+	return peer.Head == n.state.Head && peer.LeaderTerm == n.state.LeaderTerm && peer.eligible() && peer.Pending.ID == "" && id < n.cfg.ID
+}
+
+func (s State) resumingLeadership(id string) bool {
+	return s.LeaderID == id && s.Resolved.Term > s.LeaderTerm && s.Resolved != s.Completed
+}
+
+func (n *Node) ShouldCampaign(peers map[string]State) bool {
+	n.enter()
+	defer n.leave()
+	if n.state.BarrierID != n.policy {
+		return n.members[n.cfg.ID] == Cortex
+	}
+	if n.state.resumingLeadership(n.cfg.ID) {
+		return true
+	}
+	for id, peer := range peers {
+		if !n.members[id].candidate() || !peer.eligible() || peer.Pending.ID != "" {
+			continue
+		}
+		if peer.LeaderTerm > n.state.LeaderTerm ||
+			peer.LeaderTerm == n.state.LeaderTerm && peer.Head.Seq > n.state.Head.Seq ||
+			n.preferPeer(id, peer) {
+			return false
+		}
+	}
+	return n.members[n.cfg.ID].candidate()
+}
+
 func (n *Node) Promote(ctx context.Context, term uint64) error {
 	return n.elect(ctx, term, Handoff{}, false)
 }
@@ -137,14 +167,12 @@ func (n *Node) elect(ctx context.Context, term uint64, h Handoff, external bool)
 		return ErrPosition
 	}
 	delete(positions, n.cfg.ID)
-	resuming := before.LeaderID == n.cfg.ID && before.Resolved.Term > before.LeaderTerm && before.Resolved != before.Completed
-	automatic := !bootstrap && !resuming && h.ID == ""
+	automatic := !bootstrap && !before.resumingLeadership(n.cfg.ID) && h.ID == ""
 	for id, s := range positions {
 		if !n.proven(s.Head) || s.Applied.Seq > s.Head.Seq || s.Applied != s.Head && !n.proven(s.Applied) {
 			return fmt.Errorf("%w: %s", ErrPosition, id)
 		}
-		tied := s.Head == n.state.Head && s.LeaderTerm == n.state.LeaderTerm
-		if automatic && tied && s.eligible() && s.Pending.ID == "" && id < n.cfg.ID {
+		if automatic && n.preferPeer(id, s) {
 			return fmt.Errorf("%w: prefer %s", ErrPosition, id)
 		}
 	}

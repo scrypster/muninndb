@@ -722,11 +722,11 @@ func TestActivationWithRealPebble(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-
 	store := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
+	defer store.Close()
 
 	eng := activation.New(store, nil, nil, nil)
+	defer eng.Close()
 
 	ctx := context.Background()
 	ws := store.VaultPrefix("test-pebble")
@@ -1275,9 +1275,8 @@ func TestPhase4_75_ArchiveRestoreRunsDuringActivation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-
 	pstore := storage.NewPebbleStore(db, storage.PebbleStoreConfig{CacheSize: 1000})
+	defer pstore.Close()
 
 	ctx := context.Background()
 	ws := pstore.VaultPrefix("archive-restore-activation-test")
@@ -1359,6 +1358,7 @@ func TestPhase4_75_ArchiveRestoreRunsDuringActivation(t *testing.T) {
 		{ID: engramA.ID, Score: 0.9},
 	}}
 	eng := activation.New(pstore, ftsStub, &emptyHNSW{}, &stubEmbedder{})
+	defer eng.Close()
 
 	result, err := eng.Run(ctx, &activation.ActivateRequest{
 		VaultPrefix: ws,

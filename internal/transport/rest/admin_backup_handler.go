@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/backup"
 )
 
 // BackupRequest is the JSON body for POST /api/admin/backup.
@@ -56,7 +57,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	checkpointDir := filepath.Join(req.OutputDir, "pebble")
+	checkpointDir := filepath.Join(req.OutputDir, "pebble-v2")
 	if err := s.engine.Checkpoint(checkpointDir); err != nil {
 		os.RemoveAll(req.OutputDir)
 		s.emitAuditErr(r, "backup.trigger", "system", "backup", err, nil)
@@ -84,12 +85,11 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		secretSrc := filepath.Join(s.dataDir, "auth_secret")
-		secretDst := filepath.Join(req.OutputDir, "auth_secret")
-		if _, err := os.Stat(secretSrc); err == nil {
-			if err := backupCopyFile(secretSrc, secretDst); err != nil {
-				slog.Warn("backup: failed to copy auth_secret", "err", err)
-			}
+		if err := backup.CopySettings(s.dataDir, req.OutputDir); err != nil {
+			os.RemoveAll(req.OutputDir)
+			s.emitAuditErr(r, "backup.trigger", "system", "backup", err, nil)
+			s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, "copy backup settings: "+err.Error())
+			return
 		}
 	}
 

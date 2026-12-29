@@ -2238,10 +2238,47 @@ components:
           enum: [primary, replica, sentinel, observer]
         bind_addr:
           type: string
+        node_id:
+          type: string
+          description: Stable local ID required for multi-node clusters.
         cluster_secret:
           type: string
+          description: Shared secret of at least 32 bytes. A single primary can omit it to generate a secret.
+          writeOnly: true
         cortex_addr:
           type: string
+          description: Initial primary in node_id@host:port form when using seeds on a follower.
+        seeds:
+          type: array
+          description: Other peers in node_id@host:port form. Use members to specify voting roles explicitly.
+          items:
+            type: string
+        members:
+          type: array
+          description: Identical roster on all nodes with one initial primary. Membership is fixed at the first election.
+          items:
+            type: object
+            required: [id, addr, role]
+            properties:
+              id:
+                type: string
+              addr:
+                type: string
+              role:
+                type: string
+                enum: [primary, replica, sentinel, observer]
+        tls:
+          type: object
+          description: Mutual TLS is required outside loopback.
+          properties:
+            enabled:
+              type: boolean
+            ca_file:
+              type: string
+            cert_file:
+              type: string
+            key_file:
+              type: string
 
     AddNodeRequest:
       type: object
@@ -2333,6 +2370,9 @@ components:
     ClusterHealthResponse:
       type: object
       properties:
+        unknown_loss:
+          type: boolean
+          description: The previous leader may have acknowledged writes that did not replicate.
         status:
           type: string
           enum: [ok, degraded, down]
@@ -2398,6 +2438,9 @@ components:
     ReplicationStatusResponse:
       type: object
       properties:
+        unknown_loss:
+          type: boolean
+          description: The previous leader may have acknowledged writes that did not replicate.
         enabled:
           type: boolean
         role:
@@ -2583,6 +2626,35 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ReadyResponse"
+
+  /api/auth/login:
+    post:
+      operationId: loginAdmin
+      tags: [admin]
+      summary: "Start an administrator session."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username:
+                  type: string
+                password:
+                  type: string
+                  format: password
+      responses:
+        "200":
+          description: "Sets the muninn_session cookie."
+        "400":
+          description: "Invalid JSON."
+        "401":
+          description: "Invalid administrator credentials."
+        "503":
+          description: "Authentication is not configured."
 
   /api/hello:
     post:
@@ -4625,10 +4697,8 @@ paths:
       summary: "Persist cluster configuration on this node (restart required to activate)."
       description: >
         Saves cluster.yaml and returns 202 Accepted with restart_required=true.
-        Clustering is NOT started in the running process: the storage layer's
-        replication hook is wired when the store is built at boot, so a
-        coordinator created afterwards would report itself enabled and replicate
-        none of this node's writes. Restart muninn to activate clustering.
+        Restart muninn to open the v2 runtime in cluster mode. The initial
+        election requires matching histories and replicated data on all data nodes.
         Returns 200 with enabled=true only when clustering is already running,
         in which case the call is a no-op.
       security:
@@ -4692,6 +4762,8 @@ paths:
                 properties:
                   enabled:
                     type: boolean
+        "409":
+          description: Protocol 3 fixes membership at the first election and disallows live reconfiguration.
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
@@ -4723,6 +4795,8 @@ paths:
                     type: string
         "400":
           $ref: "#/components/responses/BadRequest"
+        "409":
+          description: Protocol 3 fixes membership at the first election and disallows live reconfiguration.
         "401":
           $ref: "#/components/responses/Unauthorized"
         "503":
@@ -4786,6 +4860,8 @@ paths:
                     type: string
         "400":
           $ref: "#/components/responses/BadRequest"
+        "409":
+          description: Protocol 3 fixes membership at the first election and disallows live reconfiguration.
         "401":
           $ref: "#/components/responses/Unauthorized"
         "503":
@@ -4900,6 +4976,8 @@ paths:
                 properties:
                   saved:
                     type: boolean
+        "409":
+          description: Protocol 3 does not support live settings changes.
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":

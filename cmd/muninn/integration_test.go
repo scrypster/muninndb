@@ -5,7 +5,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -22,94 +21,35 @@ import (
 // muninnBin is the path to the built binary, set by TestMain.
 var muninnBin string
 
-// suiteSkipReason is set by TestMain when a whole-suite precondition is unmet.
-// TestIntegrationPrecondition turns it into a visible SKIP record.
-var suiteSkipReason string
+var integrationAddrs map[string]string
 
-// requireIntegrationEnv, when set to any non-empty value, turns an unrun suite
-// into a failure. CI sets it (see the cli-integration job in ci.yml): there is
-// no daemon on a runner, so a busy port there means something is wrong, and a
-// green "ok" would be the wrong answer.
-const requireIntegrationEnv = "MUNINN_REQUIRE_INTEGRATION"
-
-// integrationPorts are every port a default `muninn start` binds (server.go flag
-// defaults). The suite drives a real daemon on them, because `muninn start`
-// refuses per-service address flags (lifecycle.go checkStartArgs), so all of
-// them must be free before it runs.
-var integrationPorts = []string{"8474", "8475", "8476", "8477", "8750"}
-
-// busyIntegrationPorts returns the integrationPorts that accept a TCP
-// connection on loopback. Nothing is sent on the connection.
-func busyIntegrationPorts() []string {
-	var busy []string
-	for _, p := range integrationPorts {
-		conn, err := net.DialTimeout("tcp", "127.0.0.1:"+p, 500*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			busy = append(busy, p)
+func allocateAddresses(services ...string) (map[string]string, error) {
+	addrs := make(map[string]string)
+	for _, name := range services {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
 		}
+		defer ln.Close()
+		addrs[name] = ln.Addr().String()
 	}
-	return busy
+	return addrs, nil
 }
 
-// TestMain builds the muninn binary once and runs all integration tests.
-//
-// If anything is already listening on one of integrationPorts the suite cannot
-// run — these tests need exclusive use of those ports. #812: this used to print
-// one line to stderr and os.Exit(0), so `go test` reported
-//
-//	ok  	github.com/scrypster/muninndb/cmd/muninn	0.4s
-//
-// with zero "=== RUN" lines. On a machine where a daemon is always up that is
-// every run, and "integration smoke: ok" meant nothing for as long as it was
-// believed. Now the same condition produces a real SKIP record, and a
-// non-zero exit when the caller has declared the suite must actually run.
 func TestMain(m *testing.M) {
-	// The unit tests compiled into this binary get the same hermetic guard as
-	// the plain build (hermetic_test.go): temp HOME, unreachable CLI addresses,
-	// no network. The suite's own daemon is on the default ports, so dials to
-	// them are allowed here, and only after the pre-flight below found them free.
-	//
-	// The go toolchain below must keep the caller's environment: under the
-	// guard's temp HOME it would start from an empty build and module cache.
 	toolchainEnv := os.Environ()
-	hermetic.allowDefaultPorts = true
 	cleanup, err := installHermeticGuard()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "integration: hermetic guard: %v\n", err)
 		os.Exit(1)
 	}
 
-	if busy := busyIntegrationPorts(); len(busy) > 0 {
-		suiteSkipReason = fmt.Sprintf("something is already listening on 127.0.0.1 port(s) %s and these tests need exclusive use of them — stop it and re-run", strings.Join(busy, ", "))
-
-		if os.Getenv(requireIntegrationEnv) != "" {
-			fmt.Fprintf(os.Stderr, "FAIL\tintegration: %s\n", suiteSkipReason)
-			fmt.Fprintf(os.Stderr, "integration: %s is set, so a suite that did not run is a failure, not a skip.\n", requireIntegrationEnv)
-			cleanup()
-			os.Exit(1)
-		}
-
-		// Narrow the run to the sentinel so the skip is reported by the test
-		// framework rather than asserted by a print. If the flag is missing
-		// (a testing-package change), fail loudly rather than run the suite
-		// against a port we do not own.
-		f := flag.Lookup("test.run")
-		if f == nil {
-			fmt.Fprintln(os.Stderr, "integration: cannot find -test.run to narrow the skip; refusing to continue")
-			os.Exit(1)
-		}
-		if err := f.Value.Set("^TestIntegrationPrecondition$"); err != nil {
-			fmt.Fprintf(os.Stderr, "integration: cannot set -test.run (%v); refusing to continue\n", err)
-			os.Exit(1)
-		}
-		fmt.Fprintf(os.Stderr, "integration: SKIPPING the whole suite — %s\n", suiteSkipReason)
-		fmt.Fprintf(os.Stderr, "integration: set %s=1 to make this a failure instead.\n", requireIntegrationEnv)
-		code := m.Run()
+	integrationAddrs, err = allocateAddresses("mbp", "rest", "ui", "grpc", "mcp")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		cleanup()
-		os.Exit(hermeticReport(code))
+		os.Exit(1)
 	}
-
 	// Build the binary into a temp file.
 	tmp, err := os.CreateTemp("", "muninn-integ-*")
 	if err != nil {
@@ -135,36 +75,33 @@ func TestMain(m *testing.M) {
 	os.Exit(hermeticReport(code))
 }
 
-// TestIntegrationPrecondition is the suite's honesty record. When the suite can
-// run it passes trivially; when it cannot, it is the only test TestMain lets
-// run, and it SKIPs with the reason — so `go test` output distinguishes "the
-// integration suite ran" from "the integration suite could not run" without
-// anyone reading stderr.
-func TestIntegrationPrecondition(t *testing.T) {
-	if suiteSkipReason != "" {
-		t.Skipf("integration suite did not run: %s (set %s=1 to make this a failure)", suiteSkipReason, requireIntegrationEnv)
-	}
-}
-
 // muninnCmd creates a command with MUNINNDB_DATA set to the given directory.
 // It inherits the hermetic guard's temp HOME, but not its unreachable CLI
 // addresses: the subprocess must find the daemon this suite started.
 func muninnCmd(dataDir string, args ...string) *exec.Cmd {
+	return daemonCommand(dataDir, integrationAddrs, args...)
+}
+
+func daemonCommand(dataDir string, addrs map[string]string, args ...string) *exec.Cmd {
 	cmd := exec.Command(muninnBin, args...)
 	for _, kv := range os.Environ() {
 		if k, _, _ := strings.Cut(kv, "="); !slices.Contains(hermeticAddrEnv, k) {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
-	cmd.Env = append(cmd.Env, "MUNINNDB_DATA="+dataDir)
+	cmd.Env = append(cmd.Env, "MUNINNDB_DATA="+dataDir,
+		"MUNINNDB_ADMIN_URL=http://"+addrs["rest"], "MUNINNDB_UI_URL=http://"+addrs["ui"],
+		"MUNINNDB_MCP_URL=http://"+addrs["mcp"], "MUNINN_MCP_URL=http://"+addrs["mcp"]+"/mcp")
+	for _, name := range []string{"mbp", "rest", "ui", "grpc", "mcp"} {
+		cmd.Env = append(cmd.Env, "MUNINN_"+strings.ToUpper(name)+"_ADDR="+addrs[name])
+	}
 	return cmd
 }
 
-// waitForHealth polls 127.0.0.1:8750/mcp/health until 200 or timeout.
 func waitForHealth(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get("http://127.0.0.1:8750/mcp/health")
+		resp, err := http.Get("http://" + integrationAddrs["mcp"] + "/mcp/health")
 		if err == nil && resp.StatusCode == 200 {
 			resp.Body.Close()
 			return true
@@ -174,11 +111,10 @@ func waitForHealth(timeout time.Duration) bool {
 	return false
 }
 
-// waitForDead polls until 127.0.0.1:8750 refuses connections (port is free).
 func waitForDead(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get("http://127.0.0.1:8750/mcp/health")
+		resp, err := http.Get("http://" + integrationAddrs["mcp"] + "/mcp/health")
 		if err != nil {
 			return true // connection refused — port is free
 		}
@@ -237,11 +173,10 @@ func TestInitNoStart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("muninn init --yes --no-start --no-token: %v\n%s", err, out)
 	}
-	// Port 8750 must still be closed.
-	resp, hErr := http.Get("http://127.0.0.1:8750/mcp/health")
+	resp, hErr := http.Get("http://" + integrationAddrs["mcp"] + "/mcp/health")
 	if hErr == nil {
 		resp.Body.Close()
-		t.Error("daemon should not be running after --no-start, but :8750 responded")
+		t.Error("daemon should not be running after --no-start, but MCP responded")
 	}
 }
 
@@ -257,8 +192,6 @@ func TestStartStop(t *testing.T) {
 	}
 
 	// `muninn status` must exit 0 and eventually report "running".
-	// runStart only waits for the MCP port (8750); the REST API (8475) used
-	// by the database probe may still be warming up. Poll until settled.
 	var statusOut string
 	statusDeadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(statusDeadline) {
@@ -310,7 +243,7 @@ func mcpTool(t *testing.T, token, toolName string, args map[string]any) map[stri
 			"arguments": args,
 		},
 	})
-	req, _ := http.NewRequest("POST", "http://127.0.0.1:8750/mcp", bytes.NewReader(body))
+	req, _ := http.NewRequest("POST", "http://"+integrationAddrs["mcp"]+"/mcp", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -363,8 +296,6 @@ func TestInitAndStart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("muninn init --yes --no-token: %v\n%s", err, out)
 	}
-	// init calls runStart internally and blocks until the MCP port is up, so
-	// health should be nearly immediate — but give the REST API (8475) a moment.
 	if !waitForHealth(10 * time.Second) {
 		t.Fatal("daemon did not become healthy within 10s after init")
 	}
@@ -784,11 +715,10 @@ func TestVaultBehaviorPersistsAfterInit(t *testing.T) {
 	dataDir := t.TempDir()
 	startDaemon(t, dataDir)
 
-	// Wait for the REST admin API (8475) to be accepting connections.
 	adminReady := false
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get("http://127.0.0.1:8475/api/vaults")
+		resp, err := http.Get("http://" + integrationAddrs["rest"] + "/api/vaults")
 		if err == nil {
 			resp.Body.Close()
 			adminReady = true
@@ -802,9 +732,9 @@ func TestVaultBehaviorPersistsAfterInit(t *testing.T) {
 
 	// Apply behavior via the same function called during init, against the
 	// daemon this test started. The hermetic guard points the package-level
-	// bases at an unreachable address, so name the default ones explicitly.
+	// bases at an unreachable address, so name the test addresses explicitly.
 	oldAdmin, oldUI := vaultAdminBase, vaultUIBase
-	vaultAdminBase, vaultUIBase = "http://127.0.0.1:8475", "http://127.0.0.1:8476"
+	vaultAdminBase, vaultUIBase = "http://"+integrationAddrs["rest"], "http://"+integrationAddrs["ui"]
 	t.Cleanup(func() { vaultAdminBase, vaultUIBase = oldAdmin, oldUI })
 	out := captureStdout(func() {
 		applyBehaviorToVault("selective", "")
@@ -820,7 +750,7 @@ func TestVaultBehaviorPersistsAfterInit(t *testing.T) {
 	// Verify persistence via REST GET — login first to get a session cookie,
 	// then hit the plasticity endpoint directly.
 	loginResp, err := http.Post(
-		"http://127.0.0.1:8476/api/auth/login",
+		"http://"+integrationAddrs["ui"]+"/api/auth/login",
 		"application/json",
 		strings.NewReader(`{"username":"root","password":"password"}`),
 	)
@@ -845,7 +775,7 @@ func TestVaultBehaviorPersistsAfterInit(t *testing.T) {
 	}
 
 	// GET plasticity and verify behavior_mode = "selective".
-	getReq, err := http.NewRequest("GET", "http://127.0.0.1:8475/api/admin/vault/default/plasticity", nil)
+	getReq, err := http.NewRequest("GET", "http://"+integrationAddrs["rest"]+"/api/admin/vault/default/plasticity", nil)
 	if err != nil {
 		t.Fatalf("build GET: %v", err)
 	}

@@ -19,7 +19,11 @@ func (s *Store) ApplyEmbeddingAtomic(ctx context.Context, ws [8]byte, k id, vec 
 }
 
 func (s *Store) RepairSpaceEmbedding(ctx context.Context, ws [8]byte, k id, vec []float32, hash [32]byte, searchable func(*storage.Engram) bool) (bool, error) {
-	return s.applyVector(ctx, ws, k, vec, embedFlag, hash, nil, searchable)
+	ok, err := s.applyVector(ctx, ws, k, vec, embedFlag, hash, nil, searchable)
+	if errors.Is(err, storage.ErrNotFound) {
+		return false, storage.ErrSupersededDeleted
+	}
+	return ok, err
 }
 
 func (s *Store) UpdateEmbedding(ctx context.Context, ws [8]byte, k id, vec []float32) error {

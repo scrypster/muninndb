@@ -20,11 +20,12 @@ import (
 )
 
 type productionTarget struct {
-	root      codec.NodeRoot
-	source    pebble.Reader
-	work      *pebble.DB
-	vaults    map[[8]byte]*importVault
-	vectorSeq uint64
+	dataset, history [16]byte
+	root             codec.NodeRoot
+	source           pebble.Reader
+	work             *pebble.DB
+	vaults           map[[8]byte]*importVault
+	vectorSeq        uint64
 }
 
 type importVault struct {
@@ -37,6 +38,9 @@ type importVault struct {
 }
 
 func NewTarget() Target { return &productionTarget{} }
+func NewClusterTarget(dataset, history [16]byte) Target {
+	return &productionTarget{dataset: dataset, history: history}
+}
 
 func (*productionTarget) EncodeMigration(m Migration, at time.Time) ([]byte, error) {
 	return codec.EncodeMigrationLedgerRow(codec.MigrationLedgerRow{ID: m.ID, Name: m.Name, AppliedAtNs: at.UnixNano()})
@@ -63,14 +67,19 @@ func (*productionTarget) DecodeProvenance(raw []byte) (Provenance, error) {
 
 func (t *productionTarget) Begin(source pebble.Reader, work *pebble.DB) error {
 	root := codec.NodeRoot{Format: 2, MinReader: 2}
-	rand.Read(root.ActiveDataset[:])
-	rand.Read(root.HistoryID[:])
+	if t.dataset != ([16]byte{}) && t.history != ([16]byte{}) {
+		root.ActiveDataset = t.dataset
+		root.HistoryID = t.history
+	} else {
+		rand.Read(root.ActiveDataset[:])
+		rand.Read(root.HistoryID[:])
+	}
 	root.PhysicalDataset = root.ActiveDataset
 	return t.prepare(root, source, work)
 }
 
 func (t *productionTarget) prepare(root codec.NodeRoot, source pebble.Reader, work *pebble.DB) error {
-	*t = productionTarget{root: root, source: source, work: work, vaults: make(map[[8]byte]*importVault)}
+	*t = productionTarget{dataset: t.dataset, history: t.history, root: root, source: source, work: work, vaults: make(map[[8]byte]*importVault)}
 	if source == nil {
 		return nil
 	}

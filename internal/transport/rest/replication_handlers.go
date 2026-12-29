@@ -4,12 +4,13 @@ import "net/http"
 
 // replicationStatusResponse is the response for GET /v1/replication/status.
 type replicationStatusResponse struct {
-	Enabled    bool               `json:"enabled"`
-	Role       string             `json:"role,omitempty"`
-	IsLeader   bool               `json:"is_leader,omitempty"`
-	Epoch      uint64             `json:"epoch"`
-	NodeID     string             `json:"node_id,omitempty"`
-	KnownNodes []nodeInfoResponse `json:"known_nodes,omitempty"`
+	UnknownLoss bool               `json:"unknown_loss,omitempty"`
+	Enabled     bool               `json:"enabled"`
+	Role        string             `json:"role,omitempty"`
+	IsLeader    bool               `json:"is_leader,omitempty"`
+	Epoch       uint64             `json:"epoch"`
+	NodeID      string             `json:"node_id,omitempty"`
+	KnownNodes  []nodeInfoResponse `json:"known_nodes,omitempty"`
 }
 
 // nodeInfoResponse is a single node in the known_nodes list.
@@ -56,12 +57,13 @@ func (s *Server) handleReplicationStatus(w http.ResponseWriter, r *http.Request)
 	}
 
 	resp := replicationStatusResponse{
-		Enabled:    true,
-		Role:       s.coordinator.Role().String(),
-		IsLeader:   s.coordinator.IsLeader(),
-		Epoch:      s.coordinator.CurrentEpoch(),
-		NodeID:     selfID,
-		KnownNodes: peers,
+		Enabled:     true,
+		UnknownLoss: s.coordinator.UnknownLoss(),
+		Role:        s.coordinator.Role().String(),
+		IsLeader:    s.coordinator.IsLeader(),
+		Epoch:       s.coordinator.CurrentEpoch(),
+		NodeID:      selfID,
+		KnownNodes:  peers,
 	}
 	s.sendJSON(w, http.StatusOK, resp)
 }
@@ -89,7 +91,7 @@ func (s *Server) handleReplicationPromote(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if err := s.coordinator.Election().StartElection(r.Context()); err != nil {
+	if err := s.coordinator.Promote(r.Context()); err != nil {
 		s.sendError(r, w, http.StatusInternalServerError, ErrStorageError, err.Error())
 		return
 	}

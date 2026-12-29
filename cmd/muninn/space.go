@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/scrypster/muninndb/internal/config"
 	"github.com/scrypster/muninndb/internal/engine"
 	"github.com/scrypster/muninndb/internal/plugin"
@@ -19,7 +18,7 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/spaces"
 )
 
-func serverSpaceConfig(db *pebble.DB, cfg config.PluginConfig, info rest.EmbedInfo, client plugin.EmbedPlugin) (*engine.SpaceConfig, error) {
+func serverSpaceConfig(cfg config.PluginConfig, info rest.EmbedInfo, client plugin.EmbedPlugin) (*engine.SpaceConfig, error) {
 	if client == nil {
 		return nil, nil
 	}
@@ -37,7 +36,7 @@ func serverSpaceConfig(db *pebble.DB, cfg config.PluginConfig, info rest.EmbedIn
 	if model, ok := client.(interface{ Model() string }); ok && model.Model() != "" {
 		spec.Model = model.Model()
 	}
-	sc := &engine.SpaceConfig{DB: db, Clock: provider.SystemClock(), Dimension: client.Dimension, Passage: client}
+	sc := &engine.SpaceConfig{Clock: provider.SystemClock(), Dimension: client.Dimension, Passage: client}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("MUNINN_SEMANTIC_CALIBRATION"))) {
 	case "off":
 		sc.CalibrationDisabled = true

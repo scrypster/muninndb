@@ -71,7 +71,7 @@ var hermeticAddrEnv = []string{
 // CLI's own defaults under the temp HOME.
 var hermeticClearEnv = []string{
 	"MUNINNDB_DATA", "MUNINN_MCP_TOKEN", "MUNINN_TLS_CERT", "MUNINN_TLS_KEY",
-	"MUNINN_UI_ADDR", "MUNINN_LISTEN_HOST", "XDG_CONFIG_HOME",
+	"MUNINN_REST_ADDR", "MUNINN_GRPC_ADDR", "MUNINN_MBP_ADDR", "MUNINN_MCP_ADDR", "MUNINN_UI_ADDR", "MUNINN_LISTEN_HOST", "XDG_CONFIG_HOME",
 	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
 }
 
@@ -79,10 +79,6 @@ var errHermeticRefused = errors.New("hermetic test guard refused the dial")
 
 var hermetic struct {
 	root string // temp dir holding the test HOME; "" until installHermeticGuard ran
-
-	// allowDefaultPorts lets the integration suite, which drives a real daemon
-	// on the default ports after its own pre-flight check, dial them.
-	allowDefaultPorts bool
 
 	mu         sync.Mutex
 	violations []string
@@ -164,7 +160,7 @@ func hermeticCheckDial(addr string) error {
 	}
 	reason := ""
 	switch {
-	case defaultDaemonPorts[port] && !hermetic.allowDefaultPorts:
+	case defaultDaemonPorts[port]:
 		reason = "default daemon port"
 	case !hermeticIsLoopback(host):
 		reason = "non-loopback host"
@@ -330,7 +326,7 @@ func TestHermeticGuard(t *testing.T) {
 			continue
 		}
 		_, err := tr.DialContext(ctx, "tcp", "127.0.0.1:8475")
-		if !hermetic.allowDefaultPorts && !errors.Is(err, errHermeticRefused) {
+		if !errors.Is(err, errHermeticRefused) {
 			t.Errorf("%s did not refuse a default-port dial (err=%v)", name, err)
 		}
 		_, err = tr.DialContext(ctx, "tcp", "203.0.113.7:443")

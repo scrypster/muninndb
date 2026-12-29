@@ -25,7 +25,7 @@ func TestClusterEnable_RequiresRestartAndBuildsNoCoordinator(t *testing.T) {
 	dir := t.TempDir()
 	srv := &Server{dataDir: dir}
 
-	body := `{"role":"primary","bind_addr":"127.0.0.1:7946","cluster_secret":"synthetic-secret"}`
+	body := `{"role":"primary","bind_addr":"127.0.0.1:7946","cluster_secret":"synthetic-secret-synthetic-secret"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/admin/cluster/enable", strings.NewReader(body))
 	w := httptest.NewRecorder()
 	srv.handleAdminClusterEnable(w, req)
@@ -91,5 +91,21 @@ func TestEnableClusterRuntime_NeverStartsACoordinator(t *testing.T) {
 	saved, _ := config.LoadClusterConfig(dir)
 	if !saved.Enabled {
 		t.Error("expected config to be persisted as enabled")
+	}
+}
+
+func TestClusterEnableRejectsInvalidProtocol3Config(t *testing.T) {
+	for _, body := range []string{
+		`{"role":"primary","bind_addr":"127.0.0.1:7946","cluster_secret":"short"}`,
+		`{"role":"replica","node_id":"beta","bind_addr":"127.0.0.1:7946","cortex_addr":"127.0.0.1:7947","cluster_secret":"synthetic-secret-synthetic-secret"}`,
+		`{"role":"primary","bind_addr":"0.0.0.0:7946"}`,
+	} {
+		srv := &Server{dataDir: t.TempDir()}
+		w := httptest.NewRecorder()
+		srv.handleAdminClusterEnable(w, httptest.NewRequest(http.MethodPost, "/api/admin/cluster/enable", strings.NewReader(body)))
+		saved, err := config.LoadClusterConfig(srv.dataDir)
+		if w.Code != http.StatusBadRequest || err != nil || saved.Enabled {
+			t.Fatalf("invalid configuration: status %d, enabled %v, error %v", w.Code, saved.Enabled, err)
+		}
 	}
 }

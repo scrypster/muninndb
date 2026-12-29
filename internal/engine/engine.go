@@ -698,7 +698,7 @@ func (e *Engine) flushCoherence() {
 			slog.Error("engine: coherence flush panicked", "panic", r)
 		}
 	}()
-	if e.coherence == nil {
+	if e.coherence == nil || e.refuseNonLeaderWrite() != nil {
 		return
 	}
 	for name, data := range e.coherence.SerializeAll() {
@@ -1858,7 +1858,7 @@ func (e *Engine) activateCore(ctx context.Context, req *mbp.ActivateRequest, str
 	// S3: an explicit req.ReadOnly (already the effective value computed by the
 	// MCP/REST/gRPC handler — credential-observe OR request read_only) also
 	// forces this; it can only ADD read-only-ness, never remove it.
-	actReq.ReadOnly = auth.ObserveFromContext(ctx) || req.ReadOnly
+	actReq.ReadOnly = auth.ObserveFromContext(ctx) || req.ReadOnly || e.isFollower()
 
 	// A read-only recall must not stamp L1 cache recency on ANY engram it
 	// reads — phase 6, entity-boost injection, supersession, version-head and
@@ -4753,6 +4753,9 @@ func (e *Engine) runIdempotencySweep() {
 	}()
 	const retention = 30 * 24 * time.Hour
 	sweep := func() {
+		if e.refuseNonLeaderWrite() != nil {
+			return
+		}
 		n, err := e.store.PurgeExpiredIdempotency(e.stopCtx, retention)
 		if err != nil && e.stopCtx.Err() == nil {
 			slog.Warn("engine: idempotency sweep error", "err", err)

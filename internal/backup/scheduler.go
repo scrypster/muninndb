@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -134,7 +135,7 @@ func (s *Scheduler) runOnce() {
 		return
 	}
 
-	checkpointDir := filepath.Join(destDir, "pebble")
+	checkpointDir := filepath.Join(destDir, "pebble-v2")
 	if err := s.eng.Checkpoint(checkpointDir); err != nil {
 		os.RemoveAll(destDir)
 		s.recordError(start, fmt.Errorf("pebble checkpoint: %w", err))
@@ -151,12 +152,10 @@ func (s *Scheduler) runOnce() {
 			}
 		}
 
-		secretSrc := filepath.Join(s.cfg.DataDir, "auth_secret")
-		secretDst := filepath.Join(destDir, "auth_secret")
-		if _, err := os.Stat(secretSrc); err == nil {
-			if err := copyFile(secretSrc, secretDst); err != nil {
-				slog.Warn("backup: failed to copy auth_secret", "err", err)
-			}
+		if err := CopySettings(s.cfg.DataDir, destDir); err != nil {
+			os.RemoveAll(destDir)
+			s.recordError(start, err)
+			return
 		}
 	}
 
@@ -286,4 +285,72 @@ func dirSize(dir string) int64 {
 		return nil
 	})
 	return total
+}
+
+func CopySettings(src, dst string) error {
+	source, err := os.OpenRoot(src)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	target, err := os.OpenRoot(dst)
+	if err != nil {
+		return err
+	}
+	defer target.Close()
+	for _, name := range []string{"auth_secret", "plugin_config.json", "cluster.yaml", "muninn.yaml", "node-identity", "cluster-tls"} {
+		info, err := source.Lstat(name)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if info.IsDir() != (name == "cluster-tls") {
+			return fmt.Errorf("unexpected settings entry %q", name)
+		}
+		if err := copySetting(source, target, name, info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copySetting(src, dst *os.Root, name string, info fs.FileInfo) error {
+	if info.IsDir() {
+		if err := dst.Mkdir(name, 0700); err != nil {
+			return err
+		}
+		entries, err := fs.ReadDir(src.FS(), filepath.ToSlash(name))
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			child, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if err := copySetting(src, dst, filepath.Join(name, entry.Name()), child); err != nil {
+				return err
+			}
+		}
+		return dst.Chmod(name, info.Mode().Perm())
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing non-regular backup entry %q", name)
+	}
+	in, err := src.Open(name)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := dst.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if err == nil {
+		err = out.Chmod(info.Mode().Perm())
+	}
+	return errors.Join(err, out.Close())
 }

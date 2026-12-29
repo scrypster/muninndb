@@ -200,7 +200,7 @@ type startupProbeState struct {
 	phase  string
 }
 
-func startMigrationHealthProbes(mcpLn, restLn net.Listener, tlsCfg *tls.Config, pid int, bootNonce string) (func(status, phase string), func(context.Context)) {
+func startMigrationHealthProbes(mcpLn, restLn net.Listener, tlsCfg *tls.Config, pid int, bootNonce string, formationTimeout time.Duration) (func(status, phase string), func(context.Context)) {
 	state := &startupProbeState{status: "migrating", phase: "migrations"}
 	setPhase := func(status, phase string) {
 		state.mu.Lock()
@@ -217,6 +217,9 @@ func startMigrationHealthProbes(mcpLn, restLn net.Listener, tlsCfg *tls.Config, 
 			"status": st,
 			"phase":  ph,
 			"pid":    pid,
+		}
+		if ph == "cluster_formation" {
+			payload["formation_timeout_seconds"] = int64(formationTimeout / time.Second)
 		}
 		if bootNonce != "" {
 			payload["boot_nonce"] = bootNonce

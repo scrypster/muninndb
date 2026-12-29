@@ -1119,13 +1119,6 @@ func parseToolNumbers(input string) []int {
 	return result
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 func parseBehaviorChoice(choice string) string {
 	switch choice {
 	case "2":

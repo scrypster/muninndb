@@ -222,8 +222,8 @@ func TestClusterCommands_RemoveNode(t *testing.T) {
 	if !strings.Contains(result, "not yet supported") {
 		t.Errorf("Expected 'not yet supported' in output")
 	}
-	if !strings.Contains(result, "Workaround") {
-		t.Errorf("Expected 'Workaround' in output")
+	if !strings.Contains(result, "quorum") {
+		t.Errorf("Expected 'quorum' in output")
 	}
 }
 
@@ -237,7 +237,7 @@ func TestClusterEnable_MissingBindAddr(t *testing.T) {
 		w.Close()
 	}()
 
-	rc := runClusterEnable([]string{"--yes"})
+	rc := runClusterEnable([]string{"--yes"}, func(string) error { return nil })
 	if rc != 1 {
 		t.Errorf("expected exit code 1 when --bind-addr missing, got %d", rc)
 	}
@@ -264,7 +264,7 @@ func TestClusterEnable_Success(t *testing.T) {
 		"--role", "primary",
 		"--bind-addr", "127.0.0.1:7777",
 		"--yes",
-	})
+	}, func(string) error { return nil })
 
 	wp.Close()
 	os.Stdout = oldStdout
@@ -287,7 +287,7 @@ func TestClusterEnable_NonPrimaryMissingCortexAddr(t *testing.T) {
 		"--role", "replica",
 		"--bind-addr", "127.0.0.1:7777",
 		"--yes",
-	})
+	}, func(string) error { return nil })
 	if rc != 1 {
 		t.Errorf("expected exit code 1 when replica role missing --cortex-addr, got %d", rc)
 	}
@@ -306,7 +306,7 @@ func TestClusterEnable_ServerError(t *testing.T) {
 		"--role", "primary",
 		"--bind-addr", "127.0.0.1:7777",
 		"--yes",
-	})
+	}, func(string) error { return nil })
 	if rc != 1 {
 		t.Errorf("expected exit code 1 on server error, got %d", rc)
 	}
@@ -328,7 +328,7 @@ func TestClusterDisable_Success(t *testing.T) {
 	r, w, _ := os.Pipe()
 	os.Stdout = w
 
-	rc := runClusterDisable([]string{"--addr", server.URL, "--yes"})
+	rc := runClusterDisable([]string{"--addr", server.URL, "--yes"}, func(string) error { return nil })
 
 	w.Close()
 	os.Stdout = oldStdout
@@ -345,35 +345,20 @@ func TestClusterDisable_Success(t *testing.T) {
 	}
 }
 
-// TestClusterEnable_ViaDispatcher_AuthenticatesLikeVault reproduces the other
-// half of #632: `muninn cluster enable` must authenticate against
-// /api/admin/cluster/enable using the same -u/-p admin-session mechanism
-// `muninn vault` already uses (authenticateAdmin -> muninn_session cookie),
-// not send nothing. Exercised through the top-level runCluster dispatcher,
-// since that (like runVault) is where authentication happens once before
-// dispatch — runClusterEnable itself only attaches whatever cookie is
-// already set, exactly like runVaultCreate/doVaultRequestForce.
 func TestClusterEnable_ViaDispatcher_AuthenticatesLikeVault(t *testing.T) {
-	oldAdmin, oldUI, oldCookie := vaultAdminBase, vaultUIBase, vaultCookie
+	oldAdmin, oldUI, oldCookie, oldHost := vaultAdminBase, vaultUIBase, vaultCookie, vaultCookieHost
 	oldExit := osExit
 	defer func() {
-		vaultAdminBase, vaultUIBase, vaultCookie = oldAdmin, oldUI, oldCookie
+		vaultAdminBase, vaultUIBase, vaultCookie, vaultCookieHost = oldAdmin, oldUI, oldCookie, oldHost
 		osExit = oldExit
 	}()
 	vaultCookie = ""
 
-	loginServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	adminServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/auth/login" {
 			http.SetCookie(w, &http.Cookie{Name: "muninn_session", Value: "dispatcher-test-session"})
-			w.WriteHeader(http.StatusOK)
 			return
 		}
-		http.NotFound(w, r)
-	}))
-	defer loginServer.Close()
-	vaultUIBase = loginServer.URL
-
-	adminServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/admin/cluster/enable" || r.Method != http.MethodPost {
 			http.NotFound(w, r)
 			return

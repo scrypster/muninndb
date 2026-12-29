@@ -38,6 +38,7 @@ type Config struct {
 }
 
 type Transport struct {
+	Handle         func(context.Context, string, replication.Digest, replication.Request) (replication.Reply, error)
 	Node           *replication.Node
 	id             string
 	clock          replication.Clock
@@ -127,6 +128,7 @@ func New(cfg Config, local replication.Config, clock replication.Clock, store re
 		return nil, err
 	}
 	t.Node = node
+	t.Handle = node.Handle
 	drift := time.Duration(local.MaxClockDriftPPM)
 	fast, slow := 1000000+drift, 1000000-drift
 	handoffWait := (local.GrantDuration*fast + slow - 1) / slow
