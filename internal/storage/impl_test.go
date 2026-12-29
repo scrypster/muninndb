@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/scrypster/muninndb/internal/storage/keys"
-	"github.com/scrypster/muninndb/internal/wal"
 )
 
 // TestWriteEngramWritesBucketKey verifies that WriteEngram also writes a relevance bucket key (0x10 prefix).
@@ -219,108 +218,6 @@ func TestRecentActiveUsesIndex(t *testing.T) {
 	}
 	if meta[1].Relevance != 0.5 {
 		t.Errorf("Second highest relevance should be 0.5, got %v", meta[1].Relevance)
-	}
-}
-
-// TestWriteEngramCallsWAL verifies that WriteEngram calls AppendAsync to the WAL when a GroupCommitter is set.
-func TestWriteEngramCallsWAL(t *testing.T) {
-	dbDir, err := os.MkdirTemp("", "muninndb-wal-db-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dbDir)
-
-	walDir, err := os.MkdirTemp("", "muninndb-wal-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(walDir)
-
-	// Open Pebble and WAL
-	db, err := OpenPebble(dbDir, DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	mol, err := wal.Open(walDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mol.Close()
-
-	// Create GroupCommitter
-	gc := wal.NewGroupCommitter(mol, db)
-
-	// Create PebbleStore and set WAL
-	store := NewPebbleStore(db, PebbleStoreConfig{CacheSize: 100})
-	defer store.Close()
-	store.SetWAL(mol, gc)
-
-	ws := store.VaultPrefix("test")
-	ctx := context.Background()
-
-	// Write an engram
-	eng := &Engram{
-		Concept:   "test concept",
-		Content:   "test content",
-		Relevance: 0.5,
-	}
-
-	id, err := store.WriteEngram(ctx, ws, eng)
-	if err != nil {
-		t.Fatalf("WriteEngram: %v", err)
-	}
-
-	// Verify the engram was written to Pebble
-	retrieved, err := store.GetEngram(ctx, ws, id)
-	if err != nil {
-		t.Fatalf("GetEngram: %v", err)
-	}
-	if retrieved.Concept != eng.Concept {
-		t.Errorf("Engram not correctly written: got concept %q, expected %q", retrieved.Concept, eng.Concept)
-	}
-
-	// Verify MOL was opened successfully and is working
-	if mol == nil {
-		t.Error("MOL is nil after opening")
-	}
-}
-
-// TestSetWALOptional verifies that WriteEngram works without WAL (gc is nil).
-func TestSetWALOptional(t *testing.T) {
-	dir, err := os.MkdirTemp("", "muninndb-no-wal-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-
-	db, err := OpenPebble(dir, DefaultOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := NewPebbleStore(db, PebbleStoreConfig{CacheSize: 100})
-	defer store.Close()
-	ws := store.VaultPrefix("test")
-	ctx := context.Background()
-
-	// Write an engram without setting WAL
-	eng := &Engram{
-		Concept:   "test concept",
-		Content:   "test content",
-		Relevance: 0.5,
-	}
-
-	id, err := store.WriteEngram(ctx, ws, eng)
-	if err != nil {
-		t.Fatalf("WriteEngram without WAL: %v", err)
-	}
-
-	// Verify the engram was written
-	retrieved, err := store.GetEngram(ctx, ws, id)
-	if err != nil {
-		t.Fatalf("GetEngram: %v", err)
-	}
-	if retrieved.Concept != eng.Concept {
-		t.Errorf("Engram not correctly written: got concept %q, expected %q", retrieved.Concept, eng.Concept)
 	}
 }
 

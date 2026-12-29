@@ -53,7 +53,7 @@ import (
 	"github.com/scrypster/muninndb/internal/transport/mbp"
 	"github.com/scrypster/muninndb/internal/transport/rest"
 	"github.com/scrypster/muninndb/internal/ui"
-	"github.com/scrypster/muninndb/internal/wal"
+	"github.com/scrypster/muninndb/internal/v2/upgrade"
 	"github.com/scrypster/muninndb/internal/writetwin"
 	webui "github.com/scrypster/muninndb/web"
 )
@@ -1350,7 +1350,18 @@ func runServer() {
 
 	// Open Pebble
 	// Use 0700 so other local users cannot list or access the database directory.
+	if err := upgrade.ResumePending(*dataDir); err != nil {
+		slog.Error("recover interrupted database upgrade", "err", err)
+		os.Exit(1)
+	}
 	dbPath := filepath.Join(*dataDir, "pebble")
+	if _, err := os.Lstat(filepath.Join(*dataDir, "pebble-v2")); err == nil {
+		if _, err := os.Stat(dbPath); err != nil {
+			slog.Error("v2 database present, refusing to initialize an empty legacy database")
+			os.Exit(1)
+		}
+		slog.Warn("legacy daemon is opening a coexisting v1 database, writes will diverge from v2")
+	}
 	if err := os.MkdirAll(dbPath, 0700); err != nil {
 		slog.Error("create data dir", "err", err)
 		os.Exit(1)
@@ -1517,35 +1528,6 @@ func runServer() {
 		fmt.Fprintln(os.Stderr, "")
 	}
 
-	// Open MOL (Write-Ahead Log)
-	walPath := filepath.Join(*dataDir, "wal")
-	mol, err := wal.Open(walPath)
-	if err != nil {
-		slog.Error("open wal", "err", err)
-		os.Exit(1)
-	}
-	defer mol.Close()
-
-	// Recover MOL: replay sealed segments to reconcile sequence tracking.
-	// Crash recovery of engram data is handled by Pebble's internal WAL.
-	// The MOL replay ensures replication sequence continuity.
-	lastSeq := wal.LoadLastSeq(db)
-	var replayedCount int
-	err = mol.Recover(db, func(e *wal.MOLEntry) error {
-		if e.SeqNum <= lastSeq {
-			return nil // already committed
-		}
-		replayedCount++
-		return nil
-	})
-	if err != nil {
-		slog.Error("recover wal", "err", err)
-		os.Exit(1)
-	}
-	if replayedCount > 0 {
-		slog.Info("wal recovery", "replayed_entries", replayedCount, "last_committed_seq", lastSeq)
-	}
-
 	// Build storage layer
 	storeCfg := storage.PebbleStoreConfig{CacheSize: 10000}
 	if clusterCfg.Enabled {
@@ -1562,17 +1544,6 @@ func runServer() {
 
 	// Run startup migrations before the engine is built.
 	runStartupMigrations(context.Background(), store)
-
-	// Create GroupCommitter
-	gc := wal.NewGroupCommitter(mol, db)
-
-	// Set WAL on store
-	store.SetWAL(mol, gc)
-
-	// Wire MOL into coordinator for periodic SafePrune.
-	if coordinator != nil {
-		coordinator.SetMOL(mol)
-	}
 
 	// Build indexes
 	ftsIndex := fts.New(db)
@@ -2011,9 +1982,6 @@ func runServer() {
 	// /api/admin/cluster/enable persists the config and answers 202
 	// restart_required; the coordinator is built here, at boot, or not at all.
 
-	// Start GroupCommitter
-	go gc.Run(ctx)
-
 	// Start trigger system event loop (must start before engines begin writing).
 	trigSystem.Start(ctx)
 
@@ -2244,8 +2212,7 @@ func runServer() {
 			{name: "confidence", stop: func() error { <-confidenceDone; return nil }},
 			{name: "cluster_cognitive", stop: stopClusterCognitive},
 		},
-		closeStore:      store.Close,
-		stopGroupCommit: gc.Stop,
+		closeStore: store.Close,
 	}
 	if auditLogger != nil {
 		plan.closeAudit = auditLogger.Close

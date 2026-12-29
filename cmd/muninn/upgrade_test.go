@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/scrypster/muninndb/internal/v2/upgrade"
 )
 
 func TestNewerVersionAvailable(t *testing.T) {
@@ -531,5 +535,151 @@ func TestStopDaemonInstances_PIDFileDeadProcess_ExeScanConfirmsGone(t *testing.T
 	}
 	if _, statErr := os.Stat(pidPath); !os.IsNotExist(statErr) {
 		t.Errorf("stale PID file not removed: stat err = %v", statErr)
+	}
+}
+
+func TestCandidateDatabaseUpdate(t *testing.T) {
+	dir := t.TempDir()
+	target := upgrade.NewTarget()
+	plan, err := upgrade.PreflightUpdate(dir, target)
+	if err != nil || plan.Present {
+		t.Fatal(plan, err)
+	}
+	at := time.Unix(1700000000, 0)
+	s, err := upgrade.EnsureV2(dir, upgrade.Options{Target: target, AppliedAt: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := upgrade.PreflightUpdate(dir, target); err == nil {
+		t.Error("preflight accepted a locked database")
+	}
+	req := newDatabaseUpdate(dir, "v2", "v2.1")
+	run := func() error {
+		data, err := json.Marshal(req)
+		if err != nil {
+			return err
+		}
+		var output bytes.Buffer
+		if err := candidateDatabaseUpdate(bytes.NewReader(data), &output, at); err != nil {
+			return err
+		}
+		if output.String() != fmt.Sprintln(updateProtocol) {
+			t.Fatal(output.String())
+		}
+		return nil
+	}
+	req.Protocol++
+	if err := run(); err == nil {
+		t.Fatal("accepted an unknown launcher protocol")
+	}
+	req.Protocol = updateProtocol
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	plan, err = req.prepare("", s.Close)
+	if err != nil || !plan.Present {
+		t.Fatal(plan, err)
+	}
+	backup := filepath.Join(dir, ".v2-backups", req.Update.ID, "pebble-v2", "CURRENT")
+	if _, err := os.Stat(backup); !os.IsNotExist(err) {
+		t.Fatal("preflight created a backup")
+	}
+	req.Trial = true
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := upgrade.TrialRollback(dir, req.Update.ID); err != nil {
+		t.Fatal(err)
+	}
+	plan, err = upgrade.PreflightUpdate(dir, target)
+	if err != nil || !plan.Present || plan.Workspace == 0 || plan.MigrationHead != upgrade.BuildMigrationHead() {
+		t.Fatal(plan, err)
+	}
+}
+
+func TestInstallRollsBackStartupFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no self replacement on Windows")
+	}
+	for _, status := range []string{"exit", "failed", "error", "migrating"} {
+		t.Run(status, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("MUNINNDB_DATA", dir)
+			t.Setenv("MUNINN_MIGRATION_WAIT_TIMEOUT", "150ms")
+			target := upgrade.NewTarget()
+			opt := upgrade.Options{Target: target, AppliedAt: time.Unix(1700000000, 0)}
+			session, err := upgrade.EnsureV2(dir, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = session.Close(); err != nil {
+				t.Fatal(err)
+			}
+			req := newDatabaseUpdate(dir, "old", "next")
+			plan, err := upgrade.PreflightUpdate(dir, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = upgrade.RunTrial(dir, req.Update, opt, plan.Workspace, target.CheckIndexes); err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(dir, "pebble-v2", "candidate-only")
+			if err = os.WriteFile(marker, []byte("trial"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			exe, bak, tmp := filepath.Join(dir, "muninn"), filepath.Join(dir, "backup"), filepath.Join(dir, "candidate")
+			if err = os.WriteFile(exe, []byte("original"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err = preserveBinary(exe, bak); err != nil {
+				t.Fatal(err)
+			}
+			script := "#!/bin/sh\nexit 1\n"
+			if status != "exit" {
+				script = `#!/bin/sh
+echo "$$ $MUNINN_BOOT_NONCE" > "$MUNINNDB_DATA/identity"
+exec sleep 60
+`
+			}
+			if err = os.WriteFile(tmp, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			identity := func() (int, string) {
+				data, _ := os.ReadFile(filepath.Join(dir, "identity"))
+				var pid int
+				var nonce string
+				fmt.Sscan(string(data), &pid, &nonce)
+				return pid, nonce
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				pid, nonce := identity()
+				fmt.Fprintf(w, `{"status":%q,"pid":%d,"boot_nonce":%q}`, status, pid, nonce)
+			}))
+			defer server.Close()
+			t.Setenv("MUNINNDB_MCP_URL", server.URL)
+			err = req.install(tmp, exe, bak, plan, true)
+			if err == nil || !strings.Contains(err.Error(), "restart failed") {
+				t.Fatal(err)
+			}
+			if status == "exit" && !errors.Is(err, errDaemonExitedEarly) || status != "exit" && !strings.Contains(err.Error(), status) {
+				t.Fatalf("unexpected startup failure: %v", err)
+			}
+			if pid, _ := identity(); status != "exit" && (pid <= 0 || probeProcess(pid) != processDead) {
+				if pid > 0 {
+					proc, _ := os.FindProcess(pid)
+					_ = proc.Kill()
+				}
+				t.Errorf("candidate still running or never started: %d", pid)
+			}
+			if data, err := os.ReadFile(exe); err != nil || string(data) != "original" {
+				t.Error("binary not restored", err)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Error("database not restored", err)
+			}
+		})
 	}
 }

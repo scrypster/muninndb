@@ -12,11 +12,6 @@ import (
 	"github.com/scrypster/muninndb/internal/v2/prefix"
 )
 
-const (
-	digestStatusApplied uint8 = 1
-	digestStatusRetired uint8 = 2
-)
-
 func checkCommandGrant(grant policy.Grant, req Prepared, nowNs int64) error {
 	if err := grant.Allows(req.requiredOpClass(), nowNs); err != nil {
 		return err
@@ -373,19 +368,9 @@ func (s *Store) execRemember(scratch *cmdScratch, grant policy.Grant, scope pref
 	if err := writeVaultStatsScratch(scratch, scope, stats); err != nil {
 		return RememberResult{}, err
 	}
-	encOrd, err := codec.EncodeDenseOrdinal(ordinal)
-	if err != nil {
+	if err := indexMemoryHeaderScratch(scratch, scope, hdr); err != nil {
 		return RememberResult{}, err
 	}
-	scratch.Set(prefix.DenseOrdinalKey(scope, hdr.ID), encOrd)
-
-	marker := codec.EncodeMarker()
-	scratch.Set(prefix.StateIdxKey(scope, byte(hdr.State), hdr.ID), marker)
-	scratch.Set(prefix.CreatedIdxKey(scope, createdNs, hdr.ID), marker)
-	if hdr.CreatedBy != "" {
-		scratch.Set(prefix.CreatorIdxKey(scope, hdr.CreatedBy, hdr.ID), marker)
-	}
-	updateTagIndexesScratch(scratch, scope, hdr.ID, nil, hdr.Tags)
 
 	if cmd.dedupByContent {
 		encPtr, err := codec.EncodeOwnerPointer(codec.OwnerPointer{OwnerID: hdr.ID})
@@ -583,19 +568,9 @@ func (s *Store) execUpsertSupersede(scratch *cmdScratch, scope prefix.Scope, exi
 	if err := writeVaultStatsScratch(scratch, scope, stats); err != nil {
 		return RememberResult{}, err
 	}
-	encOrd, err := codec.EncodeDenseOrdinal(ordinal)
-	if err != nil {
+	if err := indexMemoryHeaderScratch(scratch, scope, succHdr); err != nil {
 		return RememberResult{}, err
 	}
-	scratch.Set(prefix.DenseOrdinalKey(scope, succHdr.ID), encOrd)
-
-	marker := codec.EncodeMarker()
-	scratch.Set(prefix.StateIdxKey(scope, byte(succHdr.State), succHdr.ID), marker)
-	scratch.Set(prefix.CreatedIdxKey(scope, createdNs, succHdr.ID), marker)
-	if succHdr.CreatedBy != "" {
-		scratch.Set(prefix.CreatorIdxKey(scope, succHdr.CreatedBy, succHdr.ID), marker)
-	}
-	updateTagIndexesScratch(scratch, scope, succHdr.ID, nil, succHdr.Tags)
 
 	encPtr, err := codec.EncodeOwnerPointer(codec.OwnerPointer{OwnerID: succHdr.ID})
 	if err != nil {
@@ -670,6 +645,10 @@ func (s *Store) execUpsertSupersede(scratch *cmdScratch, scope prefix.Scope, exi
 	}, nil
 }
 
+func eligibleForFTS(h *codec.HeaderV2) bool {
+	return !h.State.IsRetired() || h.CarriesSupersessionSignature()
+}
+
 func (s *Store) execUpdateTags(scratch *cmdScratch, scope prefix.Scope, cmd *PreparedUpdateTags, nowNs int64) (UpdateTagsResult, error) {
 	hdr, found, err := readHeaderScratch(scratch, scope, cmd.id)
 	if err != nil {
@@ -690,8 +669,7 @@ func (s *Store) execUpdateTags(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		return UpdateTagsResult{}, err
 	}
 
-	isPlainTrash := hdr.State == codec.StateSoftDeleted && !hdr.CarriesSupersessionSignature()
-	if !isPlainTrash {
+	if eligibleForFTS(hdr) {
 		bodyRaw, foundBody, err := scratch.Get(prefix.BodyV2Key(scope, hdr.ID))
 		if err != nil {
 			return UpdateTagsResult{}, err
@@ -929,6 +907,10 @@ func (s *Store) execHardDelete(scratch *cmdScratch, scope prefix.Scope, cmd *Pre
 		scratch.Delete(prefix.CreatorIdxKey(scope, hdr.CreatedBy, hdr.ID))
 	}
 	updateTagIndexesScratch(scratch, scope, hdr.ID, hdr.Tags, nil)
+	scratch.Delete(relevanceKey(scope, hdr))
+	if hdr.HasLastAccess() {
+		scratch.Delete(prefix.LastAccessIdxKey(scope, hdr.LastAccessNs, hdr.ID))
+	}
 	scratch.Delete(prefix.DenseOrdinalKey(scope, hdr.ID))
 	scratch.Delete(prefix.AdvisoryLeaseKey(scope, hdr.ID))
 
@@ -1056,19 +1038,9 @@ func (s *Store) execEvolve(scratch *cmdScratch, scope prefix.Scope, cmd *Prepare
 	if err := writeVaultStatsScratch(scratch, scope, stats); err != nil {
 		return EvolveResult{}, err
 	}
-	encOrd, err := codec.EncodeDenseOrdinal(ordinal)
-	if err != nil {
+	if err := indexMemoryHeaderScratch(scratch, scope, succHdr); err != nil {
 		return EvolveResult{}, err
 	}
-	scratch.Set(prefix.DenseOrdinalKey(scope, succHdr.ID), encOrd)
-
-	marker := codec.EncodeMarker()
-	scratch.Set(prefix.StateIdxKey(scope, byte(succHdr.State), succHdr.ID), marker)
-	scratch.Set(prefix.CreatedIdxKey(scope, createdNs, succHdr.ID), marker)
-	if succHdr.CreatedBy != "" {
-		scratch.Set(prefix.CreatorIdxKey(scope, succHdr.CreatedBy, succHdr.ID), marker)
-	}
-	updateTagIndexesScratch(scratch, scope, succHdr.ID, nil, succHdr.Tags)
 
 	ledger := BuildDocLedger(FTSDocument{
 		Concept:   succHdr.Concept,
@@ -1176,16 +1148,9 @@ func (s *Store) execConsolidate(scratch *cmdScratch, scope prefix.Scope, cmd *Pr
 	if err := writeVaultStatsScratch(scratch, scope, stats); err != nil {
 		return ConsolidateResult{}, err
 	}
-	encOrd, err := codec.EncodeDenseOrdinal(ordinal)
-	if err != nil {
+	if err := indexMemoryHeaderScratch(scratch, scope, mergedHdr); err != nil {
 		return ConsolidateResult{}, err
 	}
-	scratch.Set(prefix.DenseOrdinalKey(scope, mergedHdr.ID), encOrd)
-
-	marker := codec.EncodeMarker()
-	scratch.Set(prefix.StateIdxKey(scope, byte(mergedHdr.State), mergedHdr.ID), marker)
-	scratch.Set(prefix.CreatedIdxKey(scope, nowNs, mergedHdr.ID), marker)
-	updateTagIndexesScratch(scratch, scope, mergedHdr.ID, nil, mergedHdr.Tags)
 
 	if err := applyFTSUpsert(scratch, scope, mergedHdr.ID, cmd.ftsLedger); err != nil {
 		return ConsolidateResult{}, err
@@ -1522,7 +1487,7 @@ func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 			return ApplyEnrichmentResult{}, ErrConflict
 		}
 		if prevDSFound {
-			if prevDS.Status == digestStatusApplied && prevDS.InputRev == hdr.InputRev {
+			if prevDS.Status == codec.DigestStatusApplied && prevDS.InputRev == hdr.InputRev {
 				if cmd.providerGen < prevDS.ProviderGen {
 					return ApplyEnrichmentResult{}, ErrConflict
 				}
@@ -1570,7 +1535,7 @@ func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 	providerGen := cmd.providerGen
 	leaderTerm := cmd.expectedTerm
 	claimToken := cmd.claimToken
-	if !cmd.isWorker && prevDSFound && prevDS.Status == digestStatusApplied && prevDS.InputRev == hdr.InputRev {
+	if !cmd.isWorker && prevDSFound && prevDS.Status == codec.DigestStatusApplied && prevDS.InputRev == hdr.InputRev {
 		providerGen = prevDS.ProviderGen
 		leaderTerm = prevDS.LeaderTerm
 		claimToken = prevDS.ClaimToken
@@ -1579,7 +1544,7 @@ func (s *Store) execApplyEnrichment(scratch *cmdScratch, scope prefix.Scope, cmd
 		Stage:       cmd.stage,
 		InputRev:    hdr.InputRev,
 		StageRev:    nextStageRev,
-		Status:      digestStatusApplied,
+		Status:      codec.DigestStatusApplied,
 		UpdatedAtNs: nowNs,
 		ProviderGen: providerGen,
 		ClaimToken:  claimToken,
@@ -2099,6 +2064,33 @@ func readHeaderScratch(scratch *cmdScratch, scope prefix.Scope, id [16]byte) (*c
 	}
 	h, err := codec.DecodeHeaderV2(raw)
 	return h, true, err
+}
+
+func relevanceKey(s prefix.Scope, h *codec.HeaderV2) []byte {
+	bucket := 9 - min(9, max(0, int(float64(h.Relevance)*10)))
+	return prefix.RelevanceBucketIdxKey(s, byte(bucket), h.ID)
+}
+
+func indexMemoryHeaderScratch(scratch *cmdScratch, s prefix.Scope, h *codec.HeaderV2) error {
+	ord, err := codec.EncodeDenseOrdinal(h.DenseOrdinal)
+	if err != nil {
+		return err
+	}
+	scratch.Set(prefix.DenseOrdinalKey(s, h.ID), ord)
+	marker := codec.EncodeMarker()
+	scratch.Set(prefix.StateIdxKey(s, byte(h.State), h.ID), marker)
+	if h.HasCreatedAt() {
+		scratch.Set(prefix.CreatedIdxKey(s, h.CreatedAtNs, h.ID), marker)
+	}
+	if h.HasLastAccess() {
+		scratch.Set(prefix.LastAccessIdxKey(s, h.LastAccessNs, h.ID), marker)
+	}
+	if h.CreatedBy != "" {
+		scratch.Set(prefix.CreatorIdxKey(s, h.CreatedBy, h.ID), marker)
+	}
+	scratch.Set(relevanceKey(s, h), marker)
+	updateTagIndexesScratch(scratch, s, h.ID, nil, h.Tags)
+	return nil
 }
 
 func writeHeaderScratch(scratch *cmdScratch, scope prefix.Scope, hdr *codec.HeaderV2) error {
@@ -2625,7 +2617,7 @@ func retireWorkJobsInRangeScratch(scratch *cmdScratch, scope prefix.Scope, lo, h
 }
 
 func digestStateRejectsClaim(prevDS codec.DigestState, inputRev, providerGen, expectedTerm uint64, claimToken string) bool {
-	if prevDS.Status == digestStatusApplied && prevDS.InputRev == inputRev {
+	if prevDS.Status == codec.DigestStatusApplied && prevDS.InputRev == inputRev {
 		if prevDS.ClaimToken != "" && claimToken == prevDS.ClaimToken {
 			return true
 		}
@@ -2672,7 +2664,7 @@ func recordRetiredClaimFenceScratch(scratch *cmdScratch, scope prefix.Scope, job
 	if !found {
 		ds = codec.DigestState{
 			Stage:             job.Stage,
-			Status:            digestStatusRetired,
+			Status:            codec.DigestStatusRetired,
 			FencedInputRev:    job.InputRev,
 			FencedProviderGen: job.ProviderGen,
 			FencedLeaderTerm:  job.LeaderTerm,

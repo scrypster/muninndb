@@ -18,7 +18,6 @@ import (
 	"github.com/scrypster/muninndb/internal/provenance"
 	"github.com/scrypster/muninndb/internal/scoring"
 	"github.com/scrypster/muninndb/internal/storage/keys"
-	"github.com/scrypster/muninndb/internal/wal"
 )
 
 // ensure atomic is used (atomic.Int64 is referenced via vaultCounter)
@@ -44,8 +43,6 @@ type PebbleStoreConfig struct {
 type PebbleStore struct {
 	db            *pebble.DB
 	cache         *L1Cache
-	mol           *wal.MOL
-	gc            *wal.GroupCommitter
 	noSyncEngrams bool
 	vaultCounters sync.Map // [8]byte -> *vaultCounter
 	vaultLocks    sync.Map
@@ -430,13 +427,6 @@ func (ps *PebbleStore) ApplyGuard() sync.Locker {
 	}
 }
 
-// SetWAL sets the MOL and GroupCommitter for the PebbleStore.
-// After this is called, WriteEngram will append entries to the WAL asynchronously.
-func (ps *PebbleStore) SetWAL(mol *wal.MOL, gc *wal.GroupCommitter) {
-	ps.mol = mol
-	ps.gc = gc
-}
-
 // replicateBatch appends the batch's complete key-value set to the replication
 // log as a single OpBatch entry (op=3). Captures batch.Repr() which remains
 // valid after Commit() and before Close(). Non-fatal: logs errors.
@@ -479,7 +469,7 @@ type EngramBatchItem struct {
 //
 // Each engram gets its own ULID, defaults, ERF encoding, and index keys — the
 // only difference from N × WriteEngram is the single commit at the end.
-// Post-commit work (vault counters, WAL/MOL, provenance) runs per-item after
+// Post-commit work (vault counters, provenance) runs per-item after
 // the batch commits.
 //
 // Returns a slice of (ULID, error) per item. If the batch commit itself fails,

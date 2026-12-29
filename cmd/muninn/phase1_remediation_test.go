@@ -280,7 +280,7 @@ func TestProbeAndWaitForDaemonReady_RequiresMatchingPIDAndNonce(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		res, err := probeDaemonHealthOnce(srv.URL, false)
+		res, err := probeDaemonHealthOnce(t.Context(), srv.URL, false)
 		if err != nil {
 			t.Fatalf("probeDaemonHealthOnce: %v", err)
 		}
@@ -421,7 +421,7 @@ func TestMigrationHealthProbes_ServeMigratingAnd503ReadyThenHandoff(t *testing.T
 	if afterResp.StatusCode != http.StatusOK {
 		t.Fatalf("after handoff status = %d body=%q", afterResp.StatusCode, string(body))
 	}
-	res, err := probeDaemonHealthOnce("http://"+restAddr+"/api/health", false)
+	res, err := probeDaemonHealthOnce(t.Context(), "http://"+restAddr+"/api/health", false)
 	if err != nil || !res.ready || res.pid != os.Getpid() || res.bootNonce != nonce {
 		t.Fatalf("probeDaemonHealthOnce after handoff = (%+v, %v), want ready=true matching pid/nonce", res, err)
 	}

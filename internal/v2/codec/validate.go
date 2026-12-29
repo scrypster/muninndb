@@ -71,6 +71,9 @@ func validateGlobalValue(key, value []byte) error {
 			return ErrMalformedPayload
 		}
 		return nil
+	case prefix.KindGlobalAdminUser, prefix.KindGlobalAPIKey, prefix.KindGlobalCapability, prefix.KindGlobalAPIKeyVaultIdx, prefix.KindGlobalCapabilityVaultIdx, prefix.KindGlobalVaultConfig, prefix.KindGlobalLegacyTruncatedVerifier, prefix.KindGlobalLegacyOpReceiptLocator, prefix.KindGlobalSealedLegacyArchive:
+		_, err := DecodeImportedFields(key, value)
+		return err
 	default:
 		return ErrPrefixKindMismatch
 	}
@@ -240,6 +243,9 @@ func validateAuthValue(key, value []byte) error {
 	case prefix.KindAuthActiveSpacePtr:
 		_, err := DecodeActiveSpacePtr(value)
 		return err
+	case prefix.KindAuthContradiction, prefix.KindAuthPASTransition, prefix.KindAuthOrdinal, prefix.KindAuthEpisode, prefix.KindAuthEpisodeFrame, prefix.KindAuthCoherence, prefix.KindAuthVaultWeights:
+		_, err := DecodeImportedFields(key, value)
+		return err
 	default:
 		return ErrPrefixKindMismatch
 	}
@@ -358,6 +364,9 @@ func validatePrivValue(key, value []byte) error {
 		return nil
 	case prefix.KindPrivWorkDueIdx:
 		return DecodeMarker(value)
+	case prefix.KindPrivDreamState, prefix.KindPrivRecallEvent, prefix.KindPrivRecallReadOnlyHeader, prefix.KindPrivRecallLabel, prefix.KindPrivRecallDayMarker, prefix.KindPrivProspectiveIntent, prefix.KindPrivCalibrationSnapshot:
+		_, err := DecodeImportedFields(key, value)
+		return err
 	default:
 		return ErrPrefixKindMismatch
 	}

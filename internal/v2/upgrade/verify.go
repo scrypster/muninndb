@@ -54,14 +54,9 @@ func summarize(work *pebble.DB, side byte, read func(func(Tuple) error) error) (
 	return result, err
 }
 
-func verify(d decoder, db pebble.Reader, t Target) error {
+func verify(dir string, d decoder, db pebble.Reader, t Target) error {
 	src, err := summarize(d.scratch, 0xf0, func(emit func(Tuple) error) error {
-		return d.read(func(r Record) error {
-			if r.Disposition == Rebuild {
-				return nil
-			}
-			return emit(r.Tuple)
-		})
+		return t.ScanSource(d.read, emit)
 	})
 	if err != nil {
 		return err
@@ -78,5 +73,5 @@ func verify(d decoder, db pebble.Reader, t Target) error {
 		}
 		return errors.New("unexpected canonical families on target")
 	}
-	return t.CheckIndexes(db)
+	return t.CheckIndexes(dir, db)
 }

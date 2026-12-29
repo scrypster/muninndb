@@ -4,16 +4,19 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/scrypster/muninndb/internal/tlsutil"
+	"github.com/scrypster/muninndb/internal/v2/upgrade"
 )
 
 // doctorReport is the gathered, render-free view of the daemon's TLS and
@@ -57,6 +60,13 @@ var dialServedCertFn = dialServedCert
 
 // runDoctor implements `muninn doctor`: a TLS/connectivity self-describe.
 func runDoctor(args []string) {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		if err := doctorMaintenance(args, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "doctor:", err)
+			osExit(1)
+		}
+		return
+	}
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
 	// stdlib flag does not alias short/long forms — register both.
 	v := fs.Bool("v", false, "Verbose: SANs, serial, signature algorithm, TLS version/cipher, chain")
@@ -297,4 +307,61 @@ func certName(n pkix.Name) string {
 		return s
 	}
 	return "(none)"
+}
+
+func doctorMaintenance(args []string, w io.Writer) error {
+	command := args[0]
+	fs := flag.NewFlagSet("doctor "+command, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dir := fs.String("data", defaultDataDir(), "data directory")
+	var asJSON, yes bool
+	switch command {
+	case "inspect":
+		fs.BoolVar(&asJSON, "json", false, "JSON output")
+	case "remove-legacy-db":
+		fs.BoolVar(&yes, "yes", false, "confirm removal")
+	case "compact":
+	default:
+		return fmt.Errorf("unknown command %q", command)
+	}
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || *dir == "" {
+		return errors.New("expected --data <directory>")
+	}
+	doc := upgrade.Doctor{Dir: *dir, Target: upgrade.NewTarget()}
+	switch command {
+	case "compact":
+		if err := doc.Compact(); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintln(w, "Compacted pebble-v2.")
+		return err
+	case "remove-legacy-db":
+		if !yes {
+			return errors.New("remove-legacy-db requires --yes")
+		}
+		if err := doc.RemoveLegacyDB(yes); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintln(w, "Removed the verified legacy database and its WAL.")
+		return err
+	}
+	report, err := doc.Inspect()
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return json.NewEncoder(w).Encode(report)
+	}
+	v1, v2 := "absent", "absent"
+	if report.V1 != nil {
+		v1 = fmt.Sprintf("schema %d, migration %d, sequence %d", report.V1.Schema, report.V1.Migration, report.V1Head)
+	}
+	if report.V2 != nil {
+		v2 = fmt.Sprintf("format %d, migration %d, sequence %d", report.V2.Format, report.MigrationHead, report.V2.ActiveSeq)
+	}
+	_, err = fmt.Fprintf(w, "Legacy database  %s (%d bytes)\nV2 database      %s (%d bytes)\nReclaimable      %d bytes\nMetadata changed %t\nLegacy diverged  %t\nLossless rollback %t\n", v1, report.LegacyBytes, v2, report.V2Bytes, report.Reclaimable, report.MetadataChanged, report.Diverged, report.LosslessRollback)
+	return err
 }

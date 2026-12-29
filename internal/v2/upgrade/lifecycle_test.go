@@ -333,7 +333,7 @@ func TestTrial(t *testing.T) {
 	dir := t.TempDir()
 	openClose(t, dir)
 	failed := errors.New("trial failure")
-	err := RunTrial(dir, Update{"first", "v2", "v2.1"}, Options{Target: &target{}}, 0, func(pebble.Reader) error { return failed })
+	err := RunTrial(dir, Update{"first", "v2", "v2.1"}, Options{Target: &target{}}, 0, func(string, pebble.Reader) error { return failed })
 	if !errors.Is(err, failed) {
 		t.Fatal(err)
 	}
@@ -342,7 +342,7 @@ func TestTrial(t *testing.T) {
 	if sel.Binary != "v2" || sel.Trial {
 		t.Fatal(sel)
 	}
-	must(t, RunTrial(dir, Update{"second", "v2", "v2.2"}, Options{Target: &target{}}, 0, func(pebble.Reader) error { return nil }))
+	must(t, RunTrial(dir, Update{"second", "v2", "v2.2"}, Options{Target: &target{}}, 0, func(string, pebble.Reader) error { return nil }))
 	must(t, readJSON(filepath.Join(dir, selection), &sel))
 	if sel.Binary != "v2.2" || sel.Trial {
 		t.Fatal(sel)
@@ -452,7 +452,7 @@ func TestTrialRequiresTargetAndPreparation(t *testing.T) {
 		t.Run(missing, func(t *testing.T) {
 			dir := t.TempDir()
 			opt := Options{Target: &target{}}
-			prepare := func(pebble.Reader) error { return nil }
+			prepare := func(string, pebble.Reader) error { return nil }
 			if missing == "target" {
 				opt.Target = nil
 			} else {

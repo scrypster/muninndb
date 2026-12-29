@@ -127,7 +127,6 @@ func runBackup(args []string) {
 	}
 	slog.Info("backup verified: checkpoint is readable", "dir", checkpointDir)
 
-	// 2. Copy WAL (MOL) directory.
 	walSrc := filepath.Join(dataDir, "wal")
 	walDst := filepath.Join(outputDir, "wal")
 	if info, err := os.Stat(walSrc); err == nil && info.IsDir() {
@@ -138,7 +137,7 @@ func runBackup(args []string) {
 		}
 	}
 
-	// 3. Copy auth_secret if it exists.
+	// Copy auth_secret if it exists.
 	secretSrc := filepath.Join(dataDir, "auth_secret")
 	secretDst := filepath.Join(outputDir, "auth_secret")
 	if _, err := os.Stat(secretSrc); err == nil {

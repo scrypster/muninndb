@@ -1244,3 +1244,8 @@ func compareBytes(a, b []byte) int {
 		return 0
 	}
 }
+
+func RelevanceBucketIdxKey(scope Scope, bucket byte, id ID16) []byte {
+	k := append(vaultKindPrefix(VaultDerivedIndex, scope, KindIdxRelevanceBucket), bucket)
+	return append(k, id[:]...)
+}

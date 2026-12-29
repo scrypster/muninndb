@@ -590,6 +590,7 @@ func Declare(r StoreReader, gate *VisibilityGate, req DeclareRequest) (Plan, err
 	parents := make([][16]byte, 0, len(existingSuccParents)+len(req.PredecessorIDs))
 	parents = append(parents, existingSuccParents...)
 	parents = append(parents, req.PredecessorIDs...)
+	sortIDs(parents)
 
 	plan.PutMembers = append(plan.PutMembers, MemberWrite{
 		MemberID: req.SuccessorID,

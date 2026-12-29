@@ -61,11 +61,12 @@ const (
 	KindAdvisoryLease      byte = 0x2C
 	KindMarker             byte = 0x2D
 	KindWorkJob            byte = 0x2E
+	KindImportedFields     byte = 0x2F
 )
 
 func IsValidEnvelopeKind(kind byte) bool {
 	return (kind >= KindNodeRoot && kind <= KindReplChainProof) ||
-		(kind >= KindHeaderV2 && kind <= KindWorkJob)
+		(kind >= KindHeaderV2 && kind <= KindImportedFields)
 }
 
 func ValidateEnvelope(raw []byte) error {

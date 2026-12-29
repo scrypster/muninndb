@@ -81,7 +81,7 @@ func (v Vector) ToFloat32() []float32 {
 	}
 	out := make([]float32, len(v.Int8))
 	for i, q := range v.Int8 {
-		out[i] = float32(q)*v.Scale + v.Offset
+		out[i] = (float32(q)+128)*v.Scale + v.Offset
 	}
 	return out
 }
@@ -1442,6 +1442,7 @@ func DecodeMigrationLedgerRow(raw []byte) (MigrationLedgerRow, error) {
 }
 
 type LegacyFileMeta struct {
+	Device  uint64
 	Name    string
 	Size    int64
 	CTimeNs int64
@@ -1449,6 +1450,7 @@ type LegacyFileMeta struct {
 }
 
 type ImportProvenance struct {
+	WALDigest   [32]byte
 	SrcSchema   uint32
 	SrcMigVer   uint32
 	SrcDigest   [32]byte
@@ -1461,6 +1463,7 @@ func EncodeImportProvenance(p ImportProvenance) ([]byte, error) {
 	w.u32(p.SrcSchema)
 	w.u32(p.SrcMigVer)
 	w.fixed32(p.SrcDigest)
+	w.fixed32(p.WALDigest)
 	w.u64(p.CutoverPos)
 	w.u32(uint32(len(p.LegacyFiles)))
 	for _, f := range p.LegacyFiles {
@@ -1468,6 +1471,7 @@ func EncodeImportProvenance(p ImportProvenance) ([]byte, error) {
 		w.i64(f.Size)
 		w.i64(f.CTimeNs)
 		w.u64(f.Inode)
+		w.u64(f.Device)
 	}
 	return EncodeEnvelope(KindImportProvenance, CurrentVersion, w.buf)
 }
@@ -1488,6 +1492,9 @@ func DecodeImportProvenance(raw []byte) (ImportProvenance, error) {
 	if p.SrcDigest, err = r.fixed32(); err != nil {
 		return ImportProvenance{}, err
 	}
+	if p.WALDigest, err = r.fixed32(); err != nil {
+		return ImportProvenance{}, err
+	}
 	if p.CutoverPos, err = r.u64(); err != nil {
 		return ImportProvenance{}, err
 	}
@@ -1495,7 +1502,7 @@ func DecodeImportProvenance(raw []byte) (ImportProvenance, error) {
 	if err != nil {
 		return ImportProvenance{}, err
 	}
-	if uint64(n) > uint64(r.remaining()/28) {
+	if uint64(n) > uint64(r.remaining()/36) {
 		return ImportProvenance{}, ErrMalformedPayload
 	}
 	if n > 0 {
@@ -1511,6 +1518,9 @@ func DecodeImportProvenance(raw []byte) (ImportProvenance, error) {
 				return ImportProvenance{}, err
 			}
 			if p.LegacyFiles[i].Inode, err = r.u64(); err != nil {
+				return ImportProvenance{}, err
+			}
+			if p.LegacyFiles[i].Device, err = r.u64(); err != nil {
 				return ImportProvenance{}, err
 			}
 		}

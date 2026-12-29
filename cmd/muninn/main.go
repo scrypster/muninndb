@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	// Embed the IANA timezone database so time.LoadLocation works even on
 	// minimal runtime images (e.g. debian-slim) that ship without system
@@ -76,8 +77,8 @@ func main() {
 		runStopService("web")
 	case "status":
 		runStatus()
-	case "doctor":
-		runDoctor(rest)
+	case "doctor", "doctor:inspect", "doctor:compact", "doctor:remove-legacy-db":
+		runDoctor(doctorArgs(os.Args[1:]))
 	case "exec":
 		runExec(rest)
 	case "remember":
@@ -90,6 +91,11 @@ func main() {
 		runTwinReplay(rest)
 	case "twin-audit":
 		runTwinAudit(rest)
+	case "__v2-update":
+		if err := candidateDatabaseUpdate(os.Stdin, os.Stdout, time.Now()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "upgrade":
 		runUpgrade(rest)
 	case "restart":

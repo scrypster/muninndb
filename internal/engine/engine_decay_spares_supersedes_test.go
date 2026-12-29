@@ -409,8 +409,8 @@ func TestHebbian_NeverErasesASupersedesEdgeOnItsPair(t *testing.T) {
 	}
 	older := write("glaze recipe celadon: two percent iron oxide in the base")
 	newer := write("glaze recipe celadon: one percent iron oxide in the base")
-	if string(older[:]) >= string(newer[:]) {
-		t.Fatal("fixture: ULIDs are not ordered older < newer")
+	if string(older[:]) > string(newer[:]) {
+		older, newer = newer, older
 	}
 	if _, err := eng.Link(ctx, &mbp.LinkRequest{Vault: vault, SourceID: older.String(), TargetID: newer.String(), RelType: uint16(storage.RelSupersedes), Weight: 1.0}); err != nil {
 		t.Fatal(err)

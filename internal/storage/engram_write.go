@@ -9,7 +9,6 @@ import (
 	"github.com/scrypster/muninndb/internal/provenance"
 	"github.com/scrypster/muninndb/internal/storage/erf"
 	"github.com/scrypster/muninndb/internal/storage/keys"
-	"github.com/scrypster/muninndb/internal/wal"
 )
 
 func (eng *Engram) EnsureID() {
@@ -98,14 +97,6 @@ func queueAssociationValue(batch *pebble.Batch, ws [8]byte, src, dst ULID, weigh
 
 func (ps *PebbleStore) finishEngramWrite(hold *countHold, ws [8]byte, eng *Engram, operation string, details *provenance.Details) {
 	hold.add(ws, 1)
-	if ps.gc != nil {
-		id := eng.ID
-		wal.AppendAsync(ps.gc, &wal.MOLEntry{
-			OpType:  wal.OpEngramWrite,
-			VaultID: binary.BigEndian.Uint32(ws[:4]),
-			Payload: id[:],
-		})
-	}
 	if ps.provWork != nil {
 		if operation == "" {
 			operation = "create"

@@ -2070,19 +2070,24 @@ func TestR2_P3_2_TargetedScansAvoidWholeIndexScans(t *testing.T) {
 		if err := st.db.Flush(); err != nil {
 			t.Fatal(err)
 		}
+		for _, path := range []string{"p32-delete", "p32-fork"} {
+			if err := st.db.Checkpoint(path); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := st.Close(); err != nil {
 			t.Fatal(err)
 		}
 
-		reopenCold := func() *Store {
-			s, err := Open(Options{Path: "p32-del-fork", FS: fs, Clock: clock, GroupCommitDelay: -1})
+		reopenCold := func(path string) *Store {
+			s, err := Open(Options{Path: path, FS: fs, Clock: clock, GroupCommitDelay: -1})
 			if err != nil {
 				t.Fatal(err)
 			}
 			return s
 		}
 
-		stControl := reopenCold()
+		stControl := reopenCold("p32-del-fork")
 		fs.reset()
 		for _, kind := range []byte{prefix.KindAuthVector, prefix.KindAuthAssocEdge, prefix.KindAuthSupersedeDecl} {
 			rng := prefix.VaultKindRange(prefix.VaultAuthoritative, scope, kind)
@@ -2101,7 +2106,7 @@ func TestR2_P3_2_TargetedScansAvoidWholeIndexScans(t *testing.T) {
 			t.Fatalf("expected cold SSTable whole-scan >= 200 KB, got %d", wholeScanBytes)
 		}
 
-		stDel := reopenCold()
+		stDel := reopenCold("p32-delete")
 		fs.reset()
 		pHD, _ := PrepareHardDelete(targetID)
 		if _, err := stDel.Submit(ctx, full, pHD); err != nil {
@@ -2113,7 +2118,7 @@ func TestR2_P3_2_TargetedScansAvoidWholeIndexScans(t *testing.T) {
 			t.Fatalf("P3-2: HardDelete read %d SST bytes vs whole-scan %d (must stay targeted < 25%%)", hardDeleteBytes, wholeScanBytes)
 		}
 
-		stFork := reopenCold()
+		stFork := reopenCold("p32-fork")
 		fs.reset()
 		pRes, _ := PrepareResolveFork(lineage.ResolveForkRequest{
 			LineageID:     forkLID,

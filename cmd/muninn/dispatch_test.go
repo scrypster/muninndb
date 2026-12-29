@@ -47,3 +47,14 @@ func TestParseSubcommandLogs(t *testing.T) {
 		t.Error("completion zsh should parse as completion:zsh")
 	}
 }
+
+func TestDoctorMaintenanceDispatch(t *testing.T) {
+	for _, action := range []string{"inspect", "compact", "remove-legacy-db"} {
+		for _, input := range [][]string{{"doctor:" + action, "--data", "dir"}, {"doctor", action, "--data", "dir"}} {
+			args := doctorArgs(input)
+			if len(args) != 3 || args[0] != action || args[1] != "--data" || args[2] != "dir" {
+				t.Errorf("%v became %v", input, args)
+			}
+		}
+	}
+}

@@ -45,7 +45,6 @@ type shutdownPlan struct {
 	stopEngine        func()
 	cognitiveWorkers  []namedStop
 	closeStore        func() error
-	stopGroupCommit   func()
 	closeAudit        func() error
 
 	phase1Graceful time.Duration
@@ -249,9 +248,6 @@ func runShutdownPhase4(p shutdownPlan) error {
 				slog.Error("store close error", "err", err)
 				errs = append(errs, fmt.Errorf("store close: %w", err))
 			}
-		}
-		if p.stopGroupCommit != nil {
-			p.stopGroupCommit()
 		}
 		if p.closeAudit != nil {
 			if err := p.closeAudit(); err != nil {

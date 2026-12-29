@@ -103,8 +103,11 @@ var subcommandHelp = map[string]func(){
 	},
 	"doctor": func() {
 		printSubcommandUsage("doctor", "diagnose TLS state, bind addresses, and certificate",
-			"muninn doctor [-v]",
+			"muninn doctor [-v | --verbose]\n  muninn doctor inspect [--data <dir>] [--json]\n  muninn doctor compact [--data <dir>]\n  muninn doctor remove-legacy-db [--data <dir>] --yes",
 			[][2]string{
+				{"inspect", "Show schema, disk usage, legacy drift and rollback status offline"},
+				{"compact", "Compact the offline v2 database"},
+				{"remove-legacy-db", "Permanently remove the matching legacy database and WAL with --yes"},
 				{"-v, --verbose", "Show SANs, serial, signature algorithm, TLS version/cipher, chain"},
 			},
 			[]string{
@@ -378,7 +381,7 @@ func printHelp() {
 	fmt.Printf("  %-32s %s\n", cyan("muninn stop"), "Stop the running server")
 	fmt.Printf("  %-32s %s\n", cyan("muninn restart"), "Stop and restart")
 	fmt.Printf("  %-32s %s\n", cyan("muninn status"), "Show which services are running")
-	fmt.Printf("  %-32s %s\n", cyan("muninn doctor"), "Diagnose TLS state, bind addresses, and cert")
+	fmt.Printf("  %-32s %s\n", cyan("muninn doctor"), "Diagnose TLS and connectivity or maintain an offline database")
 	fmt.Printf("  %-32s %s\n", cyan("muninn"), "Status check / drop into interactive shell")
 	fmt.Printf("  %-32s %s\n", cyan("muninn shell"), "Interactive shell (alias: bare muninn when running)")
 	fmt.Printf("  %-32s %s\n", cyan("muninn logs"), "Show last 25 lines + tail")

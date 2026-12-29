@@ -289,8 +289,16 @@ func (d decoder) decode(r *Record) error {
 	if p >= prefix.Capability && p <= prefix.VaultConfig {
 		return d.credential(r, p)
 	}
+	if p == prefix.ProviderHealth {
+		if len(k) != 33 || !json.Valid(v) {
+			return r.unresolved()
+		}
+		r.Family = "ProviderHealth"
+		r.Fields = [][]byte{k[1:], v}
+		return nil
+	}
 	if p == prefix.DigestFlags {
-		if len(k) != 17 || len(v) != 1 {
+		if len(k) != 17 || (len(v) != 1 && len(v) != 2 && len(v) != 34) {
 			return r.unresolved()
 		}
 		owner, err := d.owner(prefix.Engram, k[1:])
@@ -320,7 +328,20 @@ func (d decoder) decode(r *Record) error {
 	r.Vault = k[1:9]
 	r.Fields = [][]byte{k[9:], v}
 	switch p {
+	case prefix.EnrichmentStageRev:
+		if len(k) != 25 || len(v) != 34 {
+			return r.unresolved()
+		}
+	case prefix.DigestFailure:
+		if len(k) != 27 || len(v) != 32 {
+			return r.unresolved()
+		}
+		r.Fields = [][]byte{k[9:25], k[25:], v}
 	case prefix.VaultMeta:
+		if len(k) == 10 && k[9] == 1 {
+			r.Family = "LegacyMetadata"
+			return nil
+		}
 		if len(k) != 9 || len(v) == 0 {
 			return errors.New("invalid vault registration")
 		}
@@ -407,6 +428,7 @@ func (d decoder) decode(r *Record) error {
 			return r.unresolved()
 		}
 		r.Fields = [][]byte{k[10:], k[9:10], v}
+		r.Disposition = Rebuild
 	case prefix.Provenance:
 		if len(k) != 37 || !json.Valid(v) {
 			return r.unresolved()
@@ -422,6 +444,9 @@ func (d decoder) decode(r *Record) error {
 	case prefix.RecallEvent:
 		return recallRecord(r)
 	case prefix.ArchiveAssoc, prefix.AssocFwd, prefix.AssocRev:
+		if p == prefix.AssocRev {
+			r.Disposition = Rebuild
+		}
 		return association(r)
 	case prefix.Ordinal, prefix.Transition:
 		if len(k) != 41 || len(v) != 4 {

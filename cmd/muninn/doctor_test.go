@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +20,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/v2/upgrade"
 )
 
 // makeCert builds a self-signed leaf for tests and returns both the parsed
@@ -328,5 +334,92 @@ func TestDialServedCert_Live(t *testing.T) {
 	}
 	if ver == 0 || suite == 0 {
 		t.Errorf("expected negotiated version+cipher, got ver=%d suite=%d", ver, suite)
+	}
+}
+
+func TestDoctorBareAndVerbose(t *testing.T) {
+	t.Setenv("MUNINNDB_DATA", t.TempDir())
+	t.Setenv("MUNINN_TLS_CERT", "")
+	before := probeServicesFn
+	t.Cleanup(func() { probeServicesFn = before })
+	probeServicesFn = func() []serviceStatus { return nil }
+	for _, args := range [][]string{nil, {"-v"}, {"--verbose"}} {
+		want := formatDoctor(gatherDoctor(), len(args) > 0, false)
+		got := captureStdout(func() { runDoctor(args) })
+		if got != want {
+			t.Fatalf("doctor %v output %q, want %q", args, got, want)
+		}
+	}
+}
+
+func TestDoctorMaintenance(t *testing.T) {
+	for _, drift := range []bool{false, true} {
+		t.Run(fmt.Sprint(drift), func(t *testing.T) {
+			dir := t.TempDir()
+			old := filepath.Join(dir, "pebble")
+			wal := filepath.Join(dir, "wal")
+			db, err := pebble.Open(old, &pebble.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.Mkdir(wal, 0700); err != nil {
+				t.Fatal(err)
+			}
+			var output bytes.Buffer
+			run := func(cmd string, flags ...string) error {
+				output.Reset()
+				return doctorMaintenance(append([]string{cmd, "--data", dir}, flags...), &output)
+			}
+			if err := run("inspect"); err != nil || !strings.Contains(output.String(), "absent") {
+				t.Fatal(err, output.String())
+			}
+			s, err := upgrade.EnsureV2(dir, upgrade.Options{Target: upgrade.NewTarget()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := run("compact"); err == nil {
+				t.Error("compacted live database")
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := run("compact"); err != nil {
+				t.Fatal(err)
+			}
+			if err := run("remove-legacy-db"); err == nil || !strings.Contains(err.Error(), "--yes") {
+				t.Fatal(err)
+			}
+			if drift {
+				if err := os.WriteFile(filepath.Join(wal, "new"), []byte("divergence"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := run("inspect", "--json"); err != nil {
+				t.Fatal(err)
+			}
+			var report upgrade.Inspection
+			if err := json.Unmarshal(output.Bytes(), &report); err != nil {
+				t.Fatal(err)
+			}
+			if report.V1 == nil || report.V2 == nil || report.MigrationHead != upgrade.BuildMigrationHead() || report.Diverged != drift || report.LosslessRollback == drift || report.LegacyBytes == 0 || report.V2Bytes == 0 || (report.Reclaimable > 0) == drift {
+				t.Fatal(report)
+			}
+			err = run("remove-legacy-db", "--yes")
+			if drift && !errors.Is(err, upgrade.ErrDrift) || !drift && err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range []string{old, wal} {
+				_, err := os.Stat(p)
+				if drift && err != nil || !drift && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(p, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(dir, "pebble-v2", "CURRENT")); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

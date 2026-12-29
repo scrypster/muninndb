@@ -249,9 +249,6 @@ func TestRunGracefulShutdown_200OpenSSEStreamsSubSecondAndPhaseOrdering(t *testi
 			record("phase4_store")
 			return store.Close()
 		},
-		stopGroupCommit: func() {
-			record("phase4_gc")
-		},
 	})
 	elapsed := time.Since(start)
 	if shutErr != nil {
@@ -275,7 +272,7 @@ func TestRunGracefulShutdown_200OpenSSEStreamsSubSecondAndPhaseOrdering(t *testi
 		t.Fatalf("only %d/%d SSE clients saw EOF after shutdown", streamClosed.Load(), totalStreams)
 	}
 
-	wantOrder := []string{"phase1_not_ready", "phase2_bg", "phase3_engine", "phase3_cog", "phase4_store", "phase4_gc"}
+	wantOrder := []string{"phase1_not_ready", "phase2_bg", "phase3_engine", "phase3_cog", "phase4_store"}
 	if fmt.Sprint(order) != fmt.Sprint(wantOrder) {
 		t.Fatalf("shutdown phase order = %v, want %v", order, wantOrder)
 	}

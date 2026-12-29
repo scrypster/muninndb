@@ -53,6 +53,16 @@ type target struct {
 	seen                 []Record
 }
 
+func (*target) Begin(pebble.Reader, *pebble.DB) error { return nil }
+func (*target) BuildIndexes(*pebble.DB) error         { return nil }
+func (*target) ScanSource(read func(func(Record) error) error, emit func(Tuple) error) error {
+	return read(func(r Record) error {
+		if r.Disposition == Rebuild {
+			return nil
+		}
+		return emit(r.Tuple)
+	})
+}
 func (t *target) Put(b *pebble.Batch, r Record) error {
 	if t.seen != nil {
 		t.seen = append(t.seen, r)
@@ -110,7 +120,7 @@ func (*target) DecodeProvenance(raw []byte) (p Provenance, err error) {
 	err = json.Unmarshal(raw, &p)
 	return
 }
-func (t *target) CheckIndexes(pebble.Reader) error {
+func (t *target) CheckIndexes(string, pebble.Reader) error {
 	if t.brokenIndex {
 		return errors.New("bad index")
 	}

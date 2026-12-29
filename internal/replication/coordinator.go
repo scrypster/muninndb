@@ -18,7 +18,6 @@ import (
 	"github.com/scrypster/muninndb/internal/cognitive"
 	"github.com/scrypster/muninndb/internal/config"
 	"github.com/scrypster/muninndb/internal/transport/mbp"
-	"github.com/scrypster/muninndb/internal/wal"
 )
 
 // hebbianSubmitter is the interface the coordinator uses to submit co-activation
@@ -170,13 +169,9 @@ type ClusterCoordinator struct {
 	// Set via SetCCSProbe after the coordinator is created.
 	ccsProbe *CCSProbe
 
-	// mol is the Muninn Operation Log, used for periodic SafePrune.
-	// Set via SetMOL after the coordinator is created.
-	mol *wal.MOL
-
 	// snapshotInProgress tracks how many snapshot transfers are active.
-	// SafePrune is skipped while any snapshot is in progress to avoid
-	// deleting WAL segments that the snapshot receiver still needs.
+	// Pruning is skipped while any snapshot is in progress to avoid
+	// deleting replication entries that the snapshot receiver still needs.
 	snapshotInProgress atomic.Int32
 
 	// reconciler runs post-partition cognitive reconciliation.
@@ -458,7 +453,7 @@ func (c *ClusterCoordinator) Run(ctx context.Context) error {
 		go c.runPeerDiscovery(ctx)
 	}
 
-	// Start periodic WAL pruning (only prunes on Cortex when replicas are caught up).
+	// Start periodic replication log pruning (only prunes on Cortex when replicas are caught up).
 	c.startPeriodicPrune(ctx)
 
 	switch c.cfg.Role {
@@ -2543,15 +2538,6 @@ func (c *ClusterCoordinator) SetReconciler(rec *Reconciler) {
 	c.reconciler = rec
 }
 
-// SetMOL wires the MOL for periodic SafePrune.
-// Must be called before Run().
-func (c *ClusterCoordinator) SetMOL(mol *wal.MOL) {
-	if c.started.Load() {
-		panic("SetMOL called after Run()")
-	}
-	c.mol = mol
-}
-
 // SetReconcileOnHeal controls whether post-partition reconciliation fires when a
 // peer recovers from SDOWN. Safe to call at any time (hot-reloadable).
 func (c *ClusterCoordinator) SetReconcileOnHeal(enabled bool) {
@@ -2573,7 +2559,7 @@ func (c *ClusterCoordinator) CCSProbe() *CCSProbe {
 }
 
 // IncrementSnapshotCount marks the start of a snapshot transfer.
-// SafePrune is skipped while the count is positive.
+// Pruning is skipped while the count is positive.
 func (c *ClusterCoordinator) IncrementSnapshotCount() {
 	c.snapshotInProgress.Add(1)
 }
@@ -2588,9 +2574,6 @@ func (c *ClusterCoordinator) SnapshotInProgress() bool {
 	return c.snapshotInProgress.Load() > 0
 }
 
-// startPeriodicPrune launches a goroutine that prunes fully-replicated WAL
-// segments every 60 seconds. Only runs on the Cortex (leader) node.
-// Pruning is skipped while a snapshot transfer is in progress.
 // pruneWatermark returns the sequence to prune up to, and whether the backlog
 // ceiling forced it past what replicas have acknowledged.
 //
@@ -2660,7 +2643,7 @@ func (c *ClusterCoordinator) evictLobesBehind(untilSeq uint64) {
 }
 
 func (c *ClusterCoordinator) startPeriodicPrune(ctx context.Context) {
-	if c.mol == nil && c.repLog == nil {
+	if c.repLog == nil {
 		return
 	}
 	if !c.beginReplication() {
@@ -2692,20 +2675,12 @@ func (c *ClusterCoordinator) pruneOnce() (untilSeq uint64, deleted bool) {
 		return 0, false
 	}
 	if c.snapshotInProgress.Load() > 0 {
-		slog.Warn("cluster: skipping WAL prune — snapshot transfer in progress")
+		slog.Warn("cluster: skipping replication log prune — snapshot transfer in progress")
 		return 0, false
 	}
 	pruneSeq, forced := c.pruneWatermark()
 	if pruneSeq == 0 {
 		return 0, false
-	}
-	if c.mol != nil {
-		pruned, err := c.mol.SafePrune(pruneSeq)
-		if err != nil {
-			slog.Warn("cluster: periodic prune failed", "err", err)
-		} else if pruned > 0 {
-			slog.Info("cluster: pruned WAL segments", "pruned", pruned, "min_replicated_seq", pruneSeq)
-		}
 	}
 	// A forced prune goes past what replicas have acked. Drop those
 	// replicas BEFORE deleting the entries they still need, so they
@@ -2713,14 +2688,6 @@ func (c *ClusterCoordinator) pruneOnce() (untilSeq uint64, deleted bool) {
 	if forced {
 		c.evictLobesBehind(pruneSeq)
 	}
-	// The MOL prune above only unlinks sealed segment FILES. The
-	// replication log lives in its own Pebble sub-range
-	// (prefix.Replication|subEntry, #726) and needs its own prune,
-	// or it grows without bound (observed: ~10 GB/day on an
-	// otherwise idle primary). ReplicationLog.Prune is a cheap
-	// no-op once a watermark has already been pruned, so this can
-	// run unconditionally every tick without an entry count to
-	// gate on.
 	if c.repLog == nil {
 		return pruneSeq, false
 	}

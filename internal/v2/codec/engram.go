@@ -561,6 +561,12 @@ func DecodeOwnerPointer(raw []byte) (OwnerPointer, error) {
 	return p, nil
 }
 
+const (
+	DigestStatusApplied uint8 = 1
+	DigestStatusRetired uint8 = 2
+	DigestStatusFailed  uint8 = 3
+)
+
 type DigestState struct {
 	Stage             uint8
 	InputRev          uint64

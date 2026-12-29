@@ -141,7 +141,7 @@ func (d Doctor) RemoveLegacyDB(confirmed bool) error {
 		return errors.New("unmatched import provenance")
 	}
 	if err = g.target.read(func(db *pebble.DB) error {
-		return d.Target.CheckIndexes(db)
+		return d.Target.CheckIndexes(d.Dir, db)
 	}); err != nil {
 		return err
 	}

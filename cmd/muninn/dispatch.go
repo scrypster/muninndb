@@ -16,3 +16,10 @@ func parseSubcommand(args []string) string {
 	}
 	return first
 }
+
+func doctorArgs(args []string) []string {
+	if action, ok := strings.CutPrefix(strings.ToLower(args[0]), "doctor:"); ok {
+		return append([]string{action}, args[1:]...)
+	}
+	return args[1:]
+}

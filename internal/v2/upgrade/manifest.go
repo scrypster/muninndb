@@ -61,6 +61,8 @@ func Preflight(root Root, ledger []Migration) error {
 }
 
 type V2TargetWriter interface {
+	Begin(pebble.Reader, *pebble.DB) error
+	BuildIndexes(*pebble.DB) error
 	Put(*pebble.Batch, Record) error
 	Finish(*pebble.Batch, *Provenance) error
 }
@@ -71,8 +73,9 @@ type Target interface {
 	DecodeMigration([]byte) (Migration, error)
 	DecodeRoot([]byte) (Root, error)
 	DecodeProvenance([]byte) (Provenance, error)
+	ScanSource(func(func(Record) error) error, func(Tuple) error) error
 	ScanCanonical(pebble.Reader, func(Tuple) error) error
-	CheckIndexes(pebble.Reader) error
+	CheckIndexes(string, pebble.Reader) error
 }
 
 type state struct {

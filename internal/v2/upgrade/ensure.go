@@ -335,7 +335,7 @@ func (g *guard) convert(opt Options) error {
 			if provenance != nil && s.ActiveSeq != provenance.Cutover {
 				return errors.New("incorrect cutover position")
 			}
-			return verify(d, db, opt.Target)
+			return verify(g.dir, d, db, opt.Target)
 		})
 		return errors.Join(err, f.lock.Close())
 	}
@@ -365,6 +365,9 @@ func (g *guard) convert(opt Options) error {
 func writeImport(db *pebble.DB, d decoder, opt Options, p *Provenance, progress func(uint64, bool) error) error {
 	b := db.NewIndexedBatch()
 	defer b.Close()
+	if err := opt.Target.Begin(d.source, d.scratch); err != nil {
+		return err
+	}
 	rows := 0
 	if d.source != nil {
 		err := d.read(func(r Record) error {
@@ -388,6 +391,15 @@ func writeImport(db *pebble.DB, d decoder, opt Options, p *Provenance, progress 
 		if err != nil {
 			return err
 		}
+	}
+	if !b.Empty() {
+		if err := b.Commit(pebble.Sync); err != nil {
+			return err
+		}
+		b.Reset()
+	}
+	if err := opt.Target.BuildIndexes(db); err != nil {
+		return err
 	}
 	if err := opt.Target.Finish(b, p); err != nil {
 		return err

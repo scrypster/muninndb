@@ -1,10 +1,15 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBuildDaemonArgs(t *testing.T) {
@@ -368,5 +373,41 @@ func TestMCPPortFromArgs_CustomPort(t *testing.T) {
 		if got != c.want {
 			t.Errorf("mcpPortFromArgs(%v) = %q, want %q", c.args, got, c.want)
 		}
+	}
+}
+
+func TestChildExitDuringHealthRequest(t *testing.T) {
+	exit := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		exit <- errors.New("exit status 17")
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err := waitForDaemonReady(ctx, daemonReadyOptions{healthURL: server.URL, expectedPID: 123, expectedNonce: "child"}, exit, nil)
+	if !errors.Is(err, errDaemonExitedEarly) || !strings.Contains(err.Error(), "17") || ctx.Err() != nil {
+		t.Fatalf("late or missing child exit: %v (%v)", err, ctx.Err())
+	}
+}
+
+func TestChildMigrationDeadline(t *testing.T) {
+	t.Setenv("MUNINN_MIGRATION_WAIT_TIMEOUT", "30ms")
+	server := newJSONServer(http.StatusOK, `{"pid":123,"boot_nonce":"child","status":"migrating","phase":"import","rows":5000}`)
+	defer server.Close()
+	err := waitForDaemonReady(t.Context(), daemonReadyOptions{healthURL: server.URL, expectedPID: 123, expectedNonce: "child", migratingTimeout: daemonMigratingTimeout(), pollInterval: time.Millisecond}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "still migrating after 30ms") {
+		t.Fatal(err)
+	}
+}
+
+func TestChildStartupFailure(t *testing.T) {
+	server := newJSONServer(http.StatusServiceUnavailable, `{"pid":123,"boot_nonce":"child","status":"failed"}`)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err := waitForDaemonReady(ctx, daemonReadyOptions{healthURL: server.URL, expectedPID: 123, expectedNonce: "child"}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "reported failed") {
+		t.Fatal(err)
 	}
 }

@@ -99,7 +99,6 @@ func Open(dataDir string, opts ...func(*Options)) (*DB, error) {
 	}
 
 	store := storage.NewPebbleStore(rawDB, storage.PebbleStoreConfig{CacheSize: 10000})
-	// No store.SetWAL() — embedded mode; Pebble provides durability.
 
 	ftsIndex := fts.New(rawDB)
 	hnswReg := hnswpkg.NewRegistry(rawDB)
