@@ -18,6 +18,9 @@ type WorkflowVaultRegistry interface {
 var ErrWorkflowVaultExists = errors.New("workflow vault already exists")
 
 func (s *Store) CreateWorkflowVault(registry WorkflowVaultRegistry, name, label string, now, expiry time.Time) (string, Capability, error) {
+	if s.v2 != nil {
+		return "", Capability{}, errors.ErrUnsupported
+	}
 	if err := s.refuseNonLeaderWrite(); err != nil {
 		return "", Capability{}, err
 	}
@@ -86,6 +89,14 @@ func (s *Store) HasVaultCredentials(name string) (bool, error) {
 	if s == nil {
 		return false, nil
 	}
+	if s.v2 != nil {
+		v, err := s.v2.view()
+		if err != nil {
+			return false, err
+		}
+		defer v.Close()
+		return hasV2Credentials(v, name)
+	}
 	for _, prefix := range [][]byte{apiKeyVaultIdxPrefix(name), capabilityVaultIdxPrefix(name)} {
 		present, err := s.hasCredential(prefix)
 		if err != nil {
@@ -112,6 +123,9 @@ func (r VaultRecord) WorkflowExpired(now time.Time) bool {
 }
 
 func (s *Store) ReclaimWorkflowVault(registry WorkflowVaultRegistry, name string, now time.Time, beginClear func() (func(), error)) (bool, error) {
+	if s.v2 != nil {
+		return false, errors.ErrUnsupported
+	}
 	if err := s.refuseNonLeaderWrite(); err != nil {
 		return false, err
 	}
@@ -152,6 +166,9 @@ func (s *Store) QueueVaultRetirement(batch *pebble.Batch, name, newName string) 
 func (s *Store) QueueVaultRetirementCollect(batch *pebble.Batch, name, newName string) ([]string, error) {
 	if s == nil {
 		return nil, nil
+	}
+	if s.v2 != nil {
+		return nil, errors.ErrUnsupported
 	}
 	if err := s.refuseNonLeaderWrite(); err != nil {
 		return nil, err

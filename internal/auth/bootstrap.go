@@ -27,7 +27,11 @@ func Bootstrap(store *Store, secretPath string) (secret []byte, err error) {
 	envPassword := os.Getenv("MUNINN_ADMIN_PASSWORD")
 
 	// Create root admin if none exists
-	if !store.AdminExists() {
+	admins, err := store.ListAdmins()
+	if err != nil {
+		return nil, fmt.Errorf("list admins: %w", err)
+	}
+	if len(admins) == 0 {
 		adminPassword := envPassword
 		if adminPassword == "" {
 			adminPassword = "password"
@@ -73,7 +77,10 @@ func Bootstrap(store *Store, secretPath string) (secret []byte, err error) {
 	// and upgrades from versions that didn't create vault configs during
 	// bootstrap. Without this, fail-closed mode locks out all MCP clients.
 	cfgs, cfgErr := store.ListVaultConfigs()
-	if cfgErr == nil && len(cfgs) == 0 {
+	if cfgErr != nil {
+		return nil, fmt.Errorf("list vault configs: %w", cfgErr)
+	}
+	if len(cfgs) == 0 {
 		if err = store.SetVaultConfig(VaultConfig{Name: "default", Public: true}); err != nil {
 			return nil, fmt.Errorf("configure default vault: %w", err)
 		}

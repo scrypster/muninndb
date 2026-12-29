@@ -49,11 +49,15 @@ func (s *Store) GenerateAPIKey(vault, label, mode string, expiresAt *time.Time) 
 		Vault:       vault,
 		Label:       label,
 		Mode:        mode,
-		CreatedAt:   time.Now(),
+		CreatedAt:   s.storeNow(),
 		StorageHash: storageHash,
 		ExpiresAt:   expiresAt,
 	}
 
+	if s.v2 != nil {
+		err = s.v2.putKey(key, h)
+		return
+	}
 	data, marshalErr := json.Marshal(key)
 	if marshalErr != nil {
 		err = fmt.Errorf("marshal key: %w", marshalErr)
@@ -87,6 +91,23 @@ func (s *Store) ValidateAPIKey(token string) (APIKey, error) {
 		return APIKey{}, fmt.Errorf("invalid token encoding")
 	}
 	h := sha256.Sum256(raw)
+	key, err := s.keyByHash(h)
+	if err != nil {
+		return APIKey{}, fmt.Errorf("invalid key")
+	}
+	if key.ExpiresAt != nil && s.storeNow().After(*key.ExpiresAt) {
+		return APIKey{}, fmt.Errorf("api key has expired")
+	}
+	if _, err := s.vaults.resolve(key.Vault); err != nil {
+		return APIKey{}, ErrKeyNoLongerValid
+	}
+	return key, nil
+}
+
+func (s *Store) keyByHash(h [32]byte) (APIKey, error) {
+	if s.v2 != nil {
+		return s.v2.keyByHash(h)
+	}
 	data, closer, err := s.db.Get(apiKeyStorageKey(h[:16]))
 	if err != nil {
 		return APIKey{}, fmt.Errorf("invalid key")
@@ -96,12 +117,6 @@ func (s *Store) ValidateAPIKey(token string) (APIKey, error) {
 	var key APIKey
 	if err := json.Unmarshal(data, &key); err != nil {
 		return APIKey{}, fmt.Errorf("corrupt key record: %w", err)
-	}
-	if key.ExpiresAt != nil && time.Now().After(*key.ExpiresAt) {
-		return APIKey{}, fmt.Errorf("api key has expired")
-	}
-	if _, err := s.vaults.resolve(key.Vault); err != nil {
-		return APIKey{}, ErrKeyNoLongerValid
 	}
 	return key, nil
 }
@@ -132,14 +147,8 @@ func (s *Store) APIKeyStillValid(key *APIKey) error {
 	if key == nil || len(key.StorageHash) == 0 {
 		return ErrKeyNoLongerValid
 	}
-	data, closer, err := s.db.Get(apiKeyStorageKey(key.StorageHash))
+	current, err := s.currentKey(key)
 	if err != nil {
-		return ErrKeyNoLongerValid
-	}
-	defer closer.Close()
-
-	var current APIKey
-	if err := json.Unmarshal(data, &current); err != nil {
 		return ErrKeyNoLongerValid
 	}
 	if current.ID != key.ID || current.Vault != key.Vault || current.Mode != key.Mode {
@@ -148,14 +157,34 @@ func (s *Store) APIKeyStillValid(key *APIKey) error {
 	if _, err := s.vaults.resolve(current.Vault); err != nil {
 		return ErrKeyNoLongerValid
 	}
-	if current.ExpiresAt != nil && time.Now().After(*current.ExpiresAt) {
+	if current.ExpiresAt != nil && s.storeNow().After(*current.ExpiresAt) {
 		return ErrKeyNoLongerValid
 	}
 	return nil
 }
 
+func (s *Store) currentKey(key *APIKey) (APIKey, error) {
+	if s.v2 != nil {
+		return s.v2.currentKey(key)
+	}
+	data, closer, err := s.db.Get(apiKeyStorageKey(key.StorageHash))
+	if err != nil {
+		return APIKey{}, ErrKeyNoLongerValid
+	}
+	defer closer.Close()
+
+	var current APIKey
+	if err := json.Unmarshal(data, &current); err != nil {
+		return APIKey{}, ErrKeyNoLongerValid
+	}
+	return current, nil
+}
+
 // ListAPIKeys returns all API key metadata for a vault (tokens not included).
 func (s *Store) ListAPIKeys(vault string) ([]APIKey, error) {
+	if s.v2 != nil {
+		return s.v2.listKeys(vault)
+	}
 	prefix := apiKeyVaultIdxPrefix(vault)
 	upper := make([]byte, len(prefix))
 	copy(upper, prefix)
@@ -199,6 +228,14 @@ func (s *Store) RevokeAPIKey(vault, keyID string) error {
 		return ErrKeyNotFound
 	}
 
+	if s.v2 != nil {
+		hash, err := s.v2.revoke(vault, keyID, false)
+		if err != nil {
+			return err
+		}
+		s.notifyPrincipalRevoked(APIKeyPrincipal(hash), "api_key_revoked")
+		return nil
+	}
 	idxKey := apiKeyVaultIdxKey(vault, idBytes)
 	storageHash, closer, err := s.db.Get(idxKey)
 	if err != nil {

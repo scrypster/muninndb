@@ -158,6 +158,9 @@ func (s *Store) GetVaultRecord(vault string) (VaultRecord, error) {
 }
 
 func (s *Store) lookupVaultRecord(vault string) (VaultRecord, bool, error) {
+	if s.v2 != nil {
+		return s.v2.config(vault)
+	}
 	data, closer, err := s.db.Get(vaultConfigKey(vault))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return VaultRecord{}, false, nil
@@ -209,6 +212,9 @@ func (s *Store) SetVaultConfig(cfg VaultConfig) error {
 		return err
 	}
 	defer release()
+	if s.v2 != nil {
+		return s.v2.putConfig(cfg)
+	}
 	record := VaultRecord{VaultConfig: cfg}
 	if !cfg.Public && IsWorkflowVaultName(cfg.Name) {
 		existing, err := s.GetVaultRecord(cfg.Name)
@@ -238,6 +244,10 @@ func (s *Store) ConfigureVault(name string, edit func(*VaultConfig)) error {
 		return err
 	}
 	edit(&cfg)
+	if s.v2 != nil {
+		cfg.Name = name
+		return s.v2.putConfig(cfg)
+	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
 	if err := queueVaultConfig(batch, name, cfg); err != nil {
@@ -267,6 +277,9 @@ func (s *Store) DeleteUnregisteredVault(name string) (bool, error) {
 		return false, ErrVaultBusy
 	}
 	defer release()
+	if s.v2 != nil {
+		return false, nil
+	}
 	if registry := s.vaults.registry; registry != nil {
 		_, registered, err := registry.ResolveVault(name)
 		if err != nil || registered {
@@ -300,6 +313,9 @@ func (s *Store) RenameVaultConfig(oldName, newName string) error {
 		return ErrVaultBusy
 	}
 	defer release()
+	if s.v2 != nil {
+		return s.v2.renameConfig(oldName, newName)
+	}
 	record, found, err := s.lookupVaultRecord(oldName)
 	if err != nil || !found {
 		return nil
@@ -329,12 +345,18 @@ func (s *Store) DeleteVaultConfig(name string) error {
 		return ErrVaultBusy
 	}
 	defer release()
+	if s.v2 != nil {
+		return s.v2.deleteConfig(name)
+	}
 	return s.del(vaultConfigKey(name))
 }
 
 func (s *Store) KnownVaultNames() ([]string, error) {
 	if s == nil {
 		return nil, nil
+	}
+	if s.v2 != nil {
+		return s.v2.knownVaultNames()
 	}
 	names := make([]string, 0)
 	for _, kind := range []byte{prefixVaultCfg, prefixAPIKeyVIdx, prefixCapabilityVIdx} {
@@ -365,6 +387,9 @@ func (s *Store) KnownVaultNames() ([]string, error) {
 
 // ListVaultConfigs returns all explicitly configured vaults.
 func (s *Store) ListVaultConfigs() ([]VaultConfig, error) {
+	if s.v2 != nil {
+		return s.v2.configs()
+	}
 	lower := []byte{prefixVaultCfg}
 	upper := vaultConfigUpperBound()
 

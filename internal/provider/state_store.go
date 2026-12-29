@@ -30,7 +30,7 @@ type StateStore interface {
 	Delete(backend BackendID) error
 }
 
-func BackendStorageKey(backend BackendID) []byte {
+func backendHash(backend BackendID) [sha256.Size]byte {
 	h := sha256.New()
 	_, _ = h.Write([]byte(backend.Endpoint))
 	_, _ = h.Write([]byte{0})
@@ -39,9 +39,14 @@ func BackendStorageKey(backend BackendID) []byte {
 	_, _ = h.Write([]byte(backend.Model))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(backend.Purpose))
+	return [sha256.Size]byte(h.Sum(nil))
+}
+
+func BackendStorageKey(backend BackendID) []byte {
+	digest := backendHash(backend)
 	key := make([]byte, 1+sha256.Size)
 	key[0] = prefix.ProviderHealth
-	copy(key[1:], h.Sum(nil))
+	copy(key[1:], digest[:])
 	return key
 }
 

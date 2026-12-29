@@ -10,14 +10,16 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/scrypster/muninndb/internal/v2/codec"
+	"github.com/scrypster/muninndb/internal/v2/storage"
 	"golang.org/x/crypto/bcrypt"
 )
 
 var ErrAdminNotFound = errors.New("admin user not found")
 
-// Store provides auth persistence on top of the shared Pebble database.
 type Store struct {
 	db     *pebble.DB
+	v2     *v2Store
 	vaults VaultAccess
 	// cluster carries the replication + single-writer seams. Both zero on a
 	// standalone server; see cluster.go.
@@ -192,6 +194,16 @@ func (s *Store) RevokeAdminSession(token string, secret []byte) (string, bool, e
 	nowUnix := now.Unix()
 	expUnix := claims.ExpiresAt.Unix()
 
+	if s.v2 != nil {
+		if err := s.refuseNonLeaderWrite(); err != nil {
+			return principal, false, err
+		}
+		if err := s.v2.revokeSession(hash, now, expUnix); err != nil {
+			return principal, false, err
+		}
+		s.notifyPrincipalRevoked(principal, "logout")
+		return principal, true, nil
+	}
 	var expired [][16]byte
 	s.revokedMu.Lock()
 	for h, exp := range s.revokedSessions {
@@ -246,6 +258,9 @@ func (s *Store) checkAdminSessionRevocation(token string) adminRevocationState {
 	}
 	hash := adminSessionTokenHash(token)
 	nowUnix := s.storeNow().Unix()
+	if s.v2 != nil {
+		return s.v2.sessionState(hash, nowUnix)
+	}
 
 	s.revokedMu.Lock()
 	if exp, ok := s.revokedSessions[hash]; ok {
@@ -299,6 +314,10 @@ func (s *Store) RevokedAdminSessionCount() int {
 		return 0
 	}
 	nowUnix := s.storeNow().Unix()
+	if s.v2 != nil {
+		count, _ := s.v2.revocations(nowUnix)
+		return count
+	}
 	if s.db != nil {
 		iter, err := s.db.NewIter(&pebble.IterOptions{
 			LowerBound: adminSessionRevocationPrefix,
@@ -353,96 +372,147 @@ func (s *Store) RevokedAdminSessionCount() int {
 	return len(s.revokedSessions)
 }
 
-// CreateAdmin hashes the password and persists the admin user.
+func validAdminName(name string) bool {
+	return name != "" && name[0] != 0
+}
+
 func (s *Store) CreateAdmin(username, password string) error {
-	if username == "" || username[0] == 0x00 {
+	if s.v2 != nil {
+		if err := s.refuseNonLeaderWrite(); err != nil {
+			return err
+		}
+	}
+	if !validAdminName(username) {
 		return fmt.Errorf("invalid admin username")
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return fmt.Errorf("hash password: %w", err)
 	}
-	user := AdminUser{
-		Username:  username,
-		PassHash:  hash,
-		CreatedAt: time.Now(),
-	}
-	data, err := json.Marshal(user)
-	if err != nil {
-		return fmt.Errorf("marshal admin: %w", err)
-	}
-	// Deliberately ungated: CreateAdmin is part of node-local bootstrap, which
-	// runs before any cluster role exists (see Store.SetWriteGate). It is
-	// replicated so a failover does not lose the admin record.
-	return s.set(adminUserKey(username), data)
+	return s.putAdmin(codec.AdminUser{Username: username, PassHash: hash, CreatedAt: s.storeNow()})
 }
 
-// ValidateAdmin returns nil if username/password are correct.
-func (s *Store) ValidateAdmin(username, password string) error {
-	data, closer, err := s.db.Get(adminUserKey(username))
+func adminFromRow(row codec.AdminUser) AdminUser {
+	return AdminUser{Username: row.Username, PassHash: row.PassHash, CreatedAt: row.CreatedAt}
+}
+
+func (s *Store) putAdmin(row codec.AdminUser) error {
+	if s.v2 != nil {
+		return s.v2.submitGlobal(storage.PreparePutAdminUser(row))
+	}
+	data, err := json.Marshal(adminFromRow(row))
 	if err != nil {
-		return fmt.Errorf("user not found")
+		return err
+	}
+	return s.set(adminUserKey(row.Username), data)
+}
+
+func (s *Store) readAdmin(name string) (codec.AdminUser, error) {
+	if !validAdminName(name) {
+		return codec.AdminUser{}, ErrAdminNotFound
+	}
+	if s.v2 != nil {
+		row, found, err := s.v2.admin(name)
+		if err != nil {
+			return codec.AdminUser{}, err
+		}
+		if !found {
+			return codec.AdminUser{}, ErrAdminNotFound
+		}
+		return row, nil
+	}
+	data, closer, err := s.db.Get(adminUserKey(name))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return codec.AdminUser{}, ErrAdminNotFound
+	}
+	if err != nil {
+		return codec.AdminUser{}, err
 	}
 	defer closer.Close()
-
-	var user AdminUser
-	if err := json.Unmarshal(data, &user); err != nil {
-		return fmt.Errorf("corrupt admin record: %w", err)
+	var row codec.AdminUser
+	if err := json.Unmarshal(data, &row); err != nil {
+		return codec.AdminUser{}, err
 	}
-	if err := bcrypt.CompareHashAndPassword(user.PassHash, []byte(password)); err != nil {
-		return fmt.Errorf("invalid password")
+	if row.Username != name {
+		return codec.AdminUser{}, codec.ErrMalformedPayload
+	}
+	return row, nil
+}
+
+func (s *Store) GetAdmin(name string) (AdminUser, error) {
+	row, err := s.readAdmin(name)
+	return adminFromRow(row), err
+}
+
+var errInvalidCredentials = errors.New("invalid credentials")
+
+func (s *Store) ValidateAdmin(username, password string) error {
+	user, err := s.GetAdmin(username)
+	if err != nil {
+		if errors.Is(err, ErrAdminNotFound) {
+			_, _ = bcrypt.GenerateFromPassword(nil, bcrypt.DefaultCost)
+		}
+		return errInvalidCredentials
+	}
+	if bcrypt.CompareHashAndPassword(user.PassHash, []byte(password)) != nil {
+		return errInvalidCredentials
 	}
 	return nil
 }
 
-// ChangeAdminPassword updates the password for an existing admin user.
 func (s *Store) ChangeAdminPassword(username, newPassword string) error {
-	// Cluster single-writer gate (#596). Bootstrap's MUNINN_ADMIN_PASSWORD seed
-	// also calls this, but it runs before SetWriteGate is wired, so seeding a
-	// node's own admin record at startup is unaffected.
 	if err := s.refuseNonLeaderWrite(); err != nil {
 		return err
 	}
-	key := adminUserKey(username)
-	val, closer, err := s.db.Get(key)
+	row, err := s.readAdmin(username)
 	if err != nil {
-		if errors.Is(err, pebble.ErrNotFound) {
-			return fmt.Errorf("%w: %s", ErrAdminNotFound, username)
-		}
-		return fmt.Errorf("read admin user: %w", err)
+		return fmt.Errorf("read admin user %q: %w", username, err)
 	}
-	var u AdminUser
-	if jsonErr := json.Unmarshal(val, &u); jsonErr != nil {
-		closer.Close()
-		return jsonErr
-	}
-	closer.Close()
 	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
 	if err != nil {
 		return err
 	}
-	u.PassHash = hash
-	encoded, err := json.Marshal(u)
-	if err != nil {
-		return err
-	}
-	return s.set(key, encoded)
+	row.PassHash = hash
+	return s.putAdmin(row)
 }
 
-// AdminExists returns true if at least one admin user has been created.
-func (s *Store) AdminExists() bool {
-	iter, err := s.db.NewIter(&pebble.IterOptions{
-		LowerBound: []byte{prefixAdminUser},
-		UpperBound: []byte{prefixAdminUser + 1},
-	})
+func (s *Store) DeleteAdmin(name string) error {
+	if err := s.refuseNonLeaderWrite(); err != nil {
+		return err
+	}
+	if _, err := s.readAdmin(name); err != nil {
+		return err
+	}
+	if s.v2 != nil {
+		return s.v2.submitGlobal(storage.PrepareDeleteAdminUser(name))
+	}
+	return s.del(adminUserKey(name))
+}
+
+func (s *Store) ListAdmins() ([]AdminUser, error) {
+	if s.v2 != nil {
+		return s.v2.listAdmins()
+	}
+	iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: []byte{prefixAdminUser}, UpperBound: []byte{prefixAdminUser + 1}})
 	if err != nil {
-		return false
+		return nil, err
 	}
 	defer iter.Close()
+	var admins []AdminUser
 	for iter.First(); iter.Valid(); iter.Next() {
-		if !bytes.HasPrefix(iter.Key(), adminSessionRevocationPrefix) {
-			return true
+		if !validAdminName(string(iter.Key()[1:])) {
+			continue
 		}
+		var user AdminUser
+		if err := json.Unmarshal(iter.Value(), &user); err != nil {
+			return nil, err
+		}
+		admins = append(admins, user)
 	}
-	return false
+	return admins, iter.Error()
+}
+
+func (s *Store) AdminExists() bool {
+	admins, _ := s.ListAdmins()
+	return len(admins) > 0
 }

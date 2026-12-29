@@ -2,7 +2,6 @@ package episodic
 
 import (
 	"context"
-	"os"
 	"testing"
 
 	"github.com/cockroachdb/pebble"
@@ -12,19 +11,10 @@ import (
 
 // TestEpisodic_CreateAndList tests creating an episode, appending frames, closing, and retrieving.
 func TestEpisodic_CreateAndList(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "episodic-test-")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
+	testEpisodicStores(t, checkCreateAndList)
+}
 
-	db, err := pebble.Open(tempDir, &pebble.Options{})
-	if err != nil {
-		t.Fatalf("Failed to open Pebble: %v", err)
-	}
-	defer db.Close()
-
-	store := NewPebbleEpisodicStore(db)
+func checkCreateAndList(t *testing.T, store EpisodicStore) {
 	ctx := context.Background()
 
 	// Use a fixed vault prefix for testing
@@ -135,19 +125,10 @@ func TestEpisodic_CreateAndList(t *testing.T) {
 
 // TestEpisodic_MultiEpisode tests multiple episodes with frame isolation.
 func TestEpisodic_MultiEpisode(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "episodic-test-")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
+	testEpisodicStores(t, checkMultiEpisode)
+}
 
-	db, err := pebble.Open(tempDir, &pebble.Options{})
-	if err != nil {
-		t.Fatalf("Failed to open Pebble: %v", err)
-	}
-	defer db.Close()
-
-	store := NewPebbleEpisodicStore(db)
+func checkMultiEpisode(t *testing.T, store EpisodicStore) {
 	ctx := context.Background()
 
 	vaultPrefix := keys.VaultPrefix("test-vault")
@@ -248,19 +229,10 @@ func TestEpisodic_MultiEpisode(t *testing.T) {
 
 // TestEpisodic_ListEpisodesLimit tests the limit parameter in ListEpisodes.
 func TestEpisodic_ListEpisodesLimit(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "episodic-test-")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
+	testEpisodicStores(t, checkListEpisodesLimit)
+}
 
-	db, err := pebble.Open(tempDir, &pebble.Options{})
-	if err != nil {
-		t.Fatalf("Failed to open Pebble: %v", err)
-	}
-	defer db.Close()
-
-	store := NewPebbleEpisodicStore(db)
+func checkListEpisodesLimit(t *testing.T, store EpisodicStore) {
 	ctx := context.Background()
 
 	vaultPrefix := keys.VaultPrefix("test-vault")
@@ -294,19 +266,10 @@ func TestEpisodic_ListEpisodesLimit(t *testing.T) {
 
 // TestEpisodic_NotFound tests retrieving non-existent episodes.
 func TestEpisodic_NotFound(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "episodic-test-")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
+	testEpisodicStores(t, checkNotFound)
+}
 
-	db, err := pebble.Open(tempDir, &pebble.Options{})
-	if err != nil {
-		t.Fatalf("Failed to open Pebble: %v", err)
-	}
-	defer db.Close()
-
-	store := NewPebbleEpisodicStore(db)
+func checkNotFound(t *testing.T, store EpisodicStore) {
 	ctx := context.Background()
 
 	vaultPrefix := keys.VaultPrefix("test-vault")
@@ -336,4 +299,19 @@ func TestEpisodic_NotFound(t *testing.T) {
 	if err == nil {
 		t.Error("AppendFrame to non-existent episode should fail")
 	}
+}
+
+func testEpisodicStores(t *testing.T, check func(*testing.T, EpisodicStore)) {
+	t.Run("pebble", func(t *testing.T) {
+		db, err := pebble.Open(t.TempDir(), &pebble.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		check(t, NewPebbleEpisodicStore(db))
+	})
+	t.Run("v2", func(t *testing.T) {
+		store, _, _ := openV2Episodes(t, t.TempDir())
+		check(t, store)
+	})
 }

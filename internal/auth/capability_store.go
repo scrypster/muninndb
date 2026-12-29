@@ -39,9 +39,17 @@ func (s *Store) GenerateCapability(vault, label, mode, origin string, expiresAt 
 		return
 	}
 	defer release()
+	if s.v2 != nil {
+		var h [32]byte
+		token, cap, h, err = newCapability(vault, label, mode, origin, s.storeNow(), expiresAt)
+		if err == nil {
+			err = s.v2.putCapability(cap, h)
+		}
+		return
+	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	token, cap, err = mintCapability(batch, vault, label, mode, origin, time.Now(), expiresAt)
+	token, cap, err = mintCapability(batch, vault, label, mode, origin, s.storeNow(), expiresAt)
 	if err == nil {
 		err = s.commit(batch)
 	}
@@ -49,6 +57,26 @@ func (s *Store) GenerateCapability(vault, label, mode, origin string, expiresAt 
 }
 
 func mintCapability(batch *pebble.Batch, vault, label, mode, origin string, createdAt time.Time, expiresAt *time.Time) (token string, cap Capability, err error) {
+	var h [32]byte
+	token, cap, h, err = newCapability(vault, label, mode, origin, createdAt, expiresAt)
+	if err != nil {
+		return
+	}
+	storageHash, capID := h[:16], h[:8]
+	data, marshalErr := json.Marshal(cap)
+	if marshalErr != nil {
+		err = fmt.Errorf("marshal capability: %w", marshalErr)
+		return
+	}
+
+	if err = batch.Set(capabilityStorageKey(storageHash), data, nil); err != nil {
+		return
+	}
+	err = batch.Set(capabilityVaultIdxKey(vault, capID), storageHash, nil)
+	return
+}
+
+func newCapability(vault, label, mode, origin string, createdAt time.Time, expiresAt *time.Time) (token string, cap Capability, h [32]byte, err error) {
 	raw := make([]byte, 32)
 	if _, err = rand.Read(raw); err != nil {
 		err = fmt.Errorf("generate random bytes: %w", err)
@@ -56,7 +84,7 @@ func mintCapability(batch *pebble.Batch, vault, label, mode, origin string, crea
 	}
 	token = "cap_" + base64.RawURLEncoding.EncodeToString(raw)
 
-	h := sha256.Sum256(raw)
+	h = sha256.Sum256(raw)
 	storageHash := h[:16]
 	capID := h[:8]
 
@@ -71,16 +99,6 @@ func mintCapability(batch *pebble.Batch, vault, label, mode, origin string, crea
 		ExpiresAt:   expiresAt,
 	}
 
-	data, marshalErr := json.Marshal(cap)
-	if marshalErr != nil {
-		err = fmt.Errorf("marshal capability: %w", marshalErr)
-		return
-	}
-
-	if err = batch.Set(capabilityStorageKey(storageHash), data, nil); err != nil {
-		return
-	}
-	err = batch.Set(capabilityVaultIdxKey(vault, capID), storageHash, nil)
 	return
 }
 
@@ -95,6 +113,23 @@ func (s *Store) ValidateCapability(token string) (Capability, error) {
 		return Capability{}, fmt.Errorf("invalid token encoding")
 	}
 	h := sha256.Sum256(raw)
+	cap, err := s.capabilityByHash(h)
+	if err != nil {
+		return Capability{}, fmt.Errorf("invalid capability")
+	}
+	if cap.ExpiresAt == nil || s.storeNow().After(*cap.ExpiresAt) {
+		return Capability{}, fmt.Errorf("capability has expired")
+	}
+	if _, err := s.vaults.resolve(cap.Vault); err != nil {
+		return Capability{}, ErrCapabilityNotFound
+	}
+	return cap, nil
+}
+
+func (s *Store) capabilityByHash(h [32]byte) (Capability, error) {
+	if s.v2 != nil {
+		return s.v2.capabilityByHash(h)
+	}
 	data, closer, err := s.db.Get(capabilityStorageKey(h[:16]))
 	if err != nil {
 		return Capability{}, fmt.Errorf("invalid capability")
@@ -105,17 +140,14 @@ func (s *Store) ValidateCapability(token string) (Capability, error) {
 	if err := json.Unmarshal(data, &cap); err != nil {
 		return Capability{}, fmt.Errorf("corrupt capability record: %w", err)
 	}
-	if cap.ExpiresAt == nil || time.Now().After(*cap.ExpiresAt) {
-		return Capability{}, fmt.Errorf("capability has expired")
-	}
-	if _, err := s.vaults.resolve(cap.Vault); err != nil {
-		return Capability{}, ErrCapabilityNotFound
-	}
 	return cap, nil
 }
 
 // ListCapabilities returns all capability metadata for a vault (tokens not included).
 func (s *Store) ListCapabilities(vault string) ([]Capability, error) {
+	if s.v2 != nil {
+		return s.v2.listCapabilities(vault)
+	}
 	prefix := capabilityVaultIdxPrefix(vault)
 	upper := make([]byte, len(prefix))
 	copy(upper, prefix)
@@ -158,6 +190,14 @@ func (s *Store) RevokeCapability(vault, capID string) error {
 		return err
 	}
 	defer release()
+	if s.v2 != nil {
+		hash, err := s.v2.revoke(vault, capID, true)
+		if err != nil {
+			return err
+		}
+		s.notifyPrincipalRevoked(CapabilityPrincipal(hash), "capability_revoked")
+		return nil
+	}
 	idxKey := capabilityVaultIdxKey(vault, idBytes)
 	storageHash, closer, err := s.db.Get(idxKey)
 	if err != nil {

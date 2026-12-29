@@ -326,7 +326,25 @@ func TestManager_PersistsPauseAndThrottleAcrossRestart(t *testing.T) {
 	}
 	defer db.Close()
 
-	store := NewPebbleStateStore(db)
+	checkPersistedPauseAndThrottle(t, NewPebbleStateStore(db), func() {
+		iter, err := db.NewIter(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer iter.Close()
+		for iter.First(); iter.Valid(); iter.Next() {
+			if strings.Contains(string(iter.Key()), "sk-super-secret-value") || strings.Contains(string(iter.Value()), "sk-super-secret-value") {
+				t.Fatal("raw API secret leaked into persisted provider health store")
+			}
+		}
+		if err := iter.Error(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func checkPersistedPauseAndThrottle(t *testing.T, store StateStore, checkStorage func()) {
+	t.Helper()
 	clk := newFakeClock(time.Date(2026, 7, 21, 12, 0, 0, 0, time.UTC))
 	backend := BackendID{
 		Endpoint:      "https://api.openai.com",
@@ -371,16 +389,7 @@ func TestManager_PersistsPauseAndThrottleAcrossRestart(t *testing.T) {
 	})
 	mgr2.Stop()
 
-	iter, err := db.NewIter(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for iter.First(); iter.Valid(); iter.Next() {
-		if strings.Contains(string(iter.Key()), "sk-super-secret-value") || strings.Contains(string(iter.Value()), "sk-super-secret-value") {
-			t.Fatal("raw API secret leaked into persisted provider health store")
-		}
-	}
-	_ = iter.Close()
+	checkStorage()
 
 	mgr3 := NewManager(ManagerConfig{
 		Name:         "embed-openai",
