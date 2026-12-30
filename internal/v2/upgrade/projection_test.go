@@ -72,6 +72,36 @@ func assocValue(rel codec.RelType) []byte {
 	return data
 }
 
+func TestProjectionSealsOrphanedVaultRows(t *testing.T) {
+	orphan := keys.VaultPrefix("removed")
+	other := id
+	other[1]++
+	rows := []struct{ key, value []byte }{
+		{keys.EmbeddingKey(orphan, id), erf.EncodeQuantizedEmbedding([]float32{1, 0})},
+		{keys.CallerEmbeddingKey(orphan, id), []byte{1}},
+		{keys.HNSWNodeKey(orphan, other, 0xff), []byte{0x3f, 0x80, 0, 0, 0, 0, 0, 0}},
+		{keys.TransitionKey(orphan, id, other), binary.BigEndian.AppendUint32(nil, 3)},
+	}
+	valid := keys.TransitionKey(ws, id, other)
+	count := binary.BigEndian.AppendUint32(nil, 7)
+	dir := convertFixture(t, Version{1, 6}, func(b *pebble.Batch) {
+		for _, row := range rows {
+			must(t, b.Set(row.key, row.value, nil))
+		}
+		must(t, b.Set(valid, count, nil))
+	}, func(db *pebble.DB) {
+		for _, row := range rows {
+			checkSealed(t, db, row.key, row.value, true)
+		}
+		checkSealed(t, db, valid, count, false)
+	})
+	got, err := pinConverted(t, dir, "alpha").ListPASTransitions(0)
+	must(t, err)
+	if len(got) != 1 || got[0].Src != id || got[0].Dst != other || got[0].Count != 7 {
+		t.Fatalf("unexpected transitions in surviving vault: %v", got)
+	}
+}
+
 func TestProjectionCollisions(t *testing.T) {
 	src, dst := memoryID{20}, memoryID{10}
 	for _, kind := range []string{"live and archived supersession", "weights", "contradictions", "inline"} {
