@@ -160,12 +160,32 @@ func (s *Store) CallerEmbedding(ws [8]byte, k id) (bool, error) {
 	return ok && vec.Origin == codec.VectorOriginCaller, err
 }
 
-func (s *Store) ReadVectors(ws [8]byte, spec spaces.SpaceSpec, visit func(string, spaces.Vector)) error {
+func legacyCallerSpaces(v v2.View, target codec.SpaceSpec) ([][32]byte, error) {
+	ptr, _, err := v.ActiveSpacePtr()
+	if err != nil || ptr.HasServing || ptr.DesiredSpaceID != target.SpaceID() {
+		return nil, err
+	}
+	var legacy [][32]byte
+	for _, model := range []string{"FloatVector", "AffineVector", "InlineVector", "SpaceVector"} {
+		source := codec.SpaceSpec{Provider: "legacy", Model: model, Dim: target.Dim}
+		key := source.SpaceID()
+		_, found, err := v.Vectors().GetSpaceSpec(key)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			legacy = append(legacy, key)
+		}
+	}
+	return legacy, nil
+}
+
+func (s *Store) ReadVectors(ctx context.Context, ws [8]byte, spec spaces.SpaceSpec, visit func(string, spaces.Vector)) error {
 	row, err := rt.StorageSpec(spec)
 	if err != nil {
 		return err
 	}
-	v, err := s.Pin(context.Background(), ws)
+	v, err := s.Pin(ctx, ws)
 	if err != nil {
 		return err
 	}
@@ -175,10 +195,29 @@ func (s *Store) ReadVectors(ws [8]byte, spec spaces.SpaceSpec, visit func(string
 		return err
 	}
 	sid := row.SpaceID()
+	legacy, err := legacyCallerSpaces(v, row)
+	if err != nil {
+		return err
+	}
 	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		vec, ok, err := vectorFor(v, k, sid)
 		if err != nil {
 			return err
+		}
+		if !ok {
+			for _, key := range legacy {
+				caller, found, err := vectorFor(v, k, key)
+				if err != nil {
+					return err
+				}
+				if found && caller.Origin == codec.VectorOriginCaller {
+					vec, ok = caller, true
+					break
+				}
+			}
 		}
 		if !ok {
 			continue
@@ -215,18 +254,18 @@ func (s *Store) StageVectors(ctx context.Context, ws [8]byte, spec spaces.SpaceS
 			return err
 		}
 		if e == nil {
-			continue
+			return spaces.ErrNotReady
 		}
 		hash := storage.EnrichmentInputHash(e)
 		if binary.BigEndian.Uint64(hash[:]) != vec.InputRev {
-			continue
+			return spaces.ErrNotReady
 		}
 		h, ok, err := v.Memories().GetHeader(k)
 		if err != nil {
 			return err
 		}
 		if !ok {
-			continue
+			return spaces.ErrNotReady
 		}
 		origin := codec.VectorOriginGenerated
 		if vec.Origin == spaces.Caller {

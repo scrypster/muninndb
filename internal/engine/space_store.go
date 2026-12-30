@@ -9,14 +9,16 @@ import (
 	"github.com/scrypster/muninndb/internal/engine/activation"
 	"github.com/scrypster/muninndb/internal/storage"
 	"github.com/scrypster/muninndb/internal/v2/calibration"
+	"github.com/scrypster/muninndb/internal/v2/codec"
 	"github.com/scrypster/muninndb/internal/v2/spaces"
 )
 
 type nativeSpaces interface {
+	VaultStats(context.Context, [8]byte) (codec.VaultStats, error)
 	LoadManifest([8]byte) (storage.SpaceManifest, error)
 	SaveManifest(context.Context, [8]byte, storage.SpaceManifest, ...spaces.SpaceID) error
 	StageVectors(context.Context, [8]byte, spaces.SpaceSpec, map[storage.ULID]spaces.Vector) error
-	ReadVectors([8]byte, spaces.SpaceSpec, func(string, spaces.Vector)) error
+	ReadVectors(context.Context, [8]byte, spaces.SpaceSpec, func(string, spaces.Vector)) error
 	CallerEmbedding([8]byte, storage.ULID) (bool, error)
 	ReadCalibration([8]byte, spaces.SpaceID) (calibration.Snapshot, error)
 	WriteCalibration(context.Context, [8]byte, spaces.SpaceID, calibration.Snapshot) error
@@ -150,8 +152,9 @@ func (s *semanticEngine) checkpoint(ctx context.Context, b *spaceBatch, ids []st
 	return s.save(ctx, b)
 }
 
-func (s *semanticEngine) readVectors(b *spaceBatch, id spaces.SpaceID) error {
-	return s.native.ReadVectors(b.ws, b.Specs[id], func(key string, v spaces.Vector) { b.PutVector(id, key, v) })
+func (s *semanticEngine) readVectors(ctx context.Context, b *spaceBatch, id spaces.SpaceID) error {
+	clear(b.vectors[id])
+	return s.native.ReadVectors(ctx, b.ws, b.Specs[id], func(key string, v spaces.Vector) { b.PutVector(id, key, v) })
 }
 
 func spaceSearchable(eng *storage.Engram) bool {
@@ -162,7 +165,7 @@ func (s *semanticEngine) scan(ctx context.Context, b *spaceBatch) error {
 	b.revision = s.vault(b.ws).revision.Load()
 	b.ids = nil
 	clear(b.rows)
-	return s.engine.store.ScanEngrams(ctx, b.ws, func(eng *storage.Engram) error {
+	err := s.engine.store.ScanEngrams(ctx, b.ws, func(eng *storage.Engram) error {
 		if !spaceSearchable(eng) {
 			return nil
 		}
@@ -171,6 +174,11 @@ func (s *semanticEngine) scan(ctx context.Context, b *spaceBatch) error {
 		b.rows[id] = eng
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	sort.Strings(b.ids)
+	return nil
 }
 
 func (s *semanticEngine) currentVector(b *spaceBatch, id string) (spaces.Vector, error) {

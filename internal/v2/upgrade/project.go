@@ -75,8 +75,6 @@ func (t *productionTarget) project(r Record, out rowSink) error {
 	switch r.Family {
 	case "UnresolvedLegacyRow", "LegacyMetadata", "ReplicationMetadata", "ReplicationLog", "EmbedModel":
 		return t.seal(r, out)
-	case "CallerEmbedding":
-		return nil
 	case "ReplicationHalt":
 		return out.at(prefix.ReplicationHaltKey())(codec.EncodeReplHalt(codec.ReplHalt{Reason: string(f[1])}))
 	case "ProviderHealth":
@@ -86,6 +84,15 @@ func (t *productionTarget) project(r Record, out rowSink) error {
 	}
 	if len(r.Vault) != 8 {
 		return fmt.Errorf("missing vault for %s", r.Family)
+	}
+	switch r.Family {
+	case "FloatVector", "AffineVector", "SpaceVector", "CallerEmbedding", "SpaceManifest", "CalibrationSnapshot", "Transition", "Ordinal":
+		if t.vaults[[8]byte(r.Vault)] == nil {
+			return t.seal(r, out)
+		}
+		if r.Family == "CallerEmbedding" {
+			return nil
+		}
 	}
 	v := t.vault(r.Vault)
 	s := v.scope

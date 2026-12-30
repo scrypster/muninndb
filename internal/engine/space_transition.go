@@ -161,6 +161,10 @@ func (s *semanticEngine) initialSpace(ctx context.Context, ws [8]byte, size int)
 	if current.State.Epoch != 0 {
 		return nil, nil
 	}
+	stats, err := s.native.VaultStats(ctx, ws)
+	if err != nil || stats.Total != 0 {
+		return nil, err
+	}
 	if err := s.writable(ctx); err != nil {
 		return nil, err
 	}
@@ -189,20 +193,34 @@ func (s *semanticEngine) reconcile(ctx context.Context, name string, ws [8]byte,
 			return err
 		}
 	}
-	if b.State().Active == b.State().Desired && job == nil && (b.matches(spec) || b.RolledBackFrom == configID) {
+	matched := b.matches(spec)
+	if b.State().Active == b.State().Desired && job == nil && (matched || b.RolledBackFrom == configID) {
 		if len(b.deleted) > 0 {
 			if err := s.checkpoint(ctx, b, nil); err != nil {
 				return err
 			}
 		}
-		if b.matches(spec) {
-			if b.RepairMissing {
-				if err := s.repairRollback(ctx, b); err != nil {
-					return err
-				}
-			}
-			s.schedule(name, ws, b.spaceManifest)
+		if !matched {
+			return nil
 		}
+		if b.RepairMissing {
+			if err := s.repairRollback(ctx, b); err != nil {
+				return err
+			}
+		} else if b.State().Enumerated && b.Total > 0 {
+			if err := s.backfill(ctx, b, nil); err != nil {
+				return err
+			}
+			if s.vault(ws).revision.Load() != b.revision {
+				return spaces.ErrNotReady
+			}
+			b.resetEnumeration()
+			if err := s.save(ctx, b); err != nil {
+				return err
+			}
+			s.refreshEmbeddingFlags(ctx, b)
+		}
+		s.schedule(name, ws, b.spaceManifest)
 		return nil
 	}
 	if b.State().Active.ID == (spaces.SpaceID{}) && b.State().Desired.ID == (spaces.SpaceID{}) {
@@ -211,7 +229,7 @@ func (s *semanticEngine) reconcile(ctx context.Context, name string, ws [8]byte,
 			return err
 		}
 		b.Legacy = dim > 0
-		if dim == 0 && job == nil {
+		if dim == 0 && job == nil && b.State().Epoch == 0 {
 			if err := s.initializeSpace(ctx, name, ws); err != nil {
 				return err
 			}
@@ -222,14 +240,16 @@ func (s *semanticEngine) reconcile(ctx context.Context, name string, ws [8]byte,
 			if m.matches(spec) {
 				s.schedule(name, ws, m)
 				s.notify()
-			} else {
-				s.wake(name)
+				return nil
 			}
-			return nil
+			if m.State.Epoch != 0 {
+				s.wake(name)
+				return nil
+			}
 		}
 	}
 	if b.State().Active == b.State().Desired {
-		if _, frozen := b.Frozen[configID]; b.matches(spec) || frozen {
+		if _, frozen := b.Frozen[configID]; matched || frozen {
 			spec.Revision = fmt.Sprintf("%s-refresh-%d", spec.Revision, b.State().Epoch+1)
 		}
 		if err := s.transitions.Begin(b, spec); err != nil {
@@ -241,9 +261,6 @@ func (s *semanticEngine) reconcile(ctx context.Context, name string, ws [8]byte,
 	if err := s.checkpoint(ctx, b, nil); err != nil {
 		return err
 	}
-	if err := s.readVectors(b, b.State().Desired.ID); err != nil {
-		return err
-	}
 	for {
 		if err := s.backfill(ctx, b, job); err != nil {
 			return err
@@ -251,14 +268,7 @@ func (s *semanticEngine) reconcile(ctx context.Context, name string, ws [8]byte,
 		err := s.activate(ctx, b, false)
 		if err == nil {
 			s.activated(b)
-			for _, id := range b.ids {
-				eng := b.rows[id]
-				if len(eng.Embedding) == 0 {
-					if err := s.engine.store.SetDigestFlagIfLive(ctx, b.ws, eng.ID, plugin.DigestEmbed, storage.EnrichmentInputHash(eng)); err != nil && !errors.Is(err, storage.ErrSupersededDeleted) {
-						slog.Warn("refresh embedding flag", "error", err)
-					}
-				}
-			}
+			s.refreshEmbeddingFlags(ctx, b)
 			return nil
 		}
 		if !errors.Is(err, spaces.ErrNotReady) && !errors.Is(err, auth.ErrVaultBusy) {
@@ -272,14 +282,35 @@ func (s *semanticEngine) reconcile(ctx context.Context, name string, ws [8]byte,
 	}
 }
 
+func (s *semanticEngine) refreshEmbeddingFlags(ctx context.Context, b *spaceBatch) {
+	for _, id := range b.ids {
+		if ctx.Err() != nil {
+			return
+		}
+		eng := b.rows[id]
+		if len(eng.Embedding) == 0 {
+			if err := s.engine.store.SetDigestFlagIfLive(ctx, b.ws, eng.ID, plugin.DigestEmbed, storage.EnrichmentInputHash(eng)); err != nil && !errors.Is(err, storage.ErrSupersededDeleted) {
+				slog.Warn("refresh embedding flag", "error", err)
+			}
+		}
+	}
+}
+
+func (b *spaceBatch) resetEnumeration() {
+	b.spaceManifest.State.Cursor = ""
+	b.spaceManifest.State.Enumerated = false
+	b.Total, b.Completed = 0, 0
+}
+
 func (s *semanticEngine) backfill(ctx context.Context, b *spaceBatch, job *vaultjob.Job) error {
 	if err := s.scan(ctx, b); err != nil {
 		return err
 	}
+	if err := s.readVectors(ctx, b, b.State().Desired.ID); err != nil {
+		return err
+	}
+	b.resetEnumeration()
 	state := b.State()
-	state.Cursor = ""
-	state.Enumerated = false
-	b.SetState(state)
 	clear(b.jobs)
 	if b.Configured[state.Active.ID] == b.Configured[state.Desired.ID] || state.Active.ID == (spaces.SpaceID{}) || b.Specs[state.Active.ID] == spaces.EmbeddedSpec(state.Active.Dim) {
 		for _, id := range b.ids {
@@ -293,6 +324,9 @@ func (s *semanticEngine) backfill(ctx context.Context, b *spaceBatch, job *vault
 		}
 	}
 	for !b.State().Enumerated {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := s.transitions.Enumerate(b); err != nil {
 			return err
 		}
@@ -364,6 +398,9 @@ func (s *semanticEngine) activate(ctx context.Context, b *spaceBatch, rollback b
 			vectors[b.rows[id].ID] = v.Values
 		}
 	}
+	if !rollback && len(vectors) != len(b.ids) {
+		return spaces.ErrNotReady
+	}
 	image, err := hnsw.Build(ctx, hnsw.VectorSnapshot{Vectors: vectors}, hnsw.Params{Space: b.ws, SpaceID: target.ID})
 	if err != nil {
 		return err
@@ -397,6 +434,7 @@ func (s *semanticEngine) activate(ctx context.Context, b *spaceBatch, rollback b
 			return err
 		}
 	}
+	b.resetEnumeration()
 	v.revision.Add(1)
 	b.SampleRev = max(b.SampleRev, v.sampleRev.Load()) + 1
 	v.sampleRev.Store(b.SampleRev)
